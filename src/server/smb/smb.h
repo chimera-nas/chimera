@@ -36,6 +36,13 @@ chimera_smb_share_set_force_level2_oplock(
     void       *smb_shared,
     const char *name);
 
+/* Let an anonymous (null-session) logon TREE_CONNECT to a named share.  A
+ * share refuses it by default. */
+SYMBOL_EXPORT int
+chimera_smb_share_set_anonymous_access(
+    void       *smb_shared,
+    const char *name);
+
 SYMBOL_EXPORT int
 chimera_smb_remove_share(
     void       *smb_shared,

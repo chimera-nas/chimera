@@ -10,6 +10,34 @@
 #include "vfs/vfs.h"
 #include "smb_string.h"
 
+uint32_t
+chimera_smb_tree_connect_admit(
+    const struct chimera_smb_session *session,
+    const struct chimera_smb_share   *share)
+{
+    /* Only a session whose logon has completed connects anything, IPC$
+     * included (MS-SMB2 3.3.5.7: "the authenticated session"). */
+    if (!(session->flags & CHIMERA_SMB_SESSION_AUTHORIZED)) {
+        return SMB2_STATUS_ACCESS_DENIED;
+    }
+
+    /* IPC$ carries the RPC pipes (srvsvc, lsarpc, ...) every client opens
+     * before it knows anything else; it stays open to every session. */
+    if (!share) {
+        return SMB2_STATUS_SUCCESS;
+    }
+
+    /* A null session (anonymous logon) reaches a disk share only when that
+     * share allows it (anonymous_access; off by default, as Windows refuses a
+     * null session on every share not listed for it). */
+    if ((session->flags & CHIMERA_SMB_SESSION_NULL) &&
+        !share->anonymous_access) {
+        return SMB2_STATUS_ACCESS_DENIED;
+    }
+
+    return SMB2_STATUS_SUCCESS;
+} /* chimera_smb_tree_connect_admit */
+
 void
 chimera_smb_tree_connect(struct chimera_smb_request *request)
 {
@@ -20,6 +48,7 @@ chimera_smb_tree_connect(struct chimera_smb_request *request)
     struct chimera_smb_session       *session = request->session_handle->session;
     char                             *request_pathp;
     int                               i;
+    uint32_t                          status;
 
     request_pathp = request->tree_connect.path;
 
@@ -63,6 +92,22 @@ chimera_smb_tree_connect(struct chimera_smb_request *request)
             chimera_smb_complete_request(request, SMB2_STATUS_BAD_NETWORK_NAME);
             return;
         }
+    }
+
+    status = chimera_smb_tree_connect_admit(session, share);
+
+    if (status != SMB2_STATUS_SUCCESS) {
+        chimera_smb_info("TREE_CONNECT to '%s' refused for %s session",
+                         request->tree_connect.path,
+                         !(session->flags & CHIMERA_SMB_SESSION_AUTHORIZED) ?
+                         "an unauthenticated" :
+                         (session->flags & CHIMERA_SMB_SESSION_NULL) ?
+                         "an anonymous" : "this");
+        if (share) {
+            chimera_smb_share_release(share);
+        }
+        chimera_smb_complete_request(request, status);
+        return;
     }
 
     /* Each TREE_CONNECT establishes a distinct tree connection with its own

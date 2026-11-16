@@ -963,6 +963,195 @@ test_serialize_bogus_sid_len(void)
 } /* test_serialize_bogus_sid_len */
 
 
+/*
+ * Anonymous (SMB null-session) callers.  The credential is an ordinary
+ * AUTH_ATTR identity (uid/gid 65534) marked with CHIMERA_VFS_CRED_FLAG_
+ * ANONYMOUS.  It is never one of Authenticated Users, ANONYMOUS@ matches it,
+ * and it stays in Everyone and the mode "other" class.
+ */
+static struct chimera_vfs_cred
+mkanon(void)
+{
+    struct chimera_vfs_cred c;
+
+    chimera_vfs_cred_init_attr(&c, 65534, 65534, 0, NULL);
+    c.flags = CHIMERA_VFS_CRED_FLAG_ANONYMOUS;
+    return c;
+} /* mkanon */
+
+static struct chimera_vfs_cred
+mkattr(
+    uint32_t uid,
+    uint32_t gid)
+{
+    struct chimera_vfs_cred c;
+
+    chimera_vfs_cred_init_attr(&c, uid, gid, 0, NULL);
+    return c;
+} /* mkattr */
+
+/* A one- or two-ACE DACL on special principals. */
+static void
+set_special_ace(
+    struct chimera_acl *acl,
+    int                 i,
+    uint32_t            type,
+    uint32_t            special,
+    uint32_t            mask)
+{
+    acl->aces[i].type        = type;
+    acl->aces[i].flags       = 0;
+    acl->aces[i].access_mask = mask;
+    acl->aces[i].who.type    = CHIMERA_PRINCIPAL_SPECIAL;
+    acl->aces[i].who.special = special;
+} /* set_special_ace */
+
+#define RW (CHIMERA_ACE_READ_DATA | CHIMERA_ACE_WRITE_DATA)
+
+static void
+test_anon_authenticated_never_matches(void)
+{
+    ACL_BUF(acl, 1);
+    struct chimera_vfs_cred anon = mkanon();
+    struct chimera_vfs_cred user = mkattr(2000, 2000);
+
+    memset(acl_storage, 0, sizeof(acl_storage));
+    acl->num_aces = 1;
+    set_special_ace(acl, 0, CHIMERA_ACE_ALLOWED, CHIMERA_WHO_AUTHENTICATED, RW);
+
+    assert(chimera_acl_access_check(acl, 0, 1000, 1000, &anon, RW, 0) == 0);
+    assert(chimera_acl_access_check(acl, 0, 1000, 1000, &user, RW, 0) == RW);
+
+    TEST_PASS("AUTHENTICATED@ never matches an anonymous caller");
+} /* test_anon_authenticated_never_matches */
+
+static void
+test_anon_anonymous_ace_grants(void)
+{
+    ACL_BUF(acl, 1);
+    struct chimera_vfs_cred anon = mkanon();
+    struct chimera_vfs_cred user = mkattr(2000, 2000);
+
+    memset(acl_storage, 0, sizeof(acl_storage));
+    acl->num_aces = 1;
+    set_special_ace(acl, 0, CHIMERA_ACE_ALLOWED, CHIMERA_WHO_ANONYMOUS, RW);
+
+    assert(chimera_acl_access_check(acl, 0, 1000, 1000, &anon, RW, 0) == RW);
+    assert(chimera_acl_access_check(acl, 0, 1000, 1000, &user, RW, 0) == 0);
+
+    TEST_PASS("ANONYMOUS@ grants an anonymous caller and no one else");
+} /* test_anon_anonymous_ace_grants */
+
+static void
+test_anon_deny_ace(void)
+{
+    ACL_BUF(acl, 2);
+    struct chimera_vfs_cred anon = mkanon();
+    struct chimera_vfs_cred user = mkattr(2000, 2000);
+
+    memset(acl_storage, 0, sizeof(acl_storage));
+    acl->num_aces = 2;
+    set_special_ace(acl, 0, CHIMERA_ACE_DENIED, CHIMERA_WHO_ANONYMOUS,
+                    CHIMERA_ACE_WRITE_DATA);
+    set_special_ace(acl, 1, CHIMERA_ACE_ALLOWED, CHIMERA_WHO_EVERYONE, RW);
+
+    assert(chimera_acl_access_check(acl, 0, 1000, 1000, &anon, RW, 0) ==
+           CHIMERA_ACE_READ_DATA);
+    assert(chimera_acl_access_check(acl, 0, 1000, 1000, &user, RW, 0) == RW);
+
+    TEST_PASS("a DENY ANONYMOUS@ ACE restricts an anonymous caller");
+} /* test_anon_deny_ace */
+
+static void
+test_anon_everyone(void)
+{
+    ACL_BUF(acl, 1);
+    struct chimera_vfs_cred anon = mkanon();
+    struct chimera_vfs_cred user = mkattr(2000, 2000);
+
+    memset(acl_storage, 0, sizeof(acl_storage));
+    acl->num_aces = 1;
+    set_special_ace(acl, 0, CHIMERA_ACE_ALLOWED, CHIMERA_WHO_EVERYONE,
+                    CHIMERA_ACE_READ_DATA);
+
+    assert(chimera_acl_access_check(acl, 0, 1000, 1000, &anon,
+                                    CHIMERA_ACE_READ_DATA, 0) ==
+           CHIMERA_ACE_READ_DATA);
+    assert(chimera_acl_access_check(acl, 0, 1000, 1000, &user,
+                                    CHIMERA_ACE_READ_DATA, 0) ==
+           CHIMERA_ACE_READ_DATA);
+
+    TEST_PASS("EVERYONE@ includes an anonymous caller");
+} /* test_anon_everyone */
+
+/* The share-root shape: root-owned, 0777, reached only through "other". */
+static void
+check_anon_other_class(const struct chimera_acl *acl)
+{
+    struct chimera_vfs_cred anon = mkanon();
+    struct chimera_vfs_cred user = mkattr(2000, 2000);
+    uint32_t                want = CHIMERA_ACE_WRITE_DATA | CHIMERA_ACE_EXECUTE;
+    uint32_t                mode = S_IFDIR | 0777;
+
+    assert(chimera_acl_access_check(acl, mode, 0, 0, &anon, want, 1) == want);
+    assert(chimera_acl_access_check(acl, mode, 0, 0, &user, want, 1) == want);
+    assert(chimera_acl_access_check(acl, mode, 0, 0, &anon,
+                                    CHIMERA_ACE_READ_ATTRIBUTES, 1) ==
+           CHIMERA_ACE_READ_ATTRIBUTES);
+} /* check_anon_other_class */
+
+static void
+test_anon_mode_other(void)
+{
+    check_anon_other_class(NULL);
+    TEST_PASS("the mode 'other' class includes an anonymous caller");
+} /* test_anon_mode_other */
+
+static void
+test_anon_mode_synth_acl(void)
+{
+    ACL_BUF(acl, 8);
+
+    memset(acl_storage, 0, sizeof(acl_storage));
+    assert(chimera_acl_from_mode(0777, acl, 8) >= 3);
+    check_anon_other_class(acl);
+    TEST_PASS("a mode-synthesised ACL treats an anonymous caller as the mode does");
+} /* test_anon_mode_synth_acl */
+
+static void
+test_anon_owner_class(void)
+{
+    struct chimera_vfs_cred anon = mkanon();
+
+    assert(chimera_acl_access_check(NULL, S_IFREG | 0600, 65534, 65534, &anon,
+                                    RW, 0) == RW);
+    TEST_PASS("an anonymous caller keeps the owner class of what it owns");
+} /* test_anon_owner_class */
+
+static void
+test_cred_hash_anon_flags(void)
+{
+    struct chimera_vfs_cred real = mkattr(65534, 65534);
+    struct chimera_vfs_cred anon = mkanon();
+    struct chimera_vfs_cred over = mkattr(65534, 65534);
+    struct chimera_vfs_cred squash;
+
+    assert(chimera_vfs_cred_hash(&real) != chimera_vfs_cred_hash(&anon));
+
+    over.flags = CHIMERA_VFS_CRED_FLAG_OWNER_OVERRIDE;
+    assert(chimera_vfs_cred_hash(&over) == chimera_vfs_cred_hash(&real));
+
+    /* A credential built on reused (or uninitialised stack) memory must not
+     * inherit stray flag bits: an absent ANONYMOUS flag is the more
+     * privileged state, so every constructor starts the flags clear. */
+    memset(&squash, 0xff, sizeof(squash));
+    chimera_vfs_cred_init_anonymous(&squash, 65534, 65534);
+    assert(squash.flags == 0);
+
+    TEST_PASS("the open-cache key separates anonymous callers; constructors clear flags");
+} /* test_cred_hash_anon_flags */
+
+
 int
 main(
     int    argc,
@@ -987,6 +1176,14 @@ main(
     test_sid_survives_chmod_and_inherit();
     test_serialize_bogus_sid_len();
     test_access_check_incomplete_attrs();
+    test_anon_authenticated_never_matches();
+    test_anon_anonymous_ace_grants();
+    test_anon_deny_ace();
+    test_anon_everyone();
+    test_anon_mode_other();
+    test_anon_mode_synth_acl();
+    test_anon_owner_class();
+    test_cred_hash_anon_flags();
 
     fprintf(stderr, "All ACL engine tests passed\n");
     return 0;

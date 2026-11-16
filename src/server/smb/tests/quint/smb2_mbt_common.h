@@ -359,7 +359,15 @@ struct smb2_env_opts {
     /* Configure the cairn module, rooted in the env's session directory, so a
      * test can mkfs and mount a cairn filesystem beside memfs. */
     int cairn;
+    /* Anonymous (null-session) policy for the harness share, SMB2_ANON_*.
+     * Zero, the harness default, opts the share in to anonymous access so
+     * every trace runs as it always has; only the anonymous-access probe asks
+     * for a share left at its default (refused). */
+    int anon_policy;
 };
+
+#define SMB2_ANON_HARNESS       0   /* the share allows anonymous access */
+#define SMB2_ANON_SHARE_DEFAULT 1   /* a share's default: refused */
 
 /* Do the two profiles configure the server identically?  Compared field by
  * field rather than with memcmp: the struct has padding, and a bytewise
@@ -378,7 +386,8 @@ smb2_env_opts_eq(
            a->continuous_availability == b->continuous_availability &&
            a->named_streams == b->named_streams &&
            a->smb_direct == b->smb_direct &&
-           a->memfs_block_size == b->memfs_block_size;
+           a->memfs_block_size == b->memfs_block_size &&
+           a->anon_policy == b->anon_policy;
 } /* smb2_env_opts_eq */
 
 /* smb2_wire_profile.server_encryption: the server's smb_encryption mode. */
@@ -1632,6 +1641,12 @@ smb2_env_fs_setup(
 
     if (env->opts.force_level2) {
         chimera_server_share_set_force_level2_oplock(env->server, "share");
+    }
+
+    /* The corpus logs on as a null session, so the harness share allows
+     * anonymous access unless a test asks for a share's default. */
+    if (env->opts.anon_policy != SMB2_ANON_SHARE_DEFAULT) {
+        chimera_server_share_set_anonymous_access(env->server, "share");
     }
 } /* smb2_env_fs_setup */
 

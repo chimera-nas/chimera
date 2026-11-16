@@ -29,8 +29,8 @@
         "/memfs":  { "path": "/memfs"  }
     },
     "shares": {
-        "export": { "path": "/export" },
-        "memfs":  { "path": "/memfs"  }
+        "export": { "path": "/export", "anonymous_access": true },
+        "memfs":  { "path": "/memfs",  "anonymous_access": true }
     },
     "buckets": {
         "export": { "path": "/export" },

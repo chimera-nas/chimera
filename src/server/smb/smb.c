@@ -3224,6 +3224,29 @@ chimera_smb_share_set_force_level2_oplock(
     return rc;
 } /* chimera_smb_share_set_force_level2_oplock */
 
+SYMBOL_EXPORT int
+chimera_smb_share_set_anonymous_access(
+    void       *smb_shared,
+    const char *name)
+{
+    struct chimera_server_smb_shared *shared = smb_shared;
+    struct chimera_smb_share         *cur;
+    int                               rc = -1;
+
+    evpl_mutex_lock(&shared->shares_lock);
+    LL_FOREACH(shared->shares, cur)
+    {
+        if (strcasecmp(cur->name, name) == 0) {
+            cur->anonymous_access = true;
+            rc                    = 0;
+            break;
+        }
+    }
+    evpl_mutex_unlock(&shared->shares_lock);
+
+    return rc;
+} /* chimera_smb_share_set_anonymous_access */
+
 
 SYMBOL_EXPORT int
 chimera_smb_remove_share(

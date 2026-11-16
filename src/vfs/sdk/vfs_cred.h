@@ -57,8 +57,11 @@ struct chimera_vfs_cred {
      * NULL everywhere else; not part of the credential identity hash. */
     const void                  *origin;
 
-    /* Behavioral flags the protocol server stamps on the credential; like
-     * origin, NOT part of the credential identity hash. */
+    /* Flags the protocol server stamps on the credential.  The behavioral
+     * one (OWNER_OVERRIDE) is, like origin, NOT part of the credential
+     * identity hash; the identity one (ANONYMOUS) is.  Every constructor
+     * starts them clear: an absent ANONYMOUS flag is the more privileged
+     * state, so a stray bit must never ride in on reused memory. */
     uint32_t                     flags;
 };
 
@@ -71,13 +74,23 @@ struct chimera_vfs_cred {
  * opens are visible, so strict POSIX evaluation stands. */
 #define CHIMERA_VFS_CRED_FLAG_OWNER_OVERRIDE (1U << 0)
 
+/* The caller established no identity.  The protocol server stamps this;
+ * today only the SMB server does, on a null session (anonymous NTLM logon).
+ * The credential is otherwise an ordinary identity (uid/gid 65534), so
+ * creates are owned as usual; the flag is what the ACL engine reads.
+ * ANONYMOUS@ (S-1-5-7) matches such a caller and AUTHENTICATED@ (S-1-5-11)
+ * never does (MS-DTYP 2.4.2.4, RFC 8881 6.2.1.5); EVERYONE@ and the mode
+ * "other" class still apply to it.  Not AUTH_NONE: that flavor is a full
+ * grant. */
+#define CHIMERA_VFS_CRED_FLAG_ANONYMOUS      (1U << 1)
+
 /*
  * Compact identity hash for a credential, used to key the open-handle cache so
  * each distinct caller gets its own handle (and its own authorization result).
- * Mixes flavor, uid, gid and the supplementary gids (FNV-1a).  Two requests
- * from the same caller hash equal; a hash collision between distinct callers
- * would at worst share a handle (no security boundary under AUTH_SYS, which the
- * client asserts anyway), so a 64-bit mix is ample.
+ * Mixes flavor, uid, gid, the supplementary gids and the identity flag
+ * (CHIMERA_VFS_CRED_FLAG_ANONYMOUS) (FNV-1a).  Two requests
+ * from the same caller hash equal; an accidental 64-bit collision between
+ * distinct callers would share a handle, which the mix makes negligible.
  */
 CHIMERA_VFS_SDK_EXPORT uint64_t
 chimera_vfs_cred_hash(
@@ -94,8 +107,18 @@ CHIMERA_VFS_SDK_EXPORT struct chimera_vfs_cred *
 chimera_vfs_get_server_cred(
     void);
 
+/* Does the credential carry CHIMERA_VFS_CRED_FLAG_ANONYMOUS? */
+static inline int
+chimera_vfs_cred_is_anonymous(const struct chimera_vfs_cred *cred)
+{
+    return (cred->flags & CHIMERA_VFS_CRED_FLAG_ANONYMOUS) != 0;
+} // chimera_vfs_cred_is_anonymous
+
 /*
- * Initialize a VFS credential as anonymous.
+ * Initialize a VFS credential as the anonymous (squash) identity: an ordinary
+ * AUTH_UNIX caller with the anonymous uid/gid.  It does NOT set
+ * CHIMERA_VFS_CRED_FLAG_ANONYMOUS; the ACL engine treats it as any other
+ * caller.
  *
  * @param cred     The credential to initialize
  * @param anonuid  Anonymous UID value
@@ -112,6 +135,7 @@ chimera_vfs_cred_init_anonymous(
     cred->gid    = anongid;
     cred->ngids  = 0;
     cred->origin = NULL;
+    cred->flags  = 0;
 } // chimera_vfs_cred_init_anonymous
 
 /*

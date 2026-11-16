@@ -1004,6 +1004,14 @@ chimera_server_share_set_force_level2_oplock(
     struct chimera_server *server,
     const char            *share_name);
 
+/* Let an anonymous (null-session) SMB logon TREE_CONNECT to this share.  A
+ * share refuses it by default with STATUS_ACCESS_DENIED.  IPC$ is not a
+ * configured share and is always open to it. */
+SYMBOL_EXPORT int
+chimera_server_share_set_anonymous_access(
+    struct chimera_server *server,
+    const char            *share_name);
+
 /*
  * Create an NFS export.  export_id pins the stable id embedded in wire file
  * handles (1..CHIMERA_NFS_EXPORT_ID_MAX); 0 auto-assigns the next free id.

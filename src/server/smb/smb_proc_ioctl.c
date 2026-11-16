@@ -376,6 +376,7 @@ chimera_smb_ioctl(struct chimera_smb_request *request)
                         request->compound->thread->shared, open_file,
                         request->session_handle->session->session_id,
                         request->session_handle->session->cred.uid,
+                        chimera_smb_cred_is_anonymous(&request->session_handle->session->cred),
                         request->compound->conn->client_guid,
                         open_file->name, open_file->name_len, false);
                 }

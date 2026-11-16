@@ -83,6 +83,19 @@ cred_in_group(
 } /* cred_in_group */
 
 /*
+ * An anonymous caller (SMB null session) is an ordinary credential marked
+ * CHIMERA_VFS_CRED_FLAG_ANONYMOUS.  It is never one of Authenticated Users and
+ * ANONYMOUS@ matches it; it remains a member of Everyone (EVERYONE@ and the
+ * mode "other" class), and the owner/group classes match on uid/gid as for
+ * any caller.
+ */
+static inline int
+cred_is_anonymous(const struct chimera_vfs_cred *cred)
+{
+    return chimera_vfs_cred_is_anonymous(cred);
+} /* cred_is_anonymous */
+
+/*
  * Does the principal in `ace` apply to the calling credential, given the file
  * owner/owning-group?
  */
@@ -106,18 +119,21 @@ ace_applies(
                     return 1;
                 case CHIMERA_WHO_AUTHENTICATED:
                     /* AUTHENTICATED@ (S-1-5-11, "Authenticated Users") matches
-                     * any caller with an established, non-anonymous identity.
-                     * AUTH_NONE is short-circuited to a full grant before ACL
-                     * evaluation, so a cred reaching here is authenticated. */
-                    return cred->flavor != CHIMERA_VFS_AUTH_NONE;
+                     * any caller with an established, non-anonymous identity:
+                     * never an anonymous caller (MS-DTYP 2.4.2.4).  AUTH_NONE
+                     * is short-circuited to a full grant before ACL evaluation
+                     * and never reaches here. */
+                    return cred->flavor != CHIMERA_VFS_AUTH_NONE &&
+                           !cred_is_anonymous(cred);
                 case CHIMERA_WHO_ANONYMOUS:
                     /* ANONYMOUS@ (S-1-5-7) is the complement of AUTHENTICATED@:
-                     * it matches only a caller with no established identity.
-                     * Anonymous policy is enforced at the export level, which
-                     * short-circuits AUTH_NONE to a full grant before ACL
-                     * evaluation, so an ANONYMOUS@ ACE on an object matches no
-                     * caller that reaches here (RFC 7530 §6.2.1.5). */
-                    return cred->flavor == CHIMERA_VFS_AUTH_NONE;
+                     * it matches a caller with no established identity -- an
+                     * anonymous caller, deny ACEs included.  An AUTH_NONE
+                     * caller would match too, but it is short-circuited to a
+                     * full grant before ACL evaluation (anonymous NFS policy is
+                     * export-level, RFC 7530 §6.2.1.5). */
+                    return cred->flavor == CHIMERA_VFS_AUTH_NONE ||
+                           cred_is_anonymous(cred);
                 case CHIMERA_WHO_OWNER_RIGHTS:
                     /* OWNER RIGHTS matches the caller when it is the owner. */
                     return (uint64_t) cred->uid == owner_uid;

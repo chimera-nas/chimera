@@ -1741,6 +1741,7 @@ create_smb_shares(
         json_t     *ca   = json_object_get(share, "continuous_availability");
         json_t     *enc  = json_object_get(share, "encrypt_data");
         json_t     *fl2  = json_object_get(share, "force_level2_oplock");
+        json_t     *anon = json_object_get(share, "anonymous_access");
         const char *path = json_string_value(json_object_get(share, "path"));
 
         chimera_server_info("Adding SMB share %s -> %s", name, path);
@@ -1753,6 +1754,10 @@ create_smb_shares(
 
         if (json_is_true(fl2)) {
             chimera_server_share_set_force_level2_oplock(server, name);
+        }
+
+        if (json_is_true(anon)) {
+            chimera_server_share_set_anonymous_access(server, name);
         }
     }
 } /* create_smb_shares */

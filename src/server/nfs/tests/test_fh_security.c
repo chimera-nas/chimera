@@ -394,6 +394,7 @@ test_squash(void)
     struct chimera_vfs_cred   cred;
 
     memset(&exp, 0, sizeof(exp));
+    memset(&cred, 0, sizeof(cred));
     exp.anonuid = 65534;
     exp.anongid = 65534;
 
@@ -451,6 +452,18 @@ test_squash(void)
     chimera_nfs_squash_cred(&cred, &exp);
     CHECK(cred.uid == 1);
     CHECK(cred.gid == 2);
+
+    /* A squashed caller is still a stateless NFS client: the owner override
+     * chimera_nfs_map_cred stamped survives the re-init, and no stray flag
+     * (the SMB-only anonymous identity flag in particular) rides along. */
+    exp.squash  = CHIMERA_NFS_SQUASH_ALL;
+    cred.flavor = CHIMERA_VFS_AUTH_UNIX;
+    cred.uid    = 1000;
+    cred.gid    = 1000;
+    cred.flags  = CHIMERA_VFS_CRED_FLAG_OWNER_OVERRIDE |
+        CHIMERA_VFS_CRED_FLAG_ANONYMOUS;
+    chimera_nfs_squash_cred(&cred, &exp);
+    CHECK(cred.flags == CHIMERA_VFS_CRED_FLAG_OWNER_OVERRIDE);
     return 0;
 } /* test_squash */
 

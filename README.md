@@ -44,7 +44,9 @@ default config that exports two filesystems:
 * `/memfs` — `memfs` backend, an in-memory filesystem useful for smoke tests
   and benchmarking.
 
-Each is published as an NFS export, an SMB share, and an S3 bucket.
+Each is published as an NFS export, an SMB share, and an S3 bucket. The image's
+config sets `anonymous_access` on both SMB shares, so the guest mounts below
+need no account; a share refuses anonymous logons unless it sets that key.
 
 > **Warning:** Chimera binds the standard NFS, SMB, and Sun RPC portmap ports.
 > If the host is already running `rpcbind`, `nfs-server`, `smbd`, or any other
