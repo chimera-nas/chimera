@@ -81,6 +81,10 @@ config_share_callback(
     obj = json_object();
     json_object_set_new(obj, "path",
                         json_string(chimera_smb_share_get_path(share)));
+    /* Captured so the dumped config regenerates the share as it was: a share
+     * that admits null sessions would otherwise come back refusing them. */
+    json_object_set_new(obj, "anonymous_access",
+                        json_boolean(chimera_smb_share_get_anonymous_access(share)));
 
     json_object_set_new(shares, chimera_smb_share_get_name(share), obj);
 

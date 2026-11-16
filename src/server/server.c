@@ -1176,6 +1176,19 @@ chimera_server_share_set_force_level2_oplock(
 } /* chimera_server_share_set_force_level2_oplock */
 
 SYMBOL_EXPORT int
+chimera_server_share_set_anonymous_access(
+    struct chimera_server *server,
+    const char            *share_name)
+{
+    if (!server->smb_shared) {
+        return -1;
+    }
+
+    return chimera_smb_share_set_anonymous_access(server->smb_shared,
+                                                  share_name);
+} /* chimera_server_share_set_anonymous_access */
+
+SYMBOL_EXPORT int
 chimera_server_create_export(
     struct chimera_server                *server,
     const char                           *name,

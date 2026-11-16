@@ -354,6 +354,11 @@ struct chimera_smb_share {
      * cache -- an exclusive/batch oplock or a write/handle lease is downgraded
      * by clearing the W and H caching bits at grant time (3.3.5.9.x). */
     bool                               force_level2_oplock;
+    /* An anonymous (null-session) logon may connect to this share.  Off unless
+     * the share's configuration sets it: a null session's TREE_CONNECT is then
+     * refused with STATUS_ACCESS_DENIED.  This is the share's connect policy
+     * (MS-SMB2 3.3.5.7, Share.ConnectSecurity) in its smallest form. */
+    bool                               anonymous_access;
     /* Set once the share's backend has been scanned for persisted handle
      * records at first use (best-effort, idempotent recovery). */
     bool                               durable_recovered;
@@ -1448,16 +1453,31 @@ struct chimera_smb_session_handle {
  * the null session's zero-derived key like any other (anon-encryption2). */
 #define CHIMERA_SMB_CONN_FLAG_AUTHENTICATED         0x04
 
+/* Whether `share` refuses a session with `session_flags`: a null session
+ * (anonymous logon) reaches a disk share only when that share allows it
+ * (anonymous_access).  `share` NULL is IPC$, open to every session.  Asked at
+ * TREE_CONNECT (chimera_smb_tree_connect_admit) and again at each CREATE on
+ * a tree, since a session can turn anonymous by re-authenticating after its
+ * trees were connected. */
+static inline int
+chimera_smb_share_refuses_session(
+    uint32_t                        session_flags,
+    const struct chimera_smb_share *share)
+{
+    return (session_flags & CHIMERA_SMB_SESSION_NULL) && share &&
+           !share->anonymous_access;
+} /* chimera_smb_share_refuses_session */
+
 /* Bits identifying which negotiate contexts the client sent (and that we
  * accepted on the wire). Phase 0 records this so unit tests can assert
  * dispatch behavior; Phase 2/4/5 will consume conn->negotiated.* values. */
-#define CHIMERA_SMB_NEGOTIATE_CTX_PREAUTH           (1u << 0)
-#define CHIMERA_SMB_NEGOTIATE_CTX_ENCRYPTION        (1u << 1)
-#define CHIMERA_SMB_NEGOTIATE_CTX_COMPRESSION       (1u << 2)
-#define CHIMERA_SMB_NEGOTIATE_CTX_NETNAME           (1u << 3)
-#define CHIMERA_SMB_NEGOTIATE_CTX_TRANSPORT         (1u << 4)
-#define CHIMERA_SMB_NEGOTIATE_CTX_RDMA_TRANSFORM    (1u << 5)
-#define CHIMERA_SMB_NEGOTIATE_CTX_SIGNING           (1u << 6)
+#define CHIMERA_SMB_NEGOTIATE_CTX_PREAUTH        (1u << 0)
+#define CHIMERA_SMB_NEGOTIATE_CTX_ENCRYPTION     (1u << 1)
+#define CHIMERA_SMB_NEGOTIATE_CTX_COMPRESSION    (1u << 2)
+#define CHIMERA_SMB_NEGOTIATE_CTX_NETNAME        (1u << 3)
+#define CHIMERA_SMB_NEGOTIATE_CTX_TRANSPORT      (1u << 4)
+#define CHIMERA_SMB_NEGOTIATE_CTX_RDMA_TRANSFORM (1u << 5)
+#define CHIMERA_SMB_NEGOTIATE_CTX_SIGNING        (1u << 6)
 
 struct chimera_smb_notify_request;
 struct chimera_smb_lsarpc_pending;
@@ -1470,7 +1490,7 @@ struct chimera_smb_lsarpc_pending;
  * default `smb2 max credits`; the credits.c tests require >= 8192 grantable.
  * Defined here (ahead of struct chimera_smb_conn) because the connection's
  * sequence-window bitmap is sized to it. */
-#define CHIMERA_SMB_MAX_CREDITS                     8192
+#define CHIMERA_SMB_MAX_CREDITS                  8192
 
 /* The most iovecs the buffer an SMB Direct request is reassembled into may
  * span: one per libevpl buffer it fills, since evpl_iovec_alloc starts a
@@ -1479,7 +1499,7 @@ struct chimera_smb_lsarpc_pending;
  * 8 MiB buffer_size or libevpl's 2 MiB default, and 16 covers a buffer_size
  * down to 64 KiB.  Defined here (ahead of struct chimera_smb_conn) because
  * the connection holds the iovecs. */
-#define SMB_DIRECT_REASSEMBLY_MAX_IOV               16
+#define SMB_DIRECT_REASSEMBLY_MAX_IOV            16
 
 struct chimera_smb_conn {
 #ifdef CHIMERA_HAVE_GSSAPI
@@ -1932,6 +1952,10 @@ struct chimera_smb_durable_entry {
      * (DH2C/DHnC, 3.3.5.9.7 step 9) by a different user MUST be denied with
      * STATUS_ACCESS_DENIED. */
     uint32_t                          owner_uid;
+    /* ...and whether that security context was a null session: uid alone
+     * cannot tell one from a real account mapped to the same uid (65534).  In
+     * memory only; the persisted record is unchanged. */
+    bool                              owner_anonymous;
     struct timespec                   deadline;  /* reconnect grace; valid only while parked */
     bool                              parked;    /* true => disconnected, awaiting reconnect */
     /* persistent: the record is also persisted in the share's backend (survives
@@ -2080,6 +2104,28 @@ chimera_smb_teardown_doc_unlink(
     struct chimera_server_smb_thread  *thread,
     const struct chimera_vfs_doc_info *doc_info);
 
+/* Is (uid_a, anon_a) the same owner as (uid_b, anon_b)?  The "same user?"
+ * decisions that compare uids -- durable reconnect and replay,
+ * PreviousSessionId, the NTLM channel bind -- go through here: uid alone
+ * cannot tell a null session (anonymous NTLM logon) from a real account mapped
+ * to the same uid (65534).  (A Kerberos channel bind compares principals.) */
+static inline bool
+chimera_smb_same_owner(
+    uint32_t uid_a,
+    bool     anon_a,
+    uint32_t uid_b,
+    bool     anon_b)
+{
+    return uid_a == uid_b && anon_a == anon_b;
+} /* chimera_smb_same_owner */
+
+/* Is this session's security context a null session? */
+static inline bool
+chimera_smb_cred_is_anonymous(const struct chimera_vfs_cred *cred)
+{
+    return chimera_vfs_cred_is_anonymous(cred);
+} /* chimera_smb_cred_is_anonymous */
+
 /* Durable/persistent handle registry (smb_durable.c). */
 SYMBOL_EXPORT void
 chimera_smb_durable_table_init(
@@ -2093,6 +2139,7 @@ chimera_smb_durable_register(
     struct chimera_smb_open_file     *open_file,
     uint64_t                          session_id,
     uint32_t                          owner_uid,
+    bool                              owner_anonymous,
     const uint8_t                    *client_guid,
     const char                       *name,
     uint32_t                          name_len,
@@ -2129,6 +2176,7 @@ chimera_smb_durable_claim(
     const uint8_t                    *create_guid,
     const uint8_t                    *client_guid,
     uint32_t                          owner_uid,
+    bool                              owner_anonymous,
     const char                       *name,
     uint32_t                          name_len,
     bool                              has_lease_ctx,
@@ -2143,7 +2191,7 @@ enum chimera_smb_guid_replay_result {
     CHIMERA_SMB_GUID_REPLAY_NONE = 0,  /* no match -- proceed with a fresh create */
     CHIMERA_SMB_GUID_REPLAY_RECLAIM,   /* parked open reclaimed -> *r_open_file */
     CHIMERA_SMB_GUID_REPLAY_DUPLICATE, /* live open on another conn -> DUPLICATE_OBJECTID */
-    CHIMERA_SMB_GUID_REPLAY_DENIED,    /* replay verify failed (lease key/type) -> ACCESS_DENIED */
+    CHIMERA_SMB_GUID_REPLAY_DENIED,    /* another owner, or replay verify failed (lease key/type) -> ACCESS_DENIED */
 };
 
 SYMBOL_EXPORT enum chimera_smb_guid_replay_result
@@ -2155,6 +2203,8 @@ chimera_smb_durable_claim_by_guid(
     int                               is_replay,
     bool                              has_lease_ctx,
     const uint8_t                    *lease_key,
+    uint32_t                          owner_uid,
+    bool                              owner_anonymous,
     struct chimera_smb_open_file    **r_open_file);
 void
 chimera_smb_durable_sweep(
@@ -2759,6 +2809,18 @@ chimera_smb_session_flush_notifies(struct chimera_smb_session *session)
     evpl_mutex_unlock(&session->lock);
 } /* chimera_smb_session_flush_notifies */
 
+/* Do two sessions have the same owner (PreviousSessionId, MS-SMB2 3.3.5.5.3)? */
+static inline bool
+chimera_smb_session_same_owner(
+    const struct chimera_smb_session *a,
+    const struct chimera_smb_session *b)
+{
+    return chimera_smb_same_owner(a->cred.uid,
+                                  chimera_smb_cred_is_anonymous(&a->cred),
+                                  b->cred.uid,
+                                  chimera_smb_cred_is_anonymous(&b->cred));
+} /* chimera_smb_session_same_owner */
+
 /* MS-SMB2 3.3.5.5.3: a SESSION_SETUP carrying a non-zero PreviousSessionId asks
  * the server to close that earlier session of the same user once the new one is
  * established (a client reconnecting on a fresh transport, e.g. for durable-
@@ -2788,7 +2850,7 @@ chimera_smb_session_invalidate_previous(
 
     if (prev && prev != new_session &&
         (prev->flags & CHIMERA_SMB_SESSION_AUTHORIZED) &&
-        prev->cred.uid == new_session->cred.uid) {
+        chimera_smb_session_same_owner(prev, new_session)) {
         /* MS-SMB2 3.3.5.5.1: a reconnect whose connection dialect differs from
          * the previous session's MUST be rejected.  Leave the previous session
          * intact and signal the caller to fail with USER_SESSION_DELETED. */

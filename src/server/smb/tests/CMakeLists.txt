@@ -108,8 +108,13 @@ add_executable(phase0_contexts_test phase0_contexts_test.c)
 target_link_libraries(phase0_contexts_test chimera_server chimera_smb)
 target_include_directories(phase0_contexts_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 
+# Pure logic that runs in well under a second, so it gates merges: it pins
+# the negotiate- and create-context rules and the same-owner comparisons.
+set(_phase0_saved_tier "${CHIMERA_TEST_TIER}")
+set(CHIMERA_TEST_TIER quick)
 add_test(NAME chimera/server/smb/phase0_contexts_test
     COMMAND ${CMAKE_CURRENT_BINARY_DIR}/phase0_contexts_test)
+set(CHIMERA_TEST_TIER "${_phase0_saved_tier}")
 
 # Security-descriptor native-SID round trip: the SD decoder and
 # emitter driven directly, with and without an identity authority.

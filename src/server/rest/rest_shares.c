@@ -32,6 +32,8 @@ share_to_json_callback(
                         json_string(chimera_smb_share_get_name(share)));
     json_object_set_new(obj, "path",
                         json_string(chimera_smb_share_get_path(share)));
+    json_object_set_new(obj, "anonymous_access",
+                        json_boolean(chimera_smb_share_get_anonymous_access(share)));
 
     json_array_append_new(ctx->array, obj);
 
@@ -76,6 +78,8 @@ chimera_rest_handle_shares_get(
                         json_string(chimera_smb_share_get_name(share)));
     json_object_set_new(obj, "path",
                         json_string(chimera_smb_share_get_path(share)));
+    json_object_set_new(obj, "anonymous_access",
+                        json_boolean(chimera_smb_share_get_anonymous_access(share)));
 
     chimera_rest_send_json(evpl, request, 200, obj);
 } /* chimera_rest_handle_shares_get */

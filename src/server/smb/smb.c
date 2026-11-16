@@ -1494,6 +1494,28 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
         return;
     }
 
+    /* A session that re-authenticated anonymously keeps the trees it
+     * connected as a real user.  On a share that refuses anonymous logons
+     * (anonymous_access off), TREE_CONNECT would not have admitted it, so it
+     * may not open anything there: its CREATE is refused until it
+     * re-authenticates as a real user again.  SMB grants access at open, so
+     * only CREATE is refused: requests on the handles it already holds are
+     * not by this check, as smbtorture smb2.session.reauth2-4 expect.
+     * After the pointer guards, the flag test comes first, so a session that
+     * is not a null session pays only that. */
+    if (unlikely(request->tree &&
+                 request->session_handle && request->session_handle->session &&
+                 (request->session_handle->session->flags &
+                  CHIMERA_SMB_SESSION_NULL) &&
+                 chimera_smb_share_refuses_session(
+                     request->session_handle->session->flags,
+                     request->tree->share) &&
+                 request->smb2_hdr.command == SMB2_CREATE)) {
+        chimera_smb_request_release_input(request);
+        chimera_smb_complete_request(request, SMB2_STATUS_ACCESS_DENIED);
+        return;
+    }
+
     switch (request->smb2_hdr.command) {
         case SMB2_NEGOTIATE:
             chimera_smb_negotiate(request);
@@ -3633,6 +3655,29 @@ chimera_smb_share_set_force_level2_oplock(
     return rc;
 } /* chimera_smb_share_set_force_level2_oplock */
 
+SYMBOL_EXPORT int
+chimera_smb_share_set_anonymous_access(
+    void       *smb_shared,
+    const char *name)
+{
+    struct chimera_server_smb_shared *shared = smb_shared;
+    struct chimera_smb_share         *cur;
+    int                               rc = -1;
+
+    evpl_mutex_lock(&shared->shares_lock);
+    LL_FOREACH(shared->shares, cur)
+    {
+        if (strcasecmp(cur->name, name) == 0) {
+            cur->anonymous_access = true;
+            rc                    = 0;
+            break;
+        }
+    }
+    evpl_mutex_unlock(&shared->shares_lock);
+
+    return rc;
+} /* chimera_smb_share_set_anonymous_access */
+
 
 SYMBOL_EXPORT int
 chimera_smb_remove_share(
@@ -3719,6 +3764,12 @@ chimera_smb_share_get_path(const struct chimera_smb_share *share)
 {
     return share->path;
 } /* chimera_smb_share_get_path */
+
+SYMBOL_EXPORT int
+chimera_smb_share_get_anonymous_access(const struct chimera_smb_share *share)
+{
+    return share->anonymous_access ? 1 : 0;
+} /* chimera_smb_share_get_anonymous_access */
 
 SYMBOL_EXPORT struct chimera_server_protocol smb_protocol = {
     .init           = chimera_smb_server_init,

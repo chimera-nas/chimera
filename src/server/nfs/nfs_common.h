@@ -844,24 +844,32 @@ chimera_nfs_map_cred_req(
  *   SQUASH_NONE : credentials pass through unchanged.
  *
  * chimera_vfs_cred_init_anonymous() also clears the supplementary groups, which
- * is the required behavior for a squashed caller.
+ * is the required behavior for a squashed caller.  It clears the flags too, so
+ * the owner override chimera_nfs_map_cred stamped is carried across: a
+ * squashed caller is still a stateless NFS client.
  */
 static inline void
 chimera_nfs_squash_cred(
     struct chimera_vfs_cred *cred,
     const struct chimera_nfs_export *export)
 {
+    uint32_t keep;
+
     if (!export) {
         return;
     }
 
+    keep = cred->flags & CHIMERA_VFS_CRED_FLAG_OWNER_OVERRIDE;
+
     switch (export->squash) {
         case CHIMERA_NFS_SQUASH_ALL:
             chimera_vfs_cred_init_anonymous(cred, export->anonuid, export->anongid);
+            cred->flags |= keep;
             break;
         case CHIMERA_NFS_SQUASH_ROOT:
             if (cred->flavor == CHIMERA_VFS_AUTH_UNIX && cred->uid == 0) {
                 chimera_vfs_cred_init_anonymous(cred, export->anonuid, export->anongid);
+                cred->flags |= keep;
             }
             break;
         case CHIMERA_NFS_SQUASH_NONE:

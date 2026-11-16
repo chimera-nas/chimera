@@ -22,6 +22,7 @@ tree, as the pynfs and S3 tests do.
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -66,6 +67,26 @@ def unused_ports(count):
     finally:
         for sock in sockets:
             sock.close()
+
+
+def check_shares_reachable(config):
+    """A shipped config with SMB shares and no user accounts can be reached only
+    by an anonymous (null-session) logon, so each of its shares must admit one:
+    a share that does not refuses every client.  Checked with smbclient where
+    the host has it."""
+    shares = config.get("shares", {})
+    smbclient = shutil.which("smbclient")
+    if not shares or config.get("users") or not smbclient:
+        return
+    port = config["server"]["protocols"]["smb"]["port"]
+    for name in shares:
+        result = subprocess.run(
+            [smbclient, "-N", "-m", "SMB3", "-p", str(port), f"//127.0.0.1/{name}",
+             "-c", "ls"], capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, (
+            f"share {name}: an anonymous logon cannot connect, and the config "
+            f"has no users\n{result.stdout}{result.stderr}")
+        print(f"PASS: share {name} reachable", flush=True)
 
 
 def main():
@@ -124,6 +145,7 @@ def main():
                     raise AssertionError(f"{shipped.name}: configuration problems logged:\n"
                                          + "\n".join(problems))
                 print(f"PASS: {shipped.name} logs no configuration problem", flush=True)
+                check_shares_reachable(config)
                 proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
                 assert proc.wait(timeout=30) == 0, f"{shipped.name}: daemon shutdown failed"
                 print(f"PASS: {shipped.name} orderly shutdown", flush=True)

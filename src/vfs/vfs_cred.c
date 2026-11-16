@@ -36,10 +36,10 @@
 /*
  * Compact identity hash for a credential, used to key the open-handle cache so
  * each distinct caller gets its own handle (and its own authorization result).
- * Mixes flavor, uid, gid and the supplementary gids (FNV-1a).  Two requests
- * from the same caller hash equal; a hash collision between distinct callers
- * would at worst share a handle (no security boundary under AUTH_SYS, which the
- * client asserts anyway), so a 64-bit mix is ample.
+ * Mixes flavor, uid, gid, the supplementary gids and the identity flag
+ * (CHIMERA_VFS_CRED_FLAG_ANONYMOUS) (FNV-1a).  Two requests from the same
+ * caller hash equal; an accidental 64-bit collision between distinct callers
+ * would share a handle, which the mix makes negligible.
  */
 SYMBOL_EXPORT uint64_t
 chimera_vfs_cred_hash(const struct chimera_vfs_cred *cred)
@@ -65,6 +65,13 @@ chimera_vfs_cred_hash(const struct chimera_vfs_cred *cred)
     for (i = 0; i < cred->ngids; i++) {
         h = (h ^ cred->gids[i]) * 1099511628211ULL;
     }
+
+    /* The identity flag changes what the caller is granted, so it is part of
+     * the key: an anonymous caller must not share a handle (and its
+     * authorization result) with a real account of the same uid.  The other
+     * flags are behavioral and stay out. */
+    h = (h ^ (cred->flags & CHIMERA_VFS_CRED_FLAG_ANONYMOUS)) *
+        1099511628211ULL;
 
     return h;
 } /* chimera_vfs_cred_hash */

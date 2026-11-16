@@ -170,6 +170,15 @@ void chimera_smb_session_setup(
 void chimera_smb_logoff(
     struct chimera_smb_request *request);
 
+/* Admission decision for a TREE_CONNECT: SMB2_STATUS_SUCCESS or
+ * SMB2_STATUS_ACCESS_DENIED.  `share` is NULL for IPC$.  The single point
+ * for TREE_CONNECT where who may connect to which share is decided (MS-SMB2
+ * 3.3.5.7); a CREATE by a session that turned anonymous after connecting is
+ * checked again in chimera_smb_compound_advance. */
+uint32_t chimera_smb_tree_connect_admit(
+    const struct chimera_smb_session *session,
+    const struct chimera_smb_share   *share);
+
 void chimera_smb_tree_connect(
     struct chimera_smb_request *request);
 

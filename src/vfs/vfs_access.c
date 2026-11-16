@@ -27,9 +27,11 @@ chimera_vfs_access_check(
 
     /* AUTH_NONE means the caller did not establish an identity; treat as a
      * full grant (the protocol layer is responsible for export-level policy).
-     * Anonymous access is therefore an export-level decision only: an
-     * ANONYMOUS@ ACE on an object is never consulted for such a caller, so a
-     * DENY ANONYMOUS@ ACE cannot restrict one. */
+     * For an AUTH_NONE caller, anonymous access is therefore an export-level
+     * decision only: an ANONYMOUS@ ACE on an object is never consulted, so a
+     * DENY ANONYMOUS@ ACE cannot restrict one.  An anonymous caller that the
+     * protocol marks with CHIMERA_VFS_CRED_FLAG_ANONYMOUS (an SMB null
+     * session) is not AUTH_NONE and is evaluated below like any other. */
     if (cred->flavor == CHIMERA_VFS_AUTH_NONE) {
         return requested;
     }

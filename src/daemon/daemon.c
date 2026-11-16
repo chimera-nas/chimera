@@ -814,7 +814,15 @@ create_smb_shares(
         json_t     *ca   = json_object_get(share, "continuous_availability");
         json_t     *enc  = json_object_get(share, "encrypt_data");
         json_t     *fl2  = json_object_get(share, "force_level2_oplock");
+        json_t     *anon = json_object_get(share, "anonymous_access");
         const char *path = json_string_value(json_object_get(share, "path"));
+
+        /* Opens the share to null sessions, so a value that is not a boolean
+         * refuses to start rather than be read as false or true by accident. */
+        if (anon && !json_is_boolean(anon)) {
+            chimera_server_error("Share %s: \"anonymous_access\" must be a boolean", name);
+            startup_validation_fail();
+        }
 
         chimera_server_info("Adding SMB share %s -> %s", name, path);
         chimera_server_create_share(server, name, path,
@@ -826,6 +834,10 @@ create_smb_shares(
 
         if (json_is_true(fl2)) {
             chimera_server_share_set_force_level2_oplock(server, name);
+        }
+
+        if (json_is_true(anon)) {
+            chimera_server_share_set_anonymous_access(server, name);
         }
     }
 } /* create_smb_shares */

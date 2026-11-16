@@ -58,7 +58,7 @@ def main():
     daemon = sys.argv[1]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    http_port, nfs_port = unused_ports(2)
+    http_port, nfs_port, smb_port = unused_ports(3)
 
     with tempfile.TemporaryDirectory(prefix="chimera-config-") as scratch:
         root = Path(scratch)
@@ -331,6 +331,14 @@ def main():
              ("config: server.protocols.smb.encryption: invalid value",
               "config: exports./e.acess: unknown parameter")),
         ])
+        # The per-share anonymous_access key opens a share to null sessions,
+        # so a value that is not a boolean must stop the daemon rather than be
+        # read as one by accident.
+        for label, value in [("string", "true"), ("integer", 1)]:
+            cases.append((f"share anonymous_access {label}", {"/e": {"path": "/data"}},
+                          protocol("smb", {"enabled": True}),
+                          {"shares": {"guest": {"path": "/data", "anonymous_access": value}}},
+                          "Share guest: \"anonymous_access\" must be a boolean"))
         for name, exports, extra, sections, expect in cases:
             write_config(exports, extra, sections)
             with subprocess.Popen(
@@ -489,6 +497,60 @@ def main():
                 # Serving nothing is said once, in so many words.
                 assert text.count(NO_PROTOCOL) == 1, f"{NO_PROTOCOL!r} not logged once\n{text}"
                 print("PASS: old form starts and serves nothing", flush=True)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                log.seek(0)
+                print(log.read().decode("utf-8", errors="replace"))
+                remove_certificates(proc.pid)
+
+        # The per-share anonymous_access key is read from JSON.  SMB runs only
+        # on a server that is not a pNFS data server, so this is a run of its
+        # own: each share's value is reported back by the shares API and the
+        # config dump.
+        write_config({"/e": {"path": "/data"}},
+                     deep_merge(protocol("nfs", {"data_server": False}),
+                                protocol("smb", {"enabled": True, "port": smb_port})),
+                     {"shares": {"guest": {"path": "/data", "anonymous_access": True},
+                                 "members": {"path": "/data", "anonymous_access": False},
+                                 "plain": {"path": "/data"}}})
+        with (root / "daemon-smb.log").open("w+b") as log:
+            proc = subprocess.Popen(
+                [daemon, "-c", str(config_path)], stdout=log, stderr=log,
+                env=env, creationflags=flags,
+            )
+            try:
+                deadline = time.monotonic() + 60
+                while True:
+                    if proc.poll() is not None:
+                        raise RuntimeError(f"SMB config exited: {proc.returncode}")
+                    try:
+                        with opener.open(
+                            f"http://127.0.0.1:{http_port}/api/v1/shares", timeout=2
+                        ) as response:
+                            shares = {share["name"]: share for share in json.load(response)}
+                        break
+                    except (OSError, urllib.error.URLError):
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.1)
+                assert shares["guest"]["anonymous_access"] is True, shares
+                assert shares["members"]["anonymous_access"] is False, shares
+                assert shares["plain"]["anonymous_access"] is False, shares
+                with opener.open(
+                    f"http://127.0.0.1:{http_port}/api/v1/shares/guest", timeout=5
+                ) as response:
+                    assert json.load(response)["anonymous_access"] is True
+                with opener.open(
+                    f"http://127.0.0.1:{http_port}/api/v1/config", timeout=5
+                ) as response:
+                    config = json.load(response)
+                assert config["shares"]["guest"]["anonymous_access"] is True, config
+                assert config["shares"]["plain"]["anonymous_access"] is False, config
+                print("PASS: share anonymous_access read and reported", flush=True)
+                proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
+                assert proc.wait(timeout=30) == 0, "daemon shutdown failed"
             finally:
                 if proc.poll() is None:
                     proc.kill()

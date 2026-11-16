@@ -1065,6 +1065,9 @@ cairn_main(void)
         smb2c_exit(1);
     }
     chimera_server_create_share(env.server, "share", "share", 0);
+    /* The probe logs on as a null session, which a share refuses by default;
+     * open this one as the harness opens its own. */
+    chimera_server_share_set_anonymous_access(env.server, "share");
 
     c = smb2_conn_open(&env);
     smb2_handshake(c);

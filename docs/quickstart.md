@@ -19,6 +19,10 @@ filesystems out of the box:
 Each is published as an NFS export, an SMB share, and an S3 bucket
 simultaneously.
 
+The image's config sets `anonymous_access` on both SMB shares, so the guest
+mounts below need no account. A share refuses anonymous logons unless it sets
+that key: before exposing the server, remove it and add `users`.
+
 ## Run the server
 
 ```bash

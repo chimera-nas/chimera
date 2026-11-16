@@ -619,6 +619,7 @@ chimera_smb_create_register_durable(
     chimera_smb_durable_register(request->compound->thread->shared, open_file,
                                  request->session_handle->session->session_id,
                                  request->session_handle->session->cred.uid,
+                                 chimera_smb_cred_is_anonymous(&request->session_handle->session->cred),
                                  request->compound->conn->client_guid,
                                  open_file->name, open_file->name_len,
                                  request->create.persist_pid != 0);
@@ -5535,6 +5536,7 @@ chimera_smb_durable_reconnect_attempt(struct chimera_smb_request *request)
     open_file = chimera_smb_durable_claim(shared, persistent_id, create_guid,
                                           request->compound->conn->client_guid,
                                           request->session_handle->session->cred.uid,
+                                          chimera_smb_cred_is_anonymous(&request->session_handle->session->cred),
                                           request->create.name, request->create.name_len,
                                           has_lease_ctx, lease_key, reconnect_persistent,
                                           &cold, &retry, &status);
@@ -5914,6 +5916,8 @@ chimera_smb_create_guid_replay(struct chimera_smb_request *request)
                     request->is_replay,
                     has_lease_ctx,
                     lease_key,
+                    request->session_handle->session->cred.uid,
+                    chimera_smb_cred_is_anonymous(&request->session_handle->session->cred),
                     &parked);
 
             switch (gr) {

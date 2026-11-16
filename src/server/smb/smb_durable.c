@@ -72,6 +72,7 @@ chimera_smb_durable_register(
     struct chimera_smb_open_file     *open_file,
     uint64_t                          session_id,
     uint32_t                          owner_uid,
+    bool                              owner_anonymous,
     const uint8_t                    *client_guid,
     const char                       *name,
     uint32_t                          name_len,
@@ -79,13 +80,14 @@ chimera_smb_durable_register(
 {
     struct chimera_smb_durable_entry *entry = calloc(1, sizeof(*entry));
 
-    entry->persistent_id = open_file->file_id.pid;
-    entry->session_id    = session_id;
-    entry->owner_uid     = owner_uid;
-    entry->open_file     = open_file;
-    entry->parked        = false;
-    entry->persistent    = persistent;
-    entry->cold          = false;
+    entry->persistent_id   = open_file->file_id.pid;
+    entry->session_id      = session_id;
+    entry->owner_uid       = owner_uid;
+    entry->owner_anonymous = owner_anonymous;
+    entry->open_file       = open_file;
+    entry->parked          = false;
+    entry->persistent      = persistent;
+    entry->cold            = false;
     memcpy(entry->create_guid, open_file->create_guid, sizeof(entry->create_guid));
     memcpy(entry->client_guid, client_guid, sizeof(entry->client_guid));
 
@@ -485,6 +487,7 @@ chimera_smb_durable_claim(
     const uint8_t                    *create_guid,
     const uint8_t                    *client_guid,
     uint32_t                          owner_uid,
+    bool                              owner_anonymous,
     const char                       *name,
     uint32_t                          name_len,
     bool                              has_lease_ctx,
@@ -579,7 +582,9 @@ chimera_smb_durable_claim(
          * non-lease (oplock) reconnect both ignore the name entirely: the
          * handle's identity is its persistent id, plus the create_guid for v2. */
         *status = SMB2_STATUS_INVALID_PARAMETER;
-    } else if (!entry->cold && entry->owner_uid != owner_uid) {
+    } else if (!entry->cold &&
+               !chimera_smb_same_owner(entry->owner_uid, entry->owner_anonymous,
+                                       owner_uid, owner_anonymous)) {
         /* MS-SMB2 3.3.5.9.7 step 9: the reconnecting session's user must be the
          * same user that owns the durable/resilient open (Open.DurableOwner).  A
          * reclaim by a different user is denied with STATUS_ACCESS_DENIED.  Cold
@@ -627,10 +632,12 @@ chimera_smb_durable_claim(
  *       STATUS_DUPLICATE_OBJECTID.  (durable-reconnect-replay2)
  *
  *   CHIMERA_SMB_GUID_REPLAY_DENIED   - a *parked* durable open matches a replay
- *       but the reclaim fails MS-SMB2 3.3.5.9.10 replay verification (the
- *       surviving open holds a lease whose LeaseKey differs from the one named in
- *       the replayed create, or the requested handle type oplock-vs-lease differs):
- *       rejected with STATUS_ACCESS_DENIED.  (SMB2Model ReplayCreateDurableHandleV2
+ *       but the reclaim is refused: the open belongs to another user (MS-SMB2
+ *       3.3.5.9, Open.DurableOwner, compared by uid and anonymous identity), or
+ *       it fails 3.3.5.9.10 replay verification (the surviving open holds a
+ *       lease whose LeaseKey differs from the one named in the replayed create,
+ *       or the requested handle type oplock-vs-lease differs): rejected with
+ *       STATUS_ACCESS_DENIED.  (SMB2Model ReplayCreateDurableHandleV2
  *       *PersistentTestCaseS54 / S1575.)
  *
  *   CHIMERA_SMB_GUID_REPLAY_NONE     - no registry entry carries this guid (or
@@ -646,6 +653,8 @@ chimera_smb_durable_claim_by_guid(
     int                               is_replay,
     bool                              has_lease_ctx,
     const uint8_t                    *lease_key,
+    uint32_t                          owner_uid,
+    bool                              owner_anonymous,
     struct chimera_smb_open_file    **r_open_file)
 {
     struct chimera_smb_durable_entry   *entry, *tmp;
@@ -678,6 +687,17 @@ chimera_smb_durable_claim_by_guid(
                 /* A non-replay create whose create_guid matches a still-durable
                  * (parked) open of this client collides with it. */
                 result = CHIMERA_SMB_GUID_REPLAY_DUPLICATE;
+                break;
+            }
+            /* MS-SMB2 3.3.5.9, Create Context Validation: a replayed create
+             * that finds an Open by CreateGuid and ClientGuid is failed with
+             * STATUS_ACCESS_DENIED when Open.DurableOwner "is not the user
+             * represented by Session.SecurityContext".  The ClientGuid and
+             * CreateGuid are the client's own choosing and prove nothing
+             * about the user. */
+            if (!chimera_smb_same_owner(entry->owner_uid, entry->owner_anonymous,
+                                        owner_uid, owner_anonymous)) {
+                result = CHIMERA_SMB_GUID_REPLAY_DENIED;
                 break;
             }
             /* MS-SMB2 3.3.5.9.10 replay verification: a found Open is reclaimed

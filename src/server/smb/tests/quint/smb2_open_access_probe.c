@@ -1943,6 +1943,9 @@ oa_passthrough_setup(
         _exit(1);
     }
     chimera_server_create_share(env->server, "share", "share", 0);
+    /* The probe logs on as a null session, which a share refuses by default;
+     * open this one as the harness opens its own. */
+    chimera_server_share_set_anonymous_access(env->server, "share");
 } /* oa_passthrough_setup */
 
 int

@@ -1277,6 +1277,10 @@
           "path": {
             "type": "string",
             "description": "VFS path"
+          },
+          "anonymous_access": {
+            "type": "boolean",
+            "description": "Whether the share admits anonymous (null-session) logons; see anonymous_access in the configuration reference"
           }
         }
       },
@@ -1400,6 +1404,10 @@
                 "path": {
                   "type": "string",
                   "description": "VFS path"
+                },
+                "anonymous_access": {
+                  "type": "boolean",
+                  "description": "Whether the share admits anonymous (null-session) logons"
                 }
               }
             }
