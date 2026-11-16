@@ -677,12 +677,13 @@ tree instead; its intermediate directories are real and walkable.
 
 Each is an object keyed by the published name. Both take a `path` that
 points into the Chimera namespace (`/<mount-name>[/subdir]`). `shares` also
-accepts one extra key.
+accepts two extra keys.
 
 | Section | Key | Type | Default | Description |
 |---|---|---|---|---|
 | `shares` (SMB) | `path` | string | required | VFS path to share. |
 | `shares` (SMB) | `continuous_availability` | bool | `false` | Advertise SMB Continuous Availability (requires `server.protocols.smb.persistent_handles`). |
+| `shares` (SMB) | `anonymous_access` | bool | `false` | Let an anonymous (null-session, "guest" mount) SMB logon connect to this share. Off, its TREE_CONNECT is refused with `STATUS_ACCESS_DENIED`; IPC$ is open to it either way. A session that re-authenticates anonymously cannot open files on such a share through the trees it already holds (its CREATE is refused with `STATUS_ACCESS_DENIED`) until it re-authenticates as a real user; requests on handles it already holds are not refused by this check. The REST API's share create (`POST /api/v1/shares`) does not take it, so a share created that way refuses anonymous logons. An admitted anonymous logon runs as uid/gid 65534. It gets what Everyone ACEs and the "other" mode bits grant, and an ANONYMOUS LOGON ACE applies to it, but it is never one of Authenticated Users. Every anonymous logon has that same uid, so it is also the owner of anything uid 65534 owns: files other anonymous logons created, files created by NFS callers squashed to the default `anonuid`, and files of any account or Kerberos fallback session with uid 65534. On those it has the owner's mode bits, and holds READ_CONTROL and WRITE_DAC unless the ACL has an OWNER RIGHTS ACE that applies to the object: no DENY ACE removes them (MS-DTYP 2.5.3.2). Windows grants an anonymous logon Everyone's permissions only when "Network access: Let Everyone permissions apply to anonymous users" is enabled; chimera always does. Any value but a JSON boolean stops the daemon at startup. |
 | `buckets` (S3) | `path` | string | required | VFS path backing the bucket. |
 
 ### `fuse_mounts`

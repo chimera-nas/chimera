@@ -41,7 +41,8 @@
     },
     "shares": {
         "smb1": {
-            "path": "/memfs_dir"
+            "path": "/memfs_dir",
+            "anonymous_access": true
         }
     }
 }

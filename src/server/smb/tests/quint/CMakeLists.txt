@@ -539,6 +539,22 @@ set_tests_properties(chimera/server/smb/mbt/modeacl_probe_passthrough PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 120)
 
+# Anonymous (null-session) access probe: the only test that runs a share's
+# default for anonymous access -- every other probe opts the harness share in.
+# One registration per configuration of the harness share.
+add_executable(smb2_anon_probe smb2_anon_probe.c)
+target_include_directories(smb2_anon_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(smb2_anon_probe chimera_server chimera_metrics chimera_crypto)
+
+foreach(policy defaults on)
+    add_test(NAME chimera/server/smb/mbt/anon_probe_${policy}_memfs
+        COMMAND $<TARGET_FILE:smb2_anon_probe> --policy ${policy})
+    set_tests_properties(chimera/server/smb/mbt/anon_probe_${policy}_memfs PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_anon_probe_${policy}"
+        LABELS "quint;smb_mbt;memfs"
+        TIMEOUT 120)
+endforeach()
+
 # ---------------------------------------------------------------------------
 # Trace replay (ROADMAP-SMB.md Increment 3).  A single smb2_mbt_replay process
 # opens the server + client evpl once per CAPABILITY PROFILE (the corpus spans

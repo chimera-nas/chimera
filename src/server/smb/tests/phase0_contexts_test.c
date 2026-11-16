@@ -1000,10 +1000,11 @@ test_durable_register_park_claim(void)
     of.durable_timeout_ms = 60000;
     memcpy(of.create_guid, guid, 16);
 
-    chimera_smb_durable_register(shared, &of, 42, 0, cguid, "foo.txt", 7, false);
+    chimera_smb_durable_register(shared, &of, 42, 0, false, cguid, "foo.txt", 7, false);
 
     /* Before park: live, not reclaimable. */
-    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, cguid, 0, "foo.txt", 7, false, NULL, false, &cold, &
+    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, cguid, 0, false, "foo.txt", 7, false, NULL, false, &cold
+                                        , &
                                         retry, &
                                         status
                                         );
@@ -1017,7 +1018,8 @@ test_durable_register_park_claim(void)
 
     /* Wrong create-guid is rejected. */
     guid[0] = 0xFF;
-    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, cguid, 0, "foo.txt", 7, false, NULL, false, &cold, &
+    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, cguid, 0, false, "foo.txt", 7, false, NULL, false, &cold
+                                        , &
                                         retry, &
                                         status
                                         );
@@ -1031,7 +1033,8 @@ test_durable_register_park_claim(void)
     /* An oplock-only (no-lease) durable handle is not bound to the ClientGuid:
      * a reconnect from a different ClientGuid reclaims it (MS-SMB2 3.3.5.9.7
      * binds the GUID check to leased opens).  of.oplock_level is 0 here. */
-    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, other, 0, "foo.txt", 7, false, NULL, false, &cold, &
+    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, other, 0, false, "foo.txt", 7, false, NULL, false, &cold
+                                        , &
                                         retry, &
                                         status
                                         );
@@ -1047,7 +1050,8 @@ test_durable_register_park_claim(void)
     /* A *leased* handle IS bound to the ClientGuid: a mismatch is rejected. */
     of.oplock_level = SMB2_OPLOCK_LEVEL_LEASE;
     memcpy(of.lease_key, lkey, 16);
-    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, other, 0, "foo.txt", 7, true, lkey, false, &cold, &retry
+    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, other, 0, false, "foo.txt", 7, true, lkey, false, &cold,
+                                        &retry
                                         , &
                                         status)
     ;
@@ -1058,7 +1062,8 @@ test_durable_register_park_claim(void)
     }
 
     /* Matching reconnect (correct ClientGuid + lease key) reclaims the open. */
-    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, cguid, 0, "foo.txt", 7, true, lkey, false, &cold, &retry
+    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, cguid, 0, false, "foo.txt", 7, true, lkey, false, &cold,
+                                        &retry
                                         , &
                                         status)
     ;
@@ -1070,7 +1075,8 @@ test_durable_register_park_claim(void)
     of.oplock_level = 0;
 
     /* A second reconnect must fail — the handle is now live again. */
-    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, cguid, 0, "foo.txt", 7, false, NULL, false, &cold, &
+    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, cguid, 0, false, "foo.txt", 7, false, NULL, false, &cold
+                                        , &
                                         retry, &
                                         status
                                         );
@@ -1083,7 +1089,8 @@ test_durable_register_park_claim(void)
     /* After forget, the persistent id is unknown. */
     chimera_smb_durable_forget(shared, 0xABCDEF);
     chimera_smb_durable_park(shared, &of);  /* no entry -> no-op */
-    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, cguid, 0, "foo.txt", 7, false, NULL, false, &cold, &
+    claimed = chimera_smb_durable_claim(shared, 0xABCDEF, guid, cguid, 0, false, "foo.txt", 7, false, NULL, false, &cold
+                                        , &
                                         retry, &
                                         status
                                         );
@@ -1096,9 +1103,10 @@ test_durable_register_park_claim(void)
     /* v1 reconnect (DHnC): no create-guid supplied. */
     of.file_id.pid   = 0x999;
     of.durable_flags = CHIMERA_SMB_DURABLE_V1;
-    chimera_smb_durable_register(shared, &of, 7, 0, cguid, "bar", 3, false);
+    chimera_smb_durable_register(shared, &of, 7, 0, false, cguid, "bar", 3, false);
     chimera_smb_durable_park(shared, &of);
-    claimed = chimera_smb_durable_claim(shared, 0x999, NULL, cguid, 0, "bar", 3, false, NULL, false, &cold, &retry, &
+    claimed = chimera_smb_durable_claim(shared, 0x999, NULL, cguid, 0, false, "bar", 3, false, NULL, false, &cold, &
+                                        retry, &
                                         status);
     if (claimed == &of && status == SMB2_STATUS_SUCCESS) {
         TEST_PASS("durable: v1 (no-guid) reconnect reclaims the open");
@@ -1205,7 +1213,8 @@ test_durable_cold_recover_claim(void)
 
     /* Claim of a cold entry returns NULL + SUCCESS + cold=true (caller must
      * re-open the file) and consumes the entry. */
-    claimed = chimera_smb_durable_claim(shared, 0x5000, guid, cguid, 0, "abc", 3, false, NULL, false, &cold, &retry, &
+    claimed = chimera_smb_durable_claim(shared, 0x5000, guid, cguid, 0, false, "abc", 3, false, NULL, false, &cold, &
+                                        retry, &
                                         status);
     if (claimed == NULL && cold && status == SMB2_STATUS_SUCCESS) {
         TEST_PASS("durable cold: reclaim signals cold re-open");
@@ -1213,7 +1222,8 @@ test_durable_cold_recover_claim(void)
         TEST_FAIL("durable cold: reclaim signals cold re-open");
     }
 
-    claimed = chimera_smb_durable_claim(shared, 0x5000, guid, cguid, 0, "abc", 3, false, NULL, false, &cold, &retry, &
+    claimed = chimera_smb_durable_claim(shared, 0x5000, guid, cguid, 0, false, "abc", 3, false, NULL, false, &cold, &
+                                        retry, &
                                         status);
     if (claimed == NULL && !cold && status == SMB2_STATUS_OBJECT_NAME_NOT_FOUND) {
         TEST_PASS("durable cold: entry consumed after reclaim");
@@ -1224,7 +1234,8 @@ test_durable_cold_recover_claim(void)
     /* Wrong client reclaiming a cold entry is denied. */
     rec.persistent_id = 0x5001;
     chimera_smb_durable_recover_entry(shared, &rec);
-    claimed = chimera_smb_durable_claim(shared, 0x5001, guid, other, 0, "abc", 3, false, NULL, false, &cold, &retry, &
+    claimed = chimera_smb_durable_claim(shared, 0x5001, guid, other, 0, false, "abc", 3, false, NULL, false, &cold, &
+                                        retry, &
                                         status);
     if (claimed == NULL && !cold && status == SMB2_STATUS_OBJECT_NAME_NOT_FOUND) {
         TEST_PASS("durable cold: wrong client -> OBJECT_NAME_NOT_FOUND");
@@ -1235,6 +1246,166 @@ test_durable_cold_recover_claim(void)
     chimera_smb_durable_table_destroy(&shared->durable);
     free(shared);
 } /* test_durable_cold_recover_claim */
+
+/* ------------------------------------------------------------------ *
+*  Same owner: a null session (anonymous NTLM logon) and a real       *
+*  account mapped to the same uid -- 65534, the local "nobody" or the *
+*  Kerberos fallback -- are different owners everywhere the server    *
+*  asks "is this the same user?".                                      *
+* ------------------------------------------------------------------ */
+
+static void
+test_same_owner(void)
+{
+    if (chimera_smb_same_owner(65534, false, 65534, false) &&
+        chimera_smb_same_owner(65534, true, 65534, true) &&
+        !chimera_smb_same_owner(65534, true, 65534, false) &&
+        !chimera_smb_same_owner(65534, false, 65534, true) &&
+        !chimera_smb_same_owner(1000, false, 1001, false)) {
+        TEST_PASS("same owner: uid and the anonymous bit must both match");
+    } else {
+        TEST_FAIL("same owner: uid and the anonymous bit must both match");
+    }
+} /* test_same_owner */
+
+/* Durable reconnect (DH2C/DHnC, MS-SMB2 3.3.5.9.7 step 9). */
+static void
+test_durable_owner_anonymous(void)
+{
+    struct chimera_server_smb_shared *shared = calloc(1, sizeof(*shared));
+    struct chimera_smb_open_file      of[2];
+    struct chimera_smb_open_file     *claimed;
+    uint8_t                           guid[16], cguid[16];
+    uint32_t                          status;
+    bool                              cold, retry;
+    int                               i, anon_owner;
+
+    chimera_smb_durable_table_init(&shared->durable);
+    for (i = 0; i < 16; i++) {
+        guid[i]  = (uint8_t) (0x40 + i);
+        cguid[i] = (uint8_t) (0x50 + i);
+    }
+
+    for (anon_owner = 0; anon_owner <= 1; anon_owner++) {
+        struct chimera_smb_open_file *o = &of[anon_owner];
+
+        memset(o, 0, sizeof(*o));
+        o->file_id.pid        = 0x7000 + anon_owner;
+        o->durable_flags      = CHIMERA_SMB_DURABLE_V2;
+        o->durable_timeout_ms = 60000;
+        memcpy(o->create_guid, guid, 16);
+
+        chimera_smb_durable_register(shared, o, 42, 65534, anon_owner, cguid,
+                                     "x", 1, false);
+        chimera_smb_durable_park(shared, o);
+
+        claimed = chimera_smb_durable_claim(shared, o->file_id.pid, guid, cguid,
+                                            65534, !anon_owner, "x", 1, false,
+                                            NULL, false, &cold, &retry, &status);
+        if (claimed == NULL && status == SMB2_STATUS_ACCESS_DENIED) {
+            TEST_PASS("durable: the other kind of uid-65534 session is denied");
+        } else {
+            TEST_FAIL("durable: the other kind of uid-65534 session is denied");
+        }
+
+        claimed = chimera_smb_durable_claim(shared, o->file_id.pid, guid, cguid,
+                                            65534, anon_owner, "x", 1, false,
+                                            NULL, false, &cold, &retry, &status);
+        if (claimed == o && status == SMB2_STATUS_SUCCESS) {
+            TEST_PASS("durable: the same kind of session reclaims");
+        } else {
+            TEST_FAIL("durable: the same kind of session reclaims");
+        }
+    }
+
+    chimera_smb_durable_table_destroy(&shared->durable);
+    free(shared);
+} /* test_durable_owner_anonymous */
+
+/* Replayed DH2Q create (MS-SMB2 3.3.5.9.10): re-homing a parked open into the
+ * replaying session is a reclaim too, so it needs the owner's match. */
+static void
+test_durable_replay_owner(void)
+{
+    struct chimera_server_smb_shared   *shared = calloc(1, sizeof(*shared));
+    struct chimera_smb_open_file        of;
+    struct chimera_smb_open_file       *out;
+    enum chimera_smb_guid_replay_result r;
+    uint8_t                             guid[16], cguid[16];
+    int                                 i;
+
+    chimera_smb_durable_table_init(&shared->durable);
+    for (i = 0; i < 16; i++) {
+        guid[i]  = (uint8_t) (0x60 + i);
+        cguid[i] = (uint8_t) (0x70 + i);
+    }
+
+    memset(&of, 0, sizeof(of));
+    of.file_id.pid        = 0x7100;
+    of.durable_flags      = CHIMERA_SMB_DURABLE_V2;
+    of.durable_timeout_ms = 60000;
+    memcpy(of.create_guid, guid, 16);
+
+    chimera_smb_durable_register(shared, &of, 42, 1000, false, cguid, "r", 1,
+                                 false);
+    chimera_smb_durable_park(shared, &of);
+
+    r = chimera_smb_durable_claim_by_guid(shared, guid, cguid, NULL, 1, false,
+                                          NULL, 2000, false, &out);
+    if (r == CHIMERA_SMB_GUID_REPLAY_DENIED && out == NULL) {
+        TEST_PASS("replay: another user's parked open is not re-homed");
+    } else {
+        TEST_FAIL("replay: another user's parked open is not re-homed");
+    }
+
+    r = chimera_smb_durable_claim_by_guid(shared, guid, cguid, NULL, 1, false,
+                                          NULL, 1000, true, &out);
+    if (r == CHIMERA_SMB_GUID_REPLAY_DENIED && out == NULL) {
+        TEST_PASS("replay: a null session of the same uid is not the owner");
+    } else {
+        TEST_FAIL("replay: a null session of the same uid is not the owner");
+    }
+
+    r = chimera_smb_durable_claim_by_guid(shared, guid, cguid, NULL, 1, false,
+                                          NULL, 1000, false, &out);
+    if (r == CHIMERA_SMB_GUID_REPLAY_RECLAIM && out == &of) {
+        TEST_PASS("replay: the owner's replay re-homes the parked open");
+    } else {
+        TEST_FAIL("replay: the owner's replay re-homes the parked open");
+    }
+
+    chimera_smb_durable_table_destroy(&shared->durable);
+    free(shared);
+} /* test_durable_replay_owner */
+
+/* PreviousSessionId (MS-SMB2 3.3.5.5.3): chimera_smb_session_invalidate_
+ * previous closes the earlier session only when the two have the same owner,
+ * and asks chimera_smb_session_same_owner. */
+static void
+test_previous_session_owner(void)
+{
+    struct chimera_smb_session prev, cur;
+
+    memset(&prev, 0, sizeof(prev));
+    memset(&cur, 0, sizeof(cur));
+    chimera_vfs_cred_init_attr(&prev.cred, 65534, 65534, 0, NULL);
+    chimera_vfs_cred_init_attr(&cur.cred, 65534, 65534, 0, NULL);
+    cur.cred.flags = CHIMERA_VFS_CRED_FLAG_ANONYMOUS;
+
+    if (!chimera_smb_session_same_owner(&prev, &cur) &&
+        !chimera_smb_session_same_owner(&cur, &prev)) {
+        TEST_PASS("previous session: a null session cannot name a real uid-65534 session");
+    } else {
+        TEST_FAIL("previous session: a null session cannot name a real uid-65534 session");
+    }
+
+    cur.cred.flags = 0;
+    if (chimera_smb_session_same_owner(&prev, &cur)) {
+        TEST_PASS("previous session: the same real user still matches");
+    } else {
+        TEST_FAIL("previous session: the same real user still matches");
+    }
+} /* test_previous_session_owner */
 
 int
 main(
@@ -1284,6 +1455,10 @@ main(
     test_durable_register_park_claim();
     test_durable_record_roundtrip();
     test_durable_cold_recover_claim();
+    test_same_owner();
+    test_durable_owner_anonymous();
+    test_durable_replay_owner();
+    test_previous_session_owner();
 
     fprintf(stderr, "\nTotal: %d passed, %d failed\n", passed, failed);
     return failed == 0 ? 0 : 1;

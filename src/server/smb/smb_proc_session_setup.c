@@ -542,8 +542,9 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
             int bind_user_mismatch = 0;
 
             if (mech == SMB_AUTH_MECH_NTLM) {
-                bind_user_mismatch =
-                    smb_ntlm_get_uid(&conn->ntlm_ctx) != session->cred.uid;
+                bind_user_mismatch = !chimera_smb_same_owner(
+                    smb_ntlm_get_uid(&conn->ntlm_ctx), is_anonymous,
+                    session->cred.uid, chimera_smb_cred_is_anonymous(&session->cred));
             } else if (mech == SMB_AUTH_MECH_KERBEROS) {
                 const char *bind_principal =
                     smb_gssapi_get_principal(&conn->gssapi_ctx);
@@ -704,6 +705,13 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
          * identity.  Re-authentication does refresh the security context. */
         if (!is_binding) {
             chimera_vfs_cred_init_attr(&session->cred, uid, gid, ngids, gids);
+            /* Mark a null session's identity for the ACL engine: never one of
+             * Authenticated Users, and matched by ANONYMOUS LOGON ACEs.
+             * init_attr clears the flags, so a re-auth to a real user drops
+             * the mark again; a binding leg never reaches this block. */
+            if (is_anonymous) {
+                session->cred.flags |= CHIMERA_VFS_CRED_FLAG_ANONYMOUS;
+            }
             /* A synthesized S-1-22 unix SID is not a native identity; only a
              * SID an authority named is captured.  The local user and group
              * records are that authority for a local account. */

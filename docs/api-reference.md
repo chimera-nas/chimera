@@ -309,14 +309,15 @@ GET /api/v1/shares
 
 ```json
 [
-  { "name": "export", "path": "/memfs/export" }
+  { "name": "export", "path": "/memfs/export", "anonymous_access": false }
 ]
 ```
 
-| Field  | Type   | Description |
-|--------|--------|-------------|
-| `name` | string | Share name  |
-| `path` | string | VFS path    |
+| Field              | Type    | Description |
+|--------------------|---------|-------------|
+| `name`             | string  | Share name  |
+| `path`             | string  | VFS path    |
+| `anonymous_access` | boolean | Whether the share admits anonymous (null-session) logons; see `anonymous_access` in the configuration reference |
 
 ```bash
 curl http://localhost:8080/api/v1/shares
@@ -332,7 +333,7 @@ GET /api/v1/shares/{name}
 |----------------|--------|----------------|
 | `name`         | string | Name of share  |
 
-**Response `200`** - a single share object (`name`, `path`).
+**Response `200`** - a single share object (`name`, `path`, `anonymous_access`).
 
 **Errors:** `404` if the share does not exist.
 
