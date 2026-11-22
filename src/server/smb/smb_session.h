@@ -160,64 +160,24 @@ enum chimera_smb_open_file_type {
     CHIMERA_SMB_OPEN_FILE_TYPE_PIPE,
 };
 
-enum chimera_smb_pipe_magic {
-    CHIMERA_SMB_OPEN_FILE_LSA_RPC,
-    CHIMERA_SMB_OPEN_FILE_SRV_RPC,
-    CHIMERA_SMB_OPEN_FILE_SAMR_RPC,
-    CHIMERA_SMB_OPEN_FILE_WKSSVC_RPC,
-};
+struct chimera_smb_rpc_pipe;
 
 struct chimera_smb_request;
 
-typedef int (*chimera_smb_pipe_transceive_t)(
-    struct chimera_smb_request *request,
-    struct evpl_iovec          *input_iov,
-    int                         input_niov,
-    struct evpl_iovec          *output_iov);
-
-/* The most DCE/RPC presentation contexts one pipe holds.  A client holds one
- * or two: Windows binds LSA (one of the three contexts it offers is accepted)
- * and adds DSSETUP by an alter-context, so this is ample; a context past it is
- * refused. */
-#define CHIMERA_SMB_RPC_MAX_CONTEXTS 8
-
-/* The presentation contexts the binds on a pipe accepted (DCE C706 12.6.3.1):
- * each names the client's p_cont_id and the interface, by its index in the
- * table the pipe's transceive passes to dce_rpc(), that the context selected.
- * A request is dispatched by its p_cont_id, so one pipe can serve more than
- * one interface (lsarpc serves LSA and DSSETUP). */
-struct chimera_smb_rpc_assoc {
-    uint32_t ncontexts;
-    struct {
-        uint16_t p_cont_id;
-        uint16_t iface;
-    }        contexts[CHIMERA_SMB_RPC_MAX_CONTEXTS];
-};
-
-/* How a transport finishes a pipe call (smb_pipe.h): status is the
- * transceive's, 0 on success. */
+/* How a transport finishes a pipe call (smb_pipe.h), given its SMB2 status. */
 typedef void (*chimera_smb_pipe_done_t)(
     struct chimera_smb_request *request,
-    int                         status);
+    uint32_t                    status);
 
 struct chimera_smb_notify_state;
 struct chimera_smb_lock_entry;
 
 struct chimera_smb_open_file {
     enum chimera_smb_open_file_type  type;
-    enum chimera_smb_pipe_magic      pipe_magic;
-    chimera_smb_pipe_transceive_t    pipe_transceive;
-    /* DCE/RPC-over-named-pipe (ncacn_np) transport via SMB2 WRITE/READ: a WRITE
-     * runs the request PDU through pipe_transceive and stashes the response PDU
-     * here for one or more following READs to drain.  NULL when no response is
-     * pending.  (The IOCTL FSCTL_PIPE_TRANSCEIVE transport does not use this.) */
-    uint8_t                         *rpc_resp;
-    uint32_t                         rpc_resp_len;
-    uint32_t                         rpc_resp_off;
-    /* The presentation contexts this pipe's binds and alter-contexts
-     * accepted; empty until the first bind, and reset when the open is freed
-     * (the pool is reused without zeroing). */
-    struct chimera_smb_rpc_assoc     rpc_assoc;
+    /* DCE/RPC over this named pipe (ncacn_np): WRITEs and the input of an
+     * FSCTL_PIPE_TRANSCEIVE go in, READs and the TRANSCEIVE output come out
+     * (smb_rpc.h).  NULL for a file open. */
+    struct chimera_smb_rpc_pipe     *rpc_pipe;
     struct UT_hash_handle            hh;
     struct chimera_smb_file_id       file_id;
     struct chimera_vfs_open_handle  *handle;

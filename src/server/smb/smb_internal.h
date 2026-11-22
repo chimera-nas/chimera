@@ -39,6 +39,7 @@
 #include "smb_gssapi.h"
 #include "smb_sharemode.h"
 #include "smb_notify.h"
+#include "smb_rpc.h"
 #include "vfs/vfs.h"
 #include "vfs/vfs_claim.h"
 #include "common/tcp_flavor.h"
@@ -507,15 +508,12 @@ struct chimera_smb_request {
     } async;
 
     /* A named-pipe call (smb_pipe.h) from the IOCTL or WRITE transport, kept
-     * outside the union: a transceive that parks finishes the call from here,
-     * after the handler that started it has returned.  Set by
-     * chimera_smb_pipe_call. */
+    * outside the union: a call that parks is finished from here, after the
+    * handler that started it has returned.  Set by chimera_smb_pipe_call. */
     struct {
         struct chimera_smb_open_file *open_file;    /* reference held for the call      */
         struct evpl_iovec            *input_iov;    /* request-owned; released by finish */
         int                           input_niov;
-        struct evpl_iovec            *output_iov;   /* where the reply PDU is written   */
-        struct evpl_iovec             write_output; /* WRITE's reply buffer             */
         chimera_smb_pipe_done_t       done;
     } pipe;
 
@@ -1548,7 +1546,6 @@ chimera_smb_share_refuses_session(
 struct chimera_smb_notify_request;
 struct chimera_smb_lsarpc_pending;
 
-
 /* Ceiling on the credit balance the server will let a single connection
  * accumulate.  A response grants the credits the client asked for, but never so
  * many that the client's balance would exceed this -- otherwise a client that
@@ -1766,11 +1763,11 @@ struct chimera_smb_conn {
     /* Count of currently-parked async operations on this connection, capped
      * at (config.smb2_max_async_credits - 1); see that field for what happens
      * at the cap.  Taken when one of them parks:
-     *   - a blocking named-pipe READ (smb_proc_read.c), given back when it is
-     *     cancelled;
+     *   - a blocking named-pipe READ (smb_proc_read.c), given back when a
+     *     WRITE completes it or it is cancelled;
      *   - a CHANGE_NOTIFY (smb_proc_change_notify.c), given back by
      *     chimera_smb_notify_unlink however it ends;
-     *   - an LSARPC lookup waiting on the identity resolver (smb_lsarpc.c),
+     *   - an LSARPC lookup waiting on the identity resolver (smb_lsarpc_resolve.c),
      *     given back when its last answer comes in, or earlier when its
      *     session leaves the connection.
      * chimera_smb_async_interim_drain zeroes it at teardown; a lookup that
@@ -1780,10 +1777,10 @@ struct chimera_smb_conn {
      * resolver (each also holds an async_outstanding credit), capped at
      * CHIMERA_SMB_LSARPC_MAX_PARKED: past the cap a lookup is answered from
      * the caches without waiting.  Taken and given back with that credit by
-     * smb_lsarpc.c; a lookup that finishes after teardown leaves it alone, and
+     * smb_lsarpc_resolve.c; a lookup that finishes after teardown leaves it alone, and
      * connection setup zeroes it. */
     uint32_t                           lsarpc_parked;
-    /* Those parked lookups (smb_lsarpc.c), so that a session leaving the
+    /* Those parked lookups (smb_lsarpc_resolve.c), so that a session leaving the
      * connection can fail its own.  Teardown empties it: the lookups left
      * finish without touching the connection, and none parks on it again. */
     struct chimera_smb_lsarpc_pending *lsarpc_pending;
@@ -2672,16 +2669,13 @@ chimera_smb_open_file_free(
                          open_file->lock_entries,
                          "open file freed with claims still linked");
 
-    /* Release any undrained ncacn_np pipe response and reset the stash so a
-     * reused open_file (the free list does not zero) starts clean. */
-    if (open_file->rpc_resp) {
-        free(open_file->rpc_resp);
-        open_file->rpc_resp = NULL;
+    /* Tear down a named pipe's DCE/RPC state (its context handles and any
+     * undrained output go with it) and clear the field, since the free list
+     * reuses opens without zeroing them. */
+    if (open_file->rpc_pipe) {
+        chimera_smb_rpc_pipe_close(open_file->rpc_pipe);
+        open_file->rpc_pipe = NULL;
     }
-    open_file->rpc_resp_len = 0;
-    open_file->rpc_resp_off = 0;
-    /* Likewise the presentation contexts: a new pipe starts unbound. */
-    open_file->rpc_assoc.ncontexts = 0;
     LL_PREPEND(thread->free_open_files, open_file);
 } /* chimera_smb_open_file_free */
 
