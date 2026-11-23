@@ -13,6 +13,8 @@
 
 set -u
 
+source "$(dirname "${BASH_SOURCE[0]}")/chimera_clientid_test_env.sh"
+
 SAVED_LD_PRELOAD="${LD_PRELOAD:-}"
 unset LD_PRELOAD
 
@@ -37,8 +39,11 @@ PYNFS_TIMEOUT="${PYNFS_TIMEOUT:-60}"
 PYNFS_NFS4_LEASE_TIME="${PYNFS_NFS4_LEASE_TIME:-5}"
 PYNFS_NFS4_GRACE_TIME="${PYNFS_NFS4_GRACE_TIME:-10}"
 
+# run_chimera <config> <log> <instance>: each daemon gets its own
+# (Node ID, Instance), as the design requires of a pNFS data server.
 run_chimera() {
-    local cfg="$1" log="$2"
+    local cfg="$1" log="$2" instance="$3"
+    chimera_clientid_test_env "$instance"   # a fresh supervisor grant per start
     if [ -n "${SAVED_LD_PRELOAD}" ]; then
         ip netns exec "${NETNS_NAME}" env LD_PRELOAD="${SAVED_LD_PRELOAD}" \
             "$CHIMERA_BINARY" -c "$cfg" >"$log" 2>&1 &
@@ -121,14 +126,14 @@ ip netns exec "${NETNS_NAME}" ip link set lo up
 
 # The data server must be fully ready before the metadata server starts, since
 # the MDS nfs-mounts it during its own startup.
-DS_PID=$(run_chimera "$DS_CONFIG" "$DS_LOG")
+DS_PID=$(run_chimera "$DS_CONFIG" "$DS_LOG" 1)
 wait_for_ready "$DS_PORT" "$DS_PID" "$DS_LOG" || exit 1
 echo "=== pNFS data server up on 127.0.0.1:${DS_PORT} ==="
 
 # The MDS logs "backing root resolved" before "Server is ready.", so once it is
 # ready the backing root is guaranteed resolved -- the grep below is then a hard
 # confirmation rather than a racy probe.
-MDS_PID=$(run_chimera "$MDS_CONFIG" "$MDS_LOG")
+MDS_PID=$(run_chimera "$MDS_CONFIG" "$MDS_LOG" 0)
 wait_for_ready "$MDS_PORT" "$MDS_PID" "$MDS_LOG" || exit 1
 grep -q "backing root resolved" "$MDS_LOG" || {
     echo "MDS did not resolve its data-server backing root:" >&2

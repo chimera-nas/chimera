@@ -278,8 +278,11 @@ build_session(bool hydrating)
     uint8_t              restore[NFS4_SESSIONID_SIZE];
     uint64_t             clientid;
 
-    nfs4_client_table_init(&table, 1);
-    clientid = nfs4_client_register(&table, owner, (int) sizeof(owner) - 1,
+    nfs4_client_table_init(&table);
+    /* Client IDs come from the allocator in the server; the test supplies a
+     * Type 1 / Version 0 one (node 1, instance 0, generation 1, sequence 1). */
+    clientid = nfs4_client_register(&table, 0x1001000001000001ULL, owner,
+                                    (int) sizeof(owner) - 1,
                                     0xdeadbeefULL, 41, NULL, NULL);
     CHECK(clientid != 0);
 

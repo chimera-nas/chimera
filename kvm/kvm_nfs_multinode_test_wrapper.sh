@@ -29,6 +29,10 @@
 
 set -u
 
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
+
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
     QEMU_BIN="qemu-system-aarch64"
@@ -157,6 +161,7 @@ BOOT_N=0
 start_chimera() {
     BOOT_N=$((BOOT_N + 1))
     CHIMERA_LOG="${SESSION_DIR}/chimera_${BOOT_N}.log"
+    chimera_clientid_test_env   # a fresh supervisor grant per boot
     ip netns exec "${NETNS_NAME}" "$CHIMERA_BINARY" -c "$CONFIG_FILE" \
         > "$CHIMERA_LOG" 2>&1 &
     CHIMERA_PID=$!
