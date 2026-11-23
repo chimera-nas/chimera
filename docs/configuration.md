@@ -120,7 +120,8 @@ the canonical place to set them.
 | `nfs4_delegations` | bool | `false` | Hand out NFSv4 read/write delegations. |
 | `nfs4_lease_time` | int (s) | `90` | NFSv4 lease duration. |
 | `nfs4_grace_time` | int (s) | `180` | NFSv4 grace period after restart (state reclaim window). |
-| `nfs4_node_id` | int | derived | This instance's id (1..65534) in the key space of a shared `kv_module`: every persisted recovery and NSM monitor record is scoped to it, and a restart reloads only its own records. Unset, it is derived by hashing the hostname, the chimera version and the machine id, so it changes whenever any of them does -- in particular on every upgrade -- and the restarted server then finds no records to reclaim from. Pin it on any deployment where NFSv4 recovery or NLM lock reclaim across a restart matters. |
+| `nfs4_clientid_allocator` | object | - | NFSv4 client ID allocator, for tests or a supervisor that rewrites the file on every start. NFSv4 needs a client ID grant; see [NFSv4 client ID grant](#nfsv4-client-id-grant). |
+| `nfs4_node_id` | int | derived | This instance's id (1..65534) in the key space of a shared `kv_module`: every persisted recovery and NSM monitor record is scoped to it, and a restart reloads only its own records. Unset, it is derived by hashing the hostname, the chimera version and the machine id, so it changes whenever any of them does -- in particular on every upgrade -- and the restarted server then finds no records to reclaim from. Pin it on any deployment where NFSv4 recovery or NLM lock reclaim across a restart matters. Unrelated to `CHIMERA_NODE_ID` (the client ID grant), despite the name. |
 | `nfs4_courtesy_time` | int (s) | `86400` | How long expired-but-courteous client state is retained. |
 | `nfs_server_scope` | int | `42` | NFSv4.1 `EXCHANGE_ID` server scope. Give independent servers (e.g. an MDS and a co-located DS) distinct values so clients don't coalesce them. |
 | `nfs_max_exports` | int | `4096` | Maximum number of NFS exports that may exist at once (1..65535). Distinct from the export id space, which is always 1..65535; creating an export past this cap fails. |
@@ -206,6 +207,37 @@ Each entry of `data_servers`:
 | `uaddr` | string | required | Data server address as `host` or `host:port`. |
 | `backing_path` | string | required | Chimera VFS path (an `nfs`-module mount) the MDS uses to create backing files on the DS. |
 | `version` | int/string | `3` | NFS version clients use to reach the DS: `3`, `4`, `"4.0"`, or `"4.1"`. |
+
+#### NFSv4 client ID grant
+
+NFSv4 is offered only when this process has been granted a client ID
+namespace, so that client IDs are never reused across restarts or between
+Chimera processes. The grant comes from the process that starts Chimera (the
+supervisor), as three environment variables:
+
+| Variable | Range | Meaning |
+|---|---|---|
+| `CHIMERA_NODE_ID` | 1..1023 | Unique per node in the fleet. Unrelated to `server.nfs4_node_id`. |
+| `CHIMERA_INSTANCE` | 0..15 | Unique per Chimera process on the node. A pNFS data server is a separate process and needs its own (Node ID, Instance). |
+| `CHIMERA_GENERATION` | 1..1048575 | **New on every start**, never repeated for that (Node ID, Instance). Reusing a Generation reissues client IDs that clients still hold. |
+
+All three must be set, as decimal integers. Alternatively
+`server.nfs4_clientid_allocator` can hold the same grant as an object
+(`{"schema": 1, "backend": "local", "type": 1, "kwargs": {"version": 0,
+"node_id": N, "instance": I, "generation": G}}`), but its Generation is fixed,
+so use it only for tests or with a supervisor that rewrites the file on every
+start.
+
+| Situation | Result |
+|---|---|
+| Neither the variables nor the object | Chimera starts without NFSv4: clients fall back to NFSv3, the log says "NFSv4 is NOT offered" and the metric `chimera_nfs4_offered` is `0`. |
+| Both the variables and the object | Startup fails. |
+| A partial or invalid grant (a missing or non-decimal variable, an unknown key, Node ID 0) | Startup fails, with the reason logged. |
+
+**Upgrading:** a server upgraded from a release without this requirement
+starts serving NFSv3 only until a grant is supplied. This first grant (Type 1)
+is a proof of concept: making a fresh Generation on every start is the
+supervisor's job. See `docs/design/nfs4_clientid_allocator.md`.
 
 #### `server.vfs` - loading VFS modules
 

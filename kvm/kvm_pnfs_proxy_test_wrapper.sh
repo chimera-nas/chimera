@@ -32,6 +32,10 @@
 
 set -u
 
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
+
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
     QEMU_BIN="qemu-system-aarch64"
@@ -302,6 +306,7 @@ ip netns exec "${FE_NS}" ip link set "${TAP_NAME}" up
 
 # 1. Data server (must be up before the MDS, which mounts it at boot).
 generate_ds_config
+chimera_clientid_test_env 1   # the data server: its own (Node ID, Instance)
 ip netns exec "${BE_NS}" "$CHIMERA_BINARY" -c "$DS_CONFIG" > "$DS_LOG" 2>&1 &
 DS_PID=$!
 wait_for_ready "${BE_NS}" "$BE_IP" "$DS_PORT" "$DS_PID" "$DS_LOG" || exit 1
@@ -309,6 +314,7 @@ echo "=== pNFS data server up on ${BE_IP}:${DS_PORT} (be) ==="
 
 # 2. Metadata server (nfs-mounts the DS at boot).
 generate_mds_config
+chimera_clientid_test_env 0   # the metadata server
 ip netns exec "${BE_NS}" "$CHIMERA_BINARY" -c "$MDS_CONFIG" > "$MDS_LOG" 2>&1 &
 MDS_PID=$!
 wait_for_ready "${BE_NS}" "$BE_IP" "$MDS_PORT" "$MDS_PID" "$MDS_LOG" || exit 1
@@ -321,6 +327,7 @@ grep -q "backing root resolved" "$MDS_LOG" || {
 
 # 3. Proxy (the pNFS client under test): mounts the MDS with pNFS at boot.
 generate_proxy_config
+chimera_clientid_test_env 2   # the proxy is a Chimera process too
 ip netns exec "${FE_NS}" "$CHIMERA_BINARY" -c "$PROXY_CONFIG" > "$PROXY_LOG" 2>&1 &
 PROXY_PID=$!
 wait_for_ready "${FE_NS}" "$PROXY_IP" "$PROXY_PORT" "$PROXY_PID" "$PROXY_LOG" || exit 1

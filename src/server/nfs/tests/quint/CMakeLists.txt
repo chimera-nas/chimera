@@ -154,6 +154,13 @@ target_link_libraries(nfs4_owner_probe
     chimera_server chimera_nfs_common chimera_metrics jansson)
 mbt_add_krb5(nfs4_owner_probe)
 
+add_executable(nfs4_clientid_restart_probe nfs4_clientid_restart_probe.c)
+target_include_directories(nfs4_clientid_restart_probe PRIVATE
+    ${CMAKE_BINARY_DIR}/src/nfs_common)
+target_link_libraries(nfs4_clientid_restart_probe
+    chimera_server chimera_nfs_common chimera_metrics jansson)
+mbt_add_krb5(nfs4_clientid_restart_probe)
+
 add_executable(nfs4_excl_create_probe nfs4_excl_create_probe.c)
 target_include_directories(nfs4_excl_create_probe PRIVATE
     ${CMAKE_BINARY_DIR}/src/nfs_common)
@@ -471,6 +478,16 @@ add_test(NAME chimera/server/nfs/mbt4/owner_probe_memfs
 set_tests_properties(chimera/server/nfs/mbt4/owner_probe_memfs PROPERTIES
     ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_owner_probe_memfs"
     LABELS "quint;nfs4_mbt;multiproto;memfs"
+    TIMEOUT 90)
+# Issue #1377 under the merge-queue gate: an NFSv4.0 client ID issued before
+# an in-process server restart is not issued again after it, and presenting
+# it afterwards is NFS4ERR_STALE_CLIENTID (the extended-tier
+# chimera/server/nfs/v40_stale_clientid does the same against a real daemon).
+add_test(NAME chimera/server/nfs/mbt4/clientid_restart_probe_memfs
+    COMMAND $<TARGET_FILE:nfs4_clientid_restart_probe>)
+set_tests_properties(chimera/server/nfs/mbt4/clientid_restart_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_clientid_restart_probe_memfs"
+    LABELS "quint;nfs4_mbt;memfs"
     TIMEOUT 90)
 # Byte-range re-lock probe: a LOCK by a lock-owner over bytes it already holds
 # replaces its coverage there (RFC 7530 section 9.3 downgrade/upgrade, the
