@@ -21,6 +21,10 @@
 
 set -u
 
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
+
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
     QEMU_BIN="qemu-system-aarch64"
@@ -271,6 +275,7 @@ for _ in $(seq 1 60); do
 done
 
 # chimera NFS server (Kerberos acceptor via SERVER_KEYTAB)
+chimera_clientid_test_env   # a fresh supervisor grant per start
 ip netns exec "${NETNS_NAME}" env \
     KRB5_CONFIG="${KRB_DIR}/etc/krb5.conf" KRB5_KTNAME="${SERVER_KEYTAB}" \
     "$CHIMERA_BINARY" -c "$CONFIG_FILE" &

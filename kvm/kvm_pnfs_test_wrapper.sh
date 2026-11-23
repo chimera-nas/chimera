@@ -28,6 +28,10 @@
 
 set -u
 
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
+
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
     QEMU_BIN="qemu-system-aarch64"
@@ -371,6 +375,7 @@ ip netns exec "${NETNS_NAME}" ip link set "${TAP_NAME}" up
 if [ "$TOPOLOGY" = "split" ]; then
     # 1. Start the data server (must be up before the MDS, which mounts it at boot).
     generate_ds_config
+    chimera_clientid_test_env 1   # the data server: its own (Node ID, Instance)
     ip netns exec "${NETNS_NAME}" "$CHIMERA_BINARY" -c "$DS_CONFIG" > "$DS_LOG" 2>&1 &
     DS_PID=$!
     wait_for_ready "$DS_IP" "$DS_PORT" "$DS_PID" "$DS_LOG" || exit 1
@@ -382,6 +387,7 @@ else
     # Combined: a single daemon is both MDS and its own (local-backed) DS.
     generate_combined_config
 fi
+chimera_clientid_test_env 0   # the metadata server
 ip netns exec "${NETNS_NAME}" "$CHIMERA_BINARY" -c "$MDS_CONFIG" > "$MDS_LOG" 2>&1 &
 MDS_PID=$!
 wait_for_ready "$MDS_IP" "$MDS_PORT" "$MDS_PID" "$MDS_LOG" || exit 1
