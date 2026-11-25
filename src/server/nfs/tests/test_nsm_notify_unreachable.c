@@ -166,7 +166,7 @@ fixture_fini(struct fixture *f)
 {
     struct nsm_rpc_state *rs;
 
-    evpl_rpc2_thread_destroy(f->rpc2_thread);
+    evpl_rpc2_thread_destroy(f->rpc2_thread, 30000);
     while (f->keep) {
         rs      = f->keep;
         f->keep = rs->next;

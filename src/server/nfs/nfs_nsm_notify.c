@@ -379,7 +379,7 @@ nsm_notify_thread_init(
         job->done(job);
     }
 
-    evpl_rpc2_thread_destroy(rpc2_thread);
+    evpl_rpc2_thread_destroy(rpc2_thread, 30000);
     while (keep) {
         rs   = keep;
         keep = rs->next;

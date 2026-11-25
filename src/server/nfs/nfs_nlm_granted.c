@@ -618,7 +618,7 @@ nlm_granter_thread_shutdown(
         {
             nlm_grant_job_finish(job);
         }
-        evpl_rpc2_thread_destroy(ctx->rpc2_thread);
+        evpl_rpc2_thread_destroy(ctx->rpc2_thread, 30000);
     }
 
     if (!granter) {

@@ -620,7 +620,7 @@ chimera_nfs4_cb_control_shutdown(
     evpl_remove_doorbell(evpl, &shared->cb_doorbell);
 
     if (shared->cb_rpc2_thread) {
-        evpl_rpc2_thread_destroy(shared->cb_rpc2_thread);
+        evpl_rpc2_thread_destroy(shared->cb_rpc2_thread, 30000);
         shared->cb_rpc2_thread = NULL;
     }
     if (shared->cb_nfs_thread) {

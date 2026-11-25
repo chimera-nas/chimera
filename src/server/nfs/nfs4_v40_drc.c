@@ -381,7 +381,7 @@ nfs4_v40_drc_capture_reply(
      * Inserting would recreate them under the dead connection's pointer, to
      * stay until shutdown and answer whichever new connection is later
      * allocated at the same address. */
-    if (ctx->conn->closed) {
+    if (ctx->conn->state != EVPL_RPC2_CONN_OPEN) {
         return;
     }
 

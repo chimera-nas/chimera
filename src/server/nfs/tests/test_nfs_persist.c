@@ -2916,7 +2916,7 @@ test_nfs4_v40_late_capture(void)
     uint32_t                  out_len;
 
     CHECK(gone != NULL && live != NULL);
-    gone->closed = 1;
+    gone->state = EVPL_RPC2_CONN_CLOSING;
 
     nfs4_v40_drc_init(&drc);
     reply_len = v40_make_reply(reply,sizeof(reply),21,"OPEN4res NFS4_OK",0);
