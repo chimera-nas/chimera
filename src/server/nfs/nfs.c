@@ -1490,7 +1490,7 @@ nfs_server_thread_destroy(void *data)
      * their rpc2 thread goes. */
     nfs3_drc_thread_destroy(thread);
 
-    evpl_rpc2_thread_destroy(thread->rpc2_thread);
+    evpl_rpc2_thread_destroy(thread->rpc2_thread, 30000);
 
     /* After the request drain and the rpc2 teardown: a CB_LAYOUTRECALL failed
      * there (CONN_LOST) re-arms a retry, and nothing can complete one after

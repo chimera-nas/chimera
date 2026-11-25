@@ -558,7 +558,7 @@ ip_stop_server_first(
     }
     evpl_rpc2_client_disconnect(env->rpc2_thread, env->nfs_conn);
     evpl_rpc2_client_disconnect(env->rpc2_thread, env->mount_conn);
-    evpl_rpc2_thread_destroy(env->rpc2_thread);
+    evpl_rpc2_thread_destroy(env->rpc2_thread, 30000);
     evpl_destroy(env->evpl);
 
     prometheus_metrics_destroy(env->metrics);
