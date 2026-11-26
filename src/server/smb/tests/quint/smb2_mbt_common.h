@@ -579,6 +579,13 @@ struct smb2_notify_msg {
     struct smb2_notify_rec rec[SMB2C_MAX_NOTIFY_RECS];
 };
 
+/* smb2_conn.compound_armed: how the next request is sent compounded. */
+#define SMB2C_COMPOUND_LOGOFF_BEHIND    1
+#define SMB2C_COMPOUND_LOGOFF_AHEAD     2
+#define SMB2C_COMPOUND_BAD_SETUP_BEHIND 3
+#define SMB2C_COMPOUND_BAD_SETUP_AHEAD  4
+#define SMB2C_COMPOUND_BEHIND           5   /* smb2c_set_next_behind */
+
 /* A probe's hook on each final reply of a connection (smb2_conn.on_reply). */
 typedef void (*smb2_reply_hook_t)(
     struct smb2_conn *c);
@@ -662,6 +669,17 @@ struct smb2_conn {
     int                             next_flags_armed;
     uint16_t                        next_cs;     /* header offset 8: ChannelSequence */
     int                             next_cs_armed;
+    int                             compound_armed; /* SMB2C_COMPOUND_*: send it compounded */
+    /* SMB2C_COMPOUND_BEHIND: the element sent behind the request -- its
+     * command and body, and the session, tree and signing key it goes out
+     * with (the request's own unless smb2c_set_next_behind_as named others). */
+    uint16_t                        behind_command;
+    uint64_t                        behind_session_id;
+    uint32_t                        behind_tree_id;
+    int                             behind_as;
+    uint8_t                         behind_key[16];
+    uint8_t                         behind_body[256];
+    int                             behind_len;
     uint64_t                        pin_msg_id;  /* send with THIS MessageId ... */
     int                             pin_armed;   /* ... and do not advance msg_id */
     uint64_t                        last_msg_id; /* MessageId actually stamped */
@@ -2045,6 +2063,7 @@ smb2c_send(
     int               body_len)
 {
     uint32_t payload = SMB2_HDR_SIZE + body_len;
+    uint32_t first   = 0;    /* length of a compound's first element */
     uint8_t *h       = c->sbuf + 4;
 
     /* Apply the one-shot header modifiers.  They patch the header AFTER the
@@ -2067,6 +2086,74 @@ smb2c_send(
     }
     c->last_msg_id = g64(h, 24);
 
+    /* smb2c_set_next_logoff / _logoff_ahead / _bad_setup / _bad_setup_ahead:
+     * the request becomes one element of a compound of two unrelated requests
+     * on its session, with consecutive MessageIds.  The other element is a
+     * LOGOFF or a SESSION_SETUP whose security buffer holds no token of any
+     * mechanism, behind the request or ahead of it.  smb2c_set_next_behind
+     * puts a request of the caller's making behind it instead. */
+    if (c->compound_armed == SMB2C_COMPOUND_LOGOFF_AHEAD ||
+        c->compound_armed == SMB2C_COMPOUND_BAD_SETUP_AHEAD) {
+        uint8_t *h2, *body1 = h + SMB2_HDR_SIZE;
+
+        /* A LOGOFF padded to 8 bytes, or a SESSION_SETUP and its 8-byte
+         * security buffer. */
+        first = SMB2_HDR_SIZE +
+            (c->compound_armed == SMB2C_COMPOUND_LOGOFF_AHEAD ? 8 : 24 + 8);
+        h2 = h + first;
+        memmove(h2, h, payload);
+        memcpy(h, h2, SMB2_HDR_SIZE);
+        memset(body1, 0, first - SMB2_HDR_SIZE);
+        p32(h, 20, first);                /* NextCommand */
+        if (c->compound_armed == SMB2C_COMPOUND_LOGOFF_AHEAD) {
+            p16(h, 12, SMB2_LOGOFF);
+            p16(body1, 0, 4);             /* StructureSize */
+        } else {
+            p16(h, 12, SMB2_SESSION_SETUP);
+            p16(body1, 0, 25);            /* StructureSize */
+            body1[3] = 1;                 /* SecurityMode = SIGNING_ENABLED */
+            p16(body1, 12, SMB2_HDR_SIZE + 24); /* SecurityBufferOffset */
+            p16(body1, 14, 8);            /* SecurityBufferLength */
+            memcpy(body1 + 24, "no token", 8);
+        }
+        p64(h2, 24, g64(h, 24) + 1);      /* MessageId */
+        payload += first;
+    } else if (c->compound_armed) {
+        uint8_t *h2, *body2;
+
+        first = (payload + 7) & ~7u;
+        memset(h + payload, 0, first - payload);
+        p32(h, 20, first);                /* NextCommand */
+        h2    = h + first;
+        body2 = h2 + SMB2_HDR_SIZE;
+        memcpy(h2, h, SMB2_HDR_SIZE);
+        p32(h2, 20, 0);                   /* NextCommand */
+        p64(h2, 24, g64(h, 24) + 1);      /* MessageId */
+        if (c->compound_armed == SMB2C_COMPOUND_LOGOFF_BEHIND) {
+            p16(h2, 12, SMB2_LOGOFF);
+            p16(body2, 0, 4);             /* StructureSize */
+            p16(body2, 2, 0);             /* Reserved */
+            payload = first + SMB2_HDR_SIZE + 4;
+        } else if (c->compound_armed == SMB2C_COMPOUND_BEHIND) {
+            p16(h2, 12, c->behind_command);
+            if (c->behind_as) {
+                p32(h2, 36, c->behind_tree_id);
+                p64(h2, 40, c->behind_session_id);
+            }
+            memcpy(body2, c->behind_body, c->behind_len);
+            payload = first + SMB2_HDR_SIZE + c->behind_len;
+        } else {
+            memset(body2, 0, 24);
+            p16(h2, 12, SMB2_SESSION_SETUP);
+            p16(body2, 0, 25);            /* StructureSize */
+            body2[3] = 1;                 /* SecurityMode = SIGNING_ENABLED */
+            p16(body2, 12, SMB2_HDR_SIZE + 24); /* SecurityBufferOffset */
+            p16(body2, 14, 8);            /* SecurityBufferLength */
+            memcpy(body2 + 24, "no token", 8);
+            payload = first + SMB2_HDR_SIZE + 24 + 8;
+        }
+    }
+
     c->sbuf[0] = 0;
     c->sbuf[1] = (uint8_t) (payload >> 16);
     c->sbuf[2] = (uint8_t) (payload >> 8);
@@ -2084,11 +2171,24 @@ smb2c_send(
     if (c->signing_on) {
         uint8_t sig[16];
 
+        /* Each element of a compound is signed on its own, the first up to
+         * its NextCommand (MS-SMB2 3.2.4.1.1). */
         p32(h, 16, g32(h, 16) | SMB2_FLAGS_SIGNED);
         memset(h + 48, 0, 16);
         smb2w_sign(c->dialect, c->signing_alg, c->signing_key,
-                   h, (int) payload, sig);
+                   h, (int) (first ? first : payload), sig);
         memcpy(h + 48, sig, 16);
+        if (first) {
+            uint8_t *h2 = h + first;
+
+            p32(h2, 16, g32(h2, 16) | SMB2_FLAGS_SIGNED);
+            memset(h2 + 48, 0, 16);
+            smb2w_sign(c->dialect, c->signing_alg,
+                       c->compound_armed == SMB2C_COMPOUND_BEHIND &&
+                       c->behind_as ? c->behind_key : c->signing_key,
+                       h2, (int) (payload - first), sig);
+            memcpy(h2 + 48, sig, 16);
+        }
     }
 
     /* SMB 3.1.1 preauth-integrity: fold NEGOTIATE and SESSION_SETUP into the
@@ -2149,8 +2249,9 @@ smb2c_send(
     }
 
     if (!c->pin_armed) {
-        c->msg_id++;
+        c->msg_id += first ? 2 : 1;
     }
+    c->compound_armed   = 0;
     c->next_flags       = 0;
     c->next_flags_armed = 0;
     c->next_cs          = 0;
@@ -2194,6 +2295,77 @@ smb2c_set_next_flags(
     c->next_flags       = flags;
     c->next_flags_armed = 1;
 } /* smb2c_set_next_flags */
+
+/* Send the next request with a LOGOFF of its session compounded behind it,
+ * as a second, unrelated element of the same message. */
+static inline void
+smb2c_set_next_logoff(struct smb2_conn *c)
+{
+    c->compound_armed = SMB2C_COMPOUND_LOGOFF_BEHIND;
+} /* smb2c_set_next_logoff */
+
+/* Send the next request compounded behind a LOGOFF of its session: the LOGOFF
+ * is the first element of the message, the request its unrelated second. */
+static inline void
+smb2c_set_next_logoff_ahead(struct smb2_conn *c)
+{
+    c->compound_armed = SMB2C_COMPOUND_LOGOFF_AHEAD;
+} /* smb2c_set_next_logoff_ahead */
+
+/* Send the next request with a SESSION_SETUP for its session compounded
+* behind it, as a second, unrelated element: a re-authentication that cannot
+* succeed, since its security buffer holds no token of any mechanism. */
+static inline void
+smb2c_set_next_bad_setup(struct smb2_conn *c)
+{
+    c->compound_armed = SMB2C_COMPOUND_BAD_SETUP_BEHIND;
+} /* smb2c_set_next_bad_setup */
+
+/* Send the next request compounded behind such a SESSION_SETUP for its
+ * session: the re-authentication is the first element of the message, the
+ * request its unrelated second. */
+static inline void
+smb2c_set_next_bad_setup_ahead(struct smb2_conn *c)
+{
+    c->compound_armed = SMB2C_COMPOUND_BAD_SETUP_AHEAD;
+} /* smb2c_set_next_bad_setup_ahead */
+
+/* Send the next request with a request of the caller's making compounded
+ * behind it, as a second, unrelated element: `command` with the `len`-byte
+ * body `body`, on the request's session and tree. */
+static inline void
+smb2c_set_next_behind(
+    struct smb2_conn *c,
+    uint16_t          command,
+    const uint8_t    *body,
+    int               len)
+{
+    if (len < 0 || len > (int) sizeof(c->behind_body)) {
+        fprintf(stderr, "smb2c_set_next_behind: a %d-byte body does not fit\n",
+                len);
+        abort();
+    }
+    c->behind_command = command;
+    memcpy(c->behind_body, body, len);
+    c->behind_len     = len;
+    c->behind_as      = 0;
+    c->compound_armed = SMB2C_COMPOUND_BEHIND;
+} /* smb2c_set_next_behind */
+
+/* After smb2c_set_next_behind: send that element on another session of the
+ * connection, `session_id` on tree `tree_id`, signed with `key`. */
+static inline void
+smb2c_set_next_behind_as(
+    struct smb2_conn *c,
+    uint64_t          session_id,
+    uint32_t          tree_id,
+    const uint8_t     key[16])
+{
+    c->behind_session_id = session_id;
+    c->behind_tree_id    = tree_id;
+    memcpy(c->behind_key, key, sizeof(c->behind_key));
+    c->behind_as = 1;
+} /* smb2c_set_next_behind_as */
 
 /* Stamp the next request's ChannelSequence (MS-SMB2 3.3.5.2.10). */
 static inline void

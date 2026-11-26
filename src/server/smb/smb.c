@@ -1260,6 +1260,32 @@ chimera_smb_complete_request(
     chimera_smb_compound_advance(compound);
 } /* chimera_smb_complete_request */
 
+/* Give back the buffers parsing a request took and its handler would have
+ * released, for a request that is answered without being run. */
+static void
+chimera_smb_request_release_input(struct chimera_smb_request *request)
+{
+    struct evpl *evpl = request->compound->thread->evpl;
+
+    switch (request->smb2_hdr.command) {
+        case SMB2_WRITE:
+            evpl_iovecs_release(evpl, request->write.iov, request->write.niov);
+            break;
+        case SMB2_IOCTL:
+            if (request->ioctl.ctl_code == SMB2_FSCTL_TRANSCEIVE_PIPE) {
+                evpl_iovecs_release(evpl, request->ioctl.input_iov,
+                                    request->ioctl.input_niov);
+            }
+            break;
+        case SMB2_SESSION_SETUP:
+            evpl_iovecs_release(evpl, request->session_setup.input_iov,
+                                request->session_setup.input_niov);
+            break;
+        default:
+            break;
+    } /* switch */
+} /* chimera_smb_request_release_input */
+
 static inline void
 chimera_smb_compound_advance(struct chimera_smb_compound *compound)
 {
@@ -1284,6 +1310,26 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
     /* Open a span for this request (child of the aggregate span) and re-point
      * the VFS parent at it so the request's VFS work nests under it. */
     smb_trace_op_begin(compound, request);
+
+    /* The connection went away while an earlier request of this compound
+     * waited, on the identity resolver or on the VFS.  The session handle and
+     * the tree this request resolved when the compound was parsed were given
+     * back when the connection was freed, and may serve another client by
+     * now, so the request is not run: it would work on them, and a
+     * SESSION_SETUP or a LOGOFF would take down a session that is already
+     * gone.  It is finished without them instead.  The status is never sent:
+     * chimera_smb_compound_reply drops the reply of such a compound.  A
+     * request the parser rejected took no input: what its fields hold was
+     * left by an earlier request, and is not released again. */
+    if (unlikely(compound->conn->generation != compound->conn_generation)) {
+        if (!(request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED)) {
+            chimera_smb_request_release_input(request);
+        }
+        request->session_handle = NULL;
+        request->tree           = NULL;
+        chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
+        return;
+    }
 
     if (request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS) {
         /* A related request inherits the session and tree from the preceding
@@ -1346,6 +1392,34 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
      * deferred status; complete it here, in order, rather than dispatching. */
     if (unlikely(request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED)) {
         chimera_smb_complete_request(request, request->status);
+        return;
+    }
+
+    /* The request resolved its session when the compound was parsed, and the
+     * session has left the connection since: an earlier element of this
+     * compound was its LOGOFF, or this compound waited, behind a parked
+     * request or on the VFS, while a LOGOFF or a failed re-authentication
+     * ended it.  The handle is marked closing until it goes back to the
+     * thread's pool.  Another logon, on any connection of the thread, may
+     * take it from there before this request's turn comes: the handle is then
+     * that logon's, and carries its session id instead of the one this
+     * request named.  Running the request would start work on a session
+     * that is going away, or on someone else's -- work that can outlive it,
+     * or that tears it down a second time.  It is answered as a request
+     * naming a session the connection no longer has (MS-SMB2 3.3.5.2.9), and
+     * like that one without the session: the handle is not kept, since the
+     * reply may be built after the session is released, so the reply is not
+     * signed and does not claim to be. */
+    if (unlikely(request->session_handle &&
+                 (request->session_handle->closing ||
+                  request->session_handle->session_id !=
+                  ((request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS) ?
+                   compound->saved_session_id : request->smb2_hdr.session_id)))) {
+        chimera_smb_request_release_input(request);
+        request->session_handle  = NULL;
+        request->flags          &= ~CHIMERA_SMB_REQUEST_FLAG_SIGN;
+        request->smb2_hdr.flags &= ~SMB2_FLAGS_SIGNED;
+        chimera_smb_complete_request(request, SMB2_STATUS_USER_SESSION_DELETED);
         return;
     }
 
@@ -2960,6 +3034,7 @@ chimera_smb_server_accept(
     conn->requests_completed = 0;
     conn->async_outstanding  = 0;
     conn->lsarpc_parked      = 0;
+    conn->lsarpc_pending     = NULL;
     conn->credits_balance    = 0;
     /* Connection.CommandSequenceWindow starts holding exactly MessageId 0 -- the
      * one implicit credit a client may use for its first request (NEGOTIATE)

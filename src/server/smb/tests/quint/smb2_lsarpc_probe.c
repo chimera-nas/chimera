@@ -33,7 +33,12 @@
  *       its connection; never for a null session; at most 64 per request;
  *       at most 16 lookups parked on one connection; a name lookup leaves
  *       the user cache alone; and an account winbind just said it does not
- *       know is answered again at once (W4b)
+ *       know is answered again at once (W4b); and a lookup still waiting
+ *       when its session ends, by a LOGOFF or a failed re-authentication,
+ *       is failed before the session goes (W12b, W12c, W12d); and a request
+ *       of a compound whose turn comes after its session ended, or after its
+ *       connection went away, is not run (W12e, W12f, W12g, W12h, W12i,
+ *       W12k), while one whose session goes on is (W12j, W12l)
  */
 
 #include <stdarg.h>
@@ -1205,6 +1210,9 @@ static const struct smb2_wire_profile lsa_winbind_profile = {
 #define W_CAPPED           70     /* SIDs in W14's request           */
 #define W_RESOLVED         64     /* the misses one request resolves */
 #define W_PARKED           16     /* the lookups one connection parks */
+#define W_INTERNAL_ERROR   0xc00000e5u /* STATUS_INTERNAL_ERROR */
+#define W_LOGON_FAILURE    0xc000006du /* STATUS_LOGON_FAILURE  */
+#define W_SESSION_DELETED  0xc0000203u /* STATUS_USER_SESSION_DELETED */
 
 /* wbcLookupSid + wbcLookupName calls so far. */
 static unsigned int
@@ -1314,6 +1322,7 @@ w_wait_interim(struct smb2_conn *c)
 struct w_reply {
     uint32_t         call_id;     /* 0 when the reply is not an LSA response */
     uint32_t         smb_status;
+    int              is_signed;   /* its header says it is signed            */
     uint32_t         lsa_status;
     int              parsed;      /* the stub parsed into exactly one name   */
     struct lsaw_name name;
@@ -1338,6 +1347,7 @@ w_log_reply(struct smb2_conn *c)
     }
     r = &log->r[log->n - 1];
     memset(r, 0, sizeof(*r));
+    r->is_signed  = (g32(c->rbuf + 4, 16) & SMB2_FLAGS_SIGNED) != 0;
     r->smb_status = lsa_fsctl_output(c, &pdu, &len);
     if (!pdu) {
         return;
@@ -1390,6 +1400,73 @@ w_pump_until(
         }
     }
 } /* w_pump_until */
+
+/* W12e's and W12f's replies, message by message: each element of a
+ * compound's reply, read off its SMB2 header. */
+struct w_msg {
+    int      n;                   /* elements seen, kept or not */
+    uint16_t command[2];
+    uint32_t status[2];
+    uint32_t flags[2];
+};
+
+struct w_msg_log {
+    int          n;               /* messages seen, kept or not */
+    struct w_msg m[4];
+};
+
+static void
+w_log_msg(struct smb2_conn *c)
+{
+    struct w_msg_log *log  = c->on_reply_arg;
+    const uint8_t    *h    = c->rbuf + 4;
+    int               left = c->rlen - 4;
+    struct w_msg     *m;
+    uint32_t          next;
+
+    if (log->n++ >= M_COUNT(log->m)) {
+        return;
+    }
+    m = &log->m[log->n - 1];
+    memset(m, 0, sizeof(*m));
+    while (left >= SMB2_HDR_SIZE) {
+        if (m->n < M_COUNT(m->status)) {
+            m->command[m->n] = g16(h, 12);
+            m->status[m->n]  = g32(h, 8);
+            m->flags[m->n]   = g32(h, 16);
+        }
+        m->n++;
+        next = g32(h, 20);
+        if (next < SMB2_HDR_SIZE || next > (uint32_t) left) {
+            break;
+        }
+        h    += next;
+        left -= (int) next;
+    }
+} /* w_log_msg */
+
+/* Pump until `log` holds `nmsg` messages, or the hang ceiling passes (a named
+ * FAIL rather than a wedge). */
+static void
+w_pump_msgs(
+    struct smb2_conn       *c,
+    const struct w_msg_log *log,
+    int                     nmsg)
+{
+    uint64_t deadline = smb2c_now_ms() + SMB2C_HANG_MS;
+
+    while (log->n < nmsg) {
+        smb2_pump(c->env);
+        if (c->disconnected) {
+            smb2c_dead(c);
+        }
+        if (smb2c_now_ms() >= deadline) {
+            printf("#   gave up after %d ms: %d message(s)\n", SMB2C_HANG_MS,
+                   log->n);
+            return;
+        }
+    }
+} /* w_pump_msgs */
 
 /* The owner SID of an open file, or "" when it cannot be read. */
 static void
@@ -1454,6 +1531,19 @@ static const char *const    w10_sids[] = { W_P(1005) };
 static const struct m_entry w10_want[] = { W_U(1005) };
 static const char *const    w11_sids[] = { W_P(1006) };
 static const char *const    w12_sids[] = { W_P(1007) };
+static const char *const    w12b_sids[] = { WBSTUB_DOMAIN_SID "-1300" };
+static const char *const    w12c_sids[] = { WBSTUB_DOMAIN_SID "-1301" };
+static const char *const    w12d_sids[] = { WBSTUB_DOMAIN_SID "-1302" };
+static const char *const    w12e_sids[] = { W_P(1009) };
+static const struct m_entry w12e_want[] = { W_U(1009) };
+static const char *const    w12f_sids[] = { WBSTUB_DOMAIN_SID "-1303" };
+static const char *const    w12g_sids[] = { WBSTUB_DOMAIN_SID "-1304" };
+static const char *const    w12h_sids[] = { WBSTUB_DOMAIN_SID "-1305" };
+static const char *const    w12i_prime[] = { "S-1-5-18" };
+static const char *const    w12i_sids[] = { WBSTUB_DOMAIN_SID "-1306" };
+static const char *const    w12j_sids[] = { WBSTUB_DOMAIN_SID "-1307" };
+static const char *const    w12k_sids[] = { WBSTUB_DOMAIN_SID "-1308" };
+static const char *const    w12l_sids[] = { WBSTUB_DOMAIN_SID "-1309" };
 static const struct m_entry w12_want[] = { W_U(1007) };
 
 static const char *const    w13_sids[] = { NULL, W_P(1012), W_P(1012), "S-1-22-1-0" };
@@ -1485,7 +1575,8 @@ run_resolve(
     static struct lsaw_name   names[W_CAPPED];
     static char               w14_buf[W_CAPPED][32];
     static const char        *w14_sids[W_CAPPED];
-    static struct w_reply_log w16_log;
+    static struct w_reply_log w12b_log, w16_log;
+    static struct w_msg_log   w12_msgs;
     struct lsaw_sid           sids[8];
     struct smb2_create_out    co;
     struct smb2_conn         *other, *anon, *a, *b;
@@ -1684,6 +1775,255 @@ run_resolve(
           "0x%08x (%u winbind lookup(s))", parked, asked, w12_sids[0], st,
           w_calls() - calls);
 
+    /* W12b "a lookup waiting when its session logs off is answered first".
+     * The stub holds the lookup in flight across the LOGOFF.  The server has
+     * to fail the call while the session can still sign the reply, so the
+     * lookup's reply comes ahead of the LOGOFF's, and winbind's late answer
+     * finds nothing left to complete. */
+    other                   = w_session(env, &os);
+    other->on_reply         = w_log_reply;
+    other->on_reply_arg     = &w12b_log;
+    other->check_reply_sigs = 1;
+    w_hold(1);
+    w_post_sids(&os, w12b_sids, M_COUNT(w12b_sids));
+    parked = w_wait_interim(other) && !other->reply_ready;
+    smb2_logoff(other);    /* returns on the first of the two replies */
+    w_pump_until(other, &w12b_log, 0, 2);
+    other->session_id = 0;
+    other->signing_on = 0;
+    w_hold(0);
+    t0 = smb2c_now_ms();
+    while (smb2c_now_ms() - t0 < 200) {
+        smb2_pump(env);
+    }
+    w_session(env, &os);
+    st = lsa_lookup_sids(&os, w12b_sids, M_COUNT(w12b_sids), names, &nd);
+    CHECK(parked && w12b_log.n == 2 &&
+          w12b_log.r[0].smb_status == W_INTERNAL_ERROR &&
+          w12b_log.r[0].is_signed &&
+          w12b_log.r[1].smb_status == ST_SUCCESS && !other->disconnected &&
+          st == LSA_ST_NONE_MAPPED,
+          "W12b a lookup waiting when its session logs off is answered first: "
+          "parked %d, %d repl%s, the lookup -> 0x%08x (%s) then LOGOFF -> "
+          "0x%08x, the connection %s, a new logon's %s -> 0x%08x", parked,
+          w12b_log.n, w12b_log.n == 1 ? "y" : "ies", w12b_log.r[0].smb_status,
+          w12b_log.r[0].is_signed ? "signed" : "not signed",
+          w12b_log.r[1].smb_status, other->disconnected ? "dropped" : "stays",
+          w12b_sids[0], st);
+
+    /* W12c "a lookup waiting when a re-authentication fails is answered
+     * too".  A failed re-authentication ends the session as a LOGOFF does. */
+    memset(&w12b_log, 0, sizeof(w12b_log));
+    other                   = w_session(env, &os);
+    other->on_reply         = w_log_reply;
+    other->on_reply_arg     = &w12b_log;
+    other->check_reply_sigs = 1;
+    w_hold(1);
+    w_post_sids(&os, w12c_sids, M_COUNT(w12c_sids));
+    parked = w_wait_interim(other) && !other->reply_ready;
+    smb2_session_setup_as(other, WBSTUB_USER, "not-the-password");
+    w_pump_until(other, &w12b_log, 0, 3);
+    other->session_id = 0;
+    other->signing_on = 0;
+    w_hold(0);
+    t0 = smb2c_now_ms();
+    while (smb2c_now_ms() - t0 < 200) {
+        smb2_pump(env);
+    }
+    w_session(env, &os);
+    st = lsa_lookup_sids(&os, w12c_sids, M_COUNT(w12c_sids), names, &nd);
+    CHECK(parked && w12b_log.n == 3 &&
+          w12b_log.r[1].smb_status == W_LOGON_FAILURE &&
+          w12b_log.r[2].smb_status == W_INTERNAL_ERROR &&
+          w12b_log.r[2].is_signed &&
+          !other->disconnected && st == LSA_ST_NONE_MAPPED,
+          "W12c a lookup waiting when a re-authentication fails is answered "
+          "too: parked %d, %d replies, the logon -> 0x%08x, the lookup -> "
+          "0x%08x (%s), the connection %s, a new logon's %s -> 0x%08x", parked,
+          w12b_log.n, w12b_log.r[1].smb_status, w12b_log.r[2].smb_status,
+          w12b_log.r[2].is_signed ? "signed" : "not signed",
+          other->disconnected ? "dropped" : "stays", w12c_sids[0], st);
+
+    /* W12d "a LOGOFF compounded behind a waiting lookup is not run once
+     * another LOGOFF ends the session".  The first LOGOFF waits in the
+     * compound behind the lookup.  The second fails the lookup, which gives
+     * the first its turn in the middle of it.  Run all the same, it would
+     * log the session off a second time. */
+    memset(&w12_msgs, 0, sizeof(w12_msgs));
+    other                   = w_session(env, &os);
+    other->on_reply         = w_log_msg;
+    other->on_reply_arg     = &w12_msgs;
+    other->check_reply_sigs = 1;
+    w_hold(1);
+    smb2c_set_next_logoff(other);
+    w_post_sids(&os, w12d_sids, M_COUNT(w12d_sids));
+    parked = w_wait_interim(other) && !other->reply_ready;
+    smb2_logoff(other);    /* returns on the first of the two messages */
+    w_pump_msgs(other, &w12_msgs, 2);
+    other->session_id = 0;
+    other->signing_on = 0;
+    w_hold(0);
+    t0 = smb2c_now_ms();
+    while (smb2c_now_ms() - t0 < 200) {
+        smb2_pump(env);
+    }
+    w_session(env, &os);
+    st = lsa_lookup_sids(&os, w12d_sids, M_COUNT(w12d_sids), names, &nd);
+    CHECK(parked && w12_msgs.n == 2 && w12_msgs.m[0].n == 2 &&
+          w12_msgs.m[0].status[0] == W_INTERNAL_ERROR &&
+          w12_msgs.m[0].status[1] == W_SESSION_DELETED &&
+          w12_msgs.m[1].n == 1 && w12_msgs.m[1].status[0] == ST_SUCCESS &&
+          !other->disconnected && st == LSA_ST_NONE_MAPPED,
+          "W12d a LOGOFF compounded behind a waiting lookup is not run once "
+          "another LOGOFF ends the session: parked %d, %d message(s), the "
+          "lookup -> 0x%08x, the LOGOFF behind it -> 0x%08x, the other LOGOFF "
+          "-> 0x%08x, the connection %s, a new logon's %s -> 0x%08x", parked,
+          w12_msgs.n, w12_msgs.m[0].status[0], w12_msgs.m[0].status[1],
+          w12_msgs.m[1].status[0], other->disconnected ? "dropped" : "stays",
+          w12d_sids[0], st);
+
+    /* W12e "a lookup compounded behind its session's LOGOFF is not run".
+     * The LOGOFF ends the session before the lookup's turn comes.  Run all
+     * the same, the lookup would wait on winbind and be answered after its
+     * session is gone. */
+    memset(&w12_msgs, 0, sizeof(w12_msgs));
+    other                   = w_session(env, &os);
+    other->on_reply         = w_log_msg;
+    other->on_reply_arg     = &w12_msgs;
+    other->check_reply_sigs = 1;
+    calls                   = w_calls();
+    smb2c_set_next_logoff_ahead(other);
+    w_post_sids(&os, w12e_sids, M_COUNT(w12e_sids));
+    smb2c_wait(other);
+    other->session_id = 0;
+    other->signing_on = 0;
+    t0                = smb2c_now_ms();
+    while (smb2c_now_ms() - t0 < 200) {
+        smb2_pump(env);
+    }
+    calls = w_calls() - calls;
+    w_session(env, &os);
+    st = lsa_lookup_sids(&os, w12e_sids, M_COUNT(w12e_sids), names, &nd);
+    ok = m_names_are(names, w12e_want, M_COUNT(w12e_want));
+    CHECK(w12_msgs.n == 1 && w12_msgs.m[0].n == 2 &&
+          w12_msgs.m[0].status[0] == ST_SUCCESS &&
+          w12_msgs.m[0].status[1] == W_SESSION_DELETED &&
+          other->ninterim == 0 && calls == 0 && !other->disconnected &&
+          st == 0 && ok,
+          "W12e a lookup compounded behind its session's LOGOFF is not run: "
+          "%d message(s) of %d element(s), LOGOFF -> 0x%08x then the lookup -> "
+          "0x%08x, %d interim(s), %u winbind lookup(s), the connection %s, a "
+          "new logon's %s -> 0x%08x", w12_msgs.n, w12_msgs.m[0].n,
+          w12_msgs.m[0].status[0], w12_msgs.m[0].status[1], other->ninterim,
+          calls, other->disconnected ? "dropped" : "stays", w12e_sids[0], st);
+
+    /* W12f "a re-authentication compounded behind a waiting lookup is not
+     * run once a LOGOFF ends the session".  The LOGOFF fails the lookup,
+     * which lets the SESSION_SETUP behind it take its turn in the middle of
+     * the LOGOFF.  Run all the same, it would fail and take the session down
+     * a second time. */
+    memset(&w12_msgs, 0, sizeof(w12_msgs));
+    other                   = w_session(env, &os);
+    other->on_reply         = w_log_msg;
+    other->on_reply_arg     = &w12_msgs;
+    other->check_reply_sigs = 1;
+    w_hold(1);
+    smb2c_set_next_bad_setup(other);
+    w_post_sids(&os, w12f_sids, M_COUNT(w12f_sids));
+    parked = w_wait_interim(other) && !other->reply_ready;
+    smb2_logoff(other);    /* returns on the first of the two messages */
+    w_pump_msgs(other, &w12_msgs, 2);
+    other->session_id = 0;
+    other->signing_on = 0;
+    w_hold(0);
+    t0 = smb2c_now_ms();
+    while (smb2c_now_ms() - t0 < 200) {
+        smb2_pump(env);
+    }
+    w_session(env, &os);
+    st = lsa_lookup_sids(&os, w12f_sids, M_COUNT(w12f_sids), names, &nd);
+    CHECK(parked && w12_msgs.n == 2 && w12_msgs.m[0].n == 2 &&
+          w12_msgs.m[0].status[0] == W_INTERNAL_ERROR &&
+          (w12_msgs.m[0].flags[0] & SMB2_FLAGS_SIGNED) &&
+          w12_msgs.m[0].status[1] == W_SESSION_DELETED &&
+          w12_msgs.m[1].n == 1 && w12_msgs.m[1].status[0] == ST_SUCCESS &&
+          !other->disconnected && st == LSA_ST_NONE_MAPPED,
+          "W12f a re-authentication compounded behind a waiting lookup is not "
+          "run once a LOGOFF ends the session: parked %d, %d message(s), the "
+          "lookup -> 0x%08x (%s), the SESSION_SETUP -> 0x%08x, LOGOFF -> "
+          "0x%08x, the connection %s, a new logon's %s -> 0x%08x", parked,
+          w12_msgs.n, w12_msgs.m[0].status[0],
+          (w12_msgs.m[0].flags[0] & SMB2_FLAGS_SIGNED) ? "signed" : "not signed",
+          w12_msgs.m[0].status[1], w12_msgs.m[1].status[0],
+          other->disconnected ? "dropped" : "stays", w12f_sids[0], st);
+
+    /* W12g "a lookup compounded behind a failed re-authentication is not
+     * run".  The re-authentication ends the session before the lookup's turn
+     * comes.  Run all the same, the lookup would start on a session that is
+     * on its way out. */
+    memset(&w12_msgs, 0, sizeof(w12_msgs));
+    other                   = w_session(env, &os);
+    other->on_reply         = w_log_msg;
+    other->on_reply_arg     = &w12_msgs;
+    other->check_reply_sigs = 1;
+    calls                   = w_calls();
+    smb2c_set_next_bad_setup_ahead(other);
+    w_post_sids(&os, w12g_sids, M_COUNT(w12g_sids));
+    smb2c_wait(other);
+    other->session_id = 0;
+    other->signing_on = 0;
+    t0                = smb2c_now_ms();
+    while (smb2c_now_ms() - t0 < 200) {
+        smb2_pump(env);
+    }
+    calls = w_calls() - calls;
+    w_session(env, &os);
+    st = lsa_lookup_sids(&os, w12g_sids, M_COUNT(w12g_sids), names, &nd);
+    CHECK(w12_msgs.n == 1 && w12_msgs.m[0].n == 2 &&
+          w12_msgs.m[0].status[0] == ST_INVALID_PARAMETER &&
+          w12_msgs.m[0].status[1] == W_SESSION_DELETED &&
+          other->ninterim == 0 && calls == 0 && !other->disconnected &&
+          st == LSA_ST_NONE_MAPPED,
+          "W12g a lookup compounded behind a failed re-authentication is not "
+          "run: %d message(s) of %d element(s), the SESSION_SETUP -> 0x%08x "
+          "then the lookup -> 0x%08x, %d interim(s), %u winbind lookup(s), the "
+          "connection %s, a new logon's %s -> 0x%08x", w12_msgs.n,
+          w12_msgs.m[0].n, w12_msgs.m[0].status[0], w12_msgs.m[0].status[1],
+          other->ninterim, calls, other->disconnected ? "dropped" : "stays",
+          w12g_sids[0], st);
+
+    /* W12h "a re-authentication compounded behind a waiting lookup is not
+     * run once its connection is gone".  The stub holds the lookup in flight
+     * while the client drops the connection, as in W12.  Winbind's answer
+     * then gives the SESSION_SETUP its turn with no connection and no session
+     * left.  Run all the same, it would fail and take down a session that is
+     * already gone.  Passes when the server survives that and serves a new
+     * connection. */
+    other = w_session(env, &os);
+    calls = w_calls();
+    w_hold(1);
+    smb2c_set_next_bad_setup(other);
+    w_post_sids(&os, w12h_sids, M_COUNT(w12h_sids));
+    parked = w_wait_interim(other) && !other->reply_ready;
+    smb2_conn_disconnect(other);
+    t0 = smb2c_now_ms();
+    while (smb2c_now_ms() - t0 < 200) {
+        smb2_pump(env);
+    }
+    asked = w_calls() - calls;
+    w_hold(0);
+    t0 = smb2c_now_ms();
+    while (smb2c_now_ms() - t0 < 200) {
+        smb2_pump(env);
+    }
+    w_session(env, &os);
+    st = lsa_lookup_sids(&os, w12h_sids, M_COUNT(w12h_sids), names, &nd);
+    CHECK(parked && asked == 1 && st == LSA_ST_NONE_MAPPED,
+          "W12h a re-authentication compounded behind a waiting lookup is not "
+          "run once its connection is gone: parked %d with %u winbind "
+          "lookup(s) in flight, dropped, then a new connection's %s -> 0x%08x",
+          parked, asked, w12h_sids[0], st);
+
     /* W13 "duplicates and a null sid in one request" */
     calls = w_calls();
     st    = lsa_lookup_sids(s, w13_sids, M_COUNT(w13_sids), names, &nd);
@@ -1786,6 +2126,248 @@ run_resolve(
           ok ? "all named" : "wrong");
 } /* run_resolve */
 
+/* ---- W12i-W12l: what runs behind a waiting lookup ------------------------ */
+
+/* One of several logons of a connection: what a request needs to go out on
+ * it. */
+struct w_logon {
+    uint64_t session_id;
+    uint32_t tree_id;
+    uint8_t  key[16];
+};
+
+static void
+w_logon_save(
+    const struct smb2_conn *c,
+    struct w_logon         *l)
+{
+    l->session_id = c->session_id;
+    l->tree_id    = c->tree_id;
+    memcpy(l->key, c->signing_key, sizeof(l->key));
+} /* w_logon_save */
+
+static void
+w_logon_use(
+    struct smb2_conn     *c,
+    const struct w_logon *l)
+{
+    c->session_id = l->session_id;
+    c->tree_id    = l->tree_id;
+    memcpy(c->signing_key, l->key, sizeof(l->key));
+    c->signing_on = 1;
+} /* w_logon_use */
+
+/* Log on once more on `c`, as a further session of the connection. */
+static void
+w_logon_another(
+    struct smb2_conn *c,
+    const char       *what)
+{
+    uint32_t st;
+
+    c->session_id = 0;
+    c->signing_on = 0;
+    st            = smb2_session_setup_as(c, WBSTUB_USER, WBSTUB_PASSWORD);
+    if (st != ST_SUCCESS) {
+        lsa_die("%s: another logon on the connection -> 0x%08x", what, st);
+    }
+} /* w_logon_another */
+
+/* A TREE_CONNECT of IPC$: its body, the length returned. */
+static int
+w_tcon_body(uint8_t *body)
+{
+    int plen;
+
+    memset(body, 0, 8);
+    plen = utf16le("\\\\server\\IPC$", body + 8);
+    p16(body, 0, 9);                  /* StructureSize */
+    p16(body, 4, SMB2_HDR_SIZE + 8);  /* PathOffset */
+    p16(body, 6, plen);               /* PathLength */
+    return 8 + plen;
+} /* w_tcon_body */
+
+static void
+run_behind(struct smb2_env *env)
+{
+    static struct lsaw_name names[1];
+    static struct w_msg_log w12_msgs;
+    static uint8_t          body[256], blob[2048];
+    struct smb2_conn       *other, *y;
+    struct lsa_session      os, yb;
+    struct w_logon          la, lb, lc;
+    const uint8_t          *h2;
+    uint8_t                 scratch_key[16];
+    uint32_t                st, st2;
+    unsigned int            calls, asked;
+    int                     nd, parked, len;
+    uint64_t                t0;
+
+    printf("# --- W what runs behind a waiting lookup ---\n");
+
+    /* W12i "a malformed request compounded behind a waiting lookup is not
+     * run once its connection is gone".  The parser rejects an IOCTL with
+     * StructureSize 0 before reading any of it, so the request still holds
+     * what the last request on its slot of the server's request pool left.
+     * A first compound, a LookupSids the well-known table answers with an
+     * ECHO behind it, leaves a pipe call's input there, released already, in
+     * the slot the second element of the next compound takes.  Released a
+     * second time, that input is a use after free.  Passes when the server
+     * survives the connection going away under the held lookup and serves a
+     * new connection. */
+    other = w_session(env, &os);
+    memset(body, 0, sizeof(body));
+    p16(body, 0, 4);                  /* ECHO StructureSize */
+    smb2c_set_next_behind(other, SMB2_ECHO, body, 4);
+    w_post_sids(&os, w12i_prime, M_COUNT(w12i_prime));
+    smb2c_wait(other);
+    calls = w_calls();
+    w_hold(1);
+    memset(body, 0, sizeof(body));    /* an IOCTL of StructureSize 0 */
+    smb2c_set_next_behind(other, SMB2_IOCTL, body, 56);
+    w_post_sids(&os, w12i_sids, M_COUNT(w12i_sids));
+    parked = w_wait_interim(other) && !other->reply_ready;
+    smb2_conn_disconnect(other);
+    t0 = smb2c_now_ms();
+    while (smb2c_now_ms() - t0 < 200) {
+        smb2_pump(env);
+    }
+    asked = w_calls() - calls;
+    w_hold(0);
+    t0 = smb2c_now_ms();
+    while (smb2c_now_ms() - t0 < 200) {
+        smb2_pump(env);
+    }
+    w_session(env, &os);
+    st = lsa_lookup_sids(&os, w12i_sids, M_COUNT(w12i_sids), names, &nd);
+    CHECK(parked && asked == 1 && st == LSA_ST_NONE_MAPPED,
+          "W12i a malformed request compounded behind a waiting lookup is not "
+          "run once its connection is gone: parked %d with %u winbind "
+          "lookup(s) in flight, dropped, then a new connection's %s -> 0x%08x",
+          parked, asked, w12i_sids[0], st);
+
+    /* W12j "a request of another session compounded behind a waiting lookup
+     * still runs after a third session logs off".  Logons A, B and C share
+     * connection y.  A TREE_CONNECT of A waits behind a lookup of B while C
+     * logs off.  A request is refused for its own session ending, not for
+     * any session ending while it waited. */
+    y = w_session(env, &os);          /* A */
+    w_logon_save(y, &la);
+    w_logon_another(y, "W12j");       /* B, with a pipe of its own */
+    lsa_open(y, &yb);
+    w_logon_save(y, &lb);
+    w_logon_another(y, "W12j");       /* C */
+    w_logon_save(y, &lc);
+    w_logon_use(y, &lb);
+    w_hold(1);
+    len = w_tcon_body(body);
+    smb2c_set_next_behind(y, SMB2_TREE_CONNECT, body, len);
+    smb2c_set_next_behind_as(y, la.session_id, 0, la.key);
+    w_post_sids(&yb, w12j_sids, M_COUNT(w12j_sids));
+    parked = w_wait_interim(y) && !y->reply_ready;
+    w_logon_use(y, &lc);
+    st = smb2_logoff(y);
+    memset(&w12_msgs, 0, sizeof(w12_msgs));
+    y->on_reply     = w_log_msg;
+    y->on_reply_arg = &w12_msgs;
+    w_hold(0);
+    w_pump_msgs(y, &w12_msgs, 1);
+    y->on_reply = NULL;
+    CHECK(parked && st == ST_SUCCESS && w12_msgs.n == 1 &&
+          w12_msgs.m[0].n == 2 && w12_msgs.m[0].status[0] == ST_SUCCESS &&
+          w12_msgs.m[0].status[1] == ST_SUCCESS && !y->disconnected,
+          "W12j a request of another session compounded behind a waiting "
+          "lookup still runs after a third session logs off: parked %d, the "
+          "third's LOGOFF -> 0x%08x, %d message(s), the lookup -> 0x%08x, the "
+          "TREE_CONNECT behind it -> 0x%08x, the connection %s", parked, st,
+          w12_msgs.n, w12_msgs.m[0].status[0], w12_msgs.m[0].status[1],
+          y->disconnected ? "dropped" : "stays");
+
+    /* W12k "a request whose session logged off while it waited is not run,
+     * even once a new logon takes the session's place".  As W12j, but the
+     * LOGOFF is A's own, and a new logon D follows it on the connection while
+     * B's lookup still waits.  The server keeps a connection's record of a
+     * session in a per-thread pool, last in first out, so D gets the record A
+     * gave back, and a TREE_CONNECT run on it would connect a tree for D. */
+    y = w_session(env, &os);          /* A */
+    w_logon_save(y, &la);
+    w_logon_another(y, "W12k");       /* B, with a pipe of its own */
+    lsa_open(y, &yb);
+    w_logon_save(y, &lb);
+    w_hold(1);
+    len = w_tcon_body(body);
+    smb2c_set_next_behind(y, SMB2_TREE_CONNECT, body, len);
+    smb2c_set_next_behind_as(y, la.session_id, 0, la.key);
+    w_post_sids(&yb, w12k_sids, M_COUNT(w12k_sids));
+    parked = w_wait_interim(y) && !y->reply_ready;
+    w_logon_use(y, &la);
+    st = smb2_logoff(y);
+    w_logon_another(y, "W12k");       /* D */
+    memset(&w12_msgs, 0, sizeof(w12_msgs));
+    y->on_reply     = w_log_msg;
+    y->on_reply_arg = &w12_msgs;
+    w_hold(0);
+    w_pump_msgs(y, &w12_msgs, 1);
+    y->on_reply = NULL;
+    CHECK(parked && st == ST_SUCCESS && w12_msgs.n == 1 &&
+          w12_msgs.m[0].n == 2 && w12_msgs.m[0].status[0] == ST_SUCCESS &&
+          w12_msgs.m[0].status[1] == W_SESSION_DELETED && !y->disconnected,
+          "W12k a request whose session logged off while it waited is not "
+          "run, even once a new logon takes the session's place: parked %d, "
+          "its LOGOFF -> 0x%08x, %d message(s), the lookup -> 0x%08x, the "
+          "TREE_CONNECT behind it -> 0x%08x, the connection %s", parked, st,
+          w12_msgs.n, w12_msgs.m[0].status[0], w12_msgs.m[0].status[1],
+          y->disconnected ? "dropped" : "stays");
+
+    /* W12l "a re-authentication compounded behind a waiting lookup still
+     * runs".  Its first leg waits behind the lookup.  The second, sent once
+     * the lookup is answered, completes it, and the session goes on serving
+     * lookups under the keys it had.  A SESSION_SETUP is refused for its
+     * session ending, not for coming behind a lookup. */
+    other = w_session(env, &os);
+    len   = smb2w_ntlm_negotiate(blob, 0, !lsa_winbind_profile.no_key_exch);
+    memset(body, 0, 24);
+    p16(body, 0, 25);                 /* StructureSize */
+    body[3] = 1;                      /* SecurityMode = SIGNING_ENABLED */
+    p16(body, 12, SMB2_HDR_SIZE + 24); /* SecurityBufferOffset */
+    p16(body, 14, (uint16_t) len);    /* SecurityBufferLength */
+    memcpy(body + 24, blob, len);
+    smb2c_set_next_behind(other, SMB2_SESSION_SETUP, body, 24 + len);
+    memset(&w12_msgs, 0, sizeof(w12_msgs));
+    other->on_reply     = w_log_msg;
+    other->on_reply_arg = &w12_msgs;
+    w_hold(1);
+    w_post_sids(&os, w12l_sids, M_COUNT(w12l_sids));
+    parked = w_wait_interim(other) && !other->reply_ready;
+    w_hold(0);
+    w_pump_msgs(other, &w12_msgs, 1);
+    other->on_reply = NULL;
+    st2             = ST_INVALID_PARAMETER;
+    if (w12_msgs.n == 1 && w12_msgs.m[0].n == 2 &&
+        w12_msgs.m[0].status[1] == ST_MORE_PROCESSING_REQUIRED) {
+        /* The challenge, in the SESSION_SETUP's response: the second element
+         * of the message, its security buffer placed from its own header. */
+        h2  = other->rbuf + 4 + g32(other->rbuf + 4, 20);
+        len = smb2w_ntlm_auth_ntlmv2(h2 + g16(h2 + SMB2_HDR_SIZE, 4),
+                                     g16(h2 + SMB2_HDR_SIZE, 6), WBSTUB_USER,
+                                     WBSTUB_PASSWORD, WBSTUB_DOMAIN,
+                                     !lsa_winbind_profile.no_key_exch, blob,
+                                     scratch_key);
+        st2 = smb2c_session_setup_leg(other, blob, len);
+    }
+    st = lsa_lookup_sids(&os, w12l_sids, M_COUNT(w12l_sids), names, &nd);
+    CHECK(parked && w12_msgs.n == 1 && w12_msgs.m[0].n == 2 &&
+          w12_msgs.m[0].status[0] == ST_SUCCESS &&
+          w12_msgs.m[0].status[1] == ST_MORE_PROCESSING_REQUIRED &&
+          st2 == ST_SUCCESS && st == LSA_ST_NONE_MAPPED && !other->disconnected,
+          "W12l a re-authentication compounded behind a waiting lookup still "
+          "runs: parked %d, %d message(s), the lookup -> 0x%08x, the first "
+          "leg behind it -> 0x%08x, the second -> 0x%08x, then %s -> 0x%08x, "
+          "the connection %s", parked, w12_msgs.n, w12_msgs.m[0].status[0],
+          w12_msgs.m[0].status[1], st2, w12l_sids[0], st,
+          other->disconnected ? "dropped" : "stays");
+} /* run_behind */
+
 static void
 run_winbind(void)
 {
@@ -1809,6 +2391,7 @@ run_winbind(void)
           "handle (%u winbind logons)", wbstub_auth_calls);
 
     run_resolve(&env, c, &s);
+    run_behind(&env);
 
     smb2_env_fs_teardown(&env, "fs0");
     smb2_env_stop(&env);
