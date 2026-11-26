@@ -39,6 +39,13 @@
  *       of a compound whose turn comes after its session ended, or after its
  *       connection went away, is not run (W12e, W12f, W12g, W12h, W12i,
  *       W12k), while one whose session goes on is (W12j, W12l)
+ *
+ *   W17-W23  a policy handle belongs to the session that opened it: it works
+ *       on every channel bound to the session and through every pipe the
+ *       session opens, and is closed on all of them at once; it faults from
+ *       any other session, on another connection or on the same one; it
+ *       does not outlive its session, and until the session ends it holds
+ *       one of the session's 16 slots, even once its pipe is closed
  */
 
 #include <stdarg.h>
@@ -293,6 +300,25 @@ lsa_call_write_read(
 
 /* ---- the LSA session ---------------------------------------------------- */
 
+/* OpenPolicy2 through the session's pipe, into s->handle; dies on failure. */
+static void
+lsa_open_policy(struct lsa_session *s)
+{
+    uint8_t        stub[LSAW_STUB_MAX];
+    const uint8_t *r;
+    uint32_t       st, lst = 0;
+    int            len, rlen;
+
+    len = lsaw_stub_open_policy2(stub);
+    st  = lsa_call_fsctl(s, LSAW_OP_OPENPOLICY2, stub, len, &r, &rlen);
+    if (st != ST_SUCCESS || rlen < 0) {
+        lsa_die("OpenPolicy2 -> 0x%08x", st);
+    }
+    if (lsaw_parse_open_policy2(r, rlen, s->handle, &lst) != 0 || lst != 0) {
+        lsa_die("OpenPolicy2 reply (%d bytes) -> LSA status 0x%08x", rlen, lst);
+    }
+} /* lsa_open_policy */
+
 /* TREE_CONNECT \\server\IPC$, CREATE "lsarpc", bind, OpenPolicy2; dies on failure. */
 static void
 lsa_open(
@@ -301,9 +327,8 @@ lsa_open(
 {
     struct smb2_create_out co;
     uint8_t                bind[72];
-    uint8_t                stub[LSAW_STUB_MAX];
     const uint8_t         *r;
-    uint32_t               st, lst = 0;
+    uint32_t               st;
     int                    len, rlen;
 
     memset(s, 0, sizeof(*s));
@@ -334,15 +359,7 @@ lsa_open(
                 rlen);
     }
 
-    len = lsaw_stub_open_policy2(stub);
-    st  = lsa_call_fsctl(s, LSAW_OP_OPENPOLICY2, stub, len, &r, &rlen);
-    if (st != ST_SUCCESS || rlen < 0) {
-        lsa_die("lsa_open: OpenPolicy2 -> 0x%08x", st);
-    }
-    if (lsaw_parse_open_policy2(r, rlen, s->handle, &lst) != 0 || lst != 0) {
-        lsa_die("lsa_open: OpenPolicy2 reply (%d bytes) -> LSA status 0x%08x",
-                rlen, lst);
-    }
+    lsa_open_policy(s);
 } /* lsa_open */
 
 /* Has the LSA status the severity of an error?  An error answer may carry no
@@ -2368,6 +2385,283 @@ run_behind(struct smb2_env *env)
           other->disconnected ? "dropped" : "stays");
 } /* run_behind */
 
+/* ---- W17-W23: one handle set per session, whatever the channel ---------- */
+
+#define W_MISMATCH 0x1c00001au    /* nca_s_fault_context_mismatch */
+#define W_BROKEN   0xffffffffu    /* neither a response nor a fault */
+
+static const char *const    w17_sids[] = { "S-1-5-18" };
+static const struct m_entry w17_want[] = {
+    { 5, "SYSTEM", "NT AUTHORITY", "S-1-5" }
+};
+
+/* One call over FSCTL that may fault.  Returns 0 with the reply stub in
+ * *rstub / *rstub_len, the DCE fault status when the server faulted the call,
+ * or W_BROKEN when no PDU answering this call came back. */
+static uint32_t
+lsa_call_fault(
+    struct lsa_session *s,
+    uint16_t            opnum,
+    const uint8_t      *stub,
+    int                 stub_len,
+    const uint8_t     **rstub,
+    int                *rstub_len)
+{
+    const uint8_t *pdu;
+    uint32_t       st, fault = 0;
+    int            len, n;
+
+    *rstub     = NULL;
+    *rstub_len = -1;
+
+    lsa_post_fsctl(s, opnum, stub, stub_len);
+    smb2c_wait(s->c);
+    st = lsa_fsctl_output(s->c, &pdu, &len);
+    if (st != ST_SUCCESS || !pdu) {
+        printf("#   opnum %u: FSCTL_PIPE_TRANSCEIVE -> 0x%08x\n", opnum, st);
+        return W_BROKEN;
+    }
+    n = lsaw_response_stub(pdu, len, rstub, &fault);
+    if (n < 0) {
+        return fault ? fault : W_BROKEN;
+    }
+    if (g32(pdu, 12) != s->call_id) {
+        return W_BROKEN;
+    }
+    *rstub_len = n;
+    return 0;
+} /* lsa_call_fault */
+
+/* LookupSids of S-1-5-18 with `handle` through the session's pipe.  Returns
+ * 0 when the answer is SYSTEM, the fault status when the call faults, and
+ * W_BROKEN otherwise. */
+static uint32_t
+w_lookup_with(
+    struct lsa_session *s,
+    const uint8_t       handle[20])
+{
+    uint8_t          stub[LSAW_STUB_MAX];
+    struct lsaw_name name[1];
+    const uint8_t   *r;
+    uint32_t         fault, lst = 0;
+    int              len, rlen;
+
+    len   = lsaw_stub_lookup_sids(stub, handle, w17_sids, 1);
+    fault = lsa_call_fault(s, LSAW_OP_LOOKUPSIDS, stub, len, &r, &rlen);
+    if (fault) {
+        return fault;
+    }
+    memset(name, 0, sizeof(name));
+    if (lsaw_parse_lookup_sids(r, rlen, name, 1, &lst, NULL) != 1 || lst != 0 ||
+        !m_names_are(name, w17_want, 1)) {
+        printf("#   LookupSids %s -> LSA 0x%08x\n", w17_sids[0], lst);
+        return W_BROKEN;
+    }
+    return 0;
+} /* w_lookup_with */
+
+/* Close `handle` through the session's pipe: 0 with the LSA status in *lst,
+ * the fault status when it faults, W_BROKEN otherwise. */
+static uint32_t
+w_close_with(
+    struct lsa_session *s,
+    const uint8_t       handle[20],
+    uint32_t           *lst)
+{
+    uint8_t        stub[LSAW_STUB_MAX];
+    const uint8_t *r;
+    uint32_t       fault;
+    int            len, rlen;
+
+    *lst  = 0;
+    len   = lsaw_stub_close(stub, handle);
+    fault = lsa_call_fault(s, LSAW_OP_CLOSE, stub, len, &r, &rlen);
+    if (fault) {
+        return fault;
+    }
+    if (rlen < 24) {    /* [out] policy_handle, then the status */
+        return W_BROKEN;
+    }
+    *lst = g32(r, 20);
+    return 0;
+} /* w_close_with */
+
+#define W_SLOTS   16              /* handles one session holds at once */
+#define W_NO_SLOT 0xc000009au     /* STATUS_INSUFFICIENT_RESOURCES */
+
+/* OpenPolicy2 through the session's pipe, into s->handle: the LSA status,
+ * the fault status when it faults, W_BROKEN otherwise. */
+static uint32_t
+w_open_policy_with(struct lsa_session *s)
+{
+    uint8_t        stub[LSAW_STUB_MAX];
+    const uint8_t *r;
+    uint32_t       fault, lst = 0;
+    int            len, rlen;
+
+    len   = lsaw_stub_open_policy2(stub);
+    fault = lsa_call_fault(s, LSAW_OP_OPENPOLICY2, stub, len, &r, &rlen);
+    if (fault) {
+        return fault;
+    }
+    if (lsaw_parse_open_policy2(r, rlen, s->handle, &lst) != 0) {
+        return W_BROKEN;
+    }
+    return lst;
+} /* w_open_policy_with */
+
+/* W17-W23, on connections of their own. */
+static void
+run_channels(struct smb2_env *env)
+{
+    struct smb2_conn  *p, *q, *x, *y, *z, *n, *v;
+    struct lsa_session ps, qs, xs, ys, y2, zs, ns, vs, vs2, vs3;
+    uint8_t            h[20];
+    uint32_t           st, st2, got, back, again, full, lst = 0, lst2 = 0;
+    uint32_t           t1, t2;
+    int                i, ok;
+
+    printf("# --- W one handle set per session ---\n");
+
+    /* A session with the pipe open on connection p, and a second channel q
+     * bound to it.  qs is the same pipe (FileId) seen from q. */
+    p  = w_session(env, &ps);
+    q  = smb2_conn_reopen_raw(env, p);
+    st = smb2_negotiate(q);
+    if (st != ST_SUCCESS) {
+        lsa_die("W17: NEGOTIATE on the second channel -> 0x%08x", st);
+    }
+    st   = smb2_session_bind_as(q, p, WBSTUB_USER, WBSTUB_PASSWORD);
+    qs   = ps;
+    qs.c = q;
+    got  = W_BROKEN;
+    if (st == ST_SUCCESS) {
+        lsa_open_policy(&qs);
+        got = w_lookup_with(&qs, qs.handle);
+    }
+    CHECK(st == ST_SUCCESS && got == 0,
+          "W17a a bound channel uses the session's pipe: bind -> 0x%08x, "
+          "OpenPolicy2 + LookupSids on channel 2 -> 0x%08x", st, got);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+
+    /* W17 "a policy handle opened on one channel works on another", both
+     * ways: ps.handle was issued on p, qs.handle on q. */
+    got  = w_lookup_with(&qs, ps.handle);
+    back = w_lookup_with(&ps, qs.handle);
+    CHECK(got == 0 && back == 0,
+          "W17 a policy handle opened on one channel works on another: the "
+          "first channel's on the second -> 0x%08x, the second's on the first "
+          "-> 0x%08x", got, back);
+
+    /* W18 "a handle closed on one channel is closed on all" */
+    st    = w_close_with(&qs, ps.handle, &lst);
+    got   = w_lookup_with(&ps, ps.handle);
+    again = w_close_with(&ps, ps.handle, &lst2);
+    CHECK(st == 0 && lst == 0 && got == W_MISMATCH && again == W_MISMATCH,
+          "W18 a handle closed on one channel is closed on all: Close on the "
+          "second -> 0x%08x (LSA 0x%08x), then on the first LookupSids -> "
+          "0x%08x and Close -> 0x%08x", st, lst, got, again);
+
+    /* W19 "a handle of another session on another connection faults", and
+     * stays good where it belongs. */
+    lsa_open_policy(&ps);
+    x    = w_session(env, &xs);
+    got  = w_lookup_with(&xs, ps.handle);
+    back = w_lookup_with(&ps, ps.handle);
+    CHECK(x != p && got == W_MISMATCH && back == 0,
+          "W19 a handle of another session on another connection faults: "
+          "-> 0x%08x, and in its own session -> 0x%08x", got, back);
+
+    /* W20 "a handle of another session on the same connection faults".  A
+     * second logon on y, with a pipe of its own, presents the handle the
+     * first logon opened. */
+    y = w_session(env, &ys);
+    memcpy(h, ys.handle, sizeof(h));
+    y->session_id = 0;
+    y->signing_on = 0;
+    st            = smb2_session_setup_as(y, WBSTUB_USER, WBSTUB_PASSWORD);
+    if (st != ST_SUCCESS) {
+        lsa_die("W20: the second logon on one connection -> 0x%08x", st);
+    }
+    lsa_open(y, &y2);
+    got  = w_lookup_with(&y2, h);
+    back = w_lookup_with(&y2, y2.handle);
+    CHECK(got == W_MISMATCH && back == 0,
+          "W20 a handle of another session on the same connection faults: "
+          "-> 0x%08x, the session's own -> 0x%08x", got, back);
+
+    /* W21 "a handle does not outlive its session".  The server recycles the
+     * session a LOGOFF released for the next logon, which must not find the
+     * old session's handles in it.  This reaches the reset only because the
+     * session pool is last in first out, so the next logon gets the
+     * structure this LOGOFF gave back; a fresh one has an empty set anyway.
+     * The rpc_handles unit test checks the reset itself. */
+    z = w_session(env, &zs);
+    memcpy(h, zs.handle, sizeof(h));
+    st            = smb2_logoff(z);
+    z->session_id = 0;
+    z->signing_on = 0;
+    n             = w_session(env, &ns);
+    got           = w_lookup_with(&ns, h);
+    back          = w_lookup_with(&ns, ns.handle);
+    CHECK(n != z && st == ST_SUCCESS && got == W_MISMATCH && back == 0,
+          "W21 a handle does not outlive its session: LOGOFF -> 0x%08x, then "
+          "the next logon presents it -> 0x%08x, its own -> 0x%08x", st, got,
+          back);
+
+    /* W22 "a handle works through another pipe the session opens".  A second
+     * TREE_CONNECT and CREATE of lsarpc in the same session is another pipe
+     * open: the handle the first one issued is good through it, and the
+     * other way round.  Each pipe is reached through its own tree. */
+    v  = w_session(env, &vs);
+    t1 = v->tree_id;
+    lsa_open(v, &vs2);
+    t2         = v->tree_id;
+    got        = w_lookup_with(&vs2, vs.handle);
+    v->tree_id = t1;
+    back       = w_lookup_with(&vs, vs2.handle);
+    v->tree_id = t2;
+    CHECK(memcmp(vs.fid, vs2.fid, sizeof(vs.fid)) != 0 && got == 0 &&
+          back == 0,
+          "W22 a handle works through another pipe the session opens: the "
+          "first pipe's on the second -> 0x%08x, the second's on the first -> "
+          "0x%08x", got, back);
+
+    /* W23 "a handle holds its slot until the session ends, even once its
+     * pipe is closed".  The pipe is closed without a Close of the handle, as
+     * when the client process dies.  The slot stays taken: of 16 more
+     * OpenPolicy2 calls through another pipe of the session, 15 get a slot
+     * and the last is refused.  A new logon starts with every slot free. */
+    v  = w_session(env, &vs);
+    st = smb2_close(v, vs.fid);
+    lsa_open(v, &vs2);                /* the first of the 16 */
+    ok = 1;
+    for (i = 2; i < W_SLOTS; i++) {   /* the 2nd to the 15th */
+        if (w_open_policy_with(&vs2) != 0) {
+            ok = 0;
+        }
+    }
+    full          = w_open_policy_with(&vs2);
+    back          = smb2_logoff(v);
+    v->session_id = 0;
+    v->signing_on = 0;
+    st2           = smb2_session_setup_as(v, WBSTUB_USER, WBSTUB_PASSWORD);
+    again         = W_BROKEN;
+    if (st2 == ST_SUCCESS) {
+        lsa_open(v, &vs3);
+        again = w_open_policy_with(&vs3);
+    }
+    CHECK(st == ST_SUCCESS && ok && full == W_NO_SLOT && back == ST_SUCCESS &&
+          st2 == ST_SUCCESS && again == 0,
+          "W23 a handle holds its slot until the session ends, even once its "
+          "pipe is closed: CLOSE of the pipe -> 0x%08x, OpenPolicy2 2 to 15 "
+          "%s, the 16th -> 0x%08x, LOGOFF -> 0x%08x, a new logon -> 0x%08x "
+          "and its second OpenPolicy2 -> 0x%08x", st,
+          ok ? "granted" : "not all granted", full, back, st2, again);
+} /* run_channels */
+
 static void
 run_winbind(void)
 {
@@ -2392,6 +2686,7 @@ run_winbind(void)
 
     run_resolve(&env, c, &s);
     run_behind(&env);
+    run_channels(&env);
 
     smb2_env_fs_teardown(&env, "fs0");
     smb2_env_stop(&env);

@@ -7,6 +7,7 @@
 #include "smb_lsarpc_names.h"
 #include "smb_async_interim.h"
 #include "smb_pipe.h"
+#include "smb_rpc_handles.h"
 #include "lsarpc_ndr.h"
 #include "vfs/vfs_user_cache.h"
 #include "vfs/vfs_idmap.h"
@@ -565,90 +566,11 @@ chimera_smb_lsarpc_resolve_name(
     return didx;
 } /* chimera_smb_lsarpc_resolve_name */
 
-/* A 16-byte handle id occupies a slot when any byte is non-zero. */
-static int
-chimera_smb_handle_id_set(const uint8_t uuid[16])
-{
-    for (int i = 0; i < 16; i++) {
-        if (uuid[i]) {
-            return 1;
-        }
-    }
-    return 0;
-} /* chimera_smb_handle_id_set */
-
-/* Issue a policy handle into a free slot of this connection's open-handle set.
- * Returns 0 with h filled, or -1 if the set is full. */
-static int
-chimera_smb_lsarpc_handle_open(
-    struct chimera_smb_conn *conn,
-    struct policy_handle    *h)
-{
-    for (int i = 0; i < CHIMERA_SMB_RPC_MAX_HANDLES; i++) {
-        uint64_t a, b;
-
-        if (chimera_smb_handle_id_set(conn->rpc_handles[i])) {
-            continue;
-        }
-        a = chimera_rand64();
-        b = chimera_rand64();
-        memcpy(conn->rpc_handles[i], &a, 8);
-        memcpy(conn->rpc_handles[i] + 8, &b, 8);
-        conn->rpc_handles[i][0] |= 1;   /* never all-zero, so the slot reads busy */
-
-        h->handle_type = 0;
-        memcpy(h->uuid, conn->rpc_handles[i], 16);
-        return 0;
-    }
-    return -1;
-} /* chimera_smb_lsarpc_handle_open */
-
-/* Slot index of a handle open on this connection, or -1 (foreign, closed, or
- * zeroed -- the cases that must fault with nca_s_fault_context_mismatch). */
-static int
-chimera_smb_lsarpc_handle_slot(
-    struct chimera_smb_conn    *conn,
-    const struct policy_handle *h)
-{
-    if (!chimera_smb_handle_id_set(h->uuid)) {
-        return -1;
-    }
-    for (int i = 0; i < CHIMERA_SMB_RPC_MAX_HANDLES; i++) {
-        if (memcmp(conn->rpc_handles[i], h->uuid, 16) == 0) {
-            return i;
-        }
-    }
-    return -1;
-} /* chimera_smb_lsarpc_handle_slot */
-
-static int
-chimera_smb_lsarpc_handle_valid(
-    struct chimera_smb_conn    *conn,
-    const struct policy_handle *h)
-{
-    return chimera_smb_lsarpc_handle_slot(conn, h) >= 0;
-} /* chimera_smb_lsarpc_handle_valid */
-
-/* Close (free) a handle's slot.  Returns 1 if it was open, 0 otherwise. */
-static int
-chimera_smb_lsarpc_handle_close(
-    struct chimera_smb_conn    *conn,
-    const struct policy_handle *h)
-{
-    int slot = chimera_smb_lsarpc_handle_slot(conn, h);
-
-    if (slot < 0) {
-        return 0;
-    }
-    memset(conn->rpc_handles[slot], 0, 16);
-    return 1;
-} /* chimera_smb_lsarpc_handle_close */
-
 /*
  * Business logic for the generated operations.  Returns 0 on success (the _out
  * struct is filled for marshalling) or DCE_RC_FAULT_CONTEXT_MISMATCH when an op
- * is presented a handle this connection did not issue -- the dispatcher then
- * emits a DCE/RPC fault instead of a response.
+ * is presented a handle the session does not hold (smb_rpc_handles.h) -- the
+ * dispatcher then emits a DCE/RPC fault instead of a response.
  */
 static int
 chimera_smb_lsarpc_impl(
@@ -657,7 +579,7 @@ chimera_smb_lsarpc_impl(
     void                                   *out,
     struct ndr_dbuf                        *dbuf,
     struct chimera_vfs                     *vfs,
-    struct chimera_smb_conn                *conn,
+    struct chimera_smb_session             *session,
     const struct chimera_server_smb_shared *shared,
     struct chimera_smb_lsarpc_call         *call)
 {
@@ -667,21 +589,23 @@ chimera_smb_lsarpc_impl(
     switch (opnum) {
         case LSA_OP_OPENPOLICY2: {
             struct lsa_OpenPolicy2_out *o = out;
-            if (chimera_smb_lsarpc_handle_open(conn, &o->handle) != 0) {
+            if (chimera_smb_rpc_handle_open(session, o->handle.uuid) != 0) {
                 memset(&o->handle, 0, sizeof(o->handle));
                 o->status = LSA_STATUS_INSUFFICIENT_RESOURCES;
             } else {
-                o->status = 0;
+                o->handle.handle_type = 0;
+                o->status             = 0;
             }
             break;
         }
         case LSA_OP_OPENPOLICY: {
             struct lsa_OpenPolicy_out *o = out;
-            if (chimera_smb_lsarpc_handle_open(conn, &o->handle) != 0) {
+            if (chimera_smb_rpc_handle_open(session, o->handle.uuid) != 0) {
                 memset(&o->handle, 0, sizeof(o->handle));
                 o->status = LSA_STATUS_INSUFFICIENT_RESOURCES;
             } else {
-                o->status = 0;
+                o->handle.handle_type = 0;
+                o->status             = 0;
             }
             break;
         }
@@ -710,7 +634,7 @@ chimera_smb_lsarpc_impl(
             const struct lsa_QueryInfoPolicy_in *qi = in;
             struct lsa_QueryInfoPolicy_out      *o  = out;
 
-            if (!chimera_smb_lsarpc_handle_valid(conn, &qi->handle)) {
+            if (!chimera_smb_rpc_handle_valid(session, qi->handle.uuid)) {
                 return DCE_RC_FAULT_CONTEXT_MISMATCH;
             }
             /* Levels 3 (PrimaryDomain) and 5 (AccountDomain) both return the
@@ -733,7 +657,7 @@ chimera_smb_lsarpc_impl(
             const struct lsa_EnumTrustDom_in *li = in;
             struct lsa_EnumTrustDom_out      *o  = out;
 
-            if (!chimera_smb_lsarpc_handle_valid(conn, &li->handle)) {
+            if (!chimera_smb_rpc_handle_valid(session, li->handle.uuid)) {
                 return DCE_RC_FAULT_CONTEXT_MISMATCH;
             }
             /* No trusted domains on a standalone server. */
@@ -753,7 +677,7 @@ chimera_smb_lsarpc_impl(
             struct lsa_DomainInfo          *domains;
             struct lsa_RefDomainList       *rdl;
 
-            if (!chimera_smb_lsarpc_handle_valid(conn, &li->handle)) {
+            if (!chimera_smb_rpc_handle_valid(session, li->handle.uuid)) {
                 return DCE_RC_FAULT_CONTEXT_MISMATCH;
             }
 
@@ -826,7 +750,7 @@ chimera_smb_lsarpc_impl(
             struct lsa_DomainInfo           *domains;
             struct lsa_RefDomainList        *rdl;
 
-            if (!chimera_smb_lsarpc_handle_valid(conn, &li->handle)) {
+            if (!chimera_smb_rpc_handle_valid(session, li->handle.uuid)) {
                 return DCE_RC_FAULT_CONTEXT_MISMATCH;
             }
 
@@ -880,7 +804,7 @@ chimera_smb_lsarpc_impl(
             struct lsa_DomainInfo            *domains;
             struct lsa_RefDomainList         *rdl;
 
-            if (!chimera_smb_lsarpc_handle_valid(conn, &li->handle)) {
+            if (!chimera_smb_rpc_handle_valid(session, li->handle.uuid)) {
                 return DCE_RC_FAULT_CONTEXT_MISMATCH;
             }
 
@@ -935,7 +859,7 @@ chimera_smb_lsarpc_impl(
             struct lsa_DomainInfo            *domains;
             struct lsa_RefDomainList         *rdl;
 
-            if (!chimera_smb_lsarpc_handle_valid(conn, &li->handle)) {
+            if (!chimera_smb_rpc_handle_valid(session, li->handle.uuid)) {
                 return DCE_RC_FAULT_CONTEXT_MISMATCH;
             }
 
@@ -988,7 +912,7 @@ chimera_smb_lsarpc_impl(
             const struct lsa_Close_in *li = in;
             struct lsa_Close_out      *o  = out;
 
-            if (!chimera_smb_lsarpc_handle_close(conn, &li->handle)) {
+            if (!chimera_smb_rpc_handle_close(session, li->handle.uuid)) {
                 return DCE_RC_FAULT_CONTEXT_MISMATCH;
             }
             /* Per MS-LSAD a successful Close returns a zeroed handle; closing an
@@ -1023,7 +947,7 @@ chimera_smb_lsarpc_ndr_dispatch(
     struct chimera_smb_request       *request = call->request;
     struct chimera_server_smb_shared *shared  = request->compound->thread->shared;
     struct chimera_vfs               *vfs     = shared->vfs;
-    struct chimera_smb_conn          *conn    = request->compound->conn;
+    struct chimera_smb_session       *session = request->session_handle->session;
     void                             *in, *out;
     int                               n;
 
@@ -1036,8 +960,15 @@ chimera_smb_lsarpc_ndr_dispatch(
     in  = ndr_dbuf_alloc(&dbuf, op->in_size);
     out = ndr_dbuf_alloc(&dbuf, op->out_size);
 
+    /* Out of memory: there is no reply structure to fill, so the call fails
+     * and the client gets a fault. */
+    if (!in || !out) {
+        ndr_dbuf_destroy(&dbuf);
+        return -1;
+    }
+
     op->pull_in(&c, in, &dbuf);
-    n = chimera_smb_lsarpc_impl(op->opnum, in, out, &dbuf, vfs, conn, shared,
+    n = chimera_smb_lsarpc_impl(op->opnum, in, out, &dbuf, vfs, session, shared,
                                 call);
 
     /* A context-handle fault skips marshalling: dce_rpc emits a fault PDU from
