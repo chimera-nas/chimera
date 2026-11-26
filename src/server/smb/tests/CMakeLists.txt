@@ -698,8 +698,10 @@ set_tests_properties(chimera/server/smb/rpcclient_lsa PROPERTIES
 #                        Explorer browsing, exercised over the SMB2 WRITE/READ
 #                        ncacn_np transport (named subtest; pinned Samba image).
 #   rpc.handles.lsarpc : DCE/RPC context (policy) handle association -- a handle
-#                        opened on one connection, used on another, must fault
-#                        with CONTEXT_MISMATCH, and a closed handle must too.
+#                        opened in one session, used from another session, must
+#                        fault with CONTEXT_MISMATCH, and a closed handle must
+#                        too (each smbtorture pipe connection logs on a session
+#                        of its own).
 #   rpc.lsa.lookupnames : name->SID via LookupNames / LookupNames2 / LookupNames3
 #                        (opnums 14/58/68), including well-known names and the
 #                        NULL-name and policy-handle cases.

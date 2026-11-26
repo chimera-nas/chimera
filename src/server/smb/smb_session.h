@@ -415,6 +415,9 @@ struct chimera_smb_tree {
  * Windows Server 2012R2/2016 limit asserted by smb2.multichannel.num_channels. */
 #define SMB2_MAX_CHANNELS                32
 
+/* DCE/RPC context (policy) handles one session can hold open at a time. */
+#define CHIMERA_SMB_RPC_MAX_HANDLES      16
+
 struct chimera_smb_session {
     uint64_t                    session_id;
     /* Stable per-CLIENT identity used as the owner key for cache claims,
@@ -460,6 +463,20 @@ struct chimera_smb_session {
 
     int                         max_trees;
     uint8_t                     signing_key[16];
+
+    /* DCE/RPC context (policy) handles the session holds open on its named
+     * pipes (smb_rpc_handles.h): each 16-byte slot holds an issued handle's
+     * id, an all-zero slot is free.  An op presented a handle not in this set
+     * -- issued to another session, already closed, or never issued -- faults
+     * with nca_s_fault_context_mismatch (MS-LSAD, smbtorture rpc.handles).
+     * The set belongs to the session, not to a connection or a pipe open: the
+     * channels of a multichannel session carry the calls of one pipe on
+     * different connections, and a client may use a handle through any pipe
+     * it has open.  16 slots is far more than the one or two policy handles a
+     * client holds at once.  Guarded by rpc_handles_lock, a leaf lock: the
+     * session's channels run on different threads. */
+    evpl_mutex_t                rpc_handles_lock;
+    uint8_t                     rpc_handles[CHIMERA_SMB_RPC_MAX_HANDLES][16];
 
     /* Number of channels (connections) bound to this session, including the
      * primary.  Bounded at SMB2_MAX_CHANNELS so a client cannot bind an
@@ -532,6 +549,7 @@ chimera_smb_session_create()
     struct chimera_smb_session *session = calloc(1, sizeof(struct chimera_smb_session));
 
     evpl_mutex_init(&session->lock, NULL);
+    evpl_mutex_init(&session->rpc_handles_lock, NULL);
 
     session->max_trees = 32;
     session->flags     = 0;
@@ -551,7 +569,8 @@ chimera_smb_session_create()
 static void
 chimera_smb_session_destroy(struct chimera_smb_session *session)
 {
+    evpl_mutex_destroy(&session->rpc_handles_lock);
     evpl_mutex_destroy(&session->lock);
     free(session->trees);
     free(session);
-} /* chimera_smb_session_release */
+} /* chimera_smb_session_destroy */

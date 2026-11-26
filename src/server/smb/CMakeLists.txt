@@ -73,6 +73,13 @@ if (NOT DISABLE_TESTS)
     add_test(NAME chimera/server/smb/account_cache COMMAND smb_account_cache_test)
     set_tests_properties(chimera/server/smb/account_cache PROPERTIES LABELS "smb")
 
+    # Unit test for the RPC handle set a session holds; header-only.
+    add_executable(smb_rpc_handles_test tests/smb_rpc_handles_test.c)
+    target_include_directories(smb_rpc_handles_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(smb_rpc_handles_test chimera_vfs evpl)
+    add_test(NAME chimera/server/smb/rpc_handles COMMAND smb_rpc_handles_test)
+    set_tests_properties(chimera/server/smb/rpc_handles PROPERTIES LABELS "smb")
+
     # Unit test for the LSARPC naming rules; compiles the module directly.
     add_executable(smb_lsarpc_names_test tests/smb_lsarpc_names_test.c smb_lsarpc_names.c smb_account_cache.c)
     target_include_directories(smb_lsarpc_names_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)

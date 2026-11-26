@@ -614,6 +614,10 @@ struct smb2_conn {
     /* SESSION_SETUP's PreviousSessionId: a reconnect names the session it
      * replaces (MS-SMB2 2.2.5).  0 for an ordinary logon. */
     uint64_t                        prev_session_id;
+    /* Set while smb2_session_bind_as runs: each SESSION_SETUP leg carries
+     * SMB2_SESSION_FLAG_BINDING, asking the server to add this connection as
+     * a channel of the session its header names (MS-SMB2 3.3.5.5.3). */
+    int                             ss_binding;
     uint32_t                        tree_id;
     uint64_t                        msg_id;
     uint16_t                        dialect;
@@ -3079,6 +3083,7 @@ smb2c_session_setup_leg_capture(
     int      sec_off = SMB2_HDR_SIZE + 24;
 
     p16(body, 0, 25);                 /* StructureSize */
+    body[2] = c->ss_binding ? 0x01 : 0; /* Flags: SMB2_SESSION_FLAG_BINDING */
     body[3] = 1;                      /* SecurityMode = SIGNING_ENABLED */
     p16(body, 12, sec_off);           /* SecurityBufferOffset */
     p16(body, 14, (uint16_t) blob_len); /* SecurityBufferLength */
@@ -3208,6 +3213,50 @@ smb2_session_setup(struct smb2_conn *c)
 {
     return smb2_session_setup_as(c, SMB2W_USER, SMB2W_PASSWORD);
 } /* smb2_session_setup */
+
+/* Bind `chan` to the session `primary` holds, as a second channel of it
+ * (multichannel, MS-SMB2 3.3.5.5.3).  `chan` is a connection of the SAME
+ * client -- open it with smb2_conn_reopen_raw(env, primary) -- already through
+ * NEGOTIATE with primary's profile, and the session is one a real account
+ * logged on with signing (a null session has no key to bind with).
+ *
+ * The bind is a SESSION_SETUP that names the session in its header, carries
+ * SMB2_SESSION_FLAG_BINDING and is signed with the SESSION's signing key --
+ * the one derived on the primary -- while the logon it carries yields this
+ * channel's own session key, from which the channel's signing key is derived
+ * exactly as a session's is.  On SUCCESS `chan` signs with that channel key
+ * and shares primary's session and tree ids, so a FileId opened on either
+ * connection can be used on the other.  Returns the final status.
+ *
+ * For a profile that signs only.  An encrypting profile would re-derive the
+ * session's encryption keys from the channel's key here, and a connection
+ * that checks reply signatures would check the final bind response with the
+ * channel key where the server uses the session's. */
+static inline uint32_t
+smb2_session_bind_as(
+    struct smb2_conn       *chan,
+    const struct smb2_conn *primary,
+    const char             *user,
+    const char             *password)
+{
+    uint32_t st;
+
+    chan->session_id = primary->session_id;
+    memcpy(chan->signing_key, primary->signing_key, sizeof(chan->signing_key));
+    chan->signing_on = 1;
+    chan->ss_binding = 1;
+
+    st = smb2_session_setup_as(chan, user, password);
+
+    chan->ss_binding = 0;
+    if (st == ST_SUCCESS) {
+        chan->tree_id = primary->tree_id;
+    } else {
+        chan->signing_on = 0;
+        chan->session_id = 0;
+    }
+    return st;
+} /* smb2_session_bind_as */
 
 /* ---- TREE_CONNECT ------------------------------------------------------- */
 
