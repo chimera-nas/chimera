@@ -1696,9 +1696,11 @@ endforeach()
 # Additionally tag each test with the VFS backend encoded in its name so an
 # entire backend can be run across every suite via e.g. `ctest -L linux`.  The
 # backend list is checked longest-name-first so diskfs_io_uring wins over the
-# io_uring substring; the boundary "($|_)" keeps the match to a whole token and
-# still catches a trailing "_myuser".  Tests with no backend in their name keep
-# only the suite label.
+# io_uring substring.  The backend must be a whole token: preceded by "_" or "/"
+# (the NFS pjd tests are named nfs3_<backend>, the direct ones <path>/<backend>)
+# or the start of the name, and followed by "_" or the end, which still catches
+# a trailing "_myuser".  Tests with no backend in their name keep only the suite
+# label.
 get_property(_posix_tests DIRECTORY PROPERTY TESTS)
 if(_posix_tests)
     foreach(_t IN LISTS _posix_tests)
@@ -1708,7 +1710,7 @@ if(_posix_tests)
             set_property(TEST ${_t} APPEND PROPERTY LABELS posix)
         endif()
         foreach(_be diskfs_io_uring diskfs_aio io_uring memfs linux cairn)
-            if(_t MATCHES "_${_be}($|_)")
+            if(_t MATCHES "(^|[_/])${_be}($|_)")
                 set_property(TEST ${_t} APPEND PROPERTY LABELS ${_be})
                 break()
             endif()
