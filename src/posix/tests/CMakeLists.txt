@@ -1588,8 +1588,11 @@ macro(add_pjd_nfs_test path backend)
     endif()
 endmacro()
 
-# Backends the pjd suite is green on are registered here.  memfs and cairn pass
-# 134/134; diskfs/passthrough/NFS are widened by follow-up PRs as they green.
+# The ordinary PJD_TESTS are registered here on memfs and on every other direct
+# backend the build supports (cairn, diskfs over io_uring or libaio, linux,
+# io_uring), and on the NFSv3 and NFSv4 variants of each.  The specialized
+# PJD_GRANULAR_TESTS and PJD_LOCAL_TESTS lists below have their own backend
+# gates.
 set(_pjd_test_names "")
 foreach(t ${PJD_TESTS})
     add_pjd_testprog(${t})

@@ -102,8 +102,8 @@ hard 50 s timeout, so a crash/hang only loses that one test.
 
 | Outcome  | Count | % |
 |----------|------:|----:|
-| passed   |  217  | 24% |
-| failed   |  524  | 64% |
+| passed   |  217  | 26% |
+| failed   |  524  | 63% |
 | skipped  |   94  | 11% |
 | hung     |    3  | <1% |
 | **total**| **838** | |
@@ -185,11 +185,13 @@ lifecycle feature.
 
 The committed ctest (`chimera/server/s3/ceph_s3tests`) runs the
 `passing_tests.txt` allowlist against a single daemon as a regression guard.
-198 of the 201 isolated-passing cases also pass in a shared-daemon session and
-make up the allowlist; the other 3 (`test_object_put_authenticated`,
+Nearly all of the isolated-passing cases also pass in a shared-daemon session
+and make up the allowlist in `passing_tests.txt`; 3 cases
+(`test_object_put_authenticated`,
 `test_object_write_with_chunked_transfer_encoding`,
 `test_lifecycle_expiration_tags1`) pass only in isolation — they depend on
 cross-test state that leaks because chimera has no per-credential/account
 isolation (all access keys share one namespace), so they are excluded from the
-gate. The full breakdown above is reproduced with the per-test-isolated harness
-described in `src/server/s3/tests/ceph/README.md`.
+gate. The full breakdown above comes from a one-off per-test-isolated run (each
+test against its own freshly started daemon); the committed scripts do not
+reproduce it.
