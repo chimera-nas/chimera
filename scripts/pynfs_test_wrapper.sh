@@ -38,8 +38,9 @@ CHIMERA_DIED_DURING_TEST=0
 PYNFS_NFS4_LEASE_TIME="${PYNFS_NFS4_LEASE_TIME:-5}"
 PYNFS_NFS4_GRACE_TIME="${PYNFS_NFS4_GRACE_TIME:-10}"
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-# REST port used (loopback, inside the netns) only for delegation runs, where
-# the pynfs serverhelper drives out-of-band fs ops through the debug endpoint.
+# REST port used (loopback, inside the netns) only for the runs that pass
+# --serverhelper to pynfs (NFSv4.0 delegation runs), where the helper drives
+# out-of-band fs ops through the debug endpoint.
 REST_PORT="${PYNFS_REST_PORT:-7780}"
 
 cleanup() {
@@ -82,11 +83,24 @@ case "${PYNFS_FORCE_DELEG:-}" in
         DELEG_ENABLE="true"
         ;;
 esac
-case " $FLAG_ARGS " in
-    *" deleg"* | *" delegations"* | *DELEG* | *"delegations "* | *"deleg "*)
-        DELEG_ENABLE="true"
-        ;;
-esac
+# FLAG_ARGS is a list of whole words: pynfs flags, pynfs codes, and the
+# no<flag> / no<CODE> deselections the combined runs append.  Match words, not
+# substrings, so a deselection such as "nodeleg" or "nodelegations" does not
+# turn delegations on.  A per-code run passes one bare code (DELEG16, ...).
+for word in $FLAG_ARGS; do
+    case "$word" in
+        deleg | delegations | DELEG*)
+            DELEG_ENABLE="true"
+            ;;
+    esac
+done
+
+# The debug fsop endpoint is only used by the NFSv4.0 delegation runs, which
+# are the only ones given --serverhelper below.
+REST_ENABLE="false"
+if [ "$DELEG_ENABLE" = "true" ] && [ "$NFS_MINOR_VERSION" = "0" ]; then
+    REST_ENABLE="true"
+fi
 
 # Generate chimera config based on backend
 generate_config() {
@@ -95,12 +109,13 @@ generate_config() {
     local rest_section=""
     local fs_section=""
 
-    # For delegation runs, expose the test-only debug fsop endpoint so the
-    # pynfs serverhelper can drive out-of-band recalls (DELEG16-20).  The
+    # For the runs that use the pynfs serverhelper, expose the test-only debug
+    # fsop endpoint so it can drive out-of-band recalls (DELEG16-20).  The
     # serverhelper sends no credentials, so disable REST auth for these runs
-    # rather than carving out a per-endpoint exemption.
-    if [ "$DELEG_ENABLE" = "true" ]; then
+    # rather than carving out a per-endpoint exemption, and bind to loopback.
+    if [ "$REST_ENABLE" = "true" ]; then
         rest_section="\"rest_http_port\": $REST_PORT,
+        \"rest_hostname\": \"127.0.0.1\",
         \"rest_debug_fsops\": true,
         \"rest_auth_enabled\": false,"
     fi
@@ -189,6 +204,13 @@ EOF
 
 generate_config
 
+# Test hook: print the generated configuration and stop before any network
+# namespace or daemon is started (used by the flag-parsing unit test).
+if [ -n "${PYNFS_WRAPPER_PRINT_CONFIG:-}" ]; then
+    cat "$CONFIG_FILE"
+    exit 0
+fi
+
 # Create network namespace
 ip netns add "${NETNS_NAME}"
 ip netns exec "${NETNS_NAME}" ip link set lo up
@@ -214,7 +236,7 @@ READY=0
 for i in $(seq 1 500); do
     if grep -q "Server is ready." "$CHIMERA_LOG" &&
        ip netns exec "${NETNS_NAME}" bash -c "echo > /dev/tcp/127.0.0.1/2049" 2>/dev/null &&
-       { [ "$DELEG_ENABLE" != "true" ] ||
+       { [ "$REST_ENABLE" != "true" ] ||
          ip netns exec "${NETNS_NAME}" bash -c "echo > /dev/tcp/127.0.0.1/${REST_PORT}" 2>/dev/null; }; then
         READY=1
         break
@@ -252,7 +274,7 @@ fi
 # helper that pokes the chimera REST debug endpoint. Only wire it up for 4.0
 # delegation runs.
 SERVERHELPER_ARGS=()
-if [ "$DELEG_ENABLE" = "true" ]; then
+if [ "$REST_ENABLE" = "true" ]; then
     SERVERHELPER_ARGS=(--serverhelper "${SCRIPT_DIR}/pynfs_serverhelper.sh"
                        --serverhelperarg "http://127.0.0.1:${REST_PORT}")
 fi
