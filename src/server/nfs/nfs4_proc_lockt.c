@@ -197,7 +197,7 @@ chimera_nfs4_lockt(
             /* RFC 7530 §9.5: LOCKT is a clientid-bearing operation and renews
              * all of the client's leases. */
             nfs_client_touch(s->client_unified);
-            nfs4_session_put(s);
+            nfs4_session_put_for(s, NFS4_REF_CALLER);
         } else {
             res->status = NFS4ERR_STALE_CLIENTID;
             chimera_nfs4_compound_complete(req, res->status);

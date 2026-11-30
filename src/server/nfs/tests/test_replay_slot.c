@@ -81,7 +81,7 @@ destroy_session_table(
 {
     /* Drop the +1 ref returned by nfs4_create_session.  The table still
      * holds its ref, which nfs4_client_table_free releases. */
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
 
     /* nfs4_client_register also allocated a unified state hierarchy on the
      * client; tear that down before freeing the table.  No state objects
@@ -811,6 +811,20 @@ test_session_state_transitions(void)
 /* Admission: only ACTIVE admits; a refusal holds nothing; the last unadmit of
  * a RETIRING session performs RETIRING->RECLAIMABLE, and so does a refused
  * admit whose back-out brings the count to zero. */
+/* A session built by hand has refcount 2 and no per-class counts; give it the
+ * two classes a created session starts with (table, and one holder standing for
+ * the creator) so the exactness check in the cleanup sees refcount == sum. */
+static void
+hand_built_refs(struct nfs4_session *s)
+{
+    atomic_init(&s->refcount, 2);
+#ifndef NDEBUG
+    memset(s->refs_by_kind, 0, sizeof(s->refs_by_kind));
+    s->refs_by_kind[NFS4_REF_TABLE]  = 1;
+    s->refs_by_kind[NFS4_REF_CALLER] = 1;
+#endif /* ifndef NDEBUG */
+} /* hand_built_refs */
+
 static void
 test_session_admission(void)
 {
@@ -822,7 +836,7 @@ test_session_admission(void)
     atomic_init(&s.admitted, 0);
     /* The table's reference, which the cleanup drops exactly once; the stack
      * session is never freed. */
-    atomic_init(&s.refcount, 2);
+    hand_built_refs(&s);
 
     CHECK(nfs4_session_admit(NULL, &s) == NFS4ERR_DELAY);
     CHECK(atomic_load(&s.admitted) == 0);
@@ -852,7 +866,7 @@ test_session_admission(void)
     /* Retired with nothing admitted: a late admit backs out and finishes the
      * move itself. */
     atomic_init(&s.state, NFS4_SESSION_RETIRING);
-    atomic_init(&s.refcount, 2);
+    hand_built_refs(&s);
     CHECK(nfs4_session_admit(NULL, &s) == NFS4ERR_BADSESSION);
     CHECK(atomic_load(&s.admitted) == 0);
     CHECK(nfs4_session_state(&s) == NFS4_SESSION_RECLAIMABLE);
@@ -873,7 +887,7 @@ test_request_unadmit_at_release(void)
     struct nfs_request       req;
 
     memset(&req, 0, sizeof(req));
-    nfs4_session_get(session);
+    nfs4_session_get_for(session, NFS4_REF_REQ_SESSION);
     req.session = session;
     CHECK(nfs4_request_admit(&req, session) == NFS4_OK);
     CHECK(req.admitted_session == session);
@@ -944,7 +958,7 @@ test_retire_with_admitted_work(void)
     session->nfs4_session_persist = true;
 
     reset_request(&req);
-    nfs4_session_get(session);
+    nfs4_session_get_for(session, NFS4_REF_REQ_SESSION);
     req.session = session;
     CHECK(nfs4_request_admit(&req, session) == NFS4_OK);
     status = nfs4_replay_slot_acquire(session, 0, 1, true, &req, &is_replay);

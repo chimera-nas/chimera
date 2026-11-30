@@ -82,7 +82,7 @@ chimera_nfs4_bind_conn_to_session(
             if (as == NFS4ERR_DELAY) {
                 nfs4_drc_session_hydrate_resume(thread, args->bctsa_sessid);
             }
-            nfs4_session_put(session);
+            nfs4_session_put_for(session, NFS4_REF_CALLER);
             res->bctsr_status = as;
             chimera_nfs4_compound_complete(req, as);
             return;
@@ -101,7 +101,7 @@ chimera_nfs4_bind_conn_to_session(
         };
         if (!nfs4_session_mach_cred_ok(&thread->shared->nfs4_shared_clients,
                                        session, &p)) {
-            nfs4_session_put(session);
+            nfs4_session_put_for(session, NFS4_REF_CALLER);
             res->bctsr_status = NFS4ERR_WRONG_CRED;
             chimera_nfs4_compound_complete(req, NFS4ERR_WRONG_CRED);
             return;
@@ -126,7 +126,7 @@ chimera_nfs4_bind_conn_to_session(
             reply_dir = CDFS4_BOTH;
             break;
         default:
-            nfs4_session_put(session);
+            nfs4_session_put_for(session, NFS4_REF_CALLER);
             res->bctsr_status = NFS4ERR_INVAL;
             chimera_nfs4_compound_complete(req, NFS4ERR_INVAL);
             return;
@@ -161,7 +161,7 @@ chimera_nfs4_bind_conn_to_session(
 
     /* Drop the +1 from nfs4_session_lookup; the request's own ref keeps the
      * session alive for the rest of this compound. */
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
 
     res->bctsr_status = NFS4_OK;
     memcpy(res->bctsr_resok4.bctsr_sessid, session->nfs4_session_id,

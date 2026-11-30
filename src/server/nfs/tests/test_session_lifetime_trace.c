@@ -43,6 +43,11 @@
  *                      cache holds (the one nfs4_create_session returned).
  *   finish_hydration   nfs4_session_hydrate_done().
  *
+ * Reference classes (nfs4_session_ref_kind): this test holds the connection's
+ * reference and every request's reference in its own variables, so it names
+ * all of them NFS4_REF_CALLER; the exactness check at retire and cleanup still
+ * compares refcount with the sum.
+ *
  * Where the real session differs from the model, on purpose:
  *
  *   pending admissions  A request between admit_count and admit_check is
@@ -358,7 +363,7 @@ compare(const struct mstate *m)
              found ? "found it" : "did not find it");
     }
     if (found) {
-        nfs4_session_put(found);
+        nfs4_session_put_for(found, NFS4_REF_CALLER);
     }
 } /* compare */
 
@@ -391,7 +396,7 @@ apply(
                 }
             } else {
                 CHECK(a->conn_bound);
-                nfs4_session_get(sess);
+                nfs4_session_get_for(sess, NFS4_REF_CALLER);
                 held[r] = sess;
             }
         } else if (from == P_REFERENCED && to == P_COUNTED) {
@@ -415,7 +420,7 @@ apply(
             struct nfs4_session *s = held[r];
 
             held[r] = NULL;
-            nfs4_session_put(s);
+            nfs4_session_put_for(s, NFS4_REF_CALLER);
         } else {
             fprintf(stderr, "step %d: no mapping for request %d %s -> %s\n",
                     step_no, r + 1, phase_names[from], phase_names[to]);
@@ -430,7 +435,7 @@ apply(
         drain_reclaim_list();
     } else if (a->conn_bound && !b->conn_bound) {
         /* unbind_conn */
-        nfs4_session_put(sess);
+        nfs4_session_put_for(sess, NFS4_REF_CALLER);
     } else if (a->state == M_HYDRATING && b->state == M_ACTIVE) {
         /* finish_hydration */
         nfs4_session_hydrate_done(sess);

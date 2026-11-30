@@ -776,6 +776,73 @@ check_dump(struct mbt_env *env)
     evpl_rpc2_client_disconnect(env->rpc2_thread, b);
 } /* check_dump */
 
+/* Every reference class the server holds on a session is exercised while the
+ * session is retired and freed: CALLER (create, lookup), CONN (bind, rebind,
+ * disconnect), REQ_SESSION / REQ_ADMITTED / REQ_REPLAY (a parked COMPOUND and
+ * its slot), TABLE (the reclaim cleanup).  In a debug build the server aborts
+ * from nfs4_session_refs_check (retire, cleanup) or from the put that frees the
+ * session if refcount and the per-class counts ever disagree, so this check
+ * passes by the process still answering; a release build only runs the same
+ * traffic. */
+static void
+check_refs(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = sl_connect(env);
+    struct evpl_rpc2_conn *b = sl_connect(env);
+    struct evpl_rpc2_conn *c = sl_connect(env);
+    struct sl_session      s1, s2, s3;
+    struct nfs_argop4      op;
+    uint64_t               clientid;
+    uint32_t               csa_seq, st;
+
+    printf("refs: bind, rebind, destroy and park, with the session reference "
+           "classes checked\n");
+    clientid = sl_exchange_id(env, a, "sl-refs", &csa_seq);
+    sl_create_session(env, a, clientid, &csa_seq, &s1);
+    sl_create_session(env, b, clientid, &csa_seq, &s2);
+    sl_create_session(env, c, clientid, &csa_seq, &s3);
+
+    /* BIND_CONN_TO_SESSION moves b from s2 to s1 (rebind: old CONN ref put,
+     * new one taken), then back. */
+    st = sl_bind(env, b, &s1);
+    expect("refs", st == NFS4_OK, "BIND(S1) on b: %u", st);
+    st = sl_sequence(env, b, &s2);
+    expect("refs", st == NFS4_OK, "SEQUENCE(S2) on b: %u", st);
+
+    /* Park a COMPOUND on s1, destroy s1 under it (retire with admitted work),
+     * rebind a to s2 while it is parked, then release it: the cleanup runs
+     * from the last unadmit. */
+    sl_park(env, a, &s1, &parked_reply);
+    st = sl_destroy_session(env, c, &s1);
+    expect("refs", st == NFS4_OK, "DESTROY_SESSION(S1): %u", st);
+
+    memset(&op, 0, sizeof(op));
+    op.argop = OP_PUTROOTFH;
+    sl_send(env, a, &s2, 0, &op, 1, &second_reply);
+    sl_wait(env, &second_reply);
+    s2.seq++;
+    expect("refs", second_reply.status == NFS4_OK,
+           "SEQUENCE(S2) on a, after a was bound to the retired S1: %u",
+           second_reply.status);
+    sl_release(env);
+
+    /* Destroy with nothing admitted (retire straight to the reclaim list). */
+    st = sl_destroy_session(env, c, &s3);
+    expect("refs", st == NFS4_OK, "DESTROY_SESSION(S3): %u", st);
+    st = sl_sequence(env, b, &s2);
+    expect("refs", st == NFS4_OK, "the server still answers: %u", st);
+
+    /* Disconnects drop the remaining CONN refs; destroying the last session
+     * then frees it through the table put. */
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, c);
+    sl_pump(env, 300, -1);
+    st = sl_destroy_session(env, b, &s2);
+    expect("refs", st == NFS4_OK, "DESTROY_SESSION(S2): %u", st);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, b);
+    sl_pump(env, 300, -1);
+} /* check_refs */
+
 int
 main(
     int    argc,
@@ -800,7 +867,7 @@ main(
         return 77;
     }
     if (!check) {
-        fprintf(stderr, "usage: %s --check close|rebind|destroy|replay|badsession|bind|race|admitted|dump\n",
+        fprintf(stderr, "usage: %s --check close|rebind|destroy|replay|badsession|bind|race|admitted|dump|refs\n",
                 argv[0]);
         free(env);
         return 2;
@@ -828,6 +895,8 @@ main(
         check_admitted(env);
     } else if (strcmp(check, "dump") == 0) {
         check_dump(env);
+    } else if (strcmp(check, "refs") == 0) {
+        check_refs(env);
     } else {
         fprintf(stderr, "unknown check %s\n", check);
         mbt_env_stop(env);

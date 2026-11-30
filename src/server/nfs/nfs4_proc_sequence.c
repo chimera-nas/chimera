@@ -105,7 +105,7 @@ chimera_nfs4_sequence(
      * DELAY for a hydrate that has not finished by then. */
     if (nfs4_session_is_hydrating(session)) {
         nfs4_drc_session_hydrate_resume(thread, args->sa_sessionid);
-        nfs4_session_put(session);
+        nfs4_session_put_for(session, NFS4_REF_CALLER);
         res->sr_status = NFS4ERR_DELAY;
         chimera_nfs4_compound_complete(req, NFS4ERR_DELAY);
         return;
@@ -121,7 +121,7 @@ chimera_nfs4_sequence(
     if (!nfs4_session_conn_associated(req->conn, session) &&
         nfs4_session_mach_cred_enforced(&thread->shared->nfs4_shared_clients,
                                         session)) {
-        nfs4_session_put(session);
+        nfs4_session_put_for(session, NFS4_REF_CALLER);
         res->sr_status = NFS4ERR_CONN_NOT_BOUND_TO_SESSION;
         chimera_nfs4_compound_complete(req, NFS4ERR_CONN_NOT_BOUND_TO_SESSION);
         return;
@@ -133,7 +133,7 @@ chimera_nfs4_sequence(
 
     if (status != NFS4_OK) {
         /* HYDRATING: DELAY.  Retired: BADSESSION, as for a destroyed id. */
-        nfs4_session_put(session);
+        nfs4_session_put_for(session, NFS4_REF_CALLER);
         res->sr_status = status;
         chimera_nfs4_compound_complete(req, status);
         return;
@@ -144,7 +144,7 @@ chimera_nfs4_sequence(
      * own ref, which keeps the session alive for the rest of this compound. */
     nfs4_session_bind_conn(thread, req->conn, session);
     nfs4_request_set_session(req, session);
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
 
     /*
      * The COMPOUND-shape limits are checked before the slot is touched.
