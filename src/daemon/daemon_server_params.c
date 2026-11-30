@@ -415,6 +415,31 @@ parse_smb_encryption(
     return CHIMERA_CFG_FATAL;
 } /* parse_smb_encryption */
 
+/* MS-SMB2 AllowAnonymousAccess (3.3.1.5), default true.  It exists to close
+ * something, so a value that is not a boolean refuses to start rather than
+ * leave anonymous logons admitted. */
+static enum chimera_cfg_result
+parse_smb_allow_anonymous_access(
+    struct chimera_cfg_ctx *ctx,
+    const char             *path,
+    json_t                 *value)
+{
+    if (!json_is_boolean(value)) {
+        chimera_cfg_report(ctx, CHIMERA_CFG_FATAL, path,
+                           "expected a boolean, got %s", chimera_cfg_type_name(value));
+        return CHIMERA_CFG_FATAL;
+    }
+
+    chimera_server_config_set_smb_allow_anonymous_access(ctx->server_config,
+                                                         json_is_true(value));
+    if (!json_is_true(value)) {
+        chimera_server_info("SMB anonymous access: off (a connection is closed at its "
+                            "first request that verifies its session until a "
+                            "non-anonymous logon succeeds on it)");
+    }
+    return CHIMERA_CFG_OK;
+} /* parse_smb_allow_anonymous_access */
+
 /* The ciphers the server may select, as an array of names, in either case.
  * Default: all four.  Their order does not matter: within the list the
  * client's preference wins.  An unknown name or a value that is not such an
@@ -699,6 +724,7 @@ static const struct chimera_cfg_param smb_params[] = {
     CHIMERA_CFG_BOOL("persistent_handles",          chimera_server_config_set_smb_persistent_handles),
     CHIMERA_CFG_BOOL("acl_inherited_canonicalize",  chimera_server_config_set_smb_acl_inherited_canonicalize),
     CHIMERA_CFG_BOOL("replay_pending_windows",      chimera_server_config_set_smb_replay_pending_windows),
+    CHIMERA_CFG_CUSTOM("allow_anonymous_access",    parse_smb_allow_anonymous_access),
     CFG_INT("max_async_credits",                    chimera_server_config_set_smb2_max_async_credits),
     CHIMERA_CFG_U32("fs_physical_bytes_per_sector", chimera_server_config_set_smb_fs_physical_bytes_per_sector,
                     0,

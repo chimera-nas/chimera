@@ -366,6 +366,9 @@ struct smb2_env_opts {
      * every trace runs as it always has; only the anonymous-access probe asks
      * for a share left at its default (refused). */
     int anon_policy;
+    /* Turn the server's AllowAnonymousAccess off (MS-SMB2 3.3.1.5).  Zero,
+     * the harness default, leaves the server default: allowed. */
+    int anon_server_closed;
 };
 
 #define SMB2_ANON_HARNESS       0   /* the share allows anonymous access */
@@ -389,7 +392,8 @@ smb2_env_opts_eq(
            a->named_streams == b->named_streams &&
            a->smb_direct == b->smb_direct &&
            a->memfs_block_size == b->memfs_block_size &&
-           a->anon_policy == b->anon_policy;
+           a->anon_policy == b->anon_policy &&
+           a->anon_server_closed == b->anon_server_closed;
 } /* smb2_env_opts_eq */
 
 /* smb2_wire_profile.server_encryption: the server's encryption mode
@@ -1605,6 +1609,9 @@ smb2_env_open_wire(
                                                          opts->persistent_handles);
         chimera_server_config_set_smb_named_streams(config,
                                                     opts->named_streams);
+        if (opts->anon_server_closed) {
+            chimera_server_config_set_smb_allow_anonymous_access(config, 0);
+        }
     }
 
     /* Advertising an RDMA-capable interface is what makes the server listen

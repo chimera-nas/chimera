@@ -124,6 +124,7 @@ struct chimera_server_config {
     int                                   smb_compression;
     int                                   smb_leases;
     int                                   smb_oplocks;
+    int                                   smb_allow_anonymous_access;
     int                                   smb_notify_disabled;
     int                                   smb_acl_inherited_canonicalize;
     int                                   smb_mode_from_sid;

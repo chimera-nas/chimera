@@ -297,6 +297,7 @@ chimera_smb_server_init(
     shared->config.compression                  = chimera_server_config_get_smb_compression(config);
     shared->config.leases                       = chimera_server_config_get_smb_leases(config);
     shared->config.oplocks                      = chimera_server_config_get_smb_oplocks(config);
+    shared->config.allow_anonymous_access       = chimera_server_config_get_smb_allow_anonymous_access(config);
     shared->config.notify_disabled              = chimera_server_config_get_smb_notify_disabled(config);
     shared->config.acl_inherited_canonicalize   = chimera_server_config_get_smb_acl_inherited_canonicalize(config);
     shared->config.mode_from_sid                = chimera_server_config_get_smb_mode_from_sid(config);
@@ -1283,6 +1284,31 @@ chimera_smb_request_release_input(struct chimera_smb_request *request)
     } /* switch */
 } /* chimera_smb_request_release_input */
 
+/* Release the request payloads that parsing took and that only a command's
+ * handler would otherwise release, for every request of `compound` from
+ * `first` on.  For a compound torn down before those requests ran.  Requests
+ * flagged PARSE_FAILED are skipped.  Most of them were rejected before their
+ * parse took a payload; the exception is a WRITE failed by the CreditCharge
+ * check after its parse, which is left as its normal error completion leaves
+ * it. */
+static void
+chimera_smb_compound_release_payloads(
+    struct chimera_smb_compound *compound,
+    int                          first)
+{
+    int i;
+
+    for (i = first; i < compound->num_requests; i++) {
+        struct chimera_smb_request *request = compound->requests[i];
+
+        if (request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED) {
+            continue;
+        }
+
+        chimera_smb_request_release_input(request);
+    }
+} /* chimera_smb_compound_release_payloads */
+
 static inline void
 chimera_smb_compound_advance(struct chimera_smb_compound *compound)
 {
@@ -1325,6 +1351,35 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
         request->session_handle = NULL;
         request->tree           = NULL;
         chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
+        return;
+    }
+
+    /* MS-SMB2 3.3.5.2.9, the first rule of verifying a request's session:
+     * with AllowAnonymousAccess FALSE, a connection on which no non-anonymous
+     * logon has succeeded is disconnected.  Checked here, as each request is
+     * dispatched, so that a real logon earlier in the same compound counts.
+     * No reply: the compound is dropped with the payloads of the requests it
+     * has not run, and the connection closed. */
+    if (unlikely(chimera_smb_conn_constrained_refused(
+                     compound->thread->shared->config.allow_anonymous_access,
+                     compound->conn->flags, request->smb2_hdr.command,
+                     request->smb2_hdr.flags, request->smb2_hdr.session_id,
+                     compound->received_encrypted))) {
+        struct chimera_server_smb_thread *thread = compound->thread;
+        struct chimera_smb_conn          *conn   = compound->conn;
+
+        /* Named here so an operator can tell this close from a client close
+         * or a network fault: the disconnect line that follows says neither
+         * why nor which request. */
+        chimera_smb_info("Closing SMB connection from %s: command %u on a "
+                         "connection with no non-anonymous logon "
+                         "(server.protocols.smb.allow_anonymous_access is off)",
+                         conn->remote_addr, request->smb2_hdr.command);
+
+        chimera_smb_compound_release_payloads(compound,
+                                              compound->complete_requests);
+        chimera_smb_compound_free(thread, compound);
+        evpl_close(thread->evpl, conn->bind);
         return;
     }
 
