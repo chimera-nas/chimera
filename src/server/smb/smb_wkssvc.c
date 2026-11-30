@@ -22,7 +22,9 @@ static const dce_if_uuid_t WKS_INTERFACE = {
 
 #define WKS_RPC_STUB_MAX       (65535 - (int) (sizeof(dce_common_t) + sizeof(dce_co_response_t)))
 
-static void
+/* Returns 0 with the _out struct filled, or DCE_RC_FAULT_NO_MEMORY when the
+ * reply could not be built. */
+static int
 chimera_smb_wkssvc_impl(
     int                               opnum,
     const void                       *in,
@@ -45,6 +47,10 @@ chimera_smb_wkssvc_impl(
             switch (in_w->level) {
                 case 100: {
                     struct wkssvc_NetWkstaInfo100 *i = ndr_dbuf_alloc(dbuf, sizeof(*i));
+
+                    if (!i) {
+                        return DCE_RC_FAULT_NO_MEMORY;
+                    }
                     i->platform_id    = WKS_PLATFORM_ID_NT;
                     i->server_name    = name;
                     i->domain_name    = "WORKGROUP";
@@ -55,6 +61,10 @@ chimera_smb_wkssvc_impl(
                 }
                 case 101: {
                     struct wkssvc_NetWkstaInfo101 *i = ndr_dbuf_alloc(dbuf, sizeof(*i));
+
+                    if (!i) {
+                        return DCE_RC_FAULT_NO_MEMORY;
+                    }
                     i->platform_id    = WKS_PLATFORM_ID_NT;
                     i->server_name    = name;
                     i->domain_name    = "WORKGROUP";
@@ -66,6 +76,10 @@ chimera_smb_wkssvc_impl(
                 }
                 case 102: {
                     struct wkssvc_NetWkstaInfo102 *i = ndr_dbuf_alloc(dbuf, sizeof(*i));
+
+                    if (!i) {
+                        return DCE_RC_FAULT_NO_MEMORY;
+                    }
                     i->platform_id     = WKS_PLATFORM_ID_NT;
                     i->server_name     = name;
                     i->domain_name     = "WORKGROUP";
@@ -80,6 +94,9 @@ chimera_smb_wkssvc_impl(
                     /* Tuning parameters; reported as zeros (the arena zeroes the
                      * allocation), which clients accept. */
                     o->info.u.info502 = ndr_dbuf_alloc(dbuf, sizeof(struct wkssvc_NetWkstaInfo502));
+                    if (!o->info.u.info502) {
+                        return DCE_RC_FAULT_NO_MEMORY;
+                    }
                     break;
                 }
                 default:
@@ -91,6 +108,8 @@ chimera_smb_wkssvc_impl(
         default:
             break;
     } /* switch */
+
+    return 0;
 } /* chimera_smb_wkssvc_impl */
 
 static int
@@ -120,9 +139,21 @@ chimera_smb_wkssvc_handler(
     in  = ndr_dbuf_alloc(&dbuf, op->in_size);
     out = ndr_dbuf_alloc(&dbuf, op->out_size);
 
+    /* Out of memory: there is no reply structure to fill, so the call fails
+     * and the client gets a fault. */
+    if (!in || !out) {
+        ndr_dbuf_destroy(&dbuf);
+        return DCE_RC_FAULT_NO_MEMORY;
+    }
+
     op->pull_in(&c, in, &dbuf);
-    chimera_smb_wkssvc_impl(op->opnum, in, out, &dbuf,
-                            request->compound->thread->shared);
+    n = chimera_smb_wkssvc_impl(op->opnum, in, out, &dbuf,
+                                request->compound->thread->shared);
+
+    if (n < 0) {
+        ndr_dbuf_destroy(&dbuf);
+        return n;
+    }
 
     ndr_writer_init(&w, output, WKS_RPC_STUB_MAX);
     n = op->push_out(&w, out);

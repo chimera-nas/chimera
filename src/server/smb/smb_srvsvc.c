@@ -44,11 +44,15 @@ chimera_smb_srvsvc_dbuf_strdup(
     size_t n = strlen(s) + 1;
     char  *p = ndr_dbuf_alloc(dbuf, n);
 
-    memcpy(p, s, n);
+    if (p) {
+        memcpy(p, s, n);
+    }
     return p;
 } /* chimera_smb_srvsvc_dbuf_strdup */
 
-static void
+/* Returns 0 with the _out struct filled, or DCE_RC_FAULT_NO_MEMORY when the
+ * reply could not be built. */
+static int
 chimera_smb_srvsvc_impl(
     int                               opnum,
     const void                       *in,
@@ -66,6 +70,10 @@ chimera_smb_srvsvc_impl(
             struct chimera_smb_share          *cur;
             uint32_t                           count = 0, i = 0;
 
+            if (!ctr) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
+
             /* Snapshot the share names under the lock into dbuf storage (which
             * outlives the lock and the marshalling), plus a synthetic IPC$. */
             evpl_mutex_lock(&shared->shares_lock);
@@ -74,16 +82,27 @@ chimera_smb_srvsvc_impl(
                 count++;
             }
             arr = ndr_dbuf_alloc(dbuf, (count + 1) * sizeof(*arr));
+            if (!arr) {
+                evpl_mutex_unlock(&shared->shares_lock);
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
             LL_FOREACH(shared->shares, cur)
             {
-                arr[i].name    = chimera_smb_srvsvc_dbuf_strdup(dbuf, cur->name);
+                arr[i].name = chimera_smb_srvsvc_dbuf_strdup(dbuf, cur->name);
+                if (!arr[i].name) {
+                    evpl_mutex_unlock(&shared->shares_lock);
+                    return DCE_RC_FAULT_NO_MEMORY;
+                }
                 arr[i].type    = SRV_STYPE_DISKTREE;
                 arr[i].comment = "";
                 i++;
             }
             evpl_mutex_unlock(&shared->shares_lock);
 
-            arr[i].name    = chimera_smb_srvsvc_dbuf_strdup(dbuf, "IPC$");
+            arr[i].name = chimera_smb_srvsvc_dbuf_strdup(dbuf, "IPC$");
+            if (!arr[i].name) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
             arr[i].type    = SRV_STYPE_IPC_HIDDEN;
             arr[i].comment = "Remote IPC";
             i++;
@@ -117,9 +136,15 @@ chimera_smb_srvsvc_impl(
             }
 
             info = ndr_dbuf_alloc(dbuf, sizeof(*info));
+            if (!info) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
 
             if (netname && strcasecmp(netname, "IPC$") == 0) {
-                info->name    = chimera_smb_srvsvc_dbuf_strdup(dbuf, "IPC$");
+                info->name = chimera_smb_srvsvc_dbuf_strdup(dbuf, "IPC$");
+                if (!info->name) {
+                    return DCE_RC_FAULT_NO_MEMORY;
+                }
                 info->type    = SRV_STYPE_IPC_HIDDEN;
                 info->comment = "Remote IPC";
                 found         = 1;
@@ -128,7 +153,11 @@ chimera_smb_srvsvc_impl(
                 LL_FOREACH(shared->shares, cur)
                 {
                     if (strcasecmp(cur->name, netname) == 0) {
-                        info->name    = chimera_smb_srvsvc_dbuf_strdup(dbuf, cur->name);
+                        info->name = chimera_smb_srvsvc_dbuf_strdup(dbuf, cur->name);
+                        if (!info->name) {
+                            evpl_mutex_unlock(&shared->shares_lock);
+                            return DCE_RC_FAULT_NO_MEMORY;
+                        }
                         info->type    = SRV_STYPE_DISKTREE;
                         info->comment = "";
                         found         = 1;
@@ -160,9 +189,15 @@ chimera_smb_srvsvc_impl(
             }
 
             info = ndr_dbuf_alloc(dbuf, sizeof(*info));
+            if (!info) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
 
-            info->platform_id   = SRV_PLATFORM_ID_NT;
-            info->name          = chimera_smb_srvsvc_dbuf_strdup(dbuf, shared->config.identity);
+            info->platform_id = SRV_PLATFORM_ID_NT;
+            info->name        = chimera_smb_srvsvc_dbuf_strdup(dbuf, shared->config.identity);
+            if (!info->name) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
             info->version_major = 6;
             info->version_minor = 1;
             info->type          = SRV_TYPE_DEFAULT;
@@ -175,6 +210,8 @@ chimera_smb_srvsvc_impl(
         default:
             break;
     } /* switch */
+
+    return 0;
 } /* chimera_smb_srvsvc_impl */
 
 static int
@@ -206,9 +243,21 @@ chimera_smb_srvsvc_handler(
     in  = ndr_dbuf_alloc(&dbuf, op->in_size);
     out = ndr_dbuf_alloc(&dbuf, op->out_size);
 
+    /* Out of memory: there is no reply structure to fill, so the call fails
+     * and the client gets a fault. */
+    if (!in || !out) {
+        ndr_dbuf_destroy(&dbuf);
+        return DCE_RC_FAULT_NO_MEMORY;
+    }
+
     op->pull_in(&c, in, &dbuf);
-    chimera_smb_srvsvc_impl(op->opnum, in, out, &dbuf,
-                            request->compound->thread->shared);
+    n = chimera_smb_srvsvc_impl(op->opnum, in, out, &dbuf,
+                                request->compound->thread->shared);
+
+    if (n < 0) {
+        ndr_dbuf_destroy(&dbuf);
+        return n;
+    }
 
     ndr_writer_init(&w, output, SRV_RPC_STUB_MAX);
     n = op->push_out(&w, out);

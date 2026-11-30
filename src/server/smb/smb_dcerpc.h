@@ -16,9 +16,10 @@
 #define DCE_RPC_PTYPE_FAULT              0x03     /* call failed; carries nca_s_* status */
 
 /* Handler negative-return sentinels selecting the DCE/RPC fault status emitted
- * by dce_rpc().  Any negative other than CONTEXT_MISMATCH yields the default
+ * by dce_rpc().  Any negative other than these yields the default
  * nca_s_op_rng_error (e.g. an unknown opnum returning -1). */
 #define DCE_RC_FAULT_CONTEXT_MISMATCH    (-2)
+#define DCE_RC_FAULT_NO_MEMORY           (-3)
 #define DCE_RPC_PTYPE_WORKING            0x04     /* server is processing (progress hint) */
 #define DCE_RPC_PTYPE_NOCALL             0x05     /* server didn’t match the call (legacy) */
 #define DCE_RPC_PTYPE_REJECT             0x06     /* association/call rejected */
@@ -377,7 +378,9 @@ dce_rpc(
                  * and the association stays usable.  The handler selects the
                  * fault via its negative return: DCE_RC_FAULT_CONTEXT_MISMATCH
                  * (a bad/foreign context handle) maps to
-                 * nca_s_fault_context_mismatch; anything else (e.g. an unknown
+                 * nca_s_fault_context_mismatch, DCE_RC_FAULT_NO_MEMORY (the
+                 * call could not allocate its request or reply) to
+                 * nca_s_fault_remote_no_memory; anything else (e.g. an unknown
                  * opnum) to nca_s_op_rng_error.  The response header already
                  * written (alloc_hint/p_cont_id/cancel_count/reserved) matches
                  * the fault PDU's leading fields; append the status + a reserved
@@ -387,6 +390,8 @@ dce_rpc(
                 reply_common->ptype = DCE_RPC_PTYPE_FAULT;
                 faultp[0]           = (rc == DCE_RC_FAULT_CONTEXT_MISMATCH)
                                       ? 0x1C00001A  /* nca_s_fault_context_mismatch */
+                                      : (rc == DCE_RC_FAULT_NO_MEMORY)
+                                      ? 0x1C00001B  /* nca_s_fault_remote_no_memory */
                                       : 0x1C010002; /* nca_s_op_rng_error */
                 faultp[1] = 0;                    /* reserved / pad */
                 outputp   = (char *) outputp + 2 * sizeof(uint32_t);
