@@ -86,7 +86,7 @@ chimera_nfs4_setclientid_confirm(
 
         nfs4_session_bind_conn(thread, req->conn, session);
         nfs4_request_set_session(req, session);
-        nfs4_session_put(session);
+        nfs4_session_put_for(session, NFS4_REF_CALLER);
 
         if (uc) {
             uc->confirmed = 1;

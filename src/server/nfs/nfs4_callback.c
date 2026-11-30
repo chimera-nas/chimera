@@ -184,7 +184,7 @@ static void
 nfs4_cb_client_destroy(struct nfs4_cb_client *chan)
 {
     if (chan->session) {
-        nfs4_session_put(chan->session);
+        nfs4_session_put_for(chan->session, NFS4_REF_CB_CHAN);
     }
     free(chan);
 } /* nfs4_cb_client_destroy */
@@ -301,7 +301,7 @@ nfs4_cb_channel_open(
             free(chan);
             return;
         }
-        nfs4_session_get(session);
+        nfs4_session_get_for(session, NFS4_REF_CB_CHAN);
         chan->session   = session;
         chan->owns_conn = 0;
         memcpy(chan->sessionid, session->nfs4_session_id, NFS4_SESSIONID_SIZE);
@@ -1304,7 +1304,7 @@ nfs4_cb_session_retired(
     evpl_mutex_lock(&shared->cb_threads_lock);
     for (t = shared->cb_threads; t; t = t->cb_threads_next) {
         if (t == owner) {
-            nfs4_session_get(session);
+            nfs4_session_get_for(session, NFS4_REF_CB_QUEUE);
             evpl_mutex_lock(&owner->cb_recall_lock);
             session->nfs4_session_cb_cleanup_next = owner->cb_session_queue;
             owner->cb_session_queue               = session;
@@ -1407,7 +1407,7 @@ nfs4_cb_doorbell_drain(
         sq                              = s->nfs4_session_cb_cleanup_next;
         s->nfs4_session_cb_cleanup_next = NULL;
         nfs4_cb_session_cleanup_run(s);
-        nfs4_session_put(s);
+        nfs4_session_put_for(s, NFS4_REF_CB_QUEUE);
     }
 } /* nfs4_cb_doorbell_drain */
 
@@ -1705,7 +1705,7 @@ nfs4_cb_thread_destroy(struct chimera_server_nfs_thread *thread)
         struct nfs4_session *s = sq;
         sq                              = s->nfs4_session_cb_cleanup_next;
         s->nfs4_session_cb_cleanup_next = NULL;
-        nfs4_session_put(s);
+        nfs4_session_put_for(s, NFS4_REF_CB_QUEUE);
     }
 
     if (thread->cb_doorbell_armed) {

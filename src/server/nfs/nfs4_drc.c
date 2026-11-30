@@ -320,7 +320,7 @@ nfs4_drc_rc_finish(
     bool                    ok)
 {
     ctx->done(ok, ctx->arg);
-    nfs4_session_put(ctx->session);
+    nfs4_session_put_for(ctx->session, NFS4_REF_RC_CTX);
     free(ctx->value);
     free(ctx);
 } /* nfs4_drc_rc_finish */
@@ -429,7 +429,7 @@ nfs4_drc_persist_reclaim_complete(
     }
     ctx->vfs_thread = vfs_thread;
     ctx->session    = session;
-    nfs4_session_get(session);
+    nfs4_session_get_for(session, NFS4_REF_RC_CTX);
     ctx->key_len = nfs_kv_session_key(ctx->key, session->nfs4_session_id);
     ctx->done    = done;
     ctx->arg     = arg;
@@ -731,7 +731,7 @@ nfs4_drc_reconstruct_session(
     session->nfs4_session_cb_program = rec->cb_program;
 
     /* Drop the +1 caller ref; the hash holds the session. */
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
     return unified;
 } /* nfs4_drc_reconstruct_session */
 
@@ -1113,7 +1113,7 @@ nfs4_drc_hydrate_reply_cb(
                              (int64_t) bytes_before);
     }
 
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
     return 0;
 } /* nfs4_drc_hydrate_reply_cb */
 
@@ -1151,7 +1151,7 @@ nfs4_drc_hydrate_reply_complete(
                                       ctx->sessionid);
         if (session) {
             nfs4_session_hydrate_done(session);
-            nfs4_session_put(session);
+            nfs4_session_put_for(session, NFS4_REF_CALLER);
         }
     }
 

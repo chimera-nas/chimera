@@ -55,7 +55,7 @@ chimera_nfs4_destroy_session(
      * different client's session, is rejected with CONN_NOT_BOUND_TO_SESSION.
      * SP4_MACH_CRED still gates the principal below. */
     if (!nfs4_session_conn_associated(req->conn, session)) {
-        nfs4_session_put(session);
+        nfs4_session_put_for(session, NFS4_REF_CALLER);
         res->dsr_status = NFS4ERR_CONN_NOT_BOUND_TO_SESSION;
         chimera_nfs4_compound_complete(req, res->dsr_status);
         return;
@@ -73,7 +73,7 @@ chimera_nfs4_destroy_session(
         };
         if (!nfs4_session_mach_cred_ok(&shared->nfs4_shared_clients, session,
                                        &p)) {
-            nfs4_session_put(session);
+            nfs4_session_put_for(session, NFS4_REF_CALLER);
             res->dsr_status = NFS4ERR_WRONG_CRED;
             chimera_nfs4_compound_complete(req, res->dsr_status);
             return;
@@ -81,7 +81,7 @@ chimera_nfs4_destroy_session(
     }
 
     persisted = session->nfs4_session_persist;
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
 
     /* Retire only: never waits for admitted work and never refuses.  This
     * compound is itself admitted on the session when it carries a SEQUENCE

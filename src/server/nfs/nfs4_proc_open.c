@@ -1831,7 +1831,7 @@ chimera_nfs4_open(
                 nfs4_request_set_session(req, found);
                 /* Drop the +1 ref from find_by_clientid; the conn and the
                  * request each hold their own. */
-                nfs4_session_put(found);
+                nfs4_session_put_for(found, NFS4_REF_CALLER);
             }
         }
 

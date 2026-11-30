@@ -140,7 +140,7 @@ nfs4_client_table_free(struct nfs4_client_table *table)
          * has already drained all conns and fired NOTIFY_DISCONNECTED for
          * each, so no conns hold refs and refcount is exactly 1 -- the
          * session is freed here. */
-        nfs4_session_put(sess);
+        nfs4_session_put_for(sess, NFS4_REF_TABLE);
     }
 
     /* Retired sessions that never got their cleanup run (no sweep or destroy
@@ -1495,10 +1495,14 @@ nfs4_create_session(
     }
 
     session->magic = NFS4_SESSION_MAGIC;
-    /* refcount: 1 for the hash table, 1 for the caller (so the session
+    /* refcount: 1 for the hash table (class TABLE), 1 for the caller (CALLER) (so the session
      * cannot be destroyed by another thread before the caller binds it
      * to a conn). */
     atomic_init(&session->refcount, 2);
+#ifndef NDEBUG
+    session->refs_by_kind[NFS4_REF_TABLE]  = 1;
+    session->refs_by_kind[NFS4_REF_CALLER] = 1;
+#endif /* ifndef NDEBUG */
     atomic_init(&session->state, NFS4_SESSION_ACTIVE);
     atomic_init(&session->admitted, 0);
 
@@ -1633,8 +1637,7 @@ nfs4_session_lookup(
     if (session) {
         /* take a +1 ref for the caller while holding the table lock so a
          * concurrent nfs4_destroy_session cannot race the free. */
-        atomic_fetch_add_explicit(&session->refcount, 1,
-                                  memory_order_acq_rel);
+        nfs4_session_get_for(session, NFS4_REF_CALLER);
     }
 
     evpl_mutex_unlock(&table->nfs4_ct_lock);
@@ -1662,8 +1665,7 @@ nfs4_session_find_by_clientid(
 
     if (session) {
         /* take a +1 ref for the caller while holding the table lock. */
-        atomic_fetch_add_explicit(&session->refcount, 1,
-                                  memory_order_acq_rel);
+        nfs4_session_get_for(session, NFS4_REF_CALLER);
     }
 
     evpl_mutex_unlock(&table->nfs4_ct_lock);
@@ -1724,16 +1726,131 @@ nfs4_client_table_destroy_unified(
 #endif /* ifndef __clang_analyzer__ */
 } /* nfs4_client_table_destroy_unified */
 
-void
-nfs4_session_get(struct nfs4_session *session)
+#ifndef NDEBUG
+
+/* Debug build only: the per-class counts move under refs_lock together with
+ * refcount, so nfs4_session_refs_check (which takes the same lock) always sees
+ * a state in which every get and put is either entirely done or not started.
+ * Without the lock the two atomics could be read between a get's two stores,
+ * and equality could only be asserted off by the number of in-flight calls.
+ * Lock order: table lock, then refs_lock; refs_lock is never held while taking
+ * any other lock. */
+static inline void
+nfs4_session_refs_lock(struct nfs4_session *session)
 {
-    atomic_fetch_add_explicit(&session->refcount, 1, memory_order_acq_rel);
-} /* nfs4_session_get */
+    while (atomic_exchange_explicit(&session->refs_lock, 1,
+                                    memory_order_acquire)) {
+    }
+} /* nfs4_session_refs_lock */
+
+static inline void
+nfs4_session_refs_unlock(struct nfs4_session *session)
+{
+    atomic_store_explicit(&session->refs_lock, 0, memory_order_release);
+} /* nfs4_session_refs_unlock */
+
+static int64_t
+nfs4_session_refs_sum(const struct nfs4_session *session)
+{
+    int64_t sum = 0;
+    int     k;
+
+    for (k = 0; k < NFS4_REF_NKINDS; k++) {
+        sum += session->refs_by_kind[k];
+    }
+    return sum;
+} /* nfs4_session_refs_sum */
+
+/* What is asserted, and why that much:
+ *
+ *   refcount == sum of the class counts           (exact, not off-by-N)
+ *   class TABLE == 1
+ *
+ * Both hold at any instant outside refs_lock, for any thread, so the callers
+ * (retire_locked entry, the RECLAIMABLE cleanup) need no quiescence.  The
+ * TABLE count is 1 from create until the reclaim cleanup (or shutdown) puts it,
+ * and both callers run before that put.
+ *
+ * NOT asserted: any other class's count (they legitimately vary with load), and
+ * that a leaked ref is ever dropped -- a get and put that are both skipped
+ * leave refcount and the counts equal; that is a leak, found by LeakSanitizer
+ * or by the session never being freed, not by this check. */
+void
+nfs4_session_refs_check(
+    const struct nfs4_session *session,
+    const char                *where)
+{
+    struct nfs4_session *s = (struct nfs4_session *) session;
+    uint32_t             rc;
+    int64_t              sum;
+    int32_t              table;
+
+    nfs4_session_refs_lock(s);
+    rc    = atomic_load_explicit(&s->refcount, memory_order_acquire);
+    sum   = nfs4_session_refs_sum(s);
+    table = s->refs_by_kind[NFS4_REF_TABLE];
+    nfs4_session_refs_unlock(s);
+
+    chimera_nfs_abort_if((int64_t) rc != sum,
+                         "%s: session %p refcount %u != sum of holder classes "
+                         "%lld (table %d conn %d req_session %d req_replay %d "
+                         "req_admitted %d caller %d cb_chan %d cb_queue %d "
+                         "rc_ctx %d): an unclassified or misclassified "
+                         "get/put", where, (void *) s, rc, (long long) sum,
+                         s->refs_by_kind[NFS4_REF_TABLE],
+                         s->refs_by_kind[NFS4_REF_CONN],
+                         s->refs_by_kind[NFS4_REF_REQ_SESSION],
+                         s->refs_by_kind[NFS4_REF_REQ_REPLAY],
+                         s->refs_by_kind[NFS4_REF_REQ_ADMITTED],
+                         s->refs_by_kind[NFS4_REF_CALLER],
+                         s->refs_by_kind[NFS4_REF_CB_CHAN],
+                         s->refs_by_kind[NFS4_REF_CB_QUEUE],
+                         s->refs_by_kind[NFS4_REF_RC_CTX]);
+    chimera_nfs_abort_if(table != 1,
+                         "%s: session %p table refs %d, expected 1",
+                         where, (void *) s, table);
+} /* nfs4_session_refs_check */
+
+#endif /* ifndef NDEBUG */
 
 void
-nfs4_session_put(struct nfs4_session *session)
+nfs4_session_get_for(
+    struct nfs4_session       *session,
+    enum nfs4_session_ref_kind kind)
+{
+#ifndef NDEBUG
+    chimera_nfs_abort_if((unsigned) kind >= NFS4_REF_NKINDS,
+                         "nfs4_session_get_for: bad ref kind %d", (int) kind);
+    nfs4_session_refs_lock(session);
+    session->refs_by_kind[kind]++;
+#else  /* ifndef NDEBUG */
+    (void) kind;
+#endif /* ifndef NDEBUG */
+    atomic_fetch_add_explicit(&session->refcount, 1, memory_order_acq_rel);
+#ifndef NDEBUG
+    nfs4_session_refs_unlock(session);
+#endif /* ifndef NDEBUG */
+} /* nfs4_session_get_for */
+
+void
+nfs4_session_put_for(
+    struct nfs4_session       *session,
+    enum nfs4_session_ref_kind kind)
 {
     uint32_t prev;
+
+#ifndef NDEBUG
+    chimera_nfs_abort_if((unsigned) kind >= NFS4_REF_NKINDS,
+                         "nfs4_session_put_for: bad ref kind %d", (int) kind);
+    nfs4_session_refs_lock(session);
+    chimera_nfs_abort_if(session->refs_by_kind[kind] <= 0,
+                         "nfs4_session_put_for: session %p holds no ref of "
+                         "class %d (misclassified put)", (void *) session,
+                         (int) kind);
+    session->refs_by_kind[kind]--;
+#else  /* ifndef NDEBUG */
+    (void) kind;
+#endif /* ifndef NDEBUG */
 
     prev = atomic_fetch_sub_explicit(&session->refcount, 1,
                                      memory_order_acq_rel);
@@ -1741,6 +1858,16 @@ nfs4_session_put(struct nfs4_session *session)
     chimera_nfs_abort_if(prev == 0,
                          "nfs4_session_put: refcount underflow on session %p",
                          session);
+
+#ifndef NDEBUG
+    /* The free point: asserted exactly here because nothing else can reach
+     * the session now.  The last put leaves no class holding a ref. */
+    chimera_nfs_abort_if(prev == 1 && nfs4_session_refs_sum(session) != 0,
+                         "nfs4_session_put_for: session %p freed with %lld "
+                         "classified ref(s) outstanding", (void *) session,
+                         (long long) nfs4_session_refs_sum(session));
+    nfs4_session_refs_unlock(session);
+#endif /* ifndef NDEBUG */
 
     if (prev == 1) {
         /* Last ref -- safe to tear down. */
@@ -1763,7 +1890,7 @@ nfs4_session_put(struct nfs4_session *session)
         session->magic = 0;
         free(session);
     }
-} /* nfs4_session_put */
+} /* nfs4_session_put_for */
 
 void
 nfs4_request_set_session(
@@ -1778,13 +1905,13 @@ nfs4_request_set_session(
 
     /* Get before put so a session is never briefly unreferenced. */
     if (session) {
-        nfs4_session_get(session);
+        nfs4_session_get_for(session, NFS4_REF_REQ_SESSION);
     }
 
     req->session = session;
 
     if (old) {
-        nfs4_session_put(old);
+        nfs4_session_put_for(old, NFS4_REF_REQ_SESSION);
     }
 
     chimera_nfs_abort_if(session && atomic_load_explicit(&session->refcount,
@@ -1814,6 +1941,10 @@ nfs4_session_reclaim_cleanup(
     struct chimera_server_nfs_thread *thread,
     struct nfs4_session              *session)
 {
+    /* RECLAIMABLE: the table's reference is still held and no admission can
+     * add one; see nfs4_session_refs_check for what is compared. */
+    nfs4_session_refs_check(session, "nfs4_session_reclaim_cleanup");
+
     if (thread) {
         struct chimera_server_nfs_shared *shared = thread->shared;
 
@@ -1825,7 +1956,7 @@ nfs4_session_reclaim_cleanup(
         nfs4_cb_session_retired(thread, session);
     }
 
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_TABLE);
 } /* nfs4_session_reclaim_cleanup */
 
 void
@@ -2000,6 +2131,11 @@ nfs4_session_retire_locked(
     uint32_t admitted;
     uint8_t  session_id[NFS4_SESSIONID_SIZE];
 
+    /* The session is still hashed, so the table's ref is held; the check takes
+     * the session's get/put lock, so it is exact against concurrent request,
+     * conn and callback gets and puts (see nfs4_session_refs_check). */
+    nfs4_session_refs_check(session, "nfs4_session_retire_locked");
+
     /* Copy the id first: once admitted is read as nonzero the table reference
      * belongs to whichever thread reaches zero and frees the session, and this
      * thread may hold no reference of its own.  Linking it below is still
@@ -2021,8 +2157,8 @@ nfs4_session_retire_locked(
         nfs4_session_retiring_link_locked(table, session);
 
         chimera_uuid_unparse(session_id, session_id_str);
-        chimera_nfs_debug("NFS4 Retiring session %s with %u admitted compounds",
-                          session_id_str, admitted);
+        chimera_nfs_info("NFS4 Retiring session %s with %u admitted compounds",
+                         session_id_str, admitted);
         return;
     }
 
@@ -2093,7 +2229,7 @@ nfs4_request_admit(
     if (status == NFS4_OK) {
         /* The request's own reference keeps the session valid until the
          * matching unadmit, which runs before this reference is dropped. */
-        nfs4_session_get(session);
+        nfs4_session_get_for(session, NFS4_REF_REQ_ADMITTED);
         req->admitted_session = session;
     }
 
@@ -2121,15 +2257,15 @@ nfs4_request_release_sessions(struct nfs_request *req)
      * a RETIRING session. */
     if (admitted) {
         nfs4_session_unadmit(thread, admitted);
-        nfs4_session_put(admitted);
+        nfs4_session_put_for(admitted, NFS4_REF_REQ_ADMITTED);
     }
 
     if (session) {
-        nfs4_session_put(session);
+        nfs4_session_put_for(session, NFS4_REF_REQ_SESSION);
     }
 
     if (replay_session) {
-        nfs4_session_put(replay_session);
+        nfs4_session_put_for(replay_session, NFS4_REF_REQ_REPLAY);
     }
 } /* nfs4_request_release_sessions */
 
@@ -2178,7 +2314,7 @@ nfs4_session_bind_conn(
                 session->nfs4_session_conn_rebound = true;
             }
         }
-        nfs4_session_put((struct nfs4_session *) existing);
+        nfs4_session_put_for((struct nfs4_session *) existing, NFS4_REF_CONN);
     } else if (magic == NLM_CLIENT_MAGIC) {
         /* NLM and NFS4 should never share a conn (different ports). */
         chimera_nfs_abort(
@@ -2186,7 +2322,7 @@ nfs4_session_bind_conn(
             conn);
     }
 
-    nfs4_session_get(session);
+    nfs4_session_get_for(session, NFS4_REF_CONN);
     evpl_rpc2_conn_set_private_data(conn, session);
 } /* nfs4_session_bind_conn */
 
@@ -2245,7 +2381,7 @@ nfs4_session_unbind_conn(
         evpl_mutex_unlock(&table->nfs4_ct_lock);
     }
     evpl_rpc2_conn_set_private_data(conn, NULL);
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CONN);
 } /* nfs4_session_unbind_conn */
 
 /*
@@ -2434,11 +2570,11 @@ nfs4_replay_take_session(
 {
     struct nfs4_session *old = req->replay_session;
 
-    nfs4_session_get(session);
+    nfs4_session_get_for(session, NFS4_REF_REQ_REPLAY);
     req->replay_session = session;
 
     if (old) {
-        nfs4_session_put(old);
+        nfs4_session_put_for(old, NFS4_REF_REQ_REPLAY);
     }
 } /* nfs4_replay_take_session */
 

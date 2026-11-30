@@ -394,7 +394,7 @@ test_cross_reboot_replay(void)
     CHECK(rlen > 0);
 
     /* --- reboot: instance A's in-memory state is gone --- */
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
     nfs4_client_table_destroy_unified(&table_a,NULL,NULL);
     nfs4_client_table_free(&table_a);
 
@@ -442,7 +442,7 @@ test_cross_reboot_replay(void)
                  sizeof(reply_bytes)) == 0);
 
     nfs4_request_release_sessions(&req);
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
     nfs4_client_table_destroy_unified(&table_b,NULL,NULL);
     nfs4_client_table_free(&table_b);
 
@@ -491,7 +491,7 @@ rebuild_session_after_reboot(struct nfs4_client_table*table_b)
     slen = nfs4_drc_session_serialize(sbuf,sizeof(sbuf),&srec);
     CHECK(slen > 0);
 
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
     nfs4_client_table_destroy_unified(&table_a,NULL,NULL);
     nfs4_client_table_free(&table_a);
 
@@ -555,7 +555,7 @@ test_cross_reboot_uncached_slot_resyncs(void)
     CHECK(nfs4_slot_seqid(&session->replay_slots[SLOT]) == NEXT + 1);
 
     nfs4_request_release_sessions(&req);
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
     nfs4_client_table_destroy_unified(&table_b,NULL,NULL);
     nfs4_client_table_free(&table_b);
 
@@ -632,7 +632,7 @@ test_cross_reboot_retry_waits_for_reply_scan(void)
           nfs4_slot_word(SEQ,NFS4_SLOT_CACHED));
 
     nfs4_request_release_sessions(&req);
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
     nfs4_client_table_destroy_unified(&table_b,NULL,NULL);
     nfs4_client_table_free(&table_b);
 
@@ -668,7 +668,7 @@ test_retire_during_hydrate_stays_retired(void)
     nfs4_session_reclaim_run(NULL,nfs4_client_take_reclaimable_locked(&table_b));
     CHECK(atomic_load(&session->refcount) == 1);
 
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
     nfs4_client_table_destroy_unified(&table_b,NULL,NULL);
     nfs4_client_table_free(&table_b);
 
@@ -770,7 +770,7 @@ test_repopulate_only_fills_a_resync_slot(void)
           NFS4_DRC_REPOPULATE_STALE);
 
     nfs4_request_release_sessions(&req);
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
     nfs4_client_table_destroy_unified(&table_b,NULL,NULL);
     nfs4_client_table_free(&table_b);
 
@@ -865,7 +865,7 @@ test_unreplayable_hydrated_reply(void)
           NFS4ERR_RETRY_UNCACHED_REP);
 
     nfs4_request_release_sessions(&req);
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
     nfs4_client_table_destroy_unified(&table_b,NULL,NULL);
     nfs4_client_table_free(&table_b);
 
@@ -916,7 +916,7 @@ test_untrusted_session_record_bounded(void)
         CHECK(nfs4_drc_repopulate_slot(session,100,3,bytes,sizeof(bytes),
                                        NULL) == NFS4_DRC_REPOPULATE_INSTALLED);
         nfs4_session_hydrate_done(session);
-        nfs4_session_put(session);
+        nfs4_session_put_for(session,NFS4_REF_CALLER);
         nfs4_client_table_destroy_unified(&table,NULL,NULL);
         nfs4_client_table_free(&table);
     }
@@ -991,7 +991,7 @@ test_repopulate_keeps_newest_seqid(void)
     CHECK(superseded == -1);
     CHECK(nfs4_slot_seqid(&session->replay_slots[2]) == 11);
 
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
     nfs4_client_table_destroy_unified(&table_b,NULL,NULL);
     nfs4_client_table_free(&table_b);
 
@@ -1052,7 +1052,7 @@ test_cross_reboot_reclaim_complete(void)
     CHECK(slen > 0);
 
     /* --- reboot --- */
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
     nfs4_client_table_destroy_unified(&table_a,NULL,NULL);
     nfs4_client_table_free(&table_a);
 
@@ -1073,7 +1073,7 @@ test_cross_reboot_reclaim_complete(void)
     CHECK(nfs4_client_reclaim_complete(&table_b,
                                        session->nfs4_session_clientid));
 
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
     nfs4_client_table_destroy_unified(&table_b,NULL,NULL);
     nfs4_client_table_free(&table_b);
 
@@ -1402,7 +1402,7 @@ test_hydrate_refuses_fenced_client(void)
     nfs4_client_table_init(&table,1);
     session = make_persistent_session(&table,owner,sizeof(owner) - 1,&srec);
     memcpy(sessionid,session->nfs4_session_id,NFS4_SESSIONID_SIZE);
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
 
     cancel_and_fence(&table,srec.clientid);
 
@@ -1512,7 +1512,7 @@ test_retired_client_outlives_session(void)
     CHECK(session->client_unified->client_id == srec.clientid);
     CHECK(nfs_client_lease_cancelled(session->client_unified));
 
-    nfs4_session_put(session);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
 
     nfs4_client_table_destroy_unified(&table,NULL,NULL);
     nfs4_client_table_free(&table);

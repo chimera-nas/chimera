@@ -296,6 +296,49 @@ enum nfs4_session_state {
     NFS4_SESSION_RECLAIMABLE = 3,
 };
 
+/*
+ * Every holder of a session reference belongs to exactly one of these classes,
+ * named at the get and at the put (nfs4_session_get_for/nfs4_session_put_for).
+ * The invariant is
+ *
+ *     refcount == (in table ? 1 : 0) + (conn bound ? 1 : 0) + request refs
+ *
+ * and the server has four more holders than those three, so the classes are:
+ *
+ *   TABLE         the client table's ref, from create until the reclaim cleanup
+ *                 (or shutdown) drops it.
+ *   CONN          the ref an evpl_rpc2_conn's private_data holds
+ *                 (nfs4_session_bind_conn / nfs4_session_unbind_conn).
+ *   REQ_SESSION   req->session.
+ *   REQ_REPLAY    req->replay_session (the slot's session).
+ *   REQ_ADMITTED  req->admitted_session (held across the admission).
+ *   CALLER        the +1 a function holds in a local variable: returned by
+ *                 nfs4_create_session, nfs4_session_lookup and
+ *                 nfs4_session_find_by_clientid, dropped by that function.
+ *   CB_CHAN       nfs4_cb_client.session, the 4.1 backchannel's ref.
+ *   CB_QUEUE      the ref a session queued for the callback owner thread's
+ *                 cleanup holds.
+ *   RC_CTX        the RECLAIM_COMPLETE persist context (nfs4_drc_rc_ctx).
+ *
+ * There is no unclassified get or put: the plain functions are gone, so a new
+ * holder does not compile until it names its class, and in a debug build
+ * (NDEBUG unset) a put of a class that holds no ref aborts and the checks in
+ * nfs4_session_refs_check compare refcount with the sum of the classes.
+ * Release builds drop the class: the typed calls are the old get and put.
+ */
+enum nfs4_session_ref_kind {
+    NFS4_REF_TABLE,
+    NFS4_REF_CONN,
+    NFS4_REF_REQ_SESSION,
+    NFS4_REF_REQ_REPLAY,
+    NFS4_REF_REQ_ADMITTED,
+    NFS4_REF_CALLER,
+    NFS4_REF_CB_CHAN,
+    NFS4_REF_CB_QUEUE,
+    NFS4_REF_RC_CTX,
+    NFS4_REF_NKINDS
+};
+
 struct nfs4_session {
     /* magic MUST be the first member -- see NFS4_SESSION_MAGIC comment. */
     uint32_t                 magic;
@@ -306,6 +349,13 @@ struct nfs4_session {
      * cancelled (nfs_client_destroy marks it expired). */
     struct nfs_client       *client_unified;
     _Atomic uint32_t         refcount;
+#ifndef NDEBUG
+    /* Debug-only exact reference accounting, see nfs4_session_ref_kind.
+     * refs_lock serializes every get/put (refcount and the class counter move
+     * together) with nfs4_session_refs_check, so the check sees them equal. */
+    _Atomic uint32_t         refs_lock;
+    int32_t                  refs_by_kind[NFS4_REF_NKINDS];
+#endif /* ifndef NDEBUG */
     /* enum nfs4_session_state; change only through the nfs4_session_*
      * transition helpers below. */
     _Atomic uint32_t         state;
@@ -889,16 +939,31 @@ nfs4_session_find_by_clientid(
  *
  * nfs4_session_lookup() and nfs4_session_find_by_clientid() both return
  * a session with +1 ref.  Callers must release that ref with
- * nfs4_session_put() (either directly, or by binding it to a conn and then
- * putting the lookup ref).
+ * nfs4_session_put_for(NFS4_REF_CALLER) (either directly, or by binding it to a
+ * conn and then putting the lookup ref).
  *
  * nfs4_session_bind_conn() takes its own +1 ref; it does NOT consume the
  * caller's ref.
  */
-void nfs4_session_get(
-    struct nfs4_session *session);
-void nfs4_session_put(
-    struct nfs4_session *session);
+void nfs4_session_get_for(
+    struct nfs4_session       *session,
+    enum nfs4_session_ref_kind kind);
+void nfs4_session_put_for(
+    struct nfs4_session       *session,
+    enum nfs4_session_ref_kind kind);
+
+/* Debug builds: abort unless refcount equals the sum of the per-class counts
+ * and the table class holds exactly one ref, with the get/put lock held so no
+ * get or put is half done.  `where` names the call site in the abort.  The
+ * caller must hold a reference or the table lock so the session cannot be
+ * freed meanwhile.  Release builds: nothing. */
+#ifndef NDEBUG
+void nfs4_session_refs_check(
+    const struct nfs4_session *session,
+    const char                *where);
+#else  /* ifndef NDEBUG */
+#define nfs4_session_refs_check(session, where) ((void) 0)
+#endif /* ifndef NDEBUG */
 void nfs4_session_bind_conn(
     struct chimera_server_nfs_thread *thread,
     struct evpl_rpc2_conn            *conn,
