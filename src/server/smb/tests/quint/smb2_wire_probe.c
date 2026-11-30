@@ -36,6 +36,11 @@
  *   W12 3.0  + signing, no KEY_EXCH  -- the session key is the key-exchange
  *                                       key itself, as for every client that
  *                                       follows the server's flags
+ *   W16 3.1.1 + signing, steered     -- a Kerberos-first SPNEGO logon the
+ *                                       server steers to NTLMSSP, with the
+ *                                       extra round trip in the preauth hash
+ *                                       (the probe's server has Kerberos off)
+ *   W17 3.1.1 + signing, steered     -- the same from a NEGOEX-first client
  *
  * A bad-credential case (W9) pins the negative: authentication must FAIL, so
  * that a profile passing tells us the exchange was actually verified rather
@@ -988,6 +993,307 @@ run_cipher_list(void)
     }
 } /* run_cipher_list */
 
+/* ---- SPNEGO steering ---------------------------------------------------- */
+
+/* *INDENT-OFF* */
+/* negTokenInit, mechTypes [MS KRB5, KRB5, NEGOEX, NTLMSSP] with an opaque
+ * mechToken standing in for the AP-REQ: the first SESSION_SETUP leg of a
+ * domain-joined Windows client that holds a ticket for the server name. */
+static const uint8_t spnego_windows_kerberos_first[] = {
+    0x60, 0x46,
+    0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02,
+    0xa0, 0x3c,
+    0x30, 0x3a,
+    0xa0, 0x30,
+    0x30, 0x2e,
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x82, 0xf7, 0x12, 0x01, 0x02, 0x02,
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x1e,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+    0xa2, 0x06,
+    0x04, 0x04, 0xde, 0xad, 0xbe, 0xef,
+};
+
+/* negTokenInit, mechTypes [NEGOEX, NTLMSSP] with an opaque mechToken: a
+ * NEGOEX-first client that does not offer Kerberos. */
+static const uint8_t spnego_negoex_first[] = {
+    0x60, 0x30,
+    0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02,
+    0xa0, 0x26,
+    0x30, 0x24,
+    0xa0, 0x1a,
+    0x30, 0x18,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x1e,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+    0xa2, 0x06,
+    0x04, 0x04, 0xde, 0xad, 0xbe, 0xef,
+};
+
+/* The steering reply: negTokenResp { negState accept-incomplete,
+ * supportedMech NTLMSSP } and no responseToken. */
+static const uint8_t spnego_ntlmssp_hint[] = {
+    0xa1, 0x15,
+    0x30, 0x13,
+    0xa0, 0x03, 0x0a, 0x01, 0x01,
+    0xa1, 0x0c,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+};
+
+/* The reply that completes the logon: negTokenResp { negState
+ * accept-completed }. */
+static const uint8_t spnego_accept_completed[] = {
+    0xa1, 0x07,
+    0x30, 0x05,
+    0xa0, 0x03, 0x0a, 0x01, 0x00,
+};
+/* *INDENT-ON* */
+
+static int
+der_len_size(int len)
+{
+    return len < 0x80 ? 1 : (len < 0x100 ? 2 : 3);
+} /* der_len_size */
+
+static int
+der_put_header(
+    uint8_t *o,
+    uint8_t  tag,
+    int      len)
+{
+    int n = 0;
+
+    o[n++] = tag;
+    if (len < 0x80) {
+        o[n++] = (uint8_t) len;
+    } else if (len < 0x100) {
+        o[n++] = 0x81;
+        o[n++] = (uint8_t) len;
+    } else {
+        o[n++] = 0x82;
+        o[n++] = (uint8_t) (len >> 8);
+        o[n++] = (uint8_t) len;
+    }
+    return n;
+} /* der_put_header */
+
+/* negTokenResp { responseToken tok }: how a client carries each token of the
+ * mechanism it was steered to (a1 L  30 L  a2 L  04 L tok). */
+static int
+spnego_response_token(
+    const uint8_t *tok,
+    int            tok_len,
+    uint8_t       *o)
+{
+    int octet = 1 + der_len_size(tok_len) + tok_len;
+    int a2    = 1 + der_len_size(octet) + octet;
+    int seq   = 1 + der_len_size(a2) + a2;
+    int n     = 0;
+
+    n += der_put_header(o + n, 0xa1, seq);
+    n += der_put_header(o + n, 0x30, a2);
+    n += der_put_header(o + n, 0xa2, octet);
+    n += der_put_header(o + n, 0x04, tok_len);
+    memcpy(o + n, tok, tok_len);
+    return n + tok_len;
+} /* spnego_response_token */
+
+/* The security buffer of the SESSION_SETUP response in c->rbuf, or NULL and
+ * a zero length when the response carries none or is too short to hold the
+ * one it declares. */
+static const uint8_t *
+session_setup_reply_token(
+    struct smb2_conn *c,
+    int              *len)
+{
+    const uint8_t *rbody = c->rbuf + 4 + SMB2_HDR_SIZE;
+    uint16_t       soff, slen;
+
+    *len = 0;
+    if (c->rlen < 4 + SMB2_HDR_SIZE + 8) {
+        return NULL;
+    }
+    soff = g16(rbody, 4);
+    slen = g16(rbody, 6);
+    if (slen == 0 || 4 + (int) soff + slen > c->rlen) {
+        return NULL;
+    }
+    *len = slen;
+    return c->rbuf + 4 + soff;
+} /* session_setup_reply_token */
+
+/* Step *off past the DER header of the element at p[*off], which must carry
+ * `tag`.  Returns 0 when the tag differs, the header does not fit in len
+ * bytes, or the length uses a form no SESSION_SETUP token needs. */
+static int
+der_enter(
+    const uint8_t *p,
+    int            len,
+    int           *off,
+    uint8_t        tag)
+{
+    int left = len - *off;
+
+    if (left < 2 || p[*off] != tag) {
+        return 0;
+    }
+    if (p[*off + 1] < 0x80) {
+        *off += 2;
+    } else if (p[*off + 1] == 0x81 && left >= 3) {
+        *off += 3;
+    } else if (p[*off + 1] == 0x82 && left >= 4) {
+        *off += 4;
+    } else {
+        return 0;
+    }
+    return 1;
+} /* der_enter */
+
+/* The mechanism token of a negTokenResp { negState accept-incomplete,
+ * supportedMech NTLMSSP, responseToken }, which is how the server carries its
+ * CHALLENGE to a client that wraps its own tokens.  NULL and a zero length
+ * for any other shape. */
+static const uint8_t *
+spnego_challenge_token(
+    const uint8_t *tok,
+    int            tok_len,
+    int           *len)
+{
+    /* The steering hint is the same negState and supportedMech with no
+     * responseToken after them, so its body is the prefix expected here. */
+    const uint8_t *state     = spnego_ntlmssp_hint + 4;
+    const int      state_len = (int) sizeof(spnego_ntlmssp_hint) - 4;
+    int            off       = 0;
+
+    *len = 0;
+    if (!tok || !der_enter(tok, tok_len, &off, 0xa1) ||
+        !der_enter(tok, tok_len, &off, 0x30)) {
+        return NULL;
+    }
+    if (tok_len - off < state_len || memcmp(tok + off, state, state_len) != 0) {
+        return NULL;
+    }
+    off += state_len;
+    if (!der_enter(tok, tok_len, &off, 0xa2) ||
+        !der_enter(tok, tok_len, &off, 0x04)) {
+        return NULL;
+    }
+    *len = tok_len - off;
+    return tok + off;
+} /* spnego_challenge_token */
+
+/* A complete steered logon.  The client opens with a negTokenInit whose
+ * optimistic mechanism the server does not accept but which also offers
+ * NTLMSSP.  The server must answer with the steering hint rather than refuse,
+ * and the client then runs NTLMSSP on the same SessionId, each token inside a
+ * negTokenResp:
+ *
+ *   negTokenInit              -> MORE_PROCESSING_REQUIRED, hint
+ *   NTLMSSP NEGOTIATE         -> MORE_PROCESSING_REQUIRED, CHALLENGE
+ *   NTLMSSP AUTHENTICATE      -> SUCCESS
+ *   signed file I/O
+ *
+ * At 3.1.1 the signing key is bound to the preauth-integrity hash, and the
+ * steering round trip is one more request and one more response in it.  If
+ * either side left that leg out, the keys would differ, so the signed
+ * TREE_CONNECT and the file I/O after it are what show the hash was kept
+ * right across the extra leg. */
+static void
+run_steered_logon(
+    const struct smb2_wire_profile *w,
+    const uint8_t                  *init_token,
+    int                             init_len)
+{
+    struct smb2_env      env;
+    struct smb2_env_opts opts = { 0 };
+    struct smb2_conn    *c;
+    const uint8_t       *tok, *chal;
+    uint8_t              ntlm[2048], blob[2048];
+    uint8_t              preauth_at_auth[SMB2W_PREAUTH_HASH_SIZE];
+    uint64_t             session_id;
+    uint32_t             st;
+    int                  n, tok_len = 0, chal_len = 0, have_chal;
+
+    printf("# --- %s ---\n", w->name);
+
+    smb2_env_open_wire(&env, &opts, w);
+    smb2_env_fs_setup(&env, "fs0");
+
+    c = smb2_conn_open(&env);
+
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS, "%s: NEGOTIATE -> 0x%08x", w->name, st);
+    CHECK(c->dialect == w->max_dialect,
+          "%s: negotiated 0x%04x (wanted 0x%04x)", w->name, c->dialect, w->max_dialect);
+
+    /* Leg 1: the optimistic token the server cannot take. */
+    st = smb2c_session_setup_leg(c, init_token, init_len);
+    CHECK(st == ST_MORE_PROCESSING_REQUIRED,
+          "%s: the first leg is steered, not refused (0x%08x)", w->name, st);
+    if (st != ST_MORE_PROCESSING_REQUIRED) {
+        goto out;
+    }
+
+    session_id = g64(c->rbuf + 4, 40);
+    CHECK(session_id != 0, "%s: the steering reply carries a SessionId", w->name);
+
+    tok = session_setup_reply_token(c, &tok_len);
+    CHECK(tok && tok_len == (int) sizeof(spnego_ntlmssp_hint) &&
+          memcmp(tok, spnego_ntlmssp_hint, sizeof(spnego_ntlmssp_hint)) == 0,
+          "%s: the steering reply names NTLMSSP as supportedMech (%d bytes)",
+          w->name, tok_len);
+
+    c->session_id = session_id;
+
+    /* Leg 2: restart with NTLMSSP on the SessionId the hint came back with. */
+    n  = smb2w_ntlm_negotiate(ntlm, 0, 1);
+    n  = spnego_response_token(ntlm, n, blob);
+    st = smb2c_session_setup_leg(c, blob, n);
+    CHECK(st == ST_MORE_PROCESSING_REQUIRED,
+          "%s: NTLMSSP NEGOTIATE on the steered session -> 0x%08x", w->name, st);
+    if (st != ST_MORE_PROCESSING_REQUIRED) {
+        goto out;
+    }
+    CHECK(g64(c->rbuf + 4, 40) == session_id,
+          "%s: the CHALLENGE comes back on the same SessionId", w->name);
+
+    tok       = session_setup_reply_token(c, &tok_len);
+    chal      = spnego_challenge_token(tok, tok_len, &chal_len);
+    have_chal = chal && chal_len >= 48 &&
+        memcmp(chal, "NTLMSSP\0", 8) == 0 && g32(chal, 8) == 2;
+    CHECK(have_chal,
+          "%s: the reply is negTokenResp accept-incomplete carrying an NTLMSSP CHALLENGE (%d bytes)",
+          w->name, chal_len);
+    if (!have_chal) {
+        goto out;
+    }
+
+    /* Leg 3: AUTHENTICATE.  The session keys bind to the preauth hash as it
+     * stands once this request is folded in. */
+    n = smb2w_ntlm_auth_ntlmv2(chal, chal_len, SMB2W_USER, SMB2W_PASSWORD,
+                               SMB2W_DOMAIN, 1, ntlm, c->session_key);
+    n  = spnego_response_token(ntlm, n, blob);
+    st = smb2c_session_setup_leg_capture(c, blob, n, preauth_at_auth);
+    CHECK(st == ST_SUCCESS, "%s: AUTHENTICATE completes the logon (0x%08x)", w->name, st);
+    if (st != ST_SUCCESS) {
+        goto out;
+    }
+    tok = session_setup_reply_token(c, &tok_len);
+    CHECK(tok && tok_len == (int) sizeof(spnego_accept_completed) &&
+          memcmp(tok, spnego_accept_completed, sizeof(spnego_accept_completed)) == 0,
+          "%s: the final reply is negTokenResp accept-completed (%d bytes)",
+          w->name, tok_len);
+    smb2c_arm_protection(c, preauth_at_auth);
+
+    st = smb2_tree_connect(c, "\\\\127.0.0.1\\share");
+    CHECK(st == ST_SUCCESS, "%s: signed TREE_CONNECT -> 0x%08x", w->name, st);
+
+    wire_io(c, w->name, "steered");
+
+ out:
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_steered_logon */
+
 #ifdef SMB2W_WBSTUB
 /* The account the stub answers for. */
 #define WINBIND_USER        WBSTUB_USER
@@ -1195,6 +1501,16 @@ main(
         .name = "W14 key exchange with a 24-byte key", .max_dialect = 0x0300,
         .ntlmv2 = 1
     };
+    static const struct smb2_wire_profile steered_kerberos = {
+        .name = "W16 3.1.1 signed, Kerberos-first SPNEGO steered to NTLMSSP",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
+    static const struct smb2_wire_profile steered_negoex = {
+        .name = "W17 3.1.1 signed, NEGOEX-first SPNEGO steered to NTLMSSP",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
     /* *INDENT-ON* */
 
     /* The server logs to stderr; keeping stdout unbuffered means a drop or an
@@ -1218,6 +1534,10 @@ main(
         run_cipher_list();
         run_reconnect_other_dialect();
         run_required_refusal();
+        run_steered_logon(&steered_kerberos, spnego_windows_kerberos_first,
+                          sizeof(spnego_windows_kerberos_first));
+        run_steered_logon(&steered_negoex, spnego_negoex_first,
+                          sizeof(spnego_negoex_first));
     }
 
     if (failures) {
