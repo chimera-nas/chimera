@@ -41,6 +41,10 @@
  *                                       extra round trip in the preauth hash
  *                                       (the probe's server has Kerberos off)
  *   W17 3.1.1 + signing, steered     -- the same from a NEGOEX-first client
+ *   W18 3.1.1 + signing, steered     -- a NEGOEX-first client whose list also
+ *                                       offers Kerberos, against a server
+ *                                       that has Kerberos enabled: still
+ *                                       steered to NTLMSSP (GSSAPI builds only)
  *
  * A bad-credential case (W9) pins the negative: authentication must FAIL, so
  * that a profile passing tells us the exchange was actually verified rather
@@ -1029,6 +1033,24 @@ static const uint8_t spnego_negoex_first[] = {
     0x04, 0x04, 0xde, 0xad, 0xbe, 0xef,
 };
 
+#ifdef CHIMERA_HAVE_GSSAPI
+/* negTokenInit, mechTypes [NEGOEX, KRB5, NTLMSSP] with an opaque mechToken:
+ * NEGOEX first; Kerberos offered, but not as the optimistic mechanism. */
+static const uint8_t spnego_negoex_then_kerberos[] = {
+    0x60, 0x3b,
+    0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02,
+    0xa0, 0x31,
+    0x30, 0x2f,
+    0xa0, 0x25,
+    0x30, 0x23,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x1e,
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+    0xa2, 0x06,
+    0x04, 0x04, 0xde, 0xad, 0xbe, 0xef,
+};
+#endif /* ifdef CHIMERA_HAVE_GSSAPI */
+
 /* The steering reply: negTokenResp { negState accept-incomplete,
  * supportedMech NTLMSSP } and no responseToken. */
 static const uint8_t spnego_ntlmssp_hint[] = {
@@ -1511,6 +1533,13 @@ main(
         .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
         .signing_alg = SMB2W_SIGN_AES_GMAC
     };
+#ifdef CHIMERA_HAVE_GSSAPI
+    static const struct smb2_wire_profile steered_negoex_kerberos = {
+        .name = "W18 3.1.1 signed, NEGOEX-first SPNEGO offering Kerberos, Kerberos-enabled server",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC, .server_kerberos = 1
+    };
+#endif /* ifdef CHIMERA_HAVE_GSSAPI */
     /* *INDENT-ON* */
 
     /* The server logs to stderr; keeping stdout unbuffered means a drop or an
@@ -1538,6 +1567,10 @@ main(
                           sizeof(spnego_windows_kerberos_first));
         run_steered_logon(&steered_negoex, spnego_negoex_first,
                           sizeof(spnego_negoex_first));
+#ifdef CHIMERA_HAVE_GSSAPI
+        run_steered_logon(&steered_negoex_kerberos, spnego_negoex_then_kerberos,
+                          sizeof(spnego_negoex_then_kerberos));
+#endif /* ifdef CHIMERA_HAVE_GSSAPI */
     }
 
     if (failures) {

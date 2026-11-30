@@ -451,6 +451,12 @@ struct smb2_wire_profile {
      * key itself: what a client that follows the server's flags does, since
      * the server does not offer KEY_EXCH. */
     int         no_key_exch;
+    /* Enable Kerberos on the SERVER.  No keytab is configured, so only what
+     * the server decides before it would hand a token to GSSAPI is testable:
+     * what NEGOTIATE advertises and how SESSION_SETUP routes a first leg.
+     * Needs a build with a GSSAPI provider (CHIMERA_HAVE_GSSAPI); the server
+     * aborts at startup otherwise. */
+    int         server_kerberos;
 };
 
 /* Look up a wire profile by name, so a ctest command line can select one
@@ -1473,6 +1479,9 @@ smb2_env_open_wire(
         chimera_server_config_set_smb_signing_required(config, 1);
     } else {
         chimera_server_config_set_smb_signing_required(config, 0);
+    }
+    if (env->wire && env->wire->server_kerberos) {
+        chimera_server_config_set_smb_kerberos_enabled(config, 1);
     }
     if (env->wire) {
         switch (env->wire->server_encryption) {
