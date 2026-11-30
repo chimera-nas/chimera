@@ -1247,19 +1247,19 @@ nfs4_cb_getattr(
 /* Retired-session callback cleanup                                       */
 /* ---------------------------------------------------------------------- */
 
-/* The queued task.  Deliberately small and bounded: per-session callback
- * tracking will replace it.  Today it does what the old
- * unbind-time cleanup did for a retired session: forget the borrowed
- * backchannel connection and report the client's callback path down if it rode
- * this session, so an outstanding recall fails and the recall logic retries
- * over another session or revokes after its timeout, as before.
+/* Clears the borrowed backchannel pointer and, if the client's callback path
+ * rode this session, marks it down, so an outstanding recall fails over to
+ * another session or is revoked at its timeout.  Other per-session callback
+ * state is not handled here.
  *
  * Runs on the thread that owns the backchannel connection, the only thread that
  * writes the session's backchannel fields once it is retired (a retired session
  * is no longer found by BIND_CONN_TO_SESSION or CREATE_SESSION, and
  * nfs4_session_unbind_conn runs on the same thread), so no further lock is
- * needed.  If the connection has already gone, unbind cleared the pointer and
- * reported the path down, and there is nothing left to do. */
+ * needed.  It also runs in-line on the caller once the owner has unlisted
+ * itself (nfs4_cb_session_retired).  If the connection has already gone, the
+ * pointer is normally cleared and the path reported down, and there is nothing
+ * left to do. */
 static void
 nfs4_cb_session_cleanup_run(struct nfs4_session *session)
 {
@@ -1280,9 +1280,9 @@ nfs4_cb_session_cleanup_run(struct nfs4_session *session)
  * task can be added (no leak), and a thread still listed cannot be freed while
  * the lock is held (no use-after-free).  Nothing here waits on the owner.
  *
- * Owner gone (or no thread at all): the owner unlists only after its
- * connections are disconnected, so nothing sends on the backchannel any more
- * and the cleanup runs in-line on the caller without a hand-off.
+ * Owner gone: the owner unlists only after its connections are disconnected,
+ * so nothing sends on the backchannel any more and the cleanup runs in-line on
+ * the caller without a hand-off.
  * Lock order: cb_threads_lock, then the owner's cb_recall_lock; no caller
  * holds the client table lock. */
 void
@@ -1320,6 +1320,19 @@ nfs4_cb_session_retired(
         nfs4_cb_session_cleanup_run(session);
     }
 } /* nfs4_cb_session_retired */
+
+/* Free a list of callback channels whose last reference was dropped off the
+ * owner thread (chained through teardown_next).  Runs on the owner thread. */
+static void
+nfs4_cb_teardown_list_free(struct nfs4_cb_client *tq)
+{
+    while (tq) {
+        struct nfs4_cb_client *chan = tq;
+        tq                  = chan->teardown_next;
+        chan->teardown_next = NULL;
+        nfs4_cb_client_destroy(chan);
+    }
+} /* nfs4_cb_teardown_list_free */
 
 /* Owner-thread doorbell handler: drain queued recalls and CB_GETATTR work. */
 static void
@@ -1395,12 +1408,7 @@ nfs4_cb_doorbell_drain(
 
     /* Free callback channels whose last reference was dropped off this (their
      * owner) thread.  Done last so any send above sees a consistent state. */
-    while (tq) {
-        struct nfs4_cb_client *chan = tq;
-        tq                  = chan->teardown_next;
-        chan->teardown_next = NULL;
-        nfs4_cb_client_destroy(chan);
-    }
+    nfs4_cb_teardown_list_free(tq);
 
     while (sq) {
         struct nfs4_session *s = sq;
@@ -1676,6 +1684,7 @@ nfs4_cb_thread_destroy(struct chimera_server_nfs_thread *thread)
 {
     struct chimera_server_nfs_thread **pp;
     struct nfs4_session               *sq;
+    struct nfs4_cb_client             *tq;
 
     /* Unlist first: from here no producer can add to cb_session_queue (they add
      * only while holding this lock and finding the thread listed), so the drain
@@ -1695,10 +1704,12 @@ nfs4_cb_thread_destroy(struct chimera_server_nfs_thread *thread)
     /* Tasks queued but never run: the owner is going away and so are its
      * connections (the disconnect notify clears backchannel_conn as each one
      * closes), so there is no cleanup left to do; release the references the
-     * queue held.  Without this the sessions would never be freed. */
+     * queues held.  Without this the sessions would never be freed. */
     evpl_mutex_lock(&thread->cb_recall_lock);
-    sq                       = thread->cb_session_queue;
-    thread->cb_session_queue = NULL;
+    sq                        = thread->cb_session_queue;
+    thread->cb_session_queue  = NULL;
+    tq                        = thread->cb_teardown_queue;
+    thread->cb_teardown_queue = NULL;
     evpl_mutex_unlock(&thread->cb_recall_lock);
 
     while (sq) {
@@ -1707,6 +1718,10 @@ nfs4_cb_thread_destroy(struct chimera_server_nfs_thread *thread)
         s->nfs4_session_cb_cleanup_next = NULL;
         nfs4_session_put_for(s, NFS4_REF_CB_QUEUE);
     }
+
+    /* Channels whose free was handed to this thread and not yet run: free them
+     * here, which drops the session reference a 4.1 channel holds. */
+    nfs4_cb_teardown_list_free(tq);
 
     if (thread->cb_doorbell_armed) {
         evpl_remove_doorbell(thread->evpl, &thread->cb_doorbell);

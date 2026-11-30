@@ -29,6 +29,12 @@
  *   admitted    a COMPOUND past SEQUENCE when the session is destroyed
  *               completes; its retransmit afterwards is NFS4ERR_BADSESSION,
  *               not a replay of the reply.
+ *   cbcleanup   a session created with a backchannel is destroyed while a
+ *               COMPOUND is parked on it; after the release and the close of
+ *               the backchannel connection the session is gone.
+ *   cbshutdown  the same, but the server is stopped with the COMPOUND still
+ *               parked, so the session's callback cleanup is still queued
+ *               when the owner thread is destroyed.
  *   dump        the session's state and admitted count, as the server reports
  *               them, are RETIRING and nonzero while a COMPOUND is parked on a
  *               destroyed session, and the session is gone after release.
@@ -41,14 +47,6 @@
 #include "server/nfs/nfs4_compound_test_gate.h"
 
 static int failures = 0;
-
-/* The server's per-session state report: the session's lifecycle state name
- * and admitted-work count.  Returns 0 if the session exists, -1 if not. */
-extern int chimera_nfs4_session_dump_lookup(
-    struct chimera_server *server,
-    const uint8_t         *sessionid,
-    const char           **state,
-    uint32_t              *admitted);
 
 static void
 expect(
@@ -277,6 +275,27 @@ sl_pump(
     return met;
 } /* sl_pump */
 
+/* Wait, up to a deadline, until the server no longer knows the session: its
+* cleanup has run and its last reference is gone.  Returns whether it is. */
+static int
+sl_wait_gone(
+    struct mbt_env          *env,
+    const struct sl_session *sess)
+{
+    int         i;
+    const char *state;
+    uint32_t    admitted;
+
+    for (i = 0; i < 10000; i++) {
+        if (chimera_nfs4_session_dump_lookup(env->server, sess->id, &state,
+                                             &admitted) != 0) {
+            return 1;
+        }
+        sl_pump(env, 1, -1);
+    }
+    return 0;
+} /* sl_wait_gone */
+
 /* ---- session setup -------------------------------------------------------- */
 
 static uint64_t
@@ -309,7 +328,8 @@ static void
 sl_create_session_op(
     struct nfs_argop4 *op,
     uint64_t           clientid,
-    uint32_t           csa_seq)
+    uint32_t           csa_seq,
+    uint32_t           flags)
 {
     static struct channel_attrs4      chan = {
         .ca_maxrequestsize         = 1048576,
@@ -323,6 +343,8 @@ sl_create_session_op(
     memset(op, 0, sizeof(*op));
     op->argop                                = OP_CREATE_SESSION;
     op->opcreate_session.csa_clientid        = clientid;
+    op->opcreate_session.csa_flags           = flags;
+    op->opcreate_session.csa_cb_program      = 0x40000000;
     op->opcreate_session.csa_sequence        = csa_seq;
     op->opcreate_session.csa_fore_chan_attrs = chan;
     op->opcreate_session.csa_back_chan_attrs = chan;
@@ -330,7 +352,31 @@ sl_create_session_op(
     op->opcreate_session.csa_sec_parms       = &sec;
 } /* sl_create_session_op */
 
-/* CREATE_SESSION over conn, which binds the new session. */
+/* CREATE_SESSION over conn, which binds the new session.  With
+ * CREATE_SESSION4_FLAG_CONN_BACK_CHAN in `flags`, conn is also its
+ * backchannel. */
+static void
+sl_create_session_flags(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    uint64_t               clientid,
+    uint32_t              *csa_seq,
+    uint32_t               flags,
+    struct sl_session     *sess)
+{
+    struct nfs_argop4 op;
+    struct sl_reply   r;
+
+    sl_create_session_op(&op, clientid, (*csa_seq)++, flags);
+    r = sl_compound(env, conn, NULL, &op, 1);
+    if (r.status != NFS4_OK) {
+        fprintf(stderr, "CREATE_SESSION failed: %u\n", r.status);
+        exit(2);
+    }
+    memcpy(sess->id, r.sessionid, NFS4_SESSIONID_SIZE);
+    sess->seq = 0;
+} /* sl_create_session_flags */
+
 static void
 sl_create_session(
     struct mbt_env        *env,
@@ -339,17 +385,7 @@ sl_create_session(
     uint32_t              *csa_seq,
     struct sl_session     *sess)
 {
-    struct nfs_argop4 op;
-    struct sl_reply   r;
-
-    sl_create_session_op(&op, clientid, (*csa_seq)++);
-    r = sl_compound(env, conn, NULL, &op, 1);
-    if (r.status != NFS4_OK) {
-        fprintf(stderr, "CREATE_SESSION failed: %u\n", r.status);
-        exit(2);
-    }
-    memcpy(sess->id, r.sessionid, NFS4_SESSIONID_SIZE);
-    sess->seq = 0;
+    sl_create_session_flags(env, conn, clientid, csa_seq, 0, sess);
 } /* sl_create_session */
 
 static uint32_t
@@ -445,6 +481,8 @@ check_close(struct mbt_env *env)
     expect("close", st == NFS4_OK, "DESTROY_SESSION(S1) from another "
            "connection: %u", st);
     sl_release(env);
+    expect("close", sl_wait_gone(env, &s1),
+           "the session is gone once the COMPOUND is released");
 
     st = sl_sequence(env, b, &s3);
     expect("close", st == NFS4_OK, "the server still answers: %u", st);
@@ -509,6 +547,8 @@ check_destroy(struct mbt_env *env)
     evpl_rpc2_client_disconnect(env->rpc2_thread, a);
     sl_pump(env, 300, -1);
     sl_release(env);
+    expect("destroy", sl_wait_gone(env, &s1),
+           "the session is gone once the COMPOUND is released");
 
     st = sl_sequence(env, b, &s3);
     expect("destroy", st == NFS4_OK, "the server still answers: %u", st);
@@ -531,7 +571,7 @@ check_replay(struct mbt_env *env)
 
     cs_seq = csa_seq;
     seq    = s1.seq;
-    sl_create_session_op(&ops[0], clientid, cs_seq);
+    sl_create_session_op(&ops[0], clientid, cs_seq, 0);
     sl_send(env, a, &s1, 1, ops, 1, &first);
     sl_wait(env, &first);
     expect("replay", first.status == NFS4_OK && first.nres == 2 &&
@@ -541,7 +581,7 @@ check_replay(struct mbt_env *env)
 
     /* The same slot, sequence id and operations again. */
     s1.seq = seq;
-    sl_create_session_op(&ops[0], clientid, cs_seq);
+    sl_create_session_op(&ops[0], clientid, cs_seq, 0);
     sl_send(env, a, &s1, 1, ops, 1, &again);
     sl_wait(env, &again);
     expect("replay", again.status == NFS4_OK && again.nres == 2 &&
@@ -770,8 +810,8 @@ check_dump(struct mbt_env *env)
            state, admitted);
 
     sl_release(env);
-    rc = chimera_nfs4_session_dump_lookup(env->server, s1.id, &state, &admitted);
-    expect("dump", rc != 0, "the session is gone after release: rc %d", rc);
+    expect("dump", sl_wait_gone(env, &s1),
+           "the session is gone after release");
     evpl_rpc2_client_disconnect(env->rpc2_thread, a);
     evpl_rpc2_client_disconnect(env->rpc2_thread, b);
 } /* check_dump */
@@ -843,6 +883,72 @@ check_refs(struct mbt_env *env)
     sl_pump(env, 300, -1);
 } /* check_refs */
 
+/* A session with a backchannel, destroyed under a parked COMPOUND: the
+ * cleanup runs when the COMPOUND is released and is handed to the thread that
+ * owns the backchannel connection, which drops the reference it held. */
+static void
+check_cbcleanup(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = sl_connect(env);
+    struct evpl_rpc2_conn *b = sl_connect(env);
+    struct sl_session      s1, s2;
+    uint64_t               clientid;
+    uint32_t               csa_seq, st;
+
+    printf("cbcleanup: a session with a backchannel destroyed under a parked "
+           "COMPOUND\n");
+    clientid = sl_exchange_id(env, a, "sl-cbcleanup", &csa_seq);
+    sl_create_session_flags(env, a, clientid, &csa_seq,
+                            CREATE_SESSION4_FLAG_CONN_BACK_CHAN, &s1);
+    sl_create_session(env, b, clientid, &csa_seq, &s2);
+
+    sl_park(env, a, &s1, &parked_reply);
+    st = sl_destroy_session(env, b, &s1);
+    expect("cbcleanup", st == NFS4_OK, "DESTROY_SESSION(S1) from another "
+           "connection: %u", st);
+    sl_release(env);
+    sl_wait(env, &parked_reply);
+    expect("cbcleanup", parked_reply.status == NFS4_OK,
+           "the parked COMPOUND completed: %u", parked_reply.status);
+
+    /* The backchannel connection held the last reference. */
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    expect("cbcleanup", sl_wait_gone(env, &s1),
+           "the session is gone after its backchannel connection closed");
+
+    st = sl_sequence(env, b, &s2);
+    expect("cbcleanup", st == NFS4_OK, "the server still answers: %u", st);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, b);
+} /* check_cbcleanup */
+
+/* The same, but the COMPOUND is still parked when the server stops: stopping
+ * releases it unrun, which runs the session's cleanup after the owner thread
+ * has stopped serving, so the cleanup is queued and only the owner's destroy
+ * can drain it.  Passing means the server stops without an abort or a leak
+ * report from a sanitizer build. */
+static void
+check_cbshutdown(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = sl_connect(env);
+    struct evpl_rpc2_conn *b = sl_connect(env);
+    struct sl_session      s1, s2;
+    uint64_t               clientid;
+    uint32_t               csa_seq, st;
+
+    printf("cbshutdown: the server stopped with a COMPOUND parked on a "
+           "destroyed session with a backchannel\n");
+    clientid = sl_exchange_id(env, a, "sl-cbshutdown", &csa_seq);
+    sl_create_session_flags(env, a, clientid, &csa_seq,
+                            CREATE_SESSION4_FLAG_CONN_BACK_CHAN, &s1);
+    sl_create_session(env, b, clientid, &csa_seq, &s2);
+
+    sl_park(env, a, &s1, &parked_reply);
+    st = sl_destroy_session(env, b, &s1);
+    expect("cbshutdown", st == NFS4_OK, "DESTROY_SESSION(S1) from another "
+           "connection: %u", st);
+    /* Left parked: mbt_env_stop stops the server. */
+} /* check_cbshutdown */
+
 int
 main(
     int    argc,
@@ -867,7 +973,8 @@ main(
         return 77;
     }
     if (!check) {
-        fprintf(stderr, "usage: %s --check close|rebind|destroy|replay|badsession|bind|race|admitted|dump|refs\n",
+        fprintf(stderr,
+                "usage: %s --check close|rebind|destroy|replay|badsession|bind|race|admitted|dump|refs|cbcleanup|cbshutdown\n",
                 argv[0]);
         free(env);
         return 2;
@@ -897,6 +1004,10 @@ main(
         check_dump(env);
     } else if (strcmp(check, "refs") == 0) {
         check_refs(env);
+    } else if (strcmp(check, "cbcleanup") == 0) {
+        check_cbcleanup(env);
+    } else if (strcmp(check, "cbshutdown") == 0) {
+        check_cbshutdown(env);
     } else {
         fprintf(stderr, "unknown check %s\n", check);
         mbt_env_stop(env);

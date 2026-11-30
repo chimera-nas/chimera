@@ -16,6 +16,8 @@
 #include "common/logging.h"
 #include "nfs_common.h"
 #include "nfs4_session.h"
+#include "nfs4_session_internal.h"
+#include "nfs4_callback.h"
 
 /* Active in both debug (NDEBUG unset) and release (NDEBUG set) -- CHECK(3)
  * compiles to a no-op under NDEBUG, which causes -Wunused-but-set-variable
@@ -877,6 +879,85 @@ test_session_admission(void)
     CHECK(atomic_load(&s.refcount) == 1);
 } /* test_session_admission */
 
+/* The lease sweep's report of a session stuck RETIRING: once, and only after
+ * the limit. */
+static void
+test_retiring_stuck_check(void)
+{
+    struct nfs4_client_table table;
+    struct nfs4_session      s;
+
+    memset(&table, 0, sizeof(table));
+    memset(&s, 0, sizeof(s));
+    s.magic = NFS4_SESSION_MAGIC;
+    atomic_init(&s.state, NFS4_SESSION_RETIRING);
+    atomic_init(&s.admitted, 1);
+    s.nfs4_session_retiring_listed   = true;
+    s.nfs4_session_retiring_since_ns = 1000;
+    table.nfs4_ct_retiring           = &s;
+
+    CHECK(nfs4_session_retiring_stuck_check_locked(&table, 1500, 1000) == 0);
+    CHECK(nfs4_session_retiring_stuck_check_locked(&table, 2000, 1000) == 0);
+    CHECK(nfs4_session_retiring_stuck_check_locked(&table, 2001, 1000) == 1);
+    /* Reported once. */
+    CHECK(nfs4_session_retiring_stuck_check_locked(&table, 9000, 1000) == 0);
+} /* test_retiring_stuck_check */
+
+/* A thread that stops with callback work still queued for it (a channel whose
+ * free was handed to it, a retired session's callback cleanup) and whose
+ * doorbell never ran: nfs4_cb_thread_destroy frees the channel and drops the
+ * session reference each queue held. */
+static void
+test_cb_thread_destroy_drains(void)
+{
+    struct nfs4_client_table          table;
+    struct nfs4_session              *session = make_session(&table, TEST_SLOTS, TEST_MAXRESP);
+    struct chimera_server_nfs_shared *shared  = calloc(1, sizeof(*shared));
+    struct chimera_server_nfs_thread *thread  = calloc(1, sizeof(*thread));
+    struct nfs4_cb_client            *chan    = calloc(1, sizeof(*chan));
+    struct nfs4_cb_path               path;
+    uint32_t                          base;
+
+    CHECK(shared && thread && chan);
+    evpl_mutex_init(&shared->cb_threads_lock, NULL);
+    thread->shared = shared;
+    thread->evpl   = evpl_create(NULL);
+    nfs4_cb_thread_init(thread);
+
+    base = atomic_load(&session->refcount);
+
+    /* A 4.1 channel riding the session, owned by the thread; tearing its path
+     * down off the owner hands the free to the owner. */
+    chan->magic        = NFS4_CB_CLIENT_MAGIC;
+    chan->owner_thread = thread;
+    chan->session      = session;
+    nfs4_session_get_for(session, NFS4_REF_CB_CHAN);
+    atomic_init(&chan->refcount, 1);
+    memset(&path, 0, sizeof(path));
+    path.cb_client = chan;
+    chan->cb_path  = &path;
+    nfs4_cb_path_teardown(&path, false);
+    CHECK(thread->cb_teardown_queue == chan);
+
+    /* The session's callback cleanup, queued on the backchannel owner. */
+    session->nfs4_session_backchannel_owner = thread;
+    nfs4_cb_session_retired(thread, session);
+    CHECK(thread->cb_session_queue == session);
+    CHECK(atomic_load(&session->refcount) == base + 2);
+
+    /* No evpl_continue: the doorbell never runs, only the destroy drains. */
+    nfs4_cb_thread_destroy(thread);
+    CHECK(shared->cb_threads == NULL);
+    CHECK(atomic_load(&session->refcount) == base);
+
+    evpl_destroy(thread->evpl);
+    evpl_mutex_destroy(&shared->cb_threads_lock);
+    free(thread);
+    free(shared);
+    session->nfs4_session_backchannel_owner = NULL;
+    destroy_session_table(&table, session);
+} /* test_cb_thread_destroy_drains */
+
 /* A request releases its admission exactly once, on release, whatever
  * req->session points at by then. */
 static void
@@ -1101,6 +1182,8 @@ main(
     test_restored_session_starts_resync();
     test_session_state_transitions();
     test_session_admission();
+    test_retiring_stuck_check();
+    test_cb_thread_destroy_drains();
     test_request_unadmit_at_release();
     test_retire_while_idle();
     test_retire_with_admitted_work();

@@ -79,7 +79,7 @@ nfs4_drc_persist_session(
  * (read-modify-write).  done(ok) reports whether the bit is durable: ok when
  * it was written or already set, and when there is no usable record for a node
  * to rebuild the session from; not ok when the store could not be read or
- * written.  The caller holds a reference on `session` until done runs; a
+ * written.  The write takes its own reference on `session` until done runs; a
  * record rewritten after the session was destroyed is deleted again. */
 void
 nfs4_drc_persist_reclaim_complete(
@@ -96,7 +96,8 @@ nfs4_drc_delete_session_record(
     struct chimera_vfs_thread *vfs_thread,
     const uint8_t             *sessionid);
 
-/* Delete a session's metadata + all of its reply entries (DESTROY_SESSION). */
+/* Delete a session's metadata + all of its reply entries.  Called from the
+ * session cleanup, for every kind of retirement. */
 void
 nfs4_drc_forget_session(
     struct chimera_vfs_thread *vfs_thread,

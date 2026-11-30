@@ -1478,6 +1478,71 @@ test_hydrate_refuses_held_owner(void)
 } /* test_hydrate_refuses_held_owner */
 
 /*
+ * A session that is retired but whose cleanup has not run still has its
+ * records in the store.  The hydrate must not rebuild it from them (the
+ * cleanup would later delete the rebuilt session's records), so it answers
+ * ABSENT while the session is on the retiring or the reclaim list.
+ */
+static void
+test_hydrate_absent_while_draining(void)
+{
+    struct chimera_server_nfs_shared*shared = calloc(1,sizeof(*shared));
+    struct chimera_server_nfs_thread*thread = calloc(1,sizeof(*thread));
+    struct nfs4_drc_session_record   srec;
+    struct nfs4_session             *session,*reclaim;
+    uint8_t                          sessionid[NFS4_SESSIONID_SIZE];
+    static const uint8_t             owner[]  = "co_owner_draining";
+    static const uint8_t             owner2[] = "co_owner_draining2";
+
+    thread->shared                 = shared;
+    shared->nfs4_recovery.nfs4_drc = true;
+    nfs4_client_table_init(&shared->nfs4_shared_clients,1);
+
+    session = make_persistent_session(&shared->nfs4_shared_clients,owner,
+                                      sizeof(owner) - 1,&srec);
+    memcpy(sessionid,session->nfs4_session_id,NFS4_SESSIONID_SIZE);
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
+
+    CHECK(!nfs4_session_is_draining(&shared->nfs4_shared_clients,sessionid));
+
+    /* Destroyed with nothing admitted: parked on the reclaim list. */
+    nfs4_destroy_session(&shared->nfs4_shared_clients,sessionid);
+    CHECK(nfs4_session_is_draining(&shared->nfs4_shared_clients,sessionid));
+    CHECK(nfs4_drc_session_hydrate(thread,sessionid) ==
+          NFS4_DRC_HYDRATE_ABSENT);
+
+    evpl_mutex_lock(&shared->nfs4_shared_clients.nfs4_ct_lock);
+    reclaim = nfs4_client_take_reclaimable_locked(&shared->nfs4_shared_clients);
+    evpl_mutex_unlock(&shared->nfs4_shared_clients.nfs4_ct_lock);
+    CHECK(reclaim != NULL);
+    nfs4_session_reclaim_run(NULL,reclaim);
+    CHECK(!nfs4_session_is_draining(&shared->nfs4_shared_clients,sessionid));
+
+    /* Destroyed with a COMPOUND admitted: on the retiring list until the last
+     * unadmit, which runs the cleanup. */
+    session = make_persistent_session(&shared->nfs4_shared_clients,owner2,
+                                      sizeof(owner2) - 1,&srec);
+    memcpy(sessionid,session->nfs4_session_id,NFS4_SESSIONID_SIZE);
+    CHECK(nfs4_session_admit(NULL,session) == NFS4_OK);
+    nfs4_destroy_session(&shared->nfs4_shared_clients,sessionid);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_RETIRING);
+    CHECK(nfs4_session_is_draining(&shared->nfs4_shared_clients,sessionid));
+    CHECK(nfs4_drc_session_hydrate(thread,sessionid) ==
+          NFS4_DRC_HYDRATE_ABSENT);
+    nfs4_session_unadmit(NULL,session);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_RECLAIMABLE);
+    CHECK(!nfs4_session_is_draining(&shared->nfs4_shared_clients,sessionid));
+    nfs4_session_put_for(session,NFS4_REF_CALLER);
+
+    nfs4_client_table_destroy_unified(&shared->nfs4_shared_clients,NULL,NULL);
+    nfs4_client_table_free(&shared->nfs4_shared_clients);
+    free(thread);
+    free(shared);
+
+    printf("ok: hydrate_absent_while_draining\n");
+} /* test_hydrate_absent_while_draining */
+
+/*
  * The sweep retires a tombstone one lease after the fence and frees its client,
  * while a request may still be running on a session that names it and read
  * the client after the table lock is dropped (RENEW does this through the
@@ -3116,6 +3181,7 @@ main(void)
     test_hydrated_client_leaves_owner_table();
     test_hydrate_refuses_fenced_client();
     test_hydrate_refuses_held_owner();
+    test_hydrate_absent_while_draining();
     test_retired_client_outlives_session();
     test_exchange_id_sequence_for_returning_client();
     test_grace_survives_sweep_during_load();

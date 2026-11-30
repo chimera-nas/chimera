@@ -355,14 +355,12 @@ nfs_server_init(
             metrics, "chimera_nfs4_sessions_by_state",
             "NFSv4.1 sessions by lifecycle state, including retired sessions "
             "still referenced");
-        for (int i = 0; i < 4; i++) {
-            static const char *const names[4] = {
-                "hydrating", "active", "retiring", "reclaimable"
-            };
+        for (int i = 0; i < NFS4_SESSION_NSTATES; i++) {
+            const char *name = nfs4_session_state_label(i);
 
             tm->by_state_series[i] = prometheus_gauge_create_series(
                 tm->by_state_gauge, (const char *[]) { "state" },
-                (const char *[]) { names[i] }, 1);
+                (const char *[]) { name }, 1);
             tm->by_state[i] = prometheus_gauge_series_create_instance(
                 tm->by_state_series[i]);
         }
@@ -899,7 +897,7 @@ nfs_server_destroy(void *data)
         if (tm->sessions_gauge) {
             prometheus_gauge_destroy(shared->metrics, tm->sessions_gauge);
         }
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < NFS4_SESSION_NSTATES; i++) {
             if (tm->by_state[i]) {
                 prometheus_gauge_series_destroy_instance(tm->by_state_series[i], tm->by_state[i]);
             }
@@ -1182,7 +1180,6 @@ nfs_server_thread_destroy(void *data)
         thread->lease_sweeper = NULL;
     }
 
-    nfs4_cb_layout_retries_destroy(thread);
     chimera_nfs_nlm4_thread_destroy(thread);
 
     if (thread->shared->mount_server) {
@@ -1216,6 +1213,11 @@ nfs_server_thread_destroy(void *data)
     nfs3_drc_thread_destroy(thread);
 
     evpl_rpc2_thread_destroy(thread->rpc2_thread);
+
+    /* After the request drain and the rpc2 teardown: a CB_LAYOUTRECALL failed
+     * there (CONN_LOST) re-arms a retry, and nothing can complete one after
+     * this.  Before nfs4_cb_thread_destroy, which it does not depend on. */
+    nfs4_cb_layout_retries_destroy(thread);
 
     /* After the connections are gone (see nfs4_cb_thread_destroy). */
     nfs4_cb_thread_destroy(thread);

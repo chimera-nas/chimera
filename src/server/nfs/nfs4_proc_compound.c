@@ -196,13 +196,17 @@ nfs4_compound_gate_take(
 {
     struct nfs4_compound_gate_ctx *gc;
 
-    if (!atomic_load(&chimera_nfs4_compound_test_gate.armed) ||
-        !atomic_exchange(&chimera_nfs4_compound_test_gate.armed, 0)) {
+    if (!atomic_load(&chimera_nfs4_compound_test_gate.armed)) {
         return 0;
     }
 
+    /* Allocate before the gate is disarmed: a failure here must be a clear
+     * error, not a COMPOUND that runs unparked while the test waits. */
     gc = calloc(1, sizeof(*gc));
-    if (!gc) {
+    chimera_nfs_abort_if(!gc, "compound test gate: allocation failed");
+
+    if (!atomic_exchange(&chimera_nfs4_compound_test_gate.armed, 0)) {
+        free(gc);
         return 0;
     }
 

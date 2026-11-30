@@ -46,7 +46,13 @@ nfs4_drc_kv_done(
 {
     struct nfs4_drc_kv_ctx *ctx = private_data;
 
-    (void) error_code;
+    /* A delete that failed leaves its record in the store; report it (an
+     * absent key is what a delete is after). */
+    if (!ctx->value && error_code != CHIMERA_VFS_OK &&
+        error_code != CHIMERA_VFS_ENOENT) {
+        chimera_nfs_error("NFS4.1 DRC: delete of a record failed (error %d)",
+                          error_code);
+    }
     free(ctx->value);
     free(ctx);
 } /* nfs4_drc_kv_done */
@@ -1355,6 +1361,13 @@ nfs4_drc_session_hydrate(
     /* Nothing is persisted unless the 4.1 reply cache is on and the backend is
      * durable -- an unknown session is then simply unknown. */
     if (!rec->nfs4_drc || rec->persistence_disabled) {
+        return NFS4_DRC_HYDRATE_ABSENT;
+    }
+
+    /* A session that is retired but not yet cleaned up still has its records
+     * in the store: rebuilding it from them would resurrect it, and its
+     * cleanup would then delete the rebuilt session's records. */
+    if (nfs4_session_is_draining(&shared->nfs4_shared_clients, sessionid)) {
         return NFS4_DRC_HYDRATE_ABSENT;
     }
 

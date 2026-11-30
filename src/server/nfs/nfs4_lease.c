@@ -234,6 +234,10 @@ nfs_lease_sweep_once(struct chimera_server_nfs_thread *thread)
         nfs_deleg_recall_timeout_check(uc);
     }
 
+    /* A session RETIRING for more than two leases is held up by a request that
+     * is not finishing (a hung VFS operation, say). */
+    nfs4_session_retiring_stuck_check_locked(table, now_ns, 2 * lease_ns);
+
     reclaim = nfs4_client_take_reclaimable_locked(table);
 
     if (shared->table_metrics.clients) {
@@ -241,7 +245,7 @@ nfs_lease_sweep_once(struct chimera_server_nfs_thread *thread)
                              HASH_CNT(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id));
         prometheus_gauge_set(shared->table_metrics.sessions,
                              HASH_CNT(nfs4_session_hh, table->nfs4_ct_sessions));
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < NFS4_SESSION_NSTATES; i++) {
             prometheus_gauge_set(shared->table_metrics.by_state[i],
                                  atomic_load_explicit(&table->nfs4_ct_state_count[i],
                                                       memory_order_relaxed));
