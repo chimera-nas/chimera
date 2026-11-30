@@ -78,18 +78,27 @@ set_tests_properties(chimera/server/smb/mbt/rename_disconnect_probe_memfs PROPER
     LABELS "functional;probe;smb_mbt;memfs"
     TIMEOUT 60)
 
-# A client that disconnects while an SMB Direct READ is held at the backend must
-# not abort the server when the read is released and its RDMA Write is due.
-add_executable(smb2_direct_disconnect_probe smb2_direct_disconnect_probe.c)
+# A client that disconnects while an SMB Direct READ is held at the backend, or
+# while the CREATE ahead of a related RDMA WRITE is, must not abort the server
+# when the request is released and its RDMA transfer is due.
+add_executable(smb2_direct_disconnect_probe smb2_direct_disconnect_probe.c
+    smb2_direct_disconnect_server.c)
 target_include_directories(smb2_direct_disconnect_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(smb2_direct_disconnect_probe chimera_server chimera_metrics
-    chimera_vfs_memfs_objs evpl)
+    chimera_vfs_memfs_objs evpl chimera_smb)
 set_target_properties(smb2_direct_disconnect_probe PROPERTIES ENABLE_EXPORTS ON)
 
 add_test(NAME chimera/server/smb/mbt/direct_disconnect_probe_memfs
     COMMAND $<TARGET_FILE:smb2_direct_disconnect_probe>)
 set_tests_properties(chimera/server/smb/mbt/direct_disconnect_probe_memfs PROPERTIES
     ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_disconnect_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 60)
+
+add_test(NAME chimera/server/smb/mbt/direct_disconnect_write_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_direct_disconnect_probe> write)
+set_tests_properties(chimera/server/smb/mbt/direct_disconnect_write_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_disconnect_write_probe_memfs"
     LABELS "functional;probe;smb_mbt;memfs"
     TIMEOUT 60)
 

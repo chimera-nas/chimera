@@ -2,33 +2,51 @@
  *
  * SPDX-License-Identifier: LGPL-2.1-only
  *
- * A client that disconnects while an SMB Direct READ is in flight must not
- * take the server down.  The READ's data goes out by RDMA Write after the VFS
- * read completes, and libevpl aborts on an RDMA call against a disconnected
- * bind.  The probe holds the READ at the backend, closes the client's
- * connection, lets the server observe the disconnect, and then releases the
- * read.  The server must drop the request and keep serving a new connection.
- * The in-process datagram transport stands in for RDMA, as in the SMB Direct
- * probe.
+ * A client that disconnects while an SMB Direct request is in flight must not
+ * take the server down.  libevpl aborts on an RDMA call against a disconnected
+ * bind, and the server reaches such a call after an asynchronous step.
+ *
+ * Mode "read" holds an RDMA READ at the backend; its data goes out by RDMA
+ * Write once the VFS read completes.  Mode "write" sends a FLUSH and an
+ * RDMA WRITE in one compound and holds the FLUSH's commit at the
+ * backend; the WRITE starts, and RDMA Reads its data, only once the FLUSH
+ * completes.  (A CREATE cannot be the first request: it fails itself on a
+ * gone connection, and a related WRITE then never starts.)  The write mode
+ * does NOT reach the RDMA Read guard in chimera_smb_write: the disconnect
+ * callback closes the connection's opens, so the WRITE's FileId no longer
+ * resolves and it ends with STATUS_FILE_CLOSED before any RDMA call.  The
+ * guard matters only when the open outlives the connection, as with a second
+ * channel bound to the session, which this harness cannot build.  The mode
+ * pins the part that is reachable: a request that starts after the drop
+ * completes, releases its RDMA buffers and leaves the server serving.
+ *
+ * Either way the probe closes the client's connection, waits until the server
+ * has run its disconnect callback for that connection, then releases the held
+ * request.  The server must drop the request and keep serving a new
+ * connection.  The in-process datagram transport stands in for RDMA, as in
+ * the SMB Direct probe.
  */
 
 #include <stdatomic.h>
 #include "smb2_mbt_common.h"
+#include "smb2_direct_disconnect_server.h"
 #include "vfs/vfs.h"
 
-extern struct chimera_vfs_module   vfs_memfs;
+extern struct chimera_vfs_module vfs_memfs;
 
-#define FILE_SIZE    4096
+#define FILE_SIZE       4096
 #define CHANNEL_RDMA_V1 1
-#define SETTLE_MS    300
+#define SETTLE_MS       300
 
-static void                        (*memfs_dispatch)(
+static void (*memfs_dispatch)(
     struct chimera_vfs_request *,
     void *);
 static struct chimera_vfs_request *held_read;
 static void                       *held_private;
 static struct evpl_doorbell        resume_read;
 static atomic_int                  hold_armed;
+static uint32_t                    hold_opcode;
+static void                       *held_smb;
 static atomic_int                  read_held;
 static int                         failures;
 
@@ -57,9 +75,10 @@ hold_read_dispatch(
     struct chimera_vfs_request *request,
     void                       *private_data)
 {
-    if (request->opcode == CHIMERA_VFS_OP_READ &&
-        atomic_load(&hold_armed) && !atomic_load(&read_held)) {
+    if (atomic_load(&hold_armed) &&
+        request->opcode == hold_opcode && !atomic_load(&read_held)) {
         held_read    = request;
+        held_smb     = request->proto_private_data;
         held_private = private_data;
         evpl_add_doorbell(request->thread->evpl, &resume_read, resume_dispatch);
         atomic_store(&read_held, 1);
@@ -68,7 +87,11 @@ hold_read_dispatch(
     memfs_dispatch(request, private_data);
 } /* hold_read_dispatch */
 
-/* Pump the client side for ms milliseconds. */
+/* Wait until the server thread has run its disconnect callback for the
+ * connection the held request belongs to.  Without this the release could
+ * outrun the server noticing the drop, and the probe would pass without
+ * reaching the guarded path. */
+/* Pump the client side while the server finishes the released request. */
 static void
 settle(struct smb2_env *env)
 {
@@ -79,6 +102,23 @@ settle(struct smb2_env *env)
     }
 } /* settle */
 
+static void
+wait_server_saw_disconnect(struct smb2_env *env)
+{
+    void    *conn;
+    uint64_t gen;
+    uint64_t deadline = smb2c_now_ms() + SMB2C_HANG_MS;
+
+    probe_server_conn_of(held_smb, &conn, &gen);
+    while (!probe_server_saw_disconnect(conn, gen)) {
+        smb2_pump(env);
+        if (smb2c_now_ms() >= deadline) {
+            fprintf(stderr, "the server did not observe the disconnect\n");
+            smb2c_exit(1);
+        }
+    }
+} /* wait_server_saw_disconnect */
+
 /* Post an RDMA READ of FILE_SIZE bytes through one descriptor; the caller
  * decides when to wait for the reply. */
 static void
@@ -87,10 +127,10 @@ post_rdma_read(
     const uint8_t      fid[16],
     struct evpl_iovec *buf)
 {
-    int       b    = smb2c_begin(c, SMB2_READ, 0);
-    uint8_t  *body = c->sbuf + b;
-    uint32_t  token;
-    uint64_t  addr;
+    int      b    = smb2c_begin(c, SMB2_READ, 0);
+    uint8_t *body = c->sbuf + b;
+    uint32_t token;
+    uint64_t addr;
 
     if (evpl_iovec_alloc(c->env->evpl, FILE_SIZE, 4096, 1, 0, buf) != 1) {
         fprintf(stderr, "could not allocate the RDMA buffer\n");
@@ -111,9 +151,77 @@ post_rdma_read(
     smb2c_send(c, 48 + 16);
 } /* post_rdma_read */
 
-int
-main(void)
+/* Post, in ONE compound, a FLUSH of `fid` and a WRITE to the same file that
+ * moves FILE_SIZE bytes of `data` by RDMA Read from the client's buffer.  The
+ * two are unrelated requests naming the FileId themselves: only a CREATE
+ * leaves a FileId for a related request to inherit.  The connection must not
+ * sign. */
+static void
+post_flush_rdma_write(
+    struct smb2_conn  *c,
+    const uint8_t      fid[16],
+    const uint8_t     *data,
+    struct evpl_iovec *buf)
 {
+    uint8_t *h1, *h2, *body;
+    uint32_t token;
+    uint64_t addr;
+    int      next, total;
+
+    if (c->signing_on) {
+        fprintf(stderr, "the compound builder does not sign\n");
+        exit(1);
+    }
+
+    smb2c_begin(c, SMB2_FLUSH, 0);
+    h1   = c->sbuf + 4;
+    body = h1 + SMB2_HDR_SIZE;
+    p16(body, 0, 24);                 /* StructureSize */
+    memcpy(body + 8, fid, 16);        /* FileId */
+    next  = (SMB2_HDR_SIZE + 24 + 7) & ~7;
+    total = next + SMB2_HDR_SIZE + 48 + 16;
+    p32(h1, 20, next);                /* NextCommand */
+
+    h2 = h1 + next;
+    memset(h2, 0, SMB2_HDR_SIZE + 48 + 16);
+    memcpy(h2, h1, 4);                /* protocol id */
+    p16(h2, 4, SMB2_HDR_SIZE);
+    p16(h2, 6, 1);
+    p16(h2, 12, SMB2_WRITE);
+    p16(h2, 14, 256);
+    p64(h2, 24, c->msg_id + 1);
+    p32(h2, 36, c->tree_id);
+    p64(h2, 40, c->session_id);
+
+    if (evpl_iovec_alloc(c->env->evpl, FILE_SIZE, 4096, 1, 0, buf) != 1) {
+        fprintf(stderr, "could not allocate the RDMA buffer\n");
+        exit(1);
+    }
+    memcpy(buf->data, data, FILE_SIZE);
+    evpl_rdma_get_address(c->env->evpl, c->bind, buf, &token, &addr);
+
+    body = h2 + SMB2_HDR_SIZE;
+    p16(body, 0, 49);
+    p64(body, 8, 0);                  /* Offset */
+    memcpy(body + 16, fid, 16);       /* FileId */
+    p32(body, 32, CHANNEL_RDMA_V1);
+    p32(body, 36, FILE_SIZE);         /* RemainingBytes */
+    p16(body, 40, SMB2_HDR_SIZE + 48);
+    p16(body, 42, 16);
+    p64(body + 48, 0, addr);
+    p32(body + 48, 8, token);
+    p32(body + 48, 12, FILE_SIZE);
+
+    smb2c_send(c, total - SMB2_HDR_SIZE);
+    c->msg_id++;                      /* the WRITE used the next id */
+} /* post_flush_rdma_write */
+
+int
+main(
+    int   argc,
+    char *argv[])
+{
+    int                    write_mode = argc > 1 && strcmp(argv[1], "write") == 0;
     struct smb2_env        env;
     struct smb2_env_opts   opts = { 0 };
     struct smb2_conn      *c, *c2;
@@ -147,7 +255,13 @@ main(void)
     CHECK(st == ST_SUCCESS && count == FILE_SIZE, "write: 0x%08x", st);
 
     atomic_store(&hold_armed, 1);
-    post_rdma_read(c, co.file_id, &buf);
+    if (write_mode) {
+        hold_opcode = CHIMERA_VFS_OP_COMMIT;
+        post_flush_rdma_write(c, co.file_id, data, &buf);
+    } else {
+        hold_opcode = CHIMERA_VFS_OP_READ;
+        post_rdma_read(c, co.file_id, &buf);
+    }
     deadline = smb2c_now_ms() + SMB2C_HANG_MS;
     while (!atomic_load(&read_held)) {
         smb2_pump(&env);
@@ -157,10 +271,10 @@ main(void)
         }
     }
 
-    /* The client leaves with the READ still at the backend.  Give the server
-     * thread time to see the disconnect before the read is released. */
+    /* The client leaves with the request still at the backend.  Release it
+     * only once the server thread has run the disconnect callback. */
     smb2_conn_disconnect(c);
-    settle(&env);
+    wait_server_saw_disconnect(&env);
     evpl_ring_doorbell(&resume_read);
     settle(&env);
 
@@ -183,7 +297,7 @@ main(void)
     smb2_env_stop(&env);
     vfs_memfs.dispatch = memfs_dispatch;
     if (!failures) {
-        printf("SMB Direct disconnect during READ passed\n");
+        printf("SMB Direct disconnect during %s passed\n", write_mode ? "WRITE" : "READ");
     }
     return failures ? 1 : 0;
 } /* main */
