@@ -351,3 +351,14 @@ chimera_nfs_export_get_anongid(
 SYMBOL_EXPORT uint32_t
 chimera_nfs_export_get_sec(
     const struct chimera_nfs_export *export);
+
+/* Per-session state report for a running server: nfs_shared is the NFS
+ * protocol's shared context.  Returns 0 and fills the lifecycle state name
+ * (HYDRATING, ACTIVE, RETIRING, RECLAIMABLE) and the admitted-compound count if the session
+ * exists, -1 otherwise. */
+SYMBOL_EXPORT int
+chimera_nfs_session_dump_lookup(
+    void          *nfs_shared,
+    const uint8_t *sessionid,
+    const char   **state,
+    uint32_t      *admitted);

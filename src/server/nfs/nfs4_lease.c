@@ -105,8 +105,7 @@ nfs_lease_sweep_once(struct chimera_server_nfs_thread *thread)
     struct nfs_lease_victim          *victims         = NULL;
     size_t                            victim_count    = 0;
     size_t                            victim_capacity = 0;
-    struct nfs4_sessionid            *forget_ids;
-    uint32_t                          forget_count;
+    struct nfs4_session              *reclaim;
     uint64_t                          now_ns = nfs_lease_now_ns();
     uint64_t                          lease_ns;
 
@@ -235,13 +234,18 @@ nfs_lease_sweep_once(struct chimera_server_nfs_thread *thread)
         nfs_deleg_recall_timeout_check(uc);
     }
 
-    forget_count = nfs4_client_take_forgets_locked(table, &forget_ids);
+    reclaim = nfs4_client_take_reclaimable_locked(table);
 
     if (shared->table_metrics.clients) {
         prometheus_gauge_set(shared->table_metrics.clients,
                              HASH_CNT(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id));
         prometheus_gauge_set(shared->table_metrics.sessions,
                              HASH_CNT(nfs4_session_hh, table->nfs4_ct_sessions));
+        for (int i = 0; i < 4; i++) {
+            prometheus_gauge_set(shared->table_metrics.by_state[i],
+                                 atomic_load_explicit(&table->nfs4_ct_state_count[i],
+                                                      memory_order_relaxed));
+        }
     }
 
     evpl_mutex_unlock(&table->nfs4_ct_lock);
@@ -269,15 +273,11 @@ nfs_lease_sweep_once(struct chimera_server_nfs_thread *thread)
     }
     free(victims);
 
-    /* Persistent sessions of fenced or superseded clients: delete their KV
-     * records, or a SEQUENCE on one would hydrate the session back. */
-    if (shared->nfs4_recovery.nfs4_drc &&
-        !shared->nfs4_recovery.persistence_disabled) {
-        for (uint32_t i = 0; i < forget_count; i++) {
-            nfs4_drc_forget_session(thread->vfs_thread, forget_ids[i].id);
-        }
-    }
-    free(forget_ids);
+    /* Sessions retired (client fenced, superseded, reaped) with nothing
+     * admitted: run their cleanup, which deletes a persistent session's KV
+     * records (or a SEQUENCE on one would hydrate it back) and drops the
+     * table's reference. */
+    nfs4_session_reclaim_run(thread, reclaim);
 #endif /* ifndef __clang_analyzer__ */
 
     /* A layout recall unanswered for two lease periods loses that layout

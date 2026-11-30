@@ -344,8 +344,7 @@ nfs4_drc_rc_put_done(
     if (error_code != CHIMERA_VFS_OK) {
         chimera_nfs_error("NFS4.1 DRC: cannot record RECLAIM_COMPLETE on the "
                           "session record (error %d)", error_code);
-    } else if (atomic_load_explicit(&ctx->session->destroyed,
-                                    memory_order_acquire)) {
+    } else if (nfs4_session_is_retired(ctx->session)) {
         /* DESTROY_SESSION marks the session before deleting its record, so a
          * write that landed after that delete is seen here: remove it again. */
         chimera_vfs_delete_key(ctx->vfs_thread, ctx->key, ctx->key_len,
@@ -507,7 +506,7 @@ nfs4_drc_forget_complete(
 } /* nfs4_drc_forget_complete */
 
 /* Delete a session's metadata record (fire-and-forget). */
-static void
+void
 nfs4_drc_delete_session_record(
     struct chimera_vfs_thread *vfs_thread,
     const uint8_t             *sessionid)
@@ -759,16 +758,15 @@ nfs4_drc_repopulate_slot(
     }
 
     slot      = &session->replay_slots[slotid];
-    hydrating = atomic_load_explicit(&session->replay_hydrating,
-                                     memory_order_acquire);
+    hydrating = nfs4_session_is_hydrating(session);
 
     /*
      * A slot leaves RESYNC exactly once, through the CAS below or through the
      * one in nfs4_replay_slot_acquire, whichever runs first.  The session is
      * in the table before the reply scan starts, but acquire leaves a RESYNC
-     * slot alone until the scan has finished (replay_hydrating), and SEQUENCE
+     * slot alone until the scan has finished (session HYDRATING), and SEQUENCE
      * holds the session's requests off until its hydrate settles
-     * (nfs4_drc_session_hydrating), so while replay_hydrating is set only the
+     * (the session state), so while the session is HYDRATING only the
      * scan moves a slot.  Holding IN_PROGRESS while the bytes are copied keeps
      * any other reader off cached_buf.
      *
@@ -959,7 +957,7 @@ struct nfs4_drc_hydrate_ctx {
  * Leave the hydrate for the client's next request to pick up again (it is held
  * off with NFS4ERR_DELAY meanwhile), unless *since shows it has been failing
  * for two leases.  `state` is RETRY while nothing is published, REPLY_RETRY
- * once the session is: that keeps it gated (nfs4_drc_session_hydrating).
+ * once the session is: that keeps it gated (nfs4_drc_session_hydrate_resume).
  * Returns true when deferred, having freed ctx.
  */
 static bool
@@ -1413,24 +1411,22 @@ nfs4_drc_session_hydrate(
     return NFS4_DRC_HYDRATE_INFLIGHT;
 } /* nfs4_drc_session_hydrate */
 
-bool
-nfs4_drc_session_hydrating(
+void
+nfs4_drc_session_hydrate_resume(
     struct chimera_server_nfs_thread *thread,
     const uint8_t                    *sessionid)
 {
     struct chimera_server_nfs_shared *shared = thread->shared;
     struct nfs4_drc_hydra            *h;
     struct nfs4_drc_hydrate_ctx      *ctx = NULL;
-    bool                              hydrating;
 
     if (atomic_load_explicit(&shared->nfs4_drc_hydrating,
                              memory_order_acquire) == 0) {
-        return false;
+        return;
     }
 
     evpl_mutex_lock(&shared->nfs4_drc_hydra_lock);
     HASH_FIND(hh, shared->nfs4_drc_hydra, sessionid, NFS4_SESSIONID_SIZE, h);
-    hydrating = h && h->state != NFS4_DRC_HYDRA_DONE;
     if (h && h->state == NFS4_DRC_HYDRA_REPLY_RETRY) {
         ctx = calloc(1, sizeof(*ctx));
         if (ctx) {
@@ -1447,5 +1443,4 @@ nfs4_drc_session_hydrating(
         memcpy(ctx->sessionid, sessionid, NFS4_SESSIONID_SIZE);
         nfs4_drc_hydrate_replies(ctx);
     }
-    return hydrating;
-} /* nfs4_drc_session_hydrating */
+} /* nfs4_drc_session_hydrate_resume */

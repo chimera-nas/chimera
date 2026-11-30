@@ -682,6 +682,17 @@ chimera_nfs4_compound(
 
         nfs4_request_set_session(req,
                                  nfs4_session_is_live(cached) ? cached : NULL);
+
+        /* A v4.0 compound runs on its implicit session and has no SEQUENCE,
+         * so it is admitted here, once, at compound start.  A refusal (the
+         * session was retired since is_live) leaves the compound without a
+         * session, exactly as a retired cached session did before.  4.1+
+         * compounds are admitted by SEQUENCE. */
+        if (args->minorversion == 0 && req->session &&
+            req->session->nfs4_session_implicit &&
+            nfs4_request_admit(req, req->session) != NFS4_OK) {
+            nfs4_request_set_session(req, NULL);
+        }
     }
     req->args_compound       = args;
     req->res_compound.status = NFS4_OK;

@@ -430,7 +430,7 @@ endforeach()
 # What a COMPOUND parked after its SEQUENCE does when its connection is closed or
 # its session is destroyed or replaced under it, and the replay of a COMPOUND that
 # carries CREATE_SESSION (see nfs4_session_lifetime_probe.c).  Needs no corpus.
-foreach(slcheck close rebind destroy replay)
+foreach(slcheck close rebind destroy replay badsession bind race admitted dump)
     add_test(NAME chimera/server/nfs/mbt4/session_lifetime_probe_${slcheck}_memfs
         COMMAND $<TARGET_FILE:nfs4_session_lifetime_probe> --check ${slcheck})
     set_tests_properties(chimera/server/nfs/mbt4/session_lifetime_probe_${slcheck}_memfs PROPERTIES

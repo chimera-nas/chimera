@@ -90,6 +90,12 @@ nfs4_drc_persist_reclaim_complete(
         void *arg),
     void                      *arg);
 
+/* Delete only a session's metadata record (fire-and-forget). */
+void
+nfs4_drc_delete_session_record(
+    struct chimera_vfs_thread *vfs_thread,
+    const uint8_t             *sessionid);
+
 /* Delete a session's metadata + all of its reply entries (DESTROY_SESSION). */
 void
 nfs4_drc_forget_session(
@@ -127,12 +133,11 @@ nfs4_drc_session_hydrate(
     struct chimera_server_nfs_thread *thread,
     const uint8_t                    *sessionid);
 
-/* True while a hydrate of `sessionid` has not settled.  The session is
- * published before its failover marking and reply slots are in place, so a
- * request that finds it must still be held off with NFS4ERR_DELAY.  A session
- * whose reply scan failed is rescanned on `thread` from here. */
-bool
-nfs4_drc_session_hydrating(
+/* A request found its session still HYDRATING (the state owns that answer,
+ * NFS4ERR_DELAY).  A session whose reply scan failed is rescanned on `thread`
+ * from here; otherwise this does nothing. */
+void
+nfs4_drc_session_hydrate_resume(
     struct chimera_server_nfs_thread *thread,
     const uint8_t                    *sessionid);
 

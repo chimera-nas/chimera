@@ -754,7 +754,7 @@ test_restored_session_starts_resync(void)
     session = nfs4_create_session(&table, clientid, 0, TEST_SLOTS, TEST_MAXRESP,
                                   NULL, NULL, sid, true);
     CHECK(session != NULL);
-    CHECK(atomic_load(&session->replay_hydrating));
+    CHECK(nfs4_session_is_hydrating(session));
     for (i = 0; i < TEST_SLOTS; i++) {
         CHECK(nfs4_slot_state(&session->replay_slots[i]) == NFS4_SLOT_RESYNC);
         CHECK(nfs4_slot_seqid(&session->replay_slots[i]) == 0);
@@ -762,10 +762,224 @@ test_restored_session_starts_resync(void)
     }
 
     nfs4_session_hydrate_done(session);
-    CHECK(!atomic_load(&session->replay_hydrating));
+    CHECK(!nfs4_session_is_hydrating(session));
 
     destroy_session_table(&table, session);
 } /* test_restored_session_starts_resync */
+
+/* The session state word moves only along the legal edges; a second retire or
+ * a hydrate_done on a retired session is a no-op. */
+static void
+test_session_state_transitions(void)
+{
+    struct nfs4_session s;
+    uint32_t            from, to;
+
+    for (from = NFS4_SESSION_HYDRATING; from <= NFS4_SESSION_RECLAIMABLE; from++) {
+        for (to = NFS4_SESSION_HYDRATING; to <= NFS4_SESSION_RECLAIMABLE; to++) {
+            bool legal = (from == 0 && to == 1) || (from == 0 && to == 2) ||
+                (from == 1 && to == 2) || (from == 2 && to == 3);
+
+            CHECK(nfs4_session_edge_legal(from, to) == legal);
+        }
+    }
+
+    memset(&s, 0, sizeof(s));
+    s.magic = NFS4_SESSION_MAGIC;
+    atomic_init(&s.state, NFS4_SESSION_HYDRATING);
+    CHECK(nfs4_session_is_live(&s));
+    nfs4_session_set_active(&s);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_ACTIVE);
+    nfs4_session_set_active(&s);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_ACTIVE);
+    CHECK(nfs4_session_retire(&s));
+    CHECK(!nfs4_session_retire(&s));
+    CHECK(!nfs4_session_is_live(&s));
+    nfs4_session_set_active(&s);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RETIRING);
+    CHECK(nfs4_session_set_reclaimable(&s));
+    CHECK(!nfs4_session_set_reclaimable(&s));
+    CHECK(!nfs4_session_retire(&s));
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RECLAIMABLE);
+
+    atomic_init(&s.state, NFS4_SESSION_HYDRATING);
+    CHECK(nfs4_session_retire(&s));
+    nfs4_session_set_active(&s);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RETIRING);
+} /* test_session_state_transitions */
+
+/* Admission: only ACTIVE admits; a refusal holds nothing; the last unadmit of
+ * a RETIRING session performs RETIRING->RECLAIMABLE, and so does a refused
+ * admit whose back-out brings the count to zero. */
+static void
+test_session_admission(void)
+{
+    struct nfs4_session s;
+
+    memset(&s, 0, sizeof(s));
+    s.magic = NFS4_SESSION_MAGIC;
+    atomic_init(&s.state, NFS4_SESSION_HYDRATING);
+    atomic_init(&s.admitted, 0);
+    /* The table's reference, which the cleanup drops exactly once; the stack
+     * session is never freed. */
+    atomic_init(&s.refcount, 2);
+
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4ERR_DELAY);
+    CHECK(atomic_load(&s.admitted) == 0);
+    CHECK(!nfs4_session_may_cache(&s));
+
+    nfs4_session_set_active(&s);
+    CHECK(nfs4_session_may_cache(&s));
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4_OK);
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4_OK);
+    CHECK(atomic_load(&s.admitted) == 2);
+
+    CHECK(nfs4_session_retire(&s));
+    CHECK(!nfs4_session_may_cache(&s));
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4ERR_BADSESSION);
+    CHECK(atomic_load(&s.admitted) == 2);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RETIRING);
+
+    nfs4_session_unadmit(NULL, &s);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RETIRING);
+    CHECK(atomic_load(&s.refcount) == 2);
+    nfs4_session_unadmit(NULL, &s);
+    CHECK(atomic_load(&s.admitted) == 0);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RECLAIMABLE);
+    /* The last unadmit ran the cleanup: the table's reference is gone. */
+    CHECK(atomic_load(&s.refcount) == 1);
+
+    /* Retired with nothing admitted: a late admit backs out and finishes the
+     * move itself. */
+    atomic_init(&s.state, NFS4_SESSION_RETIRING);
+    atomic_init(&s.refcount, 2);
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4ERR_BADSESSION);
+    CHECK(atomic_load(&s.admitted) == 0);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RECLAIMABLE);
+    CHECK(atomic_load(&s.refcount) == 1);
+    /* Already RECLAIMABLE: a further refusal does not clean up again. */
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4ERR_BADSESSION);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RECLAIMABLE);
+    CHECK(atomic_load(&s.refcount) == 1);
+} /* test_session_admission */
+
+/* A request releases its admission exactly once, on release, whatever
+ * req->session points at by then. */
+static void
+test_request_unadmit_at_release(void)
+{
+    struct nfs4_client_table table;
+    struct nfs4_session     *session = make_session(&table, TEST_SLOTS, TEST_MAXRESP);
+    struct nfs_request       req;
+
+    memset(&req, 0, sizeof(req));
+    nfs4_session_get(session);
+    req.session = session;
+    CHECK(nfs4_request_admit(&req, session) == NFS4_OK);
+    CHECK(req.admitted_session == session);
+    CHECK(atomic_load(&session->admitted) == 1);
+
+    nfs4_request_set_session(&req, NULL);
+    CHECK(atomic_load(&session->admitted) == 1);
+
+    nfs4_request_release_sessions(&req);
+    CHECK(req.admitted_session == NULL);
+    CHECK(atomic_load(&session->admitted) == 0);
+    nfs4_request_release_sessions(&req);
+    CHECK(atomic_load(&session->admitted) == 0);
+
+    destroy_session_table(&table, session);
+} /* test_request_unadmit_at_release */
+
+/* Retire while idle (nothing admitted): the session goes straight to
+ * RECLAIMABLE, is unhashed, refuses new work, and is parked for its cleanup,
+ * which drops the table's reference exactly once.  A second destroy of the
+ * same id finds nothing. */
+static void
+test_retire_while_idle(void)
+{
+    struct nfs4_client_table table;
+    struct nfs4_session     *session = make_session(&table, TEST_SLOTS, TEST_MAXRESP);
+    uint8_t                  id[NFS4_SESSIONID_SIZE];
+
+    memcpy(id, session->nfs4_session_id, sizeof(id));
+    CHECK(atomic_load(&session->refcount) == 2); /* test + table */
+
+    nfs4_destroy_session(&table, id);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_RECLAIMABLE);
+    CHECK(nfs4_session_lookup(&table, id) == NULL);
+    CHECK(nfs4_session_admit(NULL, session) == NFS4ERR_BADSESSION);
+    CHECK(atomic_load(&session->admitted) == 0);
+
+    /* The table's reference now rides the reclaim list. */
+    CHECK(atomic_load(&session->refcount) == 2);
+    nfs4_destroy_session(&table, id);   /* idempotent: not found */
+    CHECK(atomic_load(&session->refcount) == 2);
+    nfs4_session_reclaim_run(NULL, nfs4_client_take_reclaimable_locked(&table));
+    CHECK(atomic_load(&session->refcount) == 1);
+    nfs4_session_reclaim_run(NULL, nfs4_client_take_reclaimable_locked(&table));
+    CHECK(atomic_load(&session->refcount) == 1);
+
+    destroy_session_table(&table, session);
+    printf("ok: retire_while_idle\n");
+} /* test_retire_while_idle */
+
+/* Retire with a compound admitted: the state is RETIRING, nothing waits, the
+ * request still finishes on its own references; its reply is neither cached
+ * nor persisted; new work is refused; the last unadmit (the request's release)
+ * moves the session to RECLAIMABLE and runs the cleanup once. */
+static void
+test_retire_with_admitted_work(void)
+{
+    struct nfs4_client_table table;
+    struct nfs4_session     *session = make_session(&table, TEST_SLOTS, TEST_MAXRESP);
+    struct nfs_request       req;
+    bool                     is_replay = true;
+    uint8_t                  id[NFS4_SESSIONID_SIZE];
+    nfsstat4                 status;
+
+    memcpy(id, session->nfs4_session_id, sizeof(id));
+    /* A persistent session whose reply must not reach the store; req.thread is
+     * NULL so a stray persist would be skipped, hence also check the slot. */
+    session->nfs4_session_persist = true;
+
+    reset_request(&req);
+    nfs4_session_get(session);
+    req.session = session;
+    CHECK(nfs4_request_admit(&req, session) == NFS4_OK);
+    status = nfs4_replay_slot_acquire(session, 0, 1, true, &req, &is_replay);
+    CHECK(status == NFS4_OK);
+    CHECK(atomic_load(&session->refcount) == 5); /* test, table, req x3 */
+
+    nfs4_destroy_session(&table, id);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_RETIRING);
+    CHECK(atomic_load(&session->admitted) == 1);
+    CHECK(nfs4_session_lookup(&table, id) == NULL);
+    CHECK(nfs4_client_take_reclaimable_locked(&table) == NULL);
+    CHECK(!nfs4_session_may_cache(session));
+    CHECK(nfs4_session_admit(NULL, session) == NFS4ERR_BADSESSION);
+    CHECK(atomic_load(&session->admitted) == 1);
+
+    /* The admitted compound completes: a reply captured for it is dropped,
+     * the slot is not published as CACHED and nothing is persisted. */
+    session->replay_slots[0].cached_buf = malloc(8);
+    session->replay_slots[0].cached_len = 8;
+    nfs4_replay_slot_finalize(&req);
+    CHECK(nfs4_slot_state(&session->replay_slots[0]) != NFS4_SLOT_CACHED);
+    CHECK(!session->replay_slots[0].persisted);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_RETIRING);
+
+    /* The last unadmit completes the cleanup: once. */
+    CHECK(atomic_load(&session->refcount) == 5);
+    nfs4_request_release_sessions(&req);
+    CHECK(atomic_load(&session->admitted) == 0);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_RECLAIMABLE);
+    CHECK(atomic_load(&session->refcount) == 1); /* table ref gone too */
+    CHECK(nfs4_client_take_reclaimable_locked(&table) == NULL);
+
+    destroy_session_table(&table, session);
+    printf("ok: retire_with_admitted_work\n");
+} /* test_retire_with_admitted_work */
 
 /* Case 15: a resync in flight is in progress to every other reader: the same
  * seqid is NFS4ERR_DELAY, any other is NFS4ERR_SEQ_MISORDERED, and the word is
@@ -871,6 +1085,11 @@ main(
     test_resync_slot_accepts_client_seqid();
     test_resync_slot_no_special_seqids();
     test_restored_session_starts_resync();
+    test_session_state_transitions();
+    test_session_admission();
+    test_request_unadmit_at_release();
+    test_retire_while_idle();
+    test_retire_with_admitted_work();
     test_resyncing_slot_is_in_progress();
     test_resync_slot_cachethis_not_captured();
 

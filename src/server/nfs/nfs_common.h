@@ -123,6 +123,10 @@ typedef void (*nfs4_root_junction_resume_t)(
 struct nfs_request {
     struct chimera_server_nfs_thread *thread;
     struct nfs4_session              *session;
+    /* The session this request is admitted on (nfs4_request_admit), holding
+     * its own reference; NULL when not admitted.  Separate from req->session,
+     * which later operations may repoint. */
+    struct nfs4_session              *admitted_session;
     struct otel_span                  otel;        /* compound (aggregate) span */
     struct otel_span                  op_otel;     /* current op span, child of otel */
     uint8_t                           op_span_active;
@@ -362,6 +366,11 @@ struct nfs4_table_metrics {
     struct prometheus_gauge          *sessions_gauge;
     struct prometheus_gauge_series   *sessions_series;
     struct prometheus_gauge_instance *sessions;
+    /* Sessions by lifecycle state, one series per state (HYDRATING, ACTIVE,
+     * RETIRING, RECLAIMABLE), so a session stuck retiring shows up. */
+    struct prometheus_gauge          *by_state_gauge;
+    struct prometheus_gauge_series   *by_state_series[4];
+    struct prometheus_gauge_instance *by_state[4];
 };
 
 /* The NFSv4.0 reply cache is keyed per connection; see nfs4_v40_drc.{c,h}.
@@ -488,6 +497,12 @@ struct chimera_server_nfs_shared {
     struct nfs_state_table              nfs4_state_table;
     struct nfs_layout_table             nfs4_layout_table;   /* fh -> layout holders */
     struct nfs_pnfs_devcache            nfs4_pnfs_devcache;  /* sourced deviceid -> descriptor */
+    /* Server threads whose callback doorbell is armed.  A producer on another
+     * thread may only touch a thread's cb_session_queue while holding this lock
+     * and finding the thread listed, because the thread unlists itself (and
+     * drains) before it is freed.  See nfs4_cb_session_retired. */
+    evpl_mutex_t                        cb_threads_lock;
+    struct chimera_server_nfs_thread   *cb_threads;
     struct nfs_recovery                 nfs4_recovery;
 
     struct prometheus_histogram        *op_histogram;
@@ -555,6 +570,13 @@ struct chimera_server_nfs_thread {
      * handling on this thread.  Linked via nfs4_cb_client->teardown_next,
      * protected by cb_recall_lock.  See nfs4_callback.c. */
     struct nfs4_cb_client            *cb_teardown_queue;
+    /* Retired sessions whose backchannel this thread owns, awaiting their
+     * callback cleanup (nfs4_cb_session_retired).  Linked via
+     * nfs4_session_cb_cleanup_next, protected by cb_recall_lock, each entry
+     * holding a session reference.  Registered in shared->cb_threads while the
+     * thread is alive (cb_threads_next, shared->cb_threads_lock). */
+    struct nfs4_session              *cb_session_queue;
+    struct chimera_server_nfs_thread *cb_threads_next;
     uint8_t                           cb_doorbell_armed;
 
     /* NLM deferred lock-acquire completions bounced back to their home
@@ -617,11 +639,12 @@ nfs_request_alloc(
     req->conn     = conn;
     req->encoding = encoding;
 
-    req->session        = NULL;
-    req->replay_slot    = NULL;
-    req->replay_session = NULL;
-    req->replay_slot_id = 0;
-    req->replay_action  = NFS4_REPLAY_ACTION_NONE;
+    req->session          = NULL;
+    req->admitted_session = NULL;
+    req->replay_slot      = NULL;
+    req->replay_session   = NULL;
+    req->replay_slot_id   = 0;
+    req->replay_action    = NFS4_REPLAY_ACTION_NONE;
 
     /* Root span for this NFS request (a single NFSv3 op, or a whole NFSv4
      * COMPOUND).  Parent the VFS ops it issues under it; propagation in
@@ -645,6 +668,9 @@ nfs_request_free(
     thread->vfs_thread->otel_parent = NULL;
 
     nfs4_request_release_sessions(req);
+    /* Every exit path funnels here: the request must be unadmitted. */
+    chimera_nfs_abort_if(req->admitted_session != NULL,
+                         "nfs_request_free: request still admitted");
 
     thread->active_requests--;
     LL_PREPEND(thread->free_requests, req);

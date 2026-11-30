@@ -108,6 +108,17 @@ void nfs4_cb_path_teardown(
     struct nfs4_cb_path *cb,
     bool                 synchronous);
 
+/* A session has been reclaimed (retired, nothing admitted).  Queue its callback
+ * cleanup to the thread that owns its backchannel connection; a no-op for a
+ * session that never had a backchannel.  Safe from any thread, outside the
+ * client table lock; if the owner thread is already gone the cleanup is done
+ * in-line.  The queued task is bounded to the session's backchannel pointers
+ * and the client's path state; per-session callback state beyond that is
+ * not handled here. */
+void nfs4_cb_session_retired(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *session);
+
 /* Per-thread doorbell + recall queue setup/teardown. */
 void nfs4_cb_thread_init(
     struct chimera_server_nfs_thread *thread);
