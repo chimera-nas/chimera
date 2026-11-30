@@ -1694,6 +1694,25 @@ chimera_smb_conn_is_direct(const struct chimera_smb_conn *conn)
            conn->protocol == EVPL_DATAGRAM_INPROC;
 } /* chimera_smb_conn_is_direct */
 
+/* Has the connection this compound arrived on gone away since the compound
+ * was created?  True when the conn was freed (and possibly recycled) while
+ * work was in flight, when its disconnect has begun, or when the peer closed
+ * the bind; a server-initiated flush-then-close (conn->finishing) does not
+ * count.  The reply path drops the reply when this holds, and any code that
+ * would start an RDMA transfer on conn->bind after an asynchronous step must
+ * check it first: libevpl aborts on an RDMA call against a disconnected bind.
+ * Runs on conn->thread. */
+static inline int
+chimera_smb_compound_conn_gone(const struct chimera_smb_compound *compound)
+{
+    const struct chimera_smb_conn *conn = compound->conn;
+
+    return conn->generation != compound->conn_generation ||
+           conn->disconnecting ||
+           !conn->bind ||
+           (evpl_bind_is_closing(conn->bind) && !conn->finishing);
+} /* chimera_smb_compound_conn_gone */
+
 /* Does a READ or WRITE Channel value (MS-SMB2 2.2.19, 2.2.21) move the data
  * by RDMA, through the buffer descriptors the request carries?  Both RDMA
  * values do.  RDMA_V1_INVALIDATE also asks for the first descriptor's token

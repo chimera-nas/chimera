@@ -166,6 +166,17 @@ chimera_smb_read_send(struct chimera_smb_request *request)
     if (chimera_smb_channel_is_rdma(request->read.channel) &&
         request->read.num_rdma_elements > 0) {
 
+        /* The VFS read ran asynchronously, so the client may have gone since
+         * the request arrived.  libevpl aborts on an RDMA Write against a
+         * disconnected bind; end the request instead and let the reply path
+         * drop the compound.  The caller already released the open. */
+        if (unlikely(chimera_smb_compound_conn_gone(request->compound))) {
+            evpl_iovecs_release(evpl, iov, niov);
+            chimera_smb_complete_request(request,
+                                         SMB2_STATUS_CONNECTION_DISCONNECTED);
+            return;
+        }
+
         request->read.pending_rdma_writes = 0;
         request->read.r_rdma_status       = 0;
 
@@ -368,6 +379,15 @@ chimera_smb_read(struct chimera_smb_request *request)
      * parseable descriptor list; dispatching that to evpl_rdma_write on a
      * non-RDMA bind would call through a NULL rdma op and crash the thread.
      * Reject before issuing the read. */
+    if (chimera_smb_channel_is_rdma(request->read.channel) &&
+        chimera_smb_compound_conn_gone(request->compound)) {
+        /* An earlier request in the compound ran asynchronously and the
+         * client has since gone; its bind is no longer safe to inspect. */
+        chimera_smb_open_file_release(request, request->read.open_file);
+        chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
+        return;
+    }
+
     if (chimera_smb_channel_is_rdma(request->read.channel) &&
         !evpl_bind_is_rdma(request->compound->conn->bind)) {
         chimera_smb_open_file_release(request, request->read.open_file);
