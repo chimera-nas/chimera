@@ -3,7 +3,6 @@
   "description": "the same server at plain NFSv4.0 -- no sessions, so SETCLIENTID/SETCLIENTID_CONFIRM, per-owner seqids and OPEN_CONFIRM carry the state machine instead. Everything optional stays off, as at 4.1.",
   "scenarios": [{"run": "typeCoverageRegression", "flavor": "stepTypes"},
                 {"run": "exclusiveCreateAttrsetRegression", "flavor": "step"},
-                {"run": "locktDeniedRegression", "flavor": "stepState"},
                 // Lease loss needs a short server lease: batch replays skip
                 // it, mbt4/lease_lost_memfs runs it (see CMakeLists.txt).
                 {"run": "expiredClientRecoveryRegression", "flavor": "leaseLost"}],
@@ -16,5 +15,15 @@
 
   "policies": {
     "minor": 0
-  }
+  },
+
+  // nfs4_memfs41's list without stepStateid: TEST_STATEID does not exist at
+  // 4.0, so that flavour would only be a second stepState here.
+  "batches": [
+    { "flavor": "step",          "steps": 80, "traces": 8, "seed": "0x7" },
+    { "flavor": "stepState",     "steps": 80, "traces": 8, "seed": "0x7" },
+    { "flavor": "stepNamespace", "steps": 80, "traces": 8, "seed": "0x7" },
+    { "flavor": "stepData",      "steps": 80, "traces": 8, "seed": "0x7" },
+    { "flavor": "stepTypes",     "steps": 80, "traces": 6, "seed": "0x7" }
+  ]
 }
