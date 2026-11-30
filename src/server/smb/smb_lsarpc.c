@@ -232,6 +232,7 @@ struct chimera_smb_lsarpc_call {
     struct chimera_smb_request        *request;
     int                                may_resolve; /* a miss may go to the resolver   */
     int                                final;       /* the pass after a resolve round */
+    int                                nomem;       /* this pass could not build its reply */
     struct chimera_smb_lsarpc_pending *pending;     /* that round's misses, or NULL    */
 };
 
@@ -305,16 +306,23 @@ chimera_smb_lsarpc_naming(
 /* Copy `s` into the reply arena (set_ustr keeps the pointer), without a
  * trailing UTF-8 sequence the terminator cuts short -- a name cut at a byte
  * limit can end in one, and the marshaller would read past the terminator to
- * finish it. */
+ * finish it.  Out of memory, the pass is marked (call->nomem) and an empty
+ * string stands in: the caller goes on safely and the pass ends in a fault. */
 static const char *
 chimera_smb_lsarpc_dup(
-    struct ndr_dbuf *dbuf,
-    const char      *s)
+    struct chimera_smb_lsarpc_call *call,
+    struct ndr_dbuf                *dbuf,
+    const char                     *s)
 {
     size_t units;
     int    rejected;
     size_t len = chimera_smb_utf8_walk(s, &units, &rejected);
     char  *d   = ndr_dbuf_alloc(dbuf, len + 1);
+
+    if (!d) {
+        call->nomem = 1;
+        return "";
+    }
 
     memcpy(d, s, len);
     d[len] = '\0';
@@ -323,9 +331,11 @@ chimera_smb_lsarpc_dup(
 
 /* Index of acct's domain in the referenced-domain list, adding it if new:
  * domain SID = full SID for type 3, else full SID minus its last
- * sub-authority; name = acct->domain. */
+ * sub-authority; name = acct->domain.  Out of memory, nothing is added, the
+ * pass is marked (call->nomem) and -1 is returned. */
 static int
 chimera_smb_lsarpc_add_domain(
+    struct chimera_smb_lsarpc_call            *call,
     const struct chimera_vfs_identity_account *acct,
     const struct ndr_sid                      *full,
     struct lsa_DomainInfo                     *domains,
@@ -346,11 +356,16 @@ chimera_smb_lsarpc_add_domain(
         }
     }
 
-    ds                 = ndr_dbuf_alloc(dbuf, sizeof(*ds));
+    ds = ndr_dbuf_alloc(dbuf, sizeof(*ds));
+    if (!ds) {
+        call->nomem = 1;
+        return -1;
+    }
+
     *ds                = dom;
     domains[*ndom].sid = ds;
     chimera_smb_set_ustr(&domains[*ndom].name,
-                         chimera_smb_lsarpc_dup(dbuf, acct->domain));
+                         chimera_smb_lsarpc_dup(call, dbuf, acct->domain));
     return (int) (*ndom)++;
 } /* chimera_smb_lsarpc_add_domain */
 
@@ -558,7 +573,7 @@ chimera_smb_lsarpc_resolve_name(
         return -1;
     }
 
-    didx = chimera_smb_lsarpc_add_domain(&acct, full, domains, ndom, dbuf);
+    didx = chimera_smb_lsarpc_add_domain(call, &acct, full, domains, ndom, dbuf);
 
     *type = acct.sid_type;
     *rid  = acct.sid_type == LSA_SID_NAME_DOMAIN ? 0xffffffff :
@@ -568,9 +583,10 @@ chimera_smb_lsarpc_resolve_name(
 
 /*
  * Business logic for the generated operations.  Returns 0 on success (the _out
- * struct is filled for marshalling) or DCE_RC_FAULT_CONTEXT_MISMATCH when an op
- * is presented a handle the session does not hold (smb_rpc_handles.h) -- the
- * dispatcher then emits a DCE/RPC fault instead of a response.
+ * struct is filled for marshalling), DCE_RC_FAULT_CONTEXT_MISMATCH when an op
+ * is presented a handle the session does not hold (smb_rpc_handles.h), or
+ * DCE_RC_FAULT_NO_MEMORY when the reply could not be built -- the dispatcher
+ * then emits a DCE/RPC fault instead of a response.
  */
 static int
 chimera_smb_lsarpc_impl(
@@ -617,6 +633,10 @@ chimera_smb_lsarpc_impl(
             struct rpc_unicode_string  *adom = ndr_dbuf_alloc(dbuf, sizeof(*adom));
             struct lsa_StringWrap      *wrap = ndr_dbuf_alloc(dbuf, sizeof(*wrap));
 
+            if (!acct || !adom || !wrap) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
+
             chimera_smb_set_ustr(acct, user);
             chimera_smb_set_ustr(adom, auth);
             wrap->string = adom;
@@ -642,6 +662,10 @@ chimera_smb_lsarpc_impl(
             static const char                   *domain = LSA_MACHINE_DOMAIN_NAME;
             struct lsa_PolicyInformation        *pi     = ndr_dbuf_alloc(dbuf, sizeof(*pi));
             struct ndr_sid                      *sid    = ndr_dbuf_alloc(dbuf, sizeof(*sid));
+
+            if (!pi || !sid) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
 
             pi->info_class  = qi->level;   /* echo the requested level as the union tag */
             pi->name.length = (uint16_t) (strlen(domain) * 2);
@@ -687,7 +711,11 @@ chimera_smb_lsarpc_impl(
             domains = ndr_dbuf_alloc(dbuf, (n ? n : 1) * sizeof(*domains));
             rdl     = ndr_dbuf_alloc(dbuf, sizeof(*rdl));
 
-            for (i = 0; i < n; i++) {
+            if (!names || !domains || !rdl) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
+
+            for (i = 0; i < n && !call->nomem; i++) {
                 struct ndr_sid                     *sid = li->sids.sids[i].sid;
                 struct chimera_vfs_identity_account acct;
                 char                                sidstr[CHIMERA_IDMAP_SID_MAX];
@@ -708,7 +736,7 @@ chimera_smb_lsarpc_impl(
                  * form, type Unknown).  Copy into the arena -- set_ustr stores
                  * the pointer and sidstr is loop-local. */
                 chimera_smb_set_ustr(&names[i].name,
-                                     chimera_smb_lsarpc_dup(dbuf, sidstr));
+                                     chimera_smb_lsarpc_dup(call, dbuf, sidstr));
 
                 /* A SID whose string did not fit is never looked up: cut
                  * short, it could name some other account. */
@@ -718,14 +746,18 @@ chimera_smb_lsarpc_impl(
                     continue;
                 }
 
-                didx = chimera_smb_lsarpc_add_domain(&acct, sid, domains, &ndom,
-                                                     dbuf);
+                didx = chimera_smb_lsarpc_add_domain(call, &acct, sid, domains,
+                                                     &ndom, dbuf);
 
                 names[i].sid_type  = acct.sid_type;
                 names[i].sid_index = (uint32_t) didx;
                 chimera_smb_set_ustr(&names[i].name,
-                                     chimera_smb_lsarpc_dup(dbuf, acct.name));
+                                     chimera_smb_lsarpc_dup(call, dbuf, acct.name));
                 mapped++;
+            }
+
+            if (call->nomem) {
+                return DCE_RC_FAULT_NO_MEMORY;
             }
 
             rdl->count     = ndom;
@@ -760,7 +792,11 @@ chimera_smb_lsarpc_impl(
             domains = ndr_dbuf_alloc(dbuf, (nn ? nn : 1) * sizeof(*domains));
             rdl     = ndr_dbuf_alloc(dbuf, sizeof(*rdl));
 
-            for (i = 0; i < nn; i++) {
+            if (!sids || !domains || !rdl) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
+
+            for (i = 0; i < nn && !call->nomem; i++) {
                 struct ndr_sid full;
                 uint32_t       type, rid;
                 int            didx;
@@ -780,6 +816,10 @@ chimera_smb_lsarpc_impl(
                 sids[i].rid       = rid;
                 sids[i].sid_index = (uint32_t) didx;
                 mapped++;
+            }
+
+            if (call->nomem) {
+                return DCE_RC_FAULT_NO_MEMORY;
             }
 
             rdl->count    = ndom;
@@ -814,7 +854,11 @@ chimera_smb_lsarpc_impl(
             domains = ndr_dbuf_alloc(dbuf, (nn ? nn : 1) * sizeof(*domains));
             rdl     = ndr_dbuf_alloc(dbuf, sizeof(*rdl));
 
-            for (i = 0; i < nn; i++) {
+            if (!sids || !domains || !rdl) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
+
+            for (i = 0; i < nn && !call->nomem; i++) {
                 struct ndr_sid full;
                 uint32_t       type, rid;
                 int            didx;
@@ -835,6 +879,10 @@ chimera_smb_lsarpc_impl(
                 sids[i].rid       = rid;
                 sids[i].sid_index = (uint32_t) didx;
                 mapped++;
+            }
+
+            if (call->nomem) {
+                return DCE_RC_FAULT_NO_MEMORY;
             }
 
             rdl->count    = ndom;
@@ -869,7 +917,11 @@ chimera_smb_lsarpc_impl(
             domains = ndr_dbuf_alloc(dbuf, (nn ? nn : 1) * sizeof(*domains));
             rdl     = ndr_dbuf_alloc(dbuf, sizeof(*rdl));
 
-            for (i = 0; i < nn; i++) {
+            if (!sids || !domains || !rdl) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
+
+            for (i = 0; i < nn && !call->nomem; i++) {
                 struct ndr_sid  full;
                 struct ndr_sid *fs;
                 uint32_t        type, rid;
@@ -888,12 +940,20 @@ chimera_smb_lsarpc_impl(
                     continue;
                 }
                 /* v3 carries the full account SID per entry rather than a RID. */
-                fs                = ndr_dbuf_alloc(dbuf, sizeof(*fs));
+                fs = ndr_dbuf_alloc(dbuf, sizeof(*fs));
+                if (!fs) {
+                    call->nomem = 1;
+                    break;
+                }
                 *fs               = full;
                 sids[i].sid_type  = type;
                 sids[i].sid       = fs;
                 sids[i].sid_index = (uint32_t) didx;
                 mapped++;
+            }
+
+            if (call->nomem) {
+                return DCE_RC_FAULT_NO_MEMORY;
             }
 
             rdl->count    = ndom;
@@ -964,7 +1024,7 @@ chimera_smb_lsarpc_ndr_dispatch(
      * and the client gets a fault. */
     if (!in || !out) {
         ndr_dbuf_destroy(&dbuf);
-        return -1;
+        return DCE_RC_FAULT_NO_MEMORY;
     }
 
     op->pull_in(&c, in, &dbuf);
@@ -1317,6 +1377,15 @@ chimera_smb_lsarpc_transceive(
         free(call.pending);
         chimera_smb_error("LSA RPC transceive failed");
         return status;
+    }
+
+    /* Pass 1 ran out of memory and ended in a fault.  Its loop stopped there,
+     * so the misses it noted are only those of the names before that point:
+     * a pass 2 would answer the rest from the caches alone, as unmapped.
+     * The fault is the reply. */
+    if (call.nomem) {
+        free(call.pending);
+        return 0;
     }
 
     /* Nothing missed: pass 1's reply is the answer. */

@@ -4,8 +4,9 @@
 
 /*
  * DCE/RPC bind handling (smb_dcerpc.h): the bind_ack a Windows RPC client
- * requires.  Drives dce_rpc() directly with hand-built PDUs on stack
- * buffers; no server, no evpl instance.
+ * requires, and the fault a failed call is answered with.  Drives dce_rpc()
+ * directly with hand-built PDUs on stack buffers; no server, no evpl
+ * instance.
  */
 
 #include <stdio.h>
@@ -174,11 +175,90 @@ test_bind_ack_echoes_client_group(void)
     CHECK(ack->assoc_group_id == 0x1234, "client-supplied association group echoed");
 } /* test_bind_ack_echoes_client_group */
 
+/* A handler that fails the call the way its private_data says. */
+static int
+fails_with(
+    int                       opnum,
+    struct evpl_iovec_cursor *cursor,
+    void                     *output,
+    void                     *private_data)
+{
+    (void) opnum;
+    (void) cursor;
+    (void) output;
+    return *(int *) private_data;
+} /* fails_with */
+
+/* Send one request to a handler returning handler_rc; the reply's packet type
+ * goes to *ptype and its fault status is returned (0 when dce_rpc failed). */
+static uint32_t
+run_failed_request(
+    int      handler_rc,
+    uint8_t *ptype,
+    size_t  *out_len)
+{
+    uint8_t           in[sizeof(dce_common_t) + sizeof(dce_co_request_t)];
+    uint8_t           out[65535];
+    dce_common_t     *hdr     = (dce_common_t *) in;
+    dce_co_request_t *req     = (dce_co_request_t *) (in + sizeof(*hdr));
+    struct evpl_iovec in_iov  = { .data = in, .length = sizeof(in) };
+    struct evpl_iovec out_iov = { .data = out, .length = sizeof(out) };
+    uint32_t          status;
+
+    memset(in, 0, sizeof(in));
+    memset(out, 0, sizeof(out));
+    hdr->ver       = 5;
+    hdr->ver_minor = 0;
+    hdr->ptype     = DCE_RPC_PTYPE_REQUEST;
+    hdr->flags     = DCE_RPC_FLAG_FIRST_FRAG | DCE_RPC_FLAG_LAST_FRAG;
+    hdr->drep[0]   = 0x10;
+    hdr->frag_len  = sizeof(in);
+    hdr->call_id   = 7;
+    req->opnum     = 1;
+
+    *ptype   = 0xff;
+    *out_len = 0;
+    if (dce_rpc(&SRVSVC_IF, &in_iov, 1, &out_iov, fails_with, &handler_rc) != 0) {
+        return 0;
+    }
+
+    *ptype   = ((dce_common_t *) out)->ptype;
+    *out_len = out_iov.length;
+    memcpy(&status, out + sizeof(dce_common_t) + sizeof(dce_co_response_t),
+           sizeof(status));
+    return status;
+} /* run_failed_request */
+
+static void
+test_failed_call_faults(void)
+{
+    uint8_t  ptype;
+    size_t   out_len;
+    uint32_t status;
+
+    fprintf(stderr, "\nrequest whose handler fails...\n");
+
+    status = run_failed_request(DCE_RC_FAULT_CONTEXT_MISMATCH, &ptype, &out_len);
+    CHECK(ptype == DCE_RPC_PTYPE_FAULT && status == 0x1C00001A,
+          "a handle the caller does not hold is nca_s_fault_context_mismatch");
+
+    status = run_failed_request(DCE_RC_FAULT_NO_MEMORY, &ptype, &out_len);
+    CHECK(ptype == DCE_RPC_PTYPE_FAULT && status == 0x1C00001B,
+          "out of memory is nca_s_fault_remote_no_memory");
+    CHECK(out_len == sizeof(dce_common_t) + sizeof(dce_co_response_t) + 8,
+          "a fault carries its status and a reserved word, no stub");
+
+    status = run_failed_request(-1, &ptype, &out_len);
+    CHECK(ptype == DCE_RPC_PTYPE_FAULT && status == 0x1C010002,
+          "any other failure is nca_s_op_rng_error");
+} /* test_failed_call_faults */
+
 int
 main(void)
 {
     test_bind_ack_names_a_group();
     test_bind_ack_echoes_client_group();
+    test_failed_call_faults();
     fprintf(stderr, "\n%d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 } /* main */

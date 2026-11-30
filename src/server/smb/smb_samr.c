@@ -68,9 +68,10 @@ chimera_smb_samr_account_sid(
 /*
  * Business logic for the generated SAMR ops.  Read-only foundation: connect,
  * enumerate the server's two domains (the account domain named after the
- * server, and BUILTIN), and resolve a domain name to its SID.  Returns 0, or
+ * server, and BUILTIN), and resolve a domain name to its SID.  Returns 0,
  * DCE_RC_FAULT_CONTEXT_MISMATCH when handed a handle the session does not hold
- * (smb_rpc_handles.h, the set the LSARPC service uses too).
+ * (smb_rpc_handles.h, the set the LSARPC service uses too), or
+ * DCE_RC_FAULT_NO_MEMORY when the reply could not be built.
  */
 static int
 chimera_smb_samr_impl(
@@ -145,6 +146,10 @@ chimera_smb_samr_impl(
                 return DCE_RC_FAULT_CONTEXT_MISMATCH;
             }
 
+            if (!sam || !e) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
+
             e[0].idx = 0;
             chimera_smb_samr_set_ustr(&e[0].name, account_domain);
             e[1].idx = 0;
@@ -176,6 +181,10 @@ chimera_smb_samr_impl(
             }
 
             sid = ndr_dbuf_alloc(dbuf, sizeof(*sid));
+            if (!sid) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
+
             if (strcasecmp(dom, "Builtin") == 0) {
                 chimera_smb_samr_builtin_sid(sid);
                 o->sid.sid = sid;
@@ -228,7 +237,7 @@ chimera_smb_samr_handler(
      * and the client gets a fault. */
     if (!in || !out) {
         ndr_dbuf_destroy(&dbuf);
-        return -1;
+        return DCE_RC_FAULT_NO_MEMORY;
     }
 
     op->pull_in(&c, in, &dbuf);
