@@ -357,6 +357,17 @@ chimera_smb_write(struct chimera_smb_request *request)
     * connection would dispatch evpl_rdma_read on a non-RDMA bind.  Reject with
     * INVALID_PARAMETER (the spec-required status) before touching the data. */
     if (chimera_smb_channel_is_rdma(request->write.channel) &&
+        chimera_smb_compound_conn_gone(request->compound)) {
+        /* An earlier request in the compound ran asynchronously and the
+         * client has since gone.  libevpl aborts on an RDMA Read against a
+         * disconnected bind, and the bind is no longer safe to inspect. */
+        evpl_iovecs_release(evpl, request->write.iov, request->write.niov);
+        chimera_smb_open_file_release(request, request->write.open_file);
+        chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
+        return;
+    }
+
+    if (chimera_smb_channel_is_rdma(request->write.channel) &&
         !evpl_bind_is_rdma(request->compound->conn->bind)) {
         evpl_iovecs_release(evpl, request->write.iov, request->write.niov);
         chimera_smb_open_file_release(request, request->write.open_file);
