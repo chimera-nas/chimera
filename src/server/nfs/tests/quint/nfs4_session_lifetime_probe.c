@@ -43,14 +43,12 @@
 static int failures = 0;
 
 /* The server's per-session state report: the session's lifecycle state name
- * and admitted-work count.  Returns 0 if the session exists, -1 if not.  Weak
- * so that the probe still builds and runs where the report does not exist; the
- * check that needs it then fails. */
+ * and admitted-work count.  Returns 0 if the session exists, -1 if not. */
 extern int chimera_nfs4_session_dump_lookup(
     struct chimera_server *server,
     const uint8_t         *sessionid,
     const char           **state,
-    uint32_t              *admitted) __attribute__((weak));
+    uint32_t              *admitted);
 
 static void
 expect(
@@ -752,14 +750,9 @@ check_dump(struct mbt_env *env)
     const char            *state = "";
     uint32_t               admitted = 0, csa_seq, st;
     uint64_t               clientid;
-    int                    have, rc;
+    int                    rc;
 
     printf("dump: state and admitted count while parked, and after release\n");
-    have = chimera_nfs4_session_dump_lookup != NULL;
-    expect("dump", have, "the server reports per-session state");
-    if (!have) {
-        return;
-    }
     clientid = sl_exchange_id(env, a, "sl-dump", &csa_seq);
     sl_create_session(env, a, clientid, &csa_seq, &s1);
     sl_create_session(env, b, clientid, &csa_seq, &s2);
