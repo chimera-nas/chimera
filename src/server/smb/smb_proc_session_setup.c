@@ -221,6 +221,8 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
      *
      *   - the bind request MUST be signed (SMB2_FLAGS_SIGNED): an unsigned
      *     bind is failed with STATUS_INVALID_PARAMETER;
+     *   - a bind to an anonymous (null) session is failed with
+     *     STATUS_NOT_SUPPORTED;
      *   - for 3.1.1, Session.SupportsNotifications MUST equal the binding
      *     Connection.SupportsNotifications, else STATUS_INVALID_PARAMETER.
      *
@@ -278,6 +280,15 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
              * smb3encGtoC* negotiates AES-128-GCM on the first connection and
              * AES-128-CCM on the binding one). */
             reject_status = SMB2_STATUS_INVALID_PARAMETER;
+        } else if ((bind_session->flags & CHIMERA_SMB_SESSION_AUTHORIZED) &&
+                   (bind_session->flags & CHIMERA_SMB_SESSION_NULL)) {
+            /* MS-SMB2 3.3.5.5 step 4: "If Session.IsAnonymous or
+             * Session.IsGuest is TRUE, the server MUST fail the request with
+             * STATUS_NOT_SUPPORTED."  Chimera has no guest sessions.  Refused
+             * here, before the signature verdict below and before any
+             * authentication: a null session's signing key derives from an
+             * all-zero session key, so the signature proves nothing. */
+            reject_status = SMB2_STATUS_NOT_SUPPORTED;
         } else if (conn->dialect == SMB2_DIALECT_3_1_1 &&
                    bind_session->supports_notifications !=
                    conn->supports_notifications) {

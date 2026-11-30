@@ -558,6 +558,54 @@ probe_per_share(struct smb2_env *env)
                   ST_SUCCESS);
 } /* probe_per_share */
 
+/* MS-SMB2 3.3.5.5 step 4: "If Session.IsAnonymous or Session.IsGuest is TRUE,
+ * the server MUST fail the request with STATUS_NOT_SUPPORTED."  The check
+ * comes before the server verifies the bind's signature.  A null session's
+ * signing key derives from an all-zero session key, so any client can sign a
+ * bind to it correctly; the refusal must still come on the first leg, and the
+ * null session must keep working. */
+static void
+probe_bind_to_null(
+    struct smb2_env *env,
+    const char      *policy)
+{
+    static const uint8_t zero16[16] = { 0 };
+    struct smb2_conn    *a, *b, *c;
+    uint8_t              key[16];
+    uint32_t             st;
+
+    printf("# --- %s: a channel bind to a null session ---\n", policy);
+
+    a = anon_conn(env);
+    CHECK(a->dialect == 0x0300,
+          "%s_bind_null: null session dialect 0x%04x (want 0x0300)",
+          policy, a->dialect);
+    smb2w_derive_signing_key(a->dialect, zero16, NULL, key);
+
+    b       = smb2_conn_open(env);
+    b->wire = NULL;
+    st      = smb2_negotiate(b);
+    CHECK(st == ST_SUCCESS, "%s_bind_null: NEGOTIATE -> 0x%08x", policy, st);
+    st = smb2c_session_setup_bind_leg(b, a->session_id, key, 1);
+    CHECK(st == ST_NOT_SUPPORTED,
+          "%s_bind_null_signed: bind leg -> 0x%08x (want 0x%08x)",
+          policy, st, ST_NOT_SUPPORTED);
+
+    c       = smb2_conn_open(env);
+    c->wire = NULL;
+    st      = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS, "%s_bind_null: NEGOTIATE -> 0x%08x", policy, st);
+    st = smb2c_session_setup_bind_leg(c, a->session_id, key, 0);
+    CHECK(st == ST_INVALID_PARAMETER,
+          "%s_bind_null_unsigned: bind leg -> 0x%08x (want 0x%08x)",
+          policy, st, ST_INVALID_PARAMETER);
+
+    st = smb2_tree_connect(a, IPC_UNC);
+    CHECK(st == ST_SUCCESS,
+          "%s_bind_null_survives: null session TREE_CONNECT IPC$ -> 0x%08x",
+          policy, st);
+} /* probe_bind_to_null */
+
 int
 main(
     int   argc,
@@ -612,9 +660,11 @@ main(
     if (opts.anon_policy == SMB2_ANON_SHARE_DEFAULT) {
         probe_defaults(&env);
         probe_inprogress_compound(&env, "defaults");
+        probe_bind_to_null(&env, "defaults");
     } else {
         probe_acl(&env, probe_admitted(&env));
         probe_inprogress_compound(&env, "on");
+        probe_bind_to_null(&env, "on");
         probe_durable_owner(&env);
         probe_replay_owner(&env);
         probe_previous_session_owner(&env);
