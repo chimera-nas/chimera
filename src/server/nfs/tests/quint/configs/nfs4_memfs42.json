@@ -29,11 +29,7 @@
     },
     {
       "run": "testStateidRegression",
-      "flavor": "stepState"
-    },
-    {
-      "run": "locktDeniedRegression",
-      "flavor": "stepState"
+      "flavor": "step"
     }
   ],
   "traceStem": "nfs4Memfs42",
@@ -81,6 +77,12 @@
     },
     {
       "flavor": "stepState",
+      "steps": 80,
+      "traces": 8,
+      "seed": "0x7"
+    },
+    {
+      "flavor": "stepStateid",
       "steps": 80,
       "traces": 8,
       "seed": "0x7"

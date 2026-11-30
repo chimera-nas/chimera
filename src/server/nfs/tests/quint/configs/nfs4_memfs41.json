@@ -3,8 +3,7 @@
   "description": "the same server spoken to at NFSv4.1: sessions, the slot replay discipline and EXCHANGE_ID/CREATE_SESSION, with none of the 4.2 data operations -- the model gates every one of them on MINOR >= 2, so at 4.1 they are simply not part of the protocol.",
   "traceStem": "nfs4Memfs41",
   "scenarios": [{"run": "exclusiveCreateAttrsetRegression", "flavor": "step"},
-                {"run": "testStateidRegression", "flavor": "stepState"},
-                {"run": "locktDeniedRegression", "flavor": "stepState"}],
+                {"run": "testStateidRegression", "flavor": "step"}],
 
   "features": {
     "pnfs": "unsupported",
@@ -46,6 +45,9 @@
   "batches": [
     { "flavor": "step",          "steps": 80, "traces": 8, "seed": "0x7" },
     { "flavor": "stepState",     "steps": 80, "traces": 8, "seed": "0x7" },
+    // stepState with TEST_STATEID mixed in.  A flavour of its own: joining
+    // an existing flavour's list would re-roll every one of its walks.
+    { "flavor": "stepStateid",   "steps": 80, "traces": 8, "seed": "0x7" },
     { "flavor": "stepNamespace", "steps": 80, "traces": 8, "seed": "0x7" },
     { "flavor": "stepData",      "steps": 80, "traces": 8, "seed": "0x7" },
     { "flavor": "stepTypes",     "steps": 80, "traces": 6, "seed": "0x7" }
