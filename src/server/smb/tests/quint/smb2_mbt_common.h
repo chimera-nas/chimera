@@ -3019,6 +3019,45 @@ smb2_session_setup(struct smb2_conn *c)
     return smb2_session_setup_as(c, SMB2W_USER, SMB2W_PASSWORD);
 } /* smb2_session_setup */
 
+/* The first leg of a channel bind (MS-SMB2 3.2.4.2.3): a SESSION_SETUP with
+ * SMB2_SESSION_FLAG_BINDING set, whose header SessionId names the session to
+ * bind to and whose token is an NTLM NEGOTIATE.  Signed with `signing_key`
+ * when `sign` is set; the caller supplies the key because this connection has
+ * no session of its own.  Returns the status.  The connection is left with
+ * signing off and no reply signature is checked, since an error reply to a
+ * bind need not be signed. */
+static inline uint32_t
+smb2c_session_setup_bind_leg(
+    struct smb2_conn *c,
+    uint64_t          target_session_id,
+    const uint8_t     signing_key[16],
+    int               sign)
+{
+    uint8_t  blob[64];
+    uint8_t *body;
+    int      b, n;
+
+    c->session_id = target_session_id;
+    b             = smb2c_begin(c, SMB2_SESSION_SETUP, 0);
+    body          = c->sbuf + b;
+    n             = ntlm_type1(blob);
+
+    p16(body, 0, 25);                   /* StructureSize */
+    body[2] = 0x01;                     /* Flags = SMB2_SESSION_FLAG_BINDING */
+    body[3] = 1;                        /* SecurityMode = SIGNING_ENABLED */
+    p16(body, 12, SMB2_HDR_SIZE + 24);  /* SecurityBufferOffset */
+    p16(body, 14, (uint16_t) n);        /* SecurityBufferLength */
+    memcpy(body + 24, blob, n);
+
+    if (sign) {
+        memcpy(c->signing_key, signing_key, 16);
+        c->signing_on = 1;
+    }
+    smb2c_send(c, 24 + n);
+    c->signing_on = 0;
+    return smb2c_wait(c);
+} /* smb2c_session_setup_bind_leg */
+
 /* ---- TREE_CONNECT ------------------------------------------------------- */
 
 static inline uint32_t
