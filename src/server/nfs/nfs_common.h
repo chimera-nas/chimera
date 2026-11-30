@@ -369,8 +369,8 @@ struct nfs4_table_metrics {
     /* Sessions by lifecycle state, one series per state (HYDRATING, ACTIVE,
      * RETIRING, RECLAIMABLE), so a session stuck retiring shows up. */
     struct prometheus_gauge          *by_state_gauge;
-    struct prometheus_gauge_series   *by_state_series[4];
-    struct prometheus_gauge_instance *by_state[4];
+    struct prometheus_gauge_series   *by_state_series[NFS4_SESSION_NSTATES];
+    struct prometheus_gauge_instance *by_state[NFS4_SESSION_NSTATES];
 };
 
 /* The NFSv4.0 reply cache is keyed per connection; see nfs4_v40_drc.{c,h}.
@@ -610,9 +610,10 @@ struct chimera_server_nfs_thread {
 
 struct nfs_request;
 
-/* The request owns one reference on each session it points at.  The setter
- * moves req->session to a new session; the release drops both references
- * and is called from nfs_request_free. */
+/* The request owns one reference on each session it points at (req->session,
+ * req->replay_session, req->admitted_session).  The setter moves req->session
+ * to a new session; the release unadmits the request if it was admitted, then
+ * drops all three references, and is called from nfs_request_free. */
 void nfs4_request_set_session(
     struct nfs_request  *req,
     struct nfs4_session *session);
@@ -667,10 +668,8 @@ nfs_request_free(
     otel_span_end(&req->otel);
     thread->vfs_thread->otel_parent = NULL;
 
+    /* Every exit path funnels here; the release also undoes any admission. */
     nfs4_request_release_sessions(req);
-    /* Every exit path funnels here: the request must be unadmitted. */
-    chimera_nfs_abort_if(req->admitted_session != NULL,
-                         "nfs_request_free: request still admitted");
 
     thread->active_requests--;
     LL_PREPEND(thread->free_requests, req);

@@ -24,6 +24,7 @@
 #include "vfs/vfs_procs.h"
 #include "nfs_common.h"
 #include "nfs4_session.h"
+#include "nfs4_session_internal.h"
 #include "nfs4_lease.h"
 #include "nfs4_recovery.h"
 #include "nfs4_drc.h"

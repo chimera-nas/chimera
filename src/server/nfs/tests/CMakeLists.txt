@@ -151,7 +151,11 @@ target_include_directories(test_replay_slot PRIVATE
     ${NFS_COMMON_INCLUDE_DIR})
 target_link_libraries(test_replay_slot chimera_vfs chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
 add_dependencies(test_replay_slot chimera_nfs_common)
+# Quick tier: it holds the only direct checks for the may_cache gate and the
+# admission back-out, so the merge gate must run it.
+set(CHIMERA_TEST_TIER quick)
 add_test(NAME chimera/server/nfs/replay_slot COMMAND test_replay_slot)
+set(CHIMERA_TEST_TIER extended)
 
 # Replays the traces of the session lifetime model (quint/traces) against the
 # real session code, one ctest per trace: lifecycle state, admitted count,

@@ -9,9 +9,11 @@
 #include <xxhash.h>
 #include "prometheus-c.h"
 #include "nfs4_session.h"
+#include "nfs4_session_internal.h"
 #include "nfs4_state.h"
 #include "nfs4_callback.h"
 #include "nfs4_drc.h"
+#include "nfs4_lease.h"
 #include "nfs_drc_reply.h"
 #include "nfs_internal.h"
 #include "nfs_nlm_state.h"
@@ -92,12 +94,38 @@ nfs4_client_table_init(
     table->nfs4_ct_next_confirm     = 1;
     table->nfs4_ct_reclaim          = NULL;
     table->nfs4_ct_retiring         = NULL;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < NFS4_SESSION_NSTATES; i++) {
         atomic_init(&table->nfs4_ct_state_count[i], 0);
     }
 
     evpl_mutex_init(&table->nfs4_ct_lock, NULL);
 } /* nfs4_client_table_init */
+
+/* Shutdown check for one session about to lose the table's reference (the
+ * server threads are gone, so nothing else moves its counts).  Abort on an
+ * admission leak (admitted work that never finished).  Any other reference
+ * still held is some other holder's leak: report it with the count and carry
+ * on, so a stop does not crash on it.  The debug check that every reference is
+ * classified and the table's is still held applies here as at any retire. */
+static void
+nfs4_session_shutdown_check(struct nfs4_session *session)
+{
+    uint32_t admitted = atomic_load(&session->admitted);
+    uint32_t refs     = atomic_load(&session->refcount);
+
+    nfs4_session_refs_check(session, "nfs4_client_table_free");
+
+    chimera_nfs_abort_if(admitted != 0,
+                         "nfs4_client_table_free: session %p still has %u "
+                         "admitted compound(s) at shutdown (a missed unadmit "
+                         "or back-out)", (void *) session, admitted);
+
+    if (refs > 1) {
+        chimera_nfs_error("nfs4_client_table_free: session %p still holds %u "
+                          "reference(s) besides the table's at shutdown",
+                          (void *) session, refs - 1);
+    }
+} /* nfs4_session_shutdown_check */
 
 void
 nfs4_client_table_free(struct nfs4_client_table *table)
@@ -136,23 +164,34 @@ nfs4_client_table_free(struct nfs4_client_table *table)
     {
         HASH_DELETE(nfs4_session_hh, table->nfs4_ct_sessions, sess);
         nfs4_session_retire(sess);
+        nfs4_session_shutdown_check(sess);
         /* Drop the table's ref.  By this point in shutdown evpl_destroy()
          * has already drained all conns and fired NOTIFY_DISCONNECTED for
-         * each, so no conns hold refs and refcount is exactly 1 -- the
-         * session is freed here. */
+         * each, so normally no other reference is left and the session is
+         * freed here. */
         nfs4_session_put_for(sess, NFS4_REF_TABLE);
     }
 
     /* Retired sessions that never got their cleanup run (no sweep or destroy
-     * came after them): the server threads are gone, so there is no KV or
-     * callback work left to do; only the table's reference remains. */
-    nfs4_session_reclaim_run(NULL, nfs4_client_take_reclaimable_locked(table));
+     * came after them): the server threads are gone, so the KV deletion and
+     * the callback cleanup are skipped; only the table's reference is
+     * dropped. */
+    {
+        struct nfs4_session *list = nfs4_client_take_reclaimable_locked(table);
 
-    chimera_nfs_abort_if(table->nfs4_ct_retiring != NULL ||
-                         atomic_load(&table->nfs4_ct_state_count[NFS4_SESSION_RETIRING]) != 0,
-                         "nfs4_client_table_free: %ld session(s) still RETIRING "
-                         "at shutdown (a missed unadmit or back-out)",
-                         (long) atomic_load(&table->nfs4_ct_state_count[NFS4_SESSION_RETIRING]));
+        for (sess = list; sess; sess = sess->nfs4_session_reclaim_next) {
+            nfs4_session_shutdown_check(sess);
+        }
+        nfs4_session_reclaim_run(NULL, list);
+    }
+
+    /* A session still waiting for admitted work to finish is an admission
+     * leak: nothing is running any more to unadmit it. */
+    chimera_nfs_abort_if(table->nfs4_ct_retiring != NULL,
+                         "nfs4_client_table_free: session %p still has %u "
+                         "admitted compound(s) at shutdown (a missed unadmit "
+                         "or back-out)", (void *) table->nfs4_ct_retiring,
+                         atomic_load(&table->nfs4_ct_retiring->admitted));
 
 #endif /* ifndef __clang_analyzer__ */
 
@@ -1920,15 +1959,20 @@ nfs4_request_set_session(
                          session);
 } /* nfs4_request_set_session */
 
-/* Session cleanup: runs once per session, by whichever thread made
- * RETIRING->RECLAIMABLE (the CAS decides), outside every lock, after which no
+/* Session cleanup: runs once per session, outside every lock, after which no
  * compound is admitted and none can be (admitted == 0 and state is past
- * RETIRING).  It does three things:
+ * RETIRING).  The thread that wins the RETIRING->RECLAIMABLE CAS decides who
+ * runs it: the last unadmit (or back-out) runs it directly; a retirer that wins
+ * only parks the session on nfs4_ct_reclaim, and the cleanup then runs on
+ * whichever thread drains that list (DESTROY_SESSION, the lease sweep, or
+ * shutdown with a NULL thread).  It does three things:
  *
- *   1. Deletes a persistent session's KV record and reply entries.  The
- *      reply writes of compounds admitted on the session are issued before
- *      their unadmit; the delete is issued after them, but those writes are
- *      asynchronous, so one may still land after the delete.
+ *   1. Deletes a persistent session's KV record and reply entries.  Only
+ *      writes issued before the retire can still be in flight, because
+ *      nfs4_session_may_cache refuses new ones once the session leaves ACTIVE;
+ *      the delete is issued after them, but those writes are asynchronous, so
+ *      one may still land after the delete and leaves an orphaned reply key in
+ *      the store.
  *   2. Queues the callback cleanup to the backchannel owner thread.
  *   3. Drops the table's reference.  The cleanup holds that reference until
  *      now, so the session cannot be freed under it.
@@ -1973,7 +2017,8 @@ nfs4_session_reclaim_run(
     }
 } /* nfs4_session_reclaim_run */
 
-void
+/* Bookkeeping for a state move that this thread just made (per-state counts). */
+static void
 nfs4_session_state_moved(
     struct nfs4_session *session,
     uint32_t             from,
@@ -1991,6 +2036,59 @@ nfs4_session_state_moved(
                               memory_order_relaxed);
 } /* nfs4_session_state_moved */
 
+bool
+nfs4_session_edge_legal(
+    uint32_t from,
+    uint32_t to)
+{
+    return (from == NFS4_SESSION_HYDRATING && to == NFS4_SESSION_ACTIVE) ||
+           (from == NFS4_SESSION_HYDRATING && to == NFS4_SESSION_RETIRING) ||
+           (from == NFS4_SESSION_ACTIVE && to == NFS4_SESSION_RETIRING) ||
+           (from == NFS4_SESSION_RETIRING && to == NFS4_SESSION_RECLAIMABLE);
+} /* nfs4_session_edge_legal */
+
+bool
+nfs4_session_transition(
+    struct nfs4_session *session,
+    uint32_t             to)
+{
+    uint32_t cur = atomic_load_explicit(&session->state, memory_order_seq_cst);
+
+    for (;;) {
+        if (cur >= to) {
+            /* Already there or beyond: a repeat is a no-op. */
+            return false;
+        }
+        chimera_nfs_abort_if(!nfs4_session_edge_legal(cur, to),
+                             "nfs4 session illegal state edge %u->%u",
+                             cur, to);
+        if (atomic_compare_exchange_strong_explicit(&session->state, &cur, to,
+                                                    memory_order_seq_cst,
+                                                    memory_order_seq_cst)) {
+            nfs4_session_state_moved(session, cur, to);
+            return true;
+        }
+    }
+} /* nfs4_session_transition */
+
+void
+nfs4_session_set_active(struct nfs4_session *session)
+{
+    nfs4_session_transition(session, NFS4_SESSION_ACTIVE);
+} /* nfs4_session_set_active */
+
+bool
+nfs4_session_retire(struct nfs4_session *session)
+{
+    return nfs4_session_transition(session, NFS4_SESSION_RETIRING);
+} /* nfs4_session_retire */
+
+bool
+nfs4_session_set_reclaimable(struct nfs4_session *session)
+{
+    return nfs4_session_transition(session, NFS4_SESSION_RECLAIMABLE);
+} /* nfs4_session_set_reclaimable */
+
 /* Caller holds table->nfs4_ct_lock. */
 static void
 nfs4_session_retiring_link_locked(
@@ -2002,8 +2100,10 @@ nfs4_session_retiring_link_locked(
     if (table->nfs4_ct_retiring) {
         table->nfs4_ct_retiring->nfs4_session_retiring_prev = session;
     }
-    table->nfs4_ct_retiring               = session;
-    session->nfs4_session_retiring_listed = true;
+    table->nfs4_ct_retiring                 = session;
+    session->nfs4_session_retiring_listed   = true;
+    session->nfs4_session_retiring_since_ns = nfs_lease_now_ns();
+    session->nfs4_session_retiring_warned   = false;
 } /* nfs4_session_retiring_link_locked */
 
 /* Caller holds table->nfs4_ct_lock.  No-op if not linked. */
@@ -2030,20 +2130,104 @@ nfs4_session_retiring_unlink_locked(
     session->nfs4_session_retiring_listed = false;
 } /* nfs4_session_retiring_unlink_locked */
 
-static const char *
+/* The one table of state names: the state report reads the name, the by-state
+ * gauge the label (lower case, like every other metric label). */
+static const struct {
+    const char *name;
+    const char *label;
+} nfs4_session_state_names[NFS4_SESSION_NSTATES] = {
+    [NFS4_SESSION_HYDRATING] =   {
+        "HYDRATING", "hydrating"
+    },
+    [NFS4_SESSION_ACTIVE] =      {
+        "ACTIVE", "active"
+    },
+    [NFS4_SESSION_RETIRING] =    {
+        "RETIRING", "retiring"
+    },
+    [NFS4_SESSION_RECLAIMABLE] = {
+        "RECLAIMABLE", "reclaimable"
+    },
+};
+
+const char *
 nfs4_session_state_name(uint32_t state)
 {
-    switch (state) {
-        case NFS4_SESSION_HYDRATING:
-            return "HYDRATING";
-        case NFS4_SESSION_ACTIVE:
-            return "ACTIVE";
-        case NFS4_SESSION_RETIRING:
-            return "RETIRING";
-        default:
-            return "RECLAIMABLE";
-    } /* switch */
+    if (state >= NFS4_SESSION_NSTATES) {
+        return "UNKNOWN";
+    }
+    return nfs4_session_state_names[state].name;
 } /* nfs4_session_state_name */
+
+const char *
+nfs4_session_state_label(uint32_t state)
+{
+    if (state >= NFS4_SESSION_NSTATES) {
+        return "unknown";
+    }
+    return nfs4_session_state_names[state].label;
+} /* nfs4_session_state_label */
+
+int
+nfs4_session_retiring_stuck_check_locked(
+    struct nfs4_client_table *table,
+    uint64_t                  now_ns,
+    uint64_t                  limit_ns)
+{
+    struct nfs4_session *cur;
+    int                  n = 0;
+
+    for (cur = table->nfs4_ct_retiring; cur;
+         cur = cur->nfs4_session_retiring_next) {
+        if (!cur->nfs4_session_retiring_warned &&
+            now_ns > cur->nfs4_session_retiring_since_ns &&
+            now_ns - cur->nfs4_session_retiring_since_ns > limit_ns) {
+            char id[80];
+
+            cur->nfs4_session_retiring_warned = true;
+            chimera_uuid_unparse(cur->nfs4_session_id, id);
+            chimera_nfs_error("NFS4 session %s has been RETIRING for %llu s "
+                              "with %u admitted compound(s): it pins its "
+                              "records and the table's reference until they "
+                              "finish", id,
+                              (unsigned long long) ((now_ns -
+                                                     cur->nfs4_session_retiring_since_ns) /
+                                                    1000000000ULL),
+                              atomic_load_explicit(&cur->admitted,
+                                                   memory_order_relaxed));
+            n++;
+        }
+    }
+
+    return n;
+} /* nfs4_session_retiring_stuck_check_locked */
+
+bool
+nfs4_session_is_draining(
+    struct nfs4_client_table *table,
+    const uint8_t            *sessionid)
+{
+    struct nfs4_session *cur;
+    bool                 found = false;
+
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+
+    for (cur = table->nfs4_ct_retiring; cur && !found;
+         cur = cur->nfs4_session_retiring_next) {
+        found = memcmp(cur->nfs4_session_id, sessionid,
+                       NFS4_SESSIONID_SIZE) == 0;
+    }
+
+    for (cur = table->nfs4_ct_reclaim; cur && !found;
+         cur = cur->nfs4_session_reclaim_next) {
+        found = memcmp(cur->nfs4_session_id, sessionid,
+                       NFS4_SESSIONID_SIZE) == 0;
+    }
+
+    evpl_mutex_unlock(&table->nfs4_ct_lock);
+
+    return found;
+} /* nfs4_session_is_draining */
 
 int
 nfs4_session_report_lookup(
@@ -2871,9 +3055,9 @@ nfs4_replay_slot_finalize(struct nfs_request *req)
     /* NB: at this point req->encoding has already been freed inside
      * send_reply_NFSPROC4_COMPOUND -- do not dereference it. */
 
-    /* If the session has been destroyed under us, the slot table may
-     * still be valid (it lives until the last conn ref is dropped) but
-     * caching the reply is pointless. */
+    /* Cache and persist only while the session is ACTIVE
+     * (nfs4_session_may_cache).  A retired session is never replayed, and a
+     * write now could land after its records are deleted. */
     if (!nfs4_session_may_cache(session)) {
         req->replay_slot = NULL;
         return;

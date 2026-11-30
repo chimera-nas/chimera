@@ -1011,6 +1011,16 @@ chimera_server_create_export(
     uint32_t                              export_id,
     const struct chimera_nfs_export_opts *opts);
 
+/* Per-session state report: returns 0 and fills the lifecycle state name and
+ * the admitted-compound count if the session exists, -1 otherwise.  For
+ * tests and diagnostics. */
+SYMBOL_EXPORT int
+chimera_nfs4_session_dump_lookup(
+    struct chimera_server *server,
+    const uint8_t         *sessionid,
+    const char           **state,
+    uint32_t              *admitted);
+
 SYMBOL_EXPORT int
 chimera_server_export_set_options(
     struct chimera_server *server,
