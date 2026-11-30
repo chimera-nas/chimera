@@ -1407,6 +1407,79 @@ test_previous_session_owner(void)
     }
 } /* test_previous_session_owner */
 
+/* MS-SMB2 3.3.5.2.9: with AllowAnonymousAccess FALSE, a request that verifies
+ * its session on a connection with no non-anonymous logon (ConstrainedConnection
+ * TRUE) disconnects the connection.  NEGOTIATE and SESSION_SETUP do not verify
+ * a session.  ECHO verifies it when signed, or unencrypted with a non-zero
+ * SessionId (3.3.5.17); CANCEL when signed (3.3.5.16). */
+static void
+test_constrained_connection_refused(void)
+{
+    static const struct {
+        const char *name;
+        int         allow;
+        uint32_t    flags;
+        uint16_t    command;
+        uint32_t    hdr_flags;
+        uint64_t    session_id;
+        int         encrypted;
+        int         want;
+    } cases[] = {
+        { "allowed: TREE_CONNECT on a constrained connection, setting on",
+          1, 0, SMB2_TREE_CONNECT, 0, 7, 0, 0 },
+        { "allowed: signed ECHO on a constrained connection, setting on",
+          1, 0, SMB2_ECHO, SMB2_FLAGS_SIGNED, 7, 0, 0 },
+        { "kept: TREE_CONNECT after a real logon",
+          0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_TREE_CONNECT, 0, 7, 0, 0 },
+        { "kept: CREATE after a real logon",
+          0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_CREATE, 0, 7, 0, 0 },
+        { "kept: LOGOFF after a real logon",
+          0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_LOGOFF, 0, 7, 0, 0 },
+        { "kept: signed ECHO after a real logon",
+          0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_ECHO, SMB2_FLAGS_SIGNED, 7, 0, 0 },
+        { "closed: TREE_CONNECT on a constrained connection",
+          0, 0, SMB2_TREE_CONNECT, 0, 7, 0, 1 },
+        { "closed: CREATE on a constrained connection",
+          0, 0, SMB2_CREATE, 0, 7, 0, 1 },
+        { "closed: LOGOFF on a constrained connection",
+          0, 0, SMB2_LOGOFF, 0, 7, 0, 1 },
+        { "closed: IOCTL on a constrained connection",
+          0, 0, SMB2_IOCTL, 0, 7, 0, 1 },
+        { "closed: WRITE on a constrained connection",
+          0, 0, SMB2_WRITE, 0, 7, 0, 1 },
+        { "kept: NEGOTIATE on a constrained connection",
+          0, 0, SMB2_NEGOTIATE, 0, 0, 0, 0 },
+        { "kept: SESSION_SETUP on a constrained connection",
+          0, 0, SMB2_SESSION_SETUP, 0, 7, 0, 0 },
+        { "kept: unsigned ECHO with SessionId 0 on a constrained connection",
+          0, 0, SMB2_ECHO, 0, 0, 0, 0 },
+        { "kept: unsigned encrypted ECHO with a SessionId on a constrained connection",
+          0, 0, SMB2_ECHO, 0, 7, 1, 0 },
+        { "closed: unsigned unencrypted ECHO with a SessionId on a constrained connection",
+          0, 0, SMB2_ECHO, 0, 7, 0, 1 },
+        { "closed: signed ECHO on a constrained connection",
+          0, 0, SMB2_ECHO, SMB2_FLAGS_SIGNED, 7, 1, 1 },
+        { "kept: unsigned CANCEL on a constrained connection",
+          0, 0, SMB2_CANCEL, 0, 7, 0, 0 },
+        { "closed: signed CANCEL on a constrained connection",
+          0, 0, SMB2_CANCEL, SMB2_FLAGS_SIGNED, 7, 0, 1 },
+    };
+    unsigned int i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (chimera_smb_conn_constrained_refused(cases[i].allow, cases[i].flags,
+                                                 cases[i].command,
+                                                 cases[i].hdr_flags,
+                                                 cases[i].session_id,
+                                                 cases[i].encrypted) ==
+            cases[i].want) {
+            TEST_PASS(cases[i].name);
+        } else {
+            TEST_FAIL(cases[i].name);
+        }
+    }
+} /* test_constrained_connection_refused */
+
 int
 main(
     int   argc,
@@ -1459,6 +1532,9 @@ main(
     test_durable_owner_anonymous();
     test_durable_replay_owner();
     test_previous_session_owner();
+
+    fprintf(stderr, "=== Connection policy ===\n");
+    test_constrained_connection_refused();
 
     fprintf(stderr, "\nTotal: %d passed, %d failed\n", passed, failed);
     return failed == 0 ? 0 : 1;

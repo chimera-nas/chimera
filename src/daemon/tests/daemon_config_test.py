@@ -331,9 +331,16 @@ def main():
              ("config: server.protocols.smb.encryption: invalid value",
               "config: exports./e.acess: unknown parameter")),
         ])
-        # The per-share anonymous_access key opens a share to null sessions,
-        # so a value that is not a boolean must stop the daemon rather than be
-        # read as one by accident.
+        # The anonymous-access keys close something, so a value that is not a
+        # boolean must stop the daemon rather than leave anonymous logons
+        # admitted.
+        for label, value, got in [("string", "false", "a string"), ("integer", 0, "an integer"),
+                                  ("object", {}, "an object")]:
+            cases.append((f"allow_anonymous_access {label}", {"/e": {"path": "/data"}},
+                          protocol("smb", {"enabled": True, "allow_anonymous_access": value}),
+                          None,
+                          "config: server.protocols.smb.allow_anonymous_access: "
+                          f"expected a boolean, got {got}"))
         for label, value in [("string", "true"), ("integer", 1)]:
             cases.append((f"share anonymous_access {label}", {"/e": {"path": "/data"}},
                           protocol("smb", {"enabled": True}),
@@ -505,13 +512,14 @@ def main():
                 print(log.read().decode("utf-8", errors="replace"))
                 remove_certificates(proc.pid)
 
-        # The per-share anonymous_access key is read from JSON.  SMB runs only
-        # on a server that is not a pNFS data server, so this is a run of its
-        # own: each share's value is reported back by the shares API and the
-        # config dump.
+        # Both anonymous-access keys are read from JSON.  SMB runs only on a
+        # server that is not a pNFS data server, so this is a run of its own:
+        # the server setting off is logged at startup, and each share's value
+        # is reported back by the shares API and the config dump.
         write_config({"/e": {"path": "/data"}},
                      deep_merge(protocol("nfs", {"data_server": False}),
-                                protocol("smb", {"enabled": True, "port": smb_port})),
+                                protocol("smb", {"enabled": True, "port": smb_port,
+                                                 "allow_anonymous_access": False})),
                      {"shares": {"guest": {"path": "/data", "anonymous_access": True},
                                  "members": {"path": "/data", "anonymous_access": False},
                                  "plain": {"path": "/data"}}})
@@ -551,6 +559,10 @@ def main():
                 print("PASS: share anonymous_access read and reported", flush=True)
                 proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
                 assert proc.wait(timeout=30) == 0, "daemon shutdown failed"
+                log.seek(0)
+                text = log.read().decode("utf-8", errors="replace")
+                assert "SMB anonymous access: off" in text, text
+                print("PASS: allow_anonymous_access false read and logged", flush=True)
             finally:
                 if proc.poll() is None:
                     proc.kill()

@@ -268,6 +268,9 @@ struct chimera_smb_config {
      * server.protocols.smb.leases / server.protocols.smb.oplocks. */
     int                            leases;
     int                            oplocks;
+    /* MS-SMB2 AllowAnonymousAccess (3.3.1.5); see
+     * chimera_smb_conn_constrained_refused.  Default 1. */
+    int                            allow_anonymous_access;
     /* When set, CHANGE_NOTIFY is disabled for the server's shares: the
      * handler returns STATUS_NOT_IMPLEMENTED immediately instead of arming
      * a watch (the "change notify = no" share behaviour Windows exposes;
@@ -1453,6 +1456,45 @@ struct chimera_smb_session_handle {
  * the null session's zero-derived key like any other (anon-encryption2). */
 #define CHIMERA_SMB_CONN_FLAG_AUTHENTICATED         0x04
 
+/* MS-SMB2 3.3.5.2.9: "If the server implements the SMB 3.x dialect family,
+ * Connection.ConstrainedConnection is TRUE and AllowAnonymousAccess is FALSE,
+ * the server MUST disconnect the connection."  A connection is constrained
+ * until a non-anonymous logon succeeds on it (3.3.1.7), i.e. until
+ * CHIMERA_SMB_CONN_FLAG_AUTHENTICATED is set; the flag is never cleared.  The
+ * rule belongs to verifying a request's session.  NEGOTIATE and SESSION_SETUP
+ * never do that.  ECHO does when it is signed, or unencrypted with a non-zero
+ * SessionId (3.3.5.17); CANCEL does when it is signed (3.3.5.16).
+ * `hdr_flags` and `session_id` are the request's SMB2 header Flags and
+ * SessionId; `received_encrypted` is whether it arrived in a TRANSFORM
+ * header.  Returns 1 when the request must close the connection. */
+static inline int
+chimera_smb_conn_constrained_refused(
+    int      allow_anonymous_access,
+    uint32_t conn_flags,
+    uint16_t command,
+    uint32_t hdr_flags,
+    uint64_t session_id,
+    int      received_encrypted)
+{
+    if (allow_anonymous_access ||
+        (conn_flags & CHIMERA_SMB_CONN_FLAG_AUTHENTICATED)) {
+        return 0;
+    }
+
+    switch (command) {
+        case SMB2_NEGOTIATE:
+        case SMB2_SESSION_SETUP:
+            return 0;
+        case SMB2_ECHO:
+            return (hdr_flags & SMB2_FLAGS_SIGNED) ||
+                   (!received_encrypted && session_id != 0);
+        case SMB2_CANCEL:
+            return (hdr_flags & SMB2_FLAGS_SIGNED) != 0;
+        default:
+            return 1;
+    } /* switch */
+} /* chimera_smb_conn_constrained_refused */
+
 /* Whether `share` refuses a session with `session_flags`: a null session
  * (anonymous logon) reaches a disk share only when that share allows it
  * (anonymous_access).  `share` NULL is IPC$, open to every session.  Asked at
@@ -1481,6 +1523,7 @@ chimera_smb_share_refuses_session(
 
 struct chimera_smb_notify_request;
 struct chimera_smb_lsarpc_pending;
+
 
 /* Ceiling on the credit balance the server will let a single connection
  * accumulate.  A response grants the credits the client asked for, but never so
