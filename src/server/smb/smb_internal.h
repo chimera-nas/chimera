@@ -266,6 +266,9 @@ struct chimera_smb_config {
      * 1 = grant on request.  Both default off; opt in via smb_leases/smb_oplocks. */
     int                            leases;
     int                            oplocks;
+    /* MS-SMB2 AllowAnonymousAccess (3.3.1.5); see
+     * chimera_smb_conn_constrained_refused.  Default 1. */
+    int                            allow_anonymous_access;
     /* When set, CHANGE_NOTIFY is disabled for the server's shares: the
      * handler returns STATUS_NOT_IMPLEMENTED immediately instead of arming
      * a watch (the "change notify = no" share behaviour Windows exposes;
@@ -1416,20 +1419,50 @@ struct chimera_smb_session_handle {
  * the null session's zero-derived key like any other (anon-encryption2). */
 #define CHIMERA_SMB_CONN_FLAG_AUTHENTICATED         0x04
 
+/* MS-SMB2 3.3.5.2.9: "If the server implements the SMB 3.x dialect family,
+ * Connection.ConstrainedConnection is TRUE and AllowAnonymousAccess is FALSE,
+ * the server MUST disconnect the connection."  A connection is constrained
+ * until a non-anonymous logon succeeds on it (3.3.1.7), i.e. until
+ * CHIMERA_SMB_CONN_FLAG_AUTHENTICATED is set; the flag is never cleared.  The
+ * rule belongs to verifying a request's session, which NEGOTIATE,
+ * SESSION_SETUP, ECHO and CANCEL do not do.  Returns 1 when the request must
+ * close the connection. */
+static inline int
+chimera_smb_conn_constrained_refused(
+    int      allow_anonymous_access,
+    uint32_t conn_flags,
+    uint16_t command)
+{
+    if (allow_anonymous_access ||
+        (conn_flags & CHIMERA_SMB_CONN_FLAG_AUTHENTICATED)) {
+        return 0;
+    }
+
+    switch (command) {
+        case SMB2_NEGOTIATE:
+        case SMB2_SESSION_SETUP:
+        case SMB2_ECHO:
+        case SMB2_CANCEL:
+            return 0;
+        default:
+            return 1;
+    } /* switch */
+} /* chimera_smb_conn_constrained_refused */
+
 /* Bits identifying which negotiate contexts the client sent (and that we
  * accepted on the wire). Phase 0 records this so unit tests can assert
  * dispatch behavior; Phase 2/4/5 will consume conn->negotiated.* values. */
-#define CHIMERA_SMB_NEGOTIATE_CTX_PREAUTH           (1u << 0)
-#define CHIMERA_SMB_NEGOTIATE_CTX_ENCRYPTION        (1u << 1)
-#define CHIMERA_SMB_NEGOTIATE_CTX_COMPRESSION       (1u << 2)
-#define CHIMERA_SMB_NEGOTIATE_CTX_NETNAME           (1u << 3)
-#define CHIMERA_SMB_NEGOTIATE_CTX_TRANSPORT         (1u << 4)
-#define CHIMERA_SMB_NEGOTIATE_CTX_RDMA_TRANSFORM    (1u << 5)
-#define CHIMERA_SMB_NEGOTIATE_CTX_SIGNING           (1u << 6)
+#define CHIMERA_SMB_NEGOTIATE_CTX_PREAUTH        (1u << 0)
+#define CHIMERA_SMB_NEGOTIATE_CTX_ENCRYPTION     (1u << 1)
+#define CHIMERA_SMB_NEGOTIATE_CTX_COMPRESSION    (1u << 2)
+#define CHIMERA_SMB_NEGOTIATE_CTX_NETNAME        (1u << 3)
+#define CHIMERA_SMB_NEGOTIATE_CTX_TRANSPORT      (1u << 4)
+#define CHIMERA_SMB_NEGOTIATE_CTX_RDMA_TRANSFORM (1u << 5)
+#define CHIMERA_SMB_NEGOTIATE_CTX_SIGNING        (1u << 6)
 
 struct chimera_smb_notify_request;
 
-#define CHIMERA_SMB_RPC_MAX_HANDLES                 16
+#define CHIMERA_SMB_RPC_MAX_HANDLES              16
 
 /* Ceiling on the credit balance the server will let a single connection
  * accumulate.  A response grants the credits the client asked for, but never so
@@ -1439,7 +1472,7 @@ struct chimera_smb_notify_request;
  * default `smb2 max credits`; the credits.c tests require >= 8192 grantable.
  * Defined here (ahead of struct chimera_smb_conn) because the connection's
  * sequence-window bitmap is sized to it. */
-#define CHIMERA_SMB_MAX_CREDITS                     8192
+#define CHIMERA_SMB_MAX_CREDITS                  8192
 
 struct chimera_smb_conn {
 #ifdef CHIMERA_HAVE_GSSAPI

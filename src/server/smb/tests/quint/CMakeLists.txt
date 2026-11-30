@@ -384,7 +384,7 @@ add_executable(smb2_anon_probe smb2_anon_probe.c)
 target_include_directories(smb2_anon_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(smb2_anon_probe chimera_server chimera_metrics chimera_crypto)
 
-foreach(policy defaults on)
+foreach(policy defaults on closed)
     add_test(NAME chimera/server/smb/mbt/anon_probe_${policy}_memfs
         COMMAND $<TARGET_FILE:smb2_anon_probe> --policy ${policy})
     set_tests_properties(chimera/server/smb/mbt/anon_probe_${policy}_memfs PROPERTIES

@@ -290,6 +290,7 @@ chimera_smb_server_init(
     shared->config.compression                  = chimera_server_config_get_smb_compression(config);
     shared->config.leases                       = chimera_server_config_get_smb_leases(config);
     shared->config.oplocks                      = chimera_server_config_get_smb_oplocks(config);
+    shared->config.allow_anonymous_access       = chimera_server_config_get_smb_allow_anonymous_access(config);
     shared->config.notify_disabled              = chimera_server_config_get_smb_notify_disabled(config);
     shared->config.acl_inherited_canonicalize   = chimera_server_config_get_smb_acl_inherited_canonicalize(config);
     shared->config.mode_from_sid                = chimera_server_config_get_smb_mode_from_sid(config);
@@ -1251,6 +1252,46 @@ chimera_smb_complete_request(
     chimera_smb_compound_advance(compound);
 } /* chimera_smb_complete_request */
 
+/* Release the request payloads that parsing took and that only a command's
+ * handler would otherwise release, for every request of `compound` from
+ * `first` on.  For a compound torn down before those requests ran.  A request
+ * whose parse failed took nothing. */
+static void
+chimera_smb_compound_release_payloads(
+    struct chimera_smb_compound *compound,
+    int                          first)
+{
+    struct evpl *evpl = compound->thread->evpl;
+    int          i;
+
+    for (i = first; i < compound->num_requests; i++) {
+        struct chimera_smb_request *request = compound->requests[i];
+
+        if (request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED) {
+            continue;
+        }
+
+        switch (request->smb2_hdr.command) {
+            case SMB2_WRITE:
+                evpl_iovecs_release(evpl, request->write.iov,
+                                    request->write.niov);
+                break;
+            case SMB2_SESSION_SETUP:
+                evpl_iovecs_release(evpl, request->session_setup.input_iov,
+                                    request->session_setup.input_niov);
+                break;
+            case SMB2_IOCTL:
+                if (request->ioctl.ctl_code == SMB2_FSCTL_TRANSCEIVE_PIPE) {
+                    evpl_iovecs_release(evpl, request->ioctl.input_iov,
+                                        request->ioctl.input_niov);
+                }
+                break;
+            default:
+                break;
+        } /* switch */
+    }
+} /* chimera_smb_compound_release_payloads */
+
 static inline void
 chimera_smb_compound_advance(struct chimera_smb_compound *compound)
 {
@@ -1275,6 +1316,25 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
     /* Open a span for this request (child of the aggregate span) and re-point
      * the VFS parent at it so the request's VFS work nests under it. */
     smb_trace_op_begin(compound, request);
+
+    /* MS-SMB2 3.3.5.2.9, the first rule of verifying a request's session:
+     * with AllowAnonymousAccess FALSE, a connection on which no non-anonymous
+     * logon has succeeded is disconnected.  Checked here, as each request is
+     * dispatched, so that a real logon earlier in the same compound counts.
+     * No reply: the compound is dropped with the payloads of the requests it
+     * has not run, and the connection closed. */
+    if (unlikely(chimera_smb_conn_constrained_refused(
+                     compound->thread->shared->config.allow_anonymous_access,
+                     compound->conn->flags, request->smb2_hdr.command))) {
+        struct chimera_server_smb_thread *thread = compound->thread;
+        struct chimera_smb_conn          *conn   = compound->conn;
+
+        chimera_smb_compound_release_payloads(compound,
+                                              compound->complete_requests);
+        chimera_smb_compound_free(thread, compound);
+        evpl_close(thread->evpl, conn->bind);
+        return;
+    }
 
     if (request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS) {
         /* A related request inherits the session and tree from the preceding

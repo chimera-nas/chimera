@@ -15,6 +15,10 @@
  * harness default), so this one is the only place a share's default is
  * exercised.  --policy picks the harness share's configuration: defaults
  * (off) or on.
+ *
+ * Above it sits the server-wide AllowAnonymousAccess (MS-SMB2 3.3.1.5), on by
+ * default.  --policy closed turns it off, with the harness share still
+ * allowing anonymous access, so only the server setting can refuse.
  */
 
 #include "smb2_mbt_common.h"
@@ -500,6 +504,124 @@ probe_bind_to_null(
           policy, st);
 } /* probe_bind_to_null */
 
+/* Pump until a reply lands or the server drops the connection: 1 for a
+ * reply, 0 for a drop, -1 for the wedge ceiling.  The harness's own waits
+ * treat a drop as fatal; here it is the expected outcome. */
+static int
+pump_reply_or_drop(struct smb2_conn *c)
+{
+    uint64_t deadline = smb2c_now_ms() + SMB2C_HANG_MS;
+
+    while (!c->reply_ready && !c->disconnected) {
+        smb2_pump(c->env);
+        if (smb2c_now_ms() >= deadline) {
+            return -1;
+        }
+    }
+    return c->reply_ready ? 1 : 0;
+} /* pump_reply_or_drop */
+
+/* TREE_CONNECT to `unc` without the harness's fatal wait. */
+static int
+tree_connect_or_drop(
+    struct smb2_conn *c,
+    const char       *unc)
+{
+    int      b    = smb2c_begin(c, SMB2_TREE_CONNECT, 0);
+    uint8_t *body = c->sbuf + b;
+    int      plen = utf16le(unc, body + 8);
+
+    p16(body, 0, 9);                    /* StructureSize */
+    p16(body, 4, SMB2_HDR_SIZE + 8);    /* PathOffset */
+    p16(body, 6, plen);                 /* PathLength */
+    smb2c_send(c, 8 + plen);
+    return pump_reply_or_drop(c);
+} /* tree_connect_or_drop */
+
+/* MS-SMB2 3.3.5.2.9: with AllowAnonymousAccess FALSE, a request that verifies
+ * its session on a connection where no non-anonymous logon has succeeded
+ * (ConstrainedConnection TRUE) disconnects the connection, with no reply.
+ * NEGOTIATE and SESSION_SETUP still work, so the null logon itself succeeds;
+ * its first TREE_CONNECT is what closes the connection.  A connection that
+ * has had a real logon is no longer constrained, so its null session's
+ * requests work. */
+static void
+probe_server_closed(struct smb2_env *env)
+{
+    static const struct smb2_wire_profile w = {
+        .name = "anon", .max_dialect = 0x0300, .ntlmv2 = 1
+    };
+    struct smb2_conn                     *anon, *user, *mixed;
+    uint64_t                              null_id;
+    uint32_t                              st;
+    int                                   r;
+
+    printf("# --- closed: the server does not allow anonymous access ---\n");
+
+    anon = anon_conn(env);
+    r    = tree_connect_or_drop(anon, IPC_UNC);
+    CHECK(r == 0,
+          "closed_null_dropped: null session TREE_CONNECT IPC$ -> %s "
+          "(want the connection closed)",
+          r == 1 ? "a reply" : r == 0 ? "connection closed" : "no reply, no close");
+
+    user = user_conn(env);
+    CHECK(user != NULL, "closed_user_admitted: user TREE_CONNECT share");
+
+    /* One compound: the refused TREE_CONNECT, then a WRITE carrying a
+     * payload.  The WRITE never runs, so the server must release its payload
+     * when it drops the compound. */
+    {
+        struct smb2_conn *cc = anon_conn(env);
+        uint8_t          *h1 = cc->sbuf + 4, *h2, *b1, *b2;
+        int               next, plen, wlen = 65536;
+
+        b1   = cc->sbuf + smb2c_begin(cc, SMB2_TREE_CONNECT, 0);
+        plen = utf16le(IPC_UNC, b1 + 8);
+        p16(b1, 0, 9);                      /* StructureSize */
+        p16(b1, 4, SMB2_HDR_SIZE + 8);      /* PathOffset */
+        p16(b1, 6, (uint16_t) plen);        /* PathLength */
+        next = (SMB2_HDR_SIZE + 8 + plen + 7) & ~7;
+        p32(h1, 20, (uint32_t) next);       /* NextCommand */
+
+        h2 = h1 + next;
+        memset(h2, 0, SMB2_HDR_SIZE + 48 + wlen);
+        memcpy(h2, h1, 16);                 /* ProtocolId .. CreditRequest */
+        p16(h2, 12, SMB2_WRITE);
+        p64(h2, 24, g64(h1, 24) + 1);       /* MessageId */
+        p64(h2, 40, cc->session_id);
+        b2 = h2 + SMB2_HDR_SIZE;
+        p16(b2, 0, 49);                     /* StructureSize */
+        p16(b2, 2, SMB2_HDR_SIZE + 48);     /* DataOffset */
+        p32(b2, 4, (uint32_t) wlen);        /* Length */
+        memset(b2 + 16, 0xFF, 16);          /* FileId: none */
+        memset(b2 + 48, 0xA5, wlen);
+
+        smb2c_send(cc, next + 48 + wlen);
+        cc->msg_id++;                       /* the WRITE took one more */
+        r = pump_reply_or_drop(cc);
+        CHECK(r == 0,
+              "closed_compound_dropped: TREE_CONNECT + WRITE compound -> %s "
+              "(want the connection closed)",
+              r == 1 ? "a reply" : r == 0 ? "connection closed" : "no reply, no close");
+    }
+
+    mixed             = anon_conn(env);
+    null_id           = mixed->session_id;
+    mixed->wire       = &w;
+    mixed->session_id = 0;
+    st                = smb2_session_setup(mixed);
+    CHECK(st == ST_SUCCESS,
+          "closed_mixed: real SESSION_SETUP after a null one -> 0x%08x", st);
+    mixed->session_id = null_id;
+    r                 = tree_connect_or_drop(mixed, IPC_UNC);
+    st                = r == 1 ? g32(mixed->rbuf + 4, 8) : 0xFFFFFFFFu;
+    CHECK(r == 1 && st == ST_SUCCESS,
+          "closed_mixed_null_admitted: null session TREE_CONNECT IPC$ after a "
+          "real logon -> %s 0x%08x",
+          r == 1 ? "reply" : r == 0 ? "connection closed" : "no reply", st);
+} /* probe_server_closed */
+
 int
 main(
     int   argc,
@@ -530,8 +652,11 @@ main(
         opts.anon_policy = SMB2_ANON_SHARE_DEFAULT;
     } else if (strcmp(policy, "on") == 0) {
         opts.anon_policy = SMB2_ANON_HARNESS;
+    } else if (strcmp(policy, "closed") == 0) {
+        opts.anon_policy        = SMB2_ANON_HARNESS;
+        opts.anon_server_closed = 1;
     } else {
-        fprintf(stderr, "unknown --policy '%s' (defaults|on)\n", policy);
+        fprintf(stderr, "unknown --policy '%s' (defaults|on|closed)\n", policy);
         return 2;
     }
 
@@ -551,7 +676,9 @@ main(
         }
     }
 
-    if (opts.anon_policy == SMB2_ANON_SHARE_DEFAULT) {
+    if (opts.anon_server_closed) {
+        probe_server_closed(&env);
+    } else if (opts.anon_policy == SMB2_ANON_SHARE_DEFAULT) {
         probe_defaults(&env);
         probe_inprogress_compound(&env, "defaults");
         probe_bind_to_null(&env, "defaults");

@@ -135,6 +135,12 @@ chimera_server_config_init(void)
     config->smb_leases  = 0;
     config->smb_oplocks = 0;
 
+    /* MS-SMB2 AllowAnonymousAccess (3.3.1.5), on by default: a connection
+     * with only null sessions may use them, subject to each share's own
+     * anonymous_access.  Off, such a connection is closed at its first
+     * request that verifies a session (3.3.5.2.9). */
+    config->smb_allow_anonymous_access = 1;
+
     /* CHANGE_NOTIFY is enabled by default; the "smb_notify_disabled" flag makes
      * the server reject CHANGE_NOTIFY with STATUS_NOT_IMPLEMENTED. */
     config->smb_notify_disabled = 0;
@@ -565,6 +571,20 @@ chimera_server_config_get_smb_oplocks(const struct chimera_server_config *config
 {
     return config->smb_oplocks;
 } /* chimera_server_config_get_smb_oplocks */
+
+SYMBOL_EXPORT void
+chimera_server_config_set_smb_allow_anonymous_access(
+    struct chimera_server_config *config,
+    int                           allow)
+{
+    config->smb_allow_anonymous_access = allow;
+} /* chimera_server_config_set_smb_allow_anonymous_access */
+
+SYMBOL_EXPORT int
+chimera_server_config_get_smb_allow_anonymous_access(const struct chimera_server_config *config)
+{
+    return config->smb_allow_anonymous_access;
+} /* chimera_server_config_get_smb_allow_anonymous_access */
 
 SYMBOL_EXPORT void
 chimera_server_config_set_smb_notify_disabled(

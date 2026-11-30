@@ -1407,6 +1407,60 @@ test_previous_session_owner(void)
     }
 } /* test_previous_session_owner */
 
+/* MS-SMB2 3.3.5.2.9: with AllowAnonymousAccess FALSE, a request that verifies
+ * its session on a connection with no non-anonymous logon (ConstrainedConnection
+ * TRUE) disconnects the connection.  NEGOTIATE, SESSION_SETUP, ECHO and CANCEL
+ * do not verify a session. */
+static void
+test_constrained_connection_refused(void)
+{
+    static const struct {
+        int         allow;
+        uint32_t    flags;
+        uint16_t    command;
+        int         want;
+        const char *name;
+    } cases[] = {
+        { 1, 0,                                   SMB2_TREE_CONNECT,                                    0,
+          "allowed: TREE_CONNECT on a constrained connection" },
+        { 0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_TREE_CONNECT,                                    0,
+          "closed: TREE_CONNECT after a real logon"                     },
+        { 0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_CREATE,                                          0,
+          "closed: CREATE after a real logon"                                                                      },
+        { 0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_LOGOFF,                                          0,
+          "closed: LOGOFF after a real logon"                                                                                                                 },
+        { 0, 0,                                   SMB2_TREE_CONNECT,                                    1,
+          "closed: TREE_CONNECT on a constrained connection"                                                                                                                                             },
+        { 0, 0,                                   SMB2_CREATE,                                          1,
+          "closed: CREATE on a constrained connection"                                                                                                                                                                                              },
+        { 0, 0,                                   SMB2_LOGOFF,                                          1,
+          "closed: LOGOFF on a constrained connection"                                                                                                                                                                                                                                         },
+        { 0, 0,                                   SMB2_IOCTL,                                           1,
+          "closed: IOCTL on a constrained connection"                                                                                                                                                                                                                                                                                     },
+        { 0, 0,                                   SMB2_WRITE,                                           1,
+          "closed: WRITE on a constrained connection"                                                                                                                                                                                                                                                                                                                                },
+        { 0, 0,                                   SMB2_NEGOTIATE,                                       0,
+          "closed: NEGOTIATE on a constrained connection"                                                                                                                                                                                                                                                                                                                                                                       },
+        { 0, 0,                                   SMB2_SESSION_SETUP,                                   0,
+          "closed: SESSION_SETUP on a constrained connection"                                                                                                                                                                                                                                                                                                                                                                                                              },
+        { 0, 0,                                   SMB2_ECHO,                                            0,
+          "closed: ECHO on a constrained connection"                                                                                                                                                                                                                                                                                                                                                                                                                                                                  },
+        { 0, 0,                                   SMB2_CANCEL,                                          0,
+          "closed: CANCEL on a constrained connection"                                                                                                                                                                                                                                                                                                                                                                                                                                                                },
+    };
+    unsigned int i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (chimera_smb_conn_constrained_refused(cases[i].allow, cases[i].flags,
+                                                 cases[i].command) ==
+            cases[i].want) {
+            TEST_PASS(cases[i].name);
+        } else {
+            TEST_FAIL(cases[i].name);
+        }
+    }
+} /* test_constrained_connection_refused */
+
 int
 main(
     int   argc,
@@ -1459,6 +1513,9 @@ main(
     test_durable_owner_anonymous();
     test_durable_replay_owner();
     test_previous_session_owner();
+
+    fprintf(stderr, "=== Connection policy ===\n");
+    test_constrained_connection_refused();
 
     fprintf(stderr, "\nTotal: %d passed, %d failed\n", passed, failed);
     return failed == 0 ? 0 : 1;

@@ -188,6 +188,15 @@ chimera_server_config_get_smb_oplocks(
     const struct chimera_server_config *config);
 
 SYMBOL_EXPORT void
+chimera_server_config_set_smb_allow_anonymous_access(
+    struct chimera_server_config *config,
+    int                           allow);
+
+SYMBOL_EXPORT int
+chimera_server_config_get_smb_allow_anonymous_access(
+    const struct chimera_server_config *config);
+
+SYMBOL_EXPORT void
 chimera_server_config_set_smb_notify_disabled(
     struct chimera_server_config *config,
     int                           disabled);
