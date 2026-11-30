@@ -989,7 +989,7 @@ test_reclaim_complete_persisted(void)
     kv_env_init(&env);
     session = calloc(1, sizeof(*session));
     CHECK(session);
-    atomic_init(&session->destroyed, false);
+    atomic_init(&session->state, NFS4_SESSION_ACTIVE);
     atomic_init(&session->refcount, 1);
     memset(session->nfs4_session_id, 0x3C, NFS4_SESSIONID_SIZE);
     memset(&srec, 0, sizeof(srec));
@@ -1019,7 +1019,7 @@ test_reclaim_complete_persisted(void)
     memset(session->nfs4_session_id, 0x3E, NFS4_SESSIONID_SIZE);
     key_len = nfs_kv_session_key(key, session->nfs4_session_id);
     kv_put(&env, key, key_len, val, val_len);
-    atomic_store(&session->destroyed, true);
+    nfs4_session_retire(session);
     CHECK(persist_rc(&env, session));
     memset(&w, 0, sizeof(w));
     chimera_vfs_get_key(env.vfs_thread, key, key_len, kv_get_done, &w);

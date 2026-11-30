@@ -350,6 +350,22 @@ nfs_server_init(
         tm->sessions_series = prometheus_gauge_create_series(
             tm->sessions_gauge, NULL, NULL, 0);
         tm->sessions = prometheus_gauge_series_create_instance(tm->sessions_series);
+
+        tm->by_state_gauge = prometheus_metrics_create_gauge(
+            metrics, "chimera_nfs4_sessions_by_state",
+            "NFSv4.1 sessions by lifecycle state, including retired sessions "
+            "still referenced");
+        for (int i = 0; i < 4; i++) {
+            static const char *const names[4] = {
+                "hydrating", "active", "retiring", "reclaimable"
+            };
+
+            tm->by_state_series[i] = prometheus_gauge_create_series(
+                tm->by_state_gauge, (const char *[]) { "state" },
+                (const char *[]) { names[i] }, 1);
+            tm->by_state[i] = prometheus_gauge_series_create_instance(
+                tm->by_state_series[i]);
+        }
     }
 
     nfs4_layout_metrics_init(shared);
@@ -469,6 +485,8 @@ nfs_server_init(
     nfs4_v40_drc_install(shared);
     evpl_mutex_init(&shared->nfs4_pnfs_devcache.lock, NULL);
     shared->nfs4_pnfs_devcache.count = 0;
+    evpl_mutex_init(&shared->cb_threads_lock, NULL);
+    shared->cb_threads = NULL;
 
     /* Phase 3: lease defaults.  Per RFC 7530 §10.2.3, the lease_time
      * attribute reported via FATTR4_LEASE_TIME governs how often 4.0 clients
@@ -849,6 +867,7 @@ nfs_server_destroy(void *data)
     nfs_state_table_free(&shared->nfs4_state_table, NULL);
     nfs_layout_table_destroy(&shared->nfs4_layout_table);
     evpl_mutex_destroy(&shared->nfs4_pnfs_devcache.lock);
+    evpl_mutex_destroy(&shared->cb_threads_lock);
 
     nfs_recovery_free(&shared->nfs4_recovery);
     nfs_fh_keyring_free(&shared->nfs_fh_keyring);
@@ -879,6 +898,17 @@ nfs_server_destroy(void *data)
         }
         if (tm->sessions_gauge) {
             prometheus_gauge_destroy(shared->metrics, tm->sessions_gauge);
+        }
+        for (int i = 0; i < 4; i++) {
+            if (tm->by_state[i]) {
+                prometheus_gauge_series_destroy_instance(tm->by_state_series[i], tm->by_state[i]);
+            }
+            if (tm->by_state_series[i]) {
+                prometheus_gauge_destroy_series(tm->by_state_gauge, tm->by_state_series[i]);
+            }
+        }
+        if (tm->by_state_gauge) {
+            prometheus_gauge_destroy(shared->metrics, tm->by_state_gauge);
         }
     }
 
@@ -1153,7 +1183,6 @@ nfs_server_thread_destroy(void *data)
     }
 
     nfs4_cb_layout_retries_destroy(thread);
-    nfs4_cb_thread_destroy(thread);
     chimera_nfs_nlm4_thread_destroy(thread);
 
     if (thread->shared->mount_server) {
@@ -1187,6 +1216,9 @@ nfs_server_thread_destroy(void *data)
     nfs3_drc_thread_destroy(thread);
 
     evpl_rpc2_thread_destroy(thread->rpc2_thread);
+
+    /* After the connections are gone (see nfs4_cb_thread_destroy). */
+    nfs4_cb_thread_destroy(thread);
 
     while (thread->free_requests) {
         req = thread->free_requests;

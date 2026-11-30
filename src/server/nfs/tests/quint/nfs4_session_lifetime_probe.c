@@ -20,6 +20,19 @@
  *   replay    SEQUENCE(S1) + CREATE_SESSION in one COMPOUND, retransmitted:
  *             the retransmit is answered from S1's slot.
  *
+ *   badsession  SEQUENCE on a destroyed session is NFS4ERR_BADSESSION.
+ *   bind        BIND_CONN_TO_SESSION on a destroyed session is
+ *               NFS4ERR_BADSESSION.
+ *   race        a SEQUENCE sent while another connection destroys the session
+ *               either runs (SEQUENCE ok) or is refused with
+ *               NFS4ERR_BADSESSION, never anything else, never a hang.
+ *   admitted    a COMPOUND past SEQUENCE when the session is destroyed
+ *               completes; its retransmit afterwards is NFS4ERR_BADSESSION,
+ *               not a replay of the reply.
+ *   dump        the session's state and admitted count, as the server reports
+ *               them, are RETIRING and nonzero while a COMPOUND is parked on a
+ *               destroyed session, and the session is gone after release.
+ *
  * Sessions are created under SP4_NONE, so any connection may use them.
  */
 
@@ -28,6 +41,16 @@
 #include "server/nfs/nfs4_compound_test_gate.h"
 
 static int failures = 0;
+
+/* The server's per-session state report: the session's lifecycle state name
+ * and admitted-work count.  Returns 0 if the session exists, -1 if not.  Weak
+ * so that the probe still builds and runs where the report does not exist; the
+ * check that needs it then fails. */
+extern int chimera_nfs4_session_dump_lookup(
+    struct chimera_server *server,
+    const uint8_t         *sessionid,
+    const char           **state,
+    uint32_t              *admitted) __attribute__((weak));
 
 static void
 expect(
@@ -104,6 +127,9 @@ sl_reply_cb(
                     break;
                 case OP_DESTROY_SESSION:
                     r->st[i] = op->opdestroy_session.dsr_status;
+                    break;
+                case OP_BIND_CONN_TO_SESSION:
+                    r->st[i] = op->opbind_conn_to_session.bctsr_status;
                     break;
                 case OP_PUTROOTFH:
                     r->st[i] = op->opputrootfh.status;
@@ -531,6 +557,232 @@ check_replay(struct mbt_env *env)
     evpl_rpc2_client_disconnect(env->rpc2_thread, a);
 } /* check_replay */
 
+static void
+check_badsession(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = sl_connect(env);
+    struct evpl_rpc2_conn *b = sl_connect(env);
+    struct sl_session      s1, s2;
+    uint64_t               clientid;
+    uint32_t               csa_seq, st;
+
+    printf("badsession: SEQUENCE after DESTROY_SESSION\n");
+    clientid = sl_exchange_id(env, a, "sl-badsession", &csa_seq);
+    sl_create_session(env, a, clientid, &csa_seq, &s1);
+    sl_create_session(env, b, clientid, &csa_seq, &s2);
+
+    st = sl_sequence(env, a, &s1);
+    expect("badsession", st == NFS4_OK, "SEQUENCE before: %u", st);
+    st = sl_destroy_session(env, b, &s1);
+    expect("badsession", st == NFS4_OK, "DESTROY_SESSION: %u", st);
+    st = sl_sequence(env, a, &s1);
+    expect("badsession", st == NFS4ERR_BADSESSION,
+           "SEQUENCE on the bound connection after: %u", st);
+    st = sl_sequence(env, b, &s1);
+    expect("badsession", st == NFS4ERR_BADSESSION,
+           "SEQUENCE on another connection after: %u", st);
+    st = sl_sequence(env, b, &s2);
+    expect("badsession", st == NFS4_OK, "the other session still works: %u",
+           st);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, b);
+} /* check_badsession */
+
+static uint32_t
+sl_bind(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct sl_session     *sess)
+{
+    static struct sl_reply r;
+    struct nfs_argop4      op;
+
+    memset(&op, 0, sizeof(op));
+    op.argop = OP_BIND_CONN_TO_SESSION;
+    memcpy(op.opbind_conn_to_session.bctsa_sessid, sess->id,
+           NFS4_SESSIONID_SIZE);
+    op.opbind_conn_to_session.bctsa_dir = CDFC4_FORE;
+    sl_send(env, conn, NULL, 0, &op, 1, &r);
+    sl_wait(env, &r);
+    return r.st[0];
+} /* sl_bind */
+
+static void
+check_bind(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = sl_connect(env);
+    struct evpl_rpc2_conn *b = sl_connect(env);
+    struct sl_session      s1, s2;
+    uint64_t               clientid;
+    uint32_t               csa_seq, st;
+
+    printf("bind: BIND_CONN_TO_SESSION on a destroyed session\n");
+    clientid = sl_exchange_id(env, a, "sl-bind", &csa_seq);
+    sl_create_session(env, a, clientid, &csa_seq, &s1);
+    sl_create_session(env, b, clientid, &csa_seq, &s2);
+
+    st = sl_bind(env, b, &s1);
+    expect("bind", st == NFS4_OK, "BIND before DESTROY_SESSION: %u", st);
+    st = sl_destroy_session(env, b, &s2);
+    expect("bind", st == NFS4_OK, "DESTROY_SESSION: %u", st);
+    st = sl_bind(env, b, &s2);
+    expect("bind", st == NFS4ERR_BADSESSION,
+           "BIND on the destroyed session: %u", st);
+    st = sl_sequence(env, a, &s1);
+    expect("bind", st == NFS4_OK, "the other session still works: %u", st);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, b);
+} /* check_bind */
+
+#define SL_RACE_ROUNDS 40
+
+static void
+check_race(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = sl_connect(env);
+    struct evpl_rpc2_conn *b = sl_connect(env);
+    struct sl_session      s1, s2;
+    struct nfs_argop4      op, dop;
+    static struct sl_reply racer, destroyer;
+    uint64_t               clientid;
+    uint32_t               csa_seq;
+    int                    i, bad_racer = 0, ran = 0, refused = 0;
+
+    printf("race: SEQUENCE racing DESTROY_SESSION, %d rounds\n",
+           SL_RACE_ROUNDS);
+    clientid = sl_exchange_id(env, a, "sl-race", &csa_seq);
+    for (i = 0; i < SL_RACE_ROUNDS; i++) {
+        sl_create_session(env, a, clientid, &csa_seq, &s1);
+        sl_create_session(env, b, clientid, &csa_seq, &s2);
+
+        memset(&op, 0, sizeof(op));
+        op.argop = OP_PUTROOTFH;
+        sl_send(env, a, &s1, 0, &op, 1, &racer);
+        memset(&dop, 0, sizeof(dop));
+        dop.argop = OP_DESTROY_SESSION;
+        memcpy(dop.opdestroy_session.dsa_sessionid, s1.id, NFS4_SESSIONID_SIZE);
+        sl_send(env, b, NULL, 0, &dop, 1, &destroyer);
+        sl_wait(env, &destroyer);
+        sl_wait(env, &racer);
+        if (racer.st[0] == NFS4_OK) {
+            ran++;
+        } else if (racer.st[0] == NFS4ERR_BADSESSION) {
+            refused++;
+        } else {
+            bad_racer++;
+        }
+        sl_sequence(env, b, &s2);
+    }
+    expect("race", bad_racer == 0, "SEQUENCE neither ok nor BADSESSION in %d "
+           "rounds (ok %d, refused %d)", bad_racer, ran, refused);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, b);
+} /* check_race */
+
+static void
+check_admitted(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = sl_connect(env);
+    struct evpl_rpc2_conn *b = sl_connect(env);
+    struct sl_session      s1, s2;
+    struct nfs_argop4      op;
+    uint64_t               clientid;
+    uint32_t               csa_seq, st, seq;
+
+    printf("admitted: a COMPOUND past SEQUENCE when its session is "
+           "destroyed\n");
+    clientid = sl_exchange_id(env, a, "sl-admitted", &csa_seq);
+    sl_create_session(env, a, clientid, &csa_seq, &s1);
+    sl_create_session(env, b, clientid, &csa_seq, &s2);
+
+    memset(&op, 0, sizeof(op));
+    op.argop = OP_PUTROOTFH;
+    seq      = s1.seq;
+    atomic_store(&chimera_nfs4_compound_test_gate.armed, 1);
+    sl_send(env, a, &s1, 1, &op, 1, &parked_reply);
+    s1.seq++;
+    if (!sl_pump(env, 10000, 1)) {
+        atomic_store(&chimera_nfs4_compound_test_gate.armed, 0);
+        fprintf(stderr, "the gate did not take the COMPOUND\n");
+        exit(2);
+    }
+    st = sl_destroy_session(env, b, &s1);
+    expect("admitted", st == NFS4_OK, "DESTROY_SESSION: %u", st);
+
+    /* The admitted COMPOUND still holds the destroyed session: a SEQUENCE on
+     * its id must be BADSESSION.  This probe has no KV store, so hydrate never rebuilds
+     * anything here: the early record delete is not covered end to end. */
+    st = sl_sequence(env, b, &s1);
+    expect("admitted", st == NFS4ERR_BADSESSION,
+           "SEQUENCE on the destroyed session while work is admitted: %u", st);
+    sl_release(env);
+    sl_wait(env, &parked_reply);
+    expect("admitted", parked_reply.status == NFS4_OK &&
+           parked_reply.nres == 2 && parked_reply.st[0] == NFS4_OK &&
+           parked_reply.st[1] == NFS4_OK,
+           "the COMPOUND admitted before DESTROY_SESSION completed: %u, "
+           "SEQUENCE %u, PUTROOTFH %u", parked_reply.status,
+           parked_reply.st[0], parked_reply.st[1]);
+
+    /* The same slot and sequence id again, on both connections. */
+    s1.seq = seq;
+    sl_send(env, a, &s1, 1, &op, 1, &second_reply);
+    sl_wait(env, &second_reply);
+    expect("admitted", second_reply.status == NFS4ERR_BADSESSION,
+           "the retransmit on the same connection: %u (not a replay)",
+           second_reply.status);
+    sl_send(env, b, &s1, 1, &op, 1, &second_reply);
+    sl_wait(env, &second_reply);
+    expect("admitted", second_reply.status == NFS4ERR_BADSESSION,
+           "the retransmit on another connection: %u (not a replay)",
+           second_reply.status);
+
+    st = sl_sequence(env, b, &s2);
+    expect("admitted", st == NFS4_OK, "the server still answers: %u", st);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, b);
+} /* check_admitted */
+
+static void
+check_dump(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = sl_connect(env);
+    struct evpl_rpc2_conn *b = sl_connect(env);
+    struct sl_session      s1, s2;
+    const char            *state = "";
+    uint32_t               admitted = 0, csa_seq, st;
+    uint64_t               clientid;
+    int                    have, rc;
+
+    printf("dump: state and admitted count while parked, and after release\n");
+    have = chimera_nfs4_session_dump_lookup != NULL;
+    expect("dump", have, "the server reports per-session state");
+    if (!have) {
+        return;
+    }
+    clientid = sl_exchange_id(env, a, "sl-dump", &csa_seq);
+    sl_create_session(env, a, clientid, &csa_seq, &s1);
+    sl_create_session(env, b, clientid, &csa_seq, &s2);
+
+    rc = chimera_nfs4_session_dump_lookup(env->server, s1.id, &state, &admitted);
+    expect("dump", rc == 0 && strcmp(state, "ACTIVE") == 0 && admitted == 0,
+           "idle session: rc %d state %s admitted %u", rc, state, admitted);
+
+    sl_park(env, a, &s1, &parked_reply);
+    st = sl_destroy_session(env, b, &s1);
+    expect("dump", st == NFS4_OK, "DESTROY_SESSION: %u", st);
+    rc = chimera_nfs4_session_dump_lookup(env->server, s1.id, &state, &admitted);
+    expect("dump", rc == 0 && strcmp(state, "RETIRING") == 0 && admitted >= 1,
+           "parked on a destroyed session: rc %d state %s admitted %u", rc,
+           state, admitted);
+
+    sl_release(env);
+    rc = chimera_nfs4_session_dump_lookup(env->server, s1.id, &state, &admitted);
+    expect("dump", rc != 0, "the session is gone after release: rc %d", rc);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, b);
+} /* check_dump */
+
 int
 main(
     int    argc,
@@ -555,7 +807,7 @@ main(
         return 77;
     }
     if (!check) {
-        fprintf(stderr, "usage: %s --check close|rebind|destroy|replay\n",
+        fprintf(stderr, "usage: %s --check close|rebind|destroy|replay|badsession|bind|race|admitted|dump\n",
                 argv[0]);
         free(env);
         return 2;
@@ -573,6 +825,16 @@ main(
         check_destroy(env);
     } else if (strcmp(check, "replay") == 0) {
         check_replay(env);
+    } else if (strcmp(check, "badsession") == 0) {
+        check_badsession(env);
+    } else if (strcmp(check, "bind") == 0) {
+        check_bind(env);
+    } else if (strcmp(check, "race") == 0) {
+        check_race(env);
+    } else if (strcmp(check, "admitted") == 0) {
+        check_admitted(env);
+    } else if (strcmp(check, "dump") == 0) {
+        check_dump(env);
     } else {
         fprintf(stderr, "unknown check %s\n", check);
         mbt_env_stop(env);

@@ -19,6 +19,8 @@ chimera_nfs4_destroy_session(
     struct DESTROY_SESSION4args      *args   = &argop->opdestroy_session;
     struct DESTROY_SESSION4res       *res    = &resop->opdestroy_session;
     struct nfs4_session              *session;
+    struct nfs4_session              *reclaim;
+    bool                              persisted;
 
     /* RFC 8881 §18.37.3: after a SEQUENCE for the same session,
      * DESTROY_SESSION must be the final operation; after a SEQUENCE for
@@ -78,15 +80,28 @@ chimera_nfs4_destroy_session(
         }
     }
 
+    persisted = session->nfs4_session_persist;
     nfs4_session_put(session);
 
+    /* Retire only: never waits for admitted work and never refuses.  This
+    * compound is itself admitted on the session when it carries a SEQUENCE
+    * for it, so the session normally reaches RECLAIMABLE when this request is
+    * freed, and the cleanup (KV records, callback, table reference) runs
+    * there.  A session with nothing admitted is cleaned up just below. */
     nfs4_destroy_session(&shared->nfs4_shared_clients, args->dsa_sessionid);
 
-    /* Drop this session's persisted metadata + reply entries so a restart does
-     * not resurrect a session the client explicitly tore down. */
-    if (chimera_server_config_get_nfs4_drc(shared->config)) {
-        nfs4_drc_forget_session(thread->vfs_thread, args->dsa_sessionid);
+    /* Delete the session record now, before the reply, so a SEQUENCE on the
+     * destroyed id cannot hydrate it back while admitted work drains.  The
+     * reply entries are deleted with the rest of the cleanup. */
+    if (persisted && shared->nfs4_recovery.nfs4_drc) {
+        nfs4_drc_delete_session_record(thread->vfs_thread,
+                                       args->dsa_sessionid);
     }
+
+    evpl_mutex_lock(&shared->nfs4_shared_clients.nfs4_ct_lock);
+    reclaim = nfs4_client_take_reclaimable_locked(&shared->nfs4_shared_clients);
+    evpl_mutex_unlock(&shared->nfs4_shared_clients.nfs4_ct_lock);
+    nfs4_session_reclaim_run(thread, reclaim);
 
     res->dsr_status = NFS4_OK;
 

@@ -583,7 +583,12 @@ test_cross_reboot_retry_waits_for_reply_scan(void)
     nfsstat4                 status;
 
     session = rebuild_session_after_reboot(&table_b);
-    CHECK(atomic_load(&session->replay_hydrating));
+    CHECK(nfs4_session_is_hydrating(session));
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_HYDRATING);
+
+    /* Admission answers DELAY while the hydrate runs, and holds no count. */
+    CHECK(nfs4_session_admit(NULL,session) == NFS4ERR_DELAY);
+    CHECK(atomic_load(&session->admitted) == 0);
 
     /* The retransmit arrives before the scan has reached its record. */
     memset(&req,0,sizeof(req));
@@ -600,7 +605,10 @@ test_cross_reboot_retry_waits_for_reply_scan(void)
     CHECK(nfs4_drc_repopulate_slot(session,SLOT,SEQ,bytes,sizeof(bytes),NULL) ==
           NFS4_DRC_REPOPULATE_INSTALLED);
     nfs4_session_hydrate_done(session);
-    CHECK(!atomic_load(&session->replay_hydrating));
+    CHECK(!nfs4_session_is_hydrating(session));
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_ACTIVE);
+    CHECK(nfs4_session_admit(NULL,session) == NFS4_OK);
+    nfs4_session_unadmit(NULL,session);
 
     /* The client's retry of the same request replays the cached reply, with
      * the slot pinned IN_PROGRESS for the send. */
@@ -630,6 +638,42 @@ test_cross_reboot_retry_waits_for_reply_scan(void)
 
     printf("ok: cross_reboot_retry_waits_for_reply_scan\n");
 } /* test_cross_reboot_retry_waits_for_reply_scan */
+
+/*
+ * A session destroyed (or reaped) while its hydrate is still running is
+ * RETIRING.  The hydrate finishing afterwards must not make it ACTIVE again:
+ * it stays retired and admission keeps answering BADSESSION, not DELAY.
+ */
+static void
+test_retire_during_hydrate_stays_retired(void)
+{
+    struct nfs4_client_table table_b;
+    struct nfs4_session     *session;
+
+    session = rebuild_session_after_reboot(&table_b);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_HYDRATING);
+
+    /* Retired while nothing is admitted: straight to RECLAIMABLE, parked for
+     * its cleanup, which drops the table's reference. */
+    nfs4_destroy_session(&table_b,session->nfs4_session_id);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_RECLAIMABLE);
+    CHECK(nfs4_session_admit(NULL,session) == NFS4ERR_BADSESSION);
+
+    nfs4_session_hydrate_done(session);
+    CHECK(nfs4_session_is_retired(session));
+    CHECK(nfs4_session_state(session) != NFS4_SESSION_ACTIVE);
+    CHECK(nfs4_session_admit(NULL,session) == NFS4ERR_BADSESSION);
+    CHECK(atomic_load(&session->admitted) == 0);
+    CHECK(atomic_load(&session->refcount) == 2);
+    nfs4_session_reclaim_run(NULL,nfs4_client_take_reclaimable_locked(&table_b));
+    CHECK(atomic_load(&session->refcount) == 1);
+
+    nfs4_session_put(session);
+    nfs4_client_table_destroy_unified(&table_b,NULL,NULL);
+    nfs4_client_table_free(&table_b);
+
+    printf("ok: retire_during_hydrate_stays_retired\n");
+} /* test_retire_during_hydrate_stays_retired */
 
 /*
  * Once the reply scan is over, nfs4_drc_repopulate_slot fills a slot only
@@ -1352,8 +1396,7 @@ test_hydrate_refuses_fenced_client(void)
     struct nfs4_drc_session_record srec;
     struct nfs4_session           *session;
     uint8_t                        sessionid[NFS4_SESSIONID_SIZE];
-    struct nfs4_sessionid         *ids;
-    uint32_t                       nids;
+    struct nfs4_session           *reclaim;
     static const uint8_t           owner[] = "co_owner_fenced";
 
     nfs4_client_table_init(&table,1);
@@ -1363,14 +1406,18 @@ test_hydrate_refuses_fenced_client(void)
 
     cancel_and_fence(&table,srec.clientid);
 
-    /* The session left memory, and its KV records are queued for deletion. */
+    /* The session left memory, and it is parked, RECLAIMABLE, for its cleanup
+     * (which deletes the KV records and drops the table's reference). */
     CHECK(nfs4_session_lookup(&table,sessionid) == NULL);
     evpl_mutex_lock(&table.nfs4_ct_lock);
-    nids = nfs4_client_take_forgets_locked(&table,&ids);
+    reclaim = nfs4_client_take_reclaimable_locked(&table);
     evpl_mutex_unlock(&table.nfs4_ct_lock);
-    CHECK(nids == 1);
-    CHECK(memcmp(ids[0].id,sessionid,NFS4_SESSIONID_SIZE) == 0);
-    free(ids);
+    CHECK(reclaim != NULL);
+    CHECK(reclaim->nfs4_session_reclaim_next == NULL);
+    CHECK(memcmp(reclaim->nfs4_session_id,sessionid,NFS4_SESSIONID_SIZE) == 0);
+    CHECK(reclaim->nfs4_session_persist);
+    CHECK(nfs4_session_state(reclaim) == NFS4_SESSION_RECLAIMABLE);
+    nfs4_session_reclaim_run(NULL,reclaim);
 
     /* The decisive check: a hydrate that races the deletion is refused. */
     CHECK(nfs4_drc_reconstruct_session(&table,sessionid,&srec,0x9999ULL,
@@ -3058,6 +3105,7 @@ main(void)
     test_cross_reboot_replay();
     test_cross_reboot_uncached_slot_resyncs();
     test_cross_reboot_retry_waits_for_reply_scan();
+    test_retire_during_hydrate_stays_retired();
     test_repopulate_only_fills_a_resync_slot();
     test_unreplayable_hydrated_reply();
     test_untrusted_session_record_bounded();

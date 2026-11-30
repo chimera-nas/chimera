@@ -70,11 +70,23 @@ chimera_nfs4_bind_conn_to_session(
         return;
     }
 
-    if (nfs4_drc_session_hydrating(thread, args->bctsa_sessid)) {
-        nfs4_session_put(session);
-        res->bctsr_status = NFS4ERR_DELAY;
-        chimera_nfs4_compound_complete(req, NFS4ERR_DELAY);
-        return;
+    /* Admit before touching the session: a retired session answers BADSESSION
+     * (a late BIND), a hydrating one DELAY, and while this request is admitted
+     * the session cannot be reclaimed, so its cleanup runs when this request is
+     * freed, after the backchannel fields are written below, and reads the
+     * owner this thread recorded. */
+    {
+        nfsstat4 as = nfs4_request_admit(req, session);
+
+        if (as != NFS4_OK) {
+            if (as == NFS4ERR_DELAY) {
+                nfs4_drc_session_hydrate_resume(thread, args->bctsa_sessid);
+            }
+            nfs4_session_put(session);
+            res->bctsr_status = as;
+            chimera_nfs4_compound_complete(req, as);
+            return;
+        }
     }
 
     /* SP4_MACH_CRED: only the bound machine credential may bind a connection

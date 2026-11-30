@@ -1243,6 +1243,84 @@ nfs4_cb_getattr(
     evpl_ring_doorbell(&holder->cb_doorbell);
 } /* nfs4_cb_getattr */
 
+/* ---------------------------------------------------------------------- */
+/* Retired-session callback cleanup                                       */
+/* ---------------------------------------------------------------------- */
+
+/* The queued task.  Deliberately small and bounded: per-session callback
+ * tracking will replace it.  Today it does what the old
+ * unbind-time cleanup did for a retired session: forget the borrowed
+ * backchannel connection and report the client's callback path down if it rode
+ * this session, so an outstanding recall fails and the recall logic retries
+ * over another session or revokes after its timeout, as before.
+ *
+ * Runs on the thread that owns the backchannel connection, the only thread that
+ * writes the session's backchannel fields once it is retired (a retired session
+ * is no longer found by BIND_CONN_TO_SESSION or CREATE_SESSION, and
+ * nfs4_session_unbind_conn runs on the same thread), so no further lock is
+ * needed.  If the connection has already gone, unbind cleared the pointer and
+ * reported the path down, and there is nothing left to do. */
+static void
+nfs4_cb_session_cleanup_run(struct nfs4_session *session)
+{
+    if (session->nfs4_session_backchannel_conn) {
+        session->nfs4_session_backchannel_conn = NULL;
+        nfs4_cb_backchannel_lost(session);
+    }
+} /* nfs4_cb_session_cleanup_run */
+
+/* Queue the cleanup for a reclaimed session on its backchannel owner thread.
+ *
+ * The owner thread is read from the session (set when the backchannel was
+ * bound, by that thread), so it may be a thread that is shutting down.  A
+ * thread frees itself at server shutdown, so a bare pointer must not be
+ * dereferenced from another thread: the producer takes shared->cb_threads_lock
+ * and uses the owner only if it is still listed there.  A thread unlists itself
+ * under the same lock before it drains its queue and is freed, so after that no
+ * task can be added (no leak), and a thread still listed cannot be freed while
+ * the lock is held (no use-after-free).  Nothing here waits on the owner.
+ *
+ * Owner gone (or no thread at all): the owner unlists only after its
+ * connections are disconnected, so nothing sends on the backchannel any more
+ * and the cleanup runs in-line on the caller without a hand-off.
+ * Lock order: cb_threads_lock, then the owner's cb_recall_lock; no caller
+ * holds the client table lock. */
+void
+nfs4_cb_session_retired(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *session)
+{
+    struct chimera_server_nfs_shared *shared = thread->shared;
+    struct chimera_server_nfs_thread *owner  =
+        session->nfs4_session_backchannel_owner;
+    struct chimera_server_nfs_thread *t;
+    bool                              queued = false;
+
+    if (!owner) {
+        /* Never had a backchannel: nothing to clean up. */
+        return;
+    }
+
+    evpl_mutex_lock(&shared->cb_threads_lock);
+    for (t = shared->cb_threads; t; t = t->cb_threads_next) {
+        if (t == owner) {
+            nfs4_session_get(session);
+            evpl_mutex_lock(&owner->cb_recall_lock);
+            session->nfs4_session_cb_cleanup_next = owner->cb_session_queue;
+            owner->cb_session_queue               = session;
+            evpl_mutex_unlock(&owner->cb_recall_lock);
+            evpl_ring_doorbell(&owner->cb_doorbell);
+            queued = true;
+            break;
+        }
+    }
+    evpl_mutex_unlock(&shared->cb_threads_lock);
+
+    if (!queued) {
+        nfs4_cb_session_cleanup_run(session);
+    }
+} /* nfs4_cb_session_retired */
+
 /* Owner-thread doorbell handler: drain queued recalls and CB_GETATTR work. */
 static void
 nfs4_cb_doorbell_drain(
@@ -1256,6 +1334,7 @@ nfs4_cb_doorbell_drain(
     struct nfs_layout_state          *lrq;
     struct nfs4_cb_getattr           *gq;
     struct nfs4_cb_client            *tq;
+    struct nfs4_session              *sq;
 
     (void) evpl;
 
@@ -1268,6 +1347,8 @@ nfs4_cb_doorbell_drain(
     thread->cb_getattr_queue      = NULL;
     tq                            = thread->cb_teardown_queue;
     thread->cb_teardown_queue     = NULL;
+    sq                            = thread->cb_session_queue;
+    thread->cb_session_queue      = NULL;
     evpl_mutex_unlock(&thread->cb_recall_lock);
 
     while (queue) {
@@ -1319,6 +1400,14 @@ nfs4_cb_doorbell_drain(
         tq                  = chan->teardown_next;
         chan->teardown_next = NULL;
         nfs4_cb_client_destroy(chan);
+    }
+
+    while (sq) {
+        struct nfs4_session *s = sq;
+        sq                              = s->nfs4_session_cb_cleanup_next;
+        s->nfs4_session_cb_cleanup_next = NULL;
+        nfs4_cb_session_cleanup_run(s);
+        nfs4_session_put(s);
     }
 } /* nfs4_cb_doorbell_drain */
 
@@ -1572,13 +1661,53 @@ nfs4_cb_thread_init(struct chimera_server_nfs_thread *thread)
     thread->cb_recall_queue   = NULL;
     thread->cb_getattr_queue  = NULL;
     thread->cb_teardown_queue = NULL;
+    thread->cb_session_queue  = NULL;
     evpl_add_doorbell(thread->evpl, &thread->cb_doorbell, nfs4_cb_doorbell_drain);
     thread->cb_doorbell_armed = 1;
+
+    evpl_mutex_lock(&thread->shared->cb_threads_lock);
+    thread->cb_threads_next    = thread->shared->cb_threads;
+    thread->shared->cb_threads = thread;
+    evpl_mutex_unlock(&thread->shared->cb_threads_lock);
 } /* nfs4_cb_thread_init */
 
 void
 nfs4_cb_thread_destroy(struct chimera_server_nfs_thread *thread)
 {
+    struct chimera_server_nfs_thread **pp;
+    struct nfs4_session               *sq;
+
+    /* Unlist first: from here no producer can add to cb_session_queue (they add
+     * only while holding this lock and finding the thread listed), so the drain
+     * below is final and loses nothing.  Called after the thread's connections
+     * are gone, so a producer that finds the thread unlisted and runs the
+     * cleanup in-line cannot race the owner's disconnect handling. */
+    evpl_mutex_lock(&thread->shared->cb_threads_lock);
+    for (pp = &thread->shared->cb_threads; *pp; pp = &(*pp)->cb_threads_next) {
+        if (*pp == thread) {
+            *pp = thread->cb_threads_next;
+            break;
+        }
+    }
+    thread->cb_threads_next = NULL;
+    evpl_mutex_unlock(&thread->shared->cb_threads_lock);
+
+    /* Tasks queued but never run: the owner is going away and so are its
+     * connections (the disconnect notify clears backchannel_conn as each one
+     * closes), so there is no cleanup left to do; release the references the
+     * queue held.  Without this the sessions would never be freed. */
+    evpl_mutex_lock(&thread->cb_recall_lock);
+    sq                       = thread->cb_session_queue;
+    thread->cb_session_queue = NULL;
+    evpl_mutex_unlock(&thread->cb_recall_lock);
+
+    while (sq) {
+        struct nfs4_session *s = sq;
+        sq                              = s->nfs4_session_cb_cleanup_next;
+        s->nfs4_session_cb_cleanup_next = NULL;
+        nfs4_session_put(s);
+    }
+
     if (thread->cb_doorbell_armed) {
         evpl_remove_doorbell(thread->evpl, &thread->cb_doorbell);
         thread->cb_doorbell_armed = 0;

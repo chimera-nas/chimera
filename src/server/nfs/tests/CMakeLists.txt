@@ -153,6 +153,42 @@ target_link_libraries(test_replay_slot chimera_vfs chimera_common evpl evpl_rpc2
 add_dependencies(test_replay_slot chimera_nfs_common)
 add_test(NAME chimera/server/nfs/replay_slot COMMAND test_replay_slot)
 
+# Replays the traces of the session lifetime model (quint/traces) against the
+# real session code, one ctest per trace: lifecycle state, admitted count,
+# reference count and table membership after every step.  The model that
+# produced the traces is not checked in.  Same build as
+# test_replay_slot.  Model-based, so it is in the quick tier.
+add_executable(test_session_lifetime_trace
+    test_session_lifetime_trace.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_session.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_state.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_layout_table.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_lease.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/nsm_renew_stub.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_recovery.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_callback.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_peer_probe.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_cb.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_drc_reply.c)
+target_include_directories(test_session_lifetime_trace PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_SOURCE_DIR}/src
+    ${NFS_COMMON_INCLUDE_DIR})
+target_link_libraries(test_session_lifetime_trace
+    chimera_vfs chimera_common evpl evpl_rpc2 jansson
+    ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
+add_dependencies(test_session_lifetime_trace chimera_nfs_common)
+set(CHIMERA_TEST_TIER quick)
+foreach(trace_n RANGE 0 7)
+    add_test(NAME chimera/server/nfs/session_lifetime_trace_${trace_n}
+        COMMAND test_session_lifetime_trace
+            ${CMAKE_CURRENT_SOURCE_DIR}/quint/traces/session_lifetime_${trace_n}.itf.json)
+    set_tests_properties(chimera/server/nfs/session_lifetime_trace_${trace_n}
+        PROPERTIES LABELS "quint;nfs4_mbt" TIMEOUT 60)
+endforeach()
+set(CHIMERA_TEST_TIER extended)
+
 # Cross-reboot persistence: record (de)serialization + cold-start session/slot
 # reconstruction.  Compiles the production source straight in (the persist /
 # reconstruct helpers are not SYMBOL_EXPORT'd), simulating a reboot in-process.
