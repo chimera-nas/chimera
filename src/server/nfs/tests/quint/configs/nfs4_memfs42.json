@@ -26,6 +26,14 @@
     {
       "run": "exclusiveCreateAttrsetRegression",
       "flavor": "step"
+    },
+    {
+      "run": "testStateidRegression",
+      "flavor": "stepState"
+    },
+    {
+      "run": "locktDeniedRegression",
+      "flavor": "stepState"
     }
   ],
   "traceStem": "nfs4Memfs42",

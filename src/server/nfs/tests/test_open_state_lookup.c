@@ -94,11 +94,69 @@ test_lookup_lifetime(bool expire)
     nfs_state_table_free(&table, NULL);
 } /* test_lookup_lifetime */
 
+/* TEST_STATEID's verdict (RFC 8881 §18.48.3): the stateid is judged for the
+ * asking client and at the seqid presented, and judging it takes no
+ * reference. */
+static void
+test_test_stateid(void)
+{
+    struct nfs_state_table table;
+    struct nfs_client     *client, *other;
+    struct nfs_open_owner *owner;
+    struct nfs_open_state *state;
+    struct stateid4        sid, probe;
+    bool                   created;
+    const uint8_t          fh[] = { 1, 2, 3, 4 };
+
+    nfs_state_table_init(&table, 1);
+    client = nfs_client_alloc(1, "client", 6, 0x1234, 1);
+    other  = nfs_client_alloc(2, "other", 5, 0x5678, 1);
+    owner  = nfs_open_owner_find_or_create(client, "owner", 5, &created);
+    CHECK(created);
+    state = nfs_open_state_create(owner, 0, NULL, 0, fh, sizeof(fh),
+                                  OPEN4_SHARE_ACCESS_READ,
+                                  OPEN4_SHARE_DENY_NONE, NULL, &table, &sid);
+    CHECK(state != NULL);
+
+    /* The current seqid and the "most current" wildcard are both valid. */
+    probe = sid;
+    CHECK(nfs_state_table_test(&table, &probe, client) == NFS4_OK);
+    probe.seqid = 0;
+    CHECK(nfs_state_table_test(&table, &probe, client) == NFS4_OK);
+
+    /* Once the stateid has advanced, the seqid first handed out is old and
+     * the one after the current was never issued. */
+    state->seqid = sid.seqid + 1;
+    probe        = sid;
+    CHECK(nfs_state_table_test(&table, &probe, client) == NFS4ERR_OLD_STATEID);
+    probe.seqid = state->seqid + 1;
+    CHECK(nfs_state_table_test(&table, &probe, client) == NFS4ERR_BAD_STATEID);
+    probe.seqid = state->seqid;
+    CHECK(nfs_state_table_test(&table, &probe, client) == NFS4_OK);
+
+    /* It is the asking client's stateids that are judged: another client's
+     * live stateid designates no state for it. */
+    CHECK(nfs_state_table_test(&table, &probe, other) == NFS4ERR_BAD_STATEID);
+    CHECK(nfs_state_table_validate(&table, &probe) == NFS4_OK);
+
+    /* Judging takes no reference. */
+    CHECK(atomic_load(&state->refcount) == 1);
+
+    nfs_open_state_destroy(state, &table, NULL);
+    CHECK(nfs_state_table_test(&table, &probe, client) != NFS4_OK);
+
+    nfs_open_owner_put(owner);
+    nfs_client_destroy(other, &table, NULL, true);
+    nfs_client_destroy(client, &table, NULL, true);
+    nfs_state_table_free(&table, NULL);
+} /* test_test_stateid */
+
 int
 main(void)
 {
     test_lookup_lifetime(false);
     test_lookup_lifetime(true);
+    test_test_stateid();
     puts("PASS: open state lookup survives CLOSE and lease expiry");
     return 0;
 } /* main */
