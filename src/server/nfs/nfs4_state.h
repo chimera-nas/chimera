@@ -939,10 +939,26 @@ SYMBOL_EXPORT void nfs_state_table_release(
     uint8_t                    type,
     struct chimera_vfs_thread *vfs_thread);
 
-/* Validate without acquiring (used by TEST_STATEID). */
+/* Validate without acquiring: the slot the stateid names is live and of the
+ * current generation.  Says nothing about whose state it is or which seqid was
+ * presented. */
 SYMBOL_EXPORT nfsstat4 nfs_state_table_validate(
     struct nfs_state_table *table,
     const struct stateid4  *sid);
+
+/*
+ * TEST_STATEID's verdict on one stateid (RFC 8881 §18.48.3): the status the
+ * stateid would draw if `client`, the client of the current session, used it
+ * in an operation.  Beyond nfs_state_table_validate this refuses another
+ * client's stateid (NFS4ERR_BAD_STATEID) and judges the presented seqid
+ * (NFS4ERR_OLD_STATEID for a superseded one, NFS4ERR_BAD_STATEID for one never
+ * issued).  Takes no reference and renews no lease.  A NULL `client` skips the
+ * ownership test.
+ */
+SYMBOL_EXPORT nfsstat4 nfs_state_table_test(
+    struct nfs_state_table *table,
+    const struct stateid4  *sid,
+    struct nfs_client      *client);
 
 /*
  * Lifecycle API for client / owner / state objects.  Phase 2 callers use

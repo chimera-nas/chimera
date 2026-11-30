@@ -56,6 +56,8 @@
 #define V4_MAX_SESS         32
 #define V4_MAX_SLOTS        8
 #define V4_MAX_SIDS         512
+/* Most stateids one TEST_STATEID carries (the model sends at most six). */
+#define V4_TS_MAX_SIDS      8
 #define V4_MAX_TOKS         1024
 #define V4_MAX_CHG          8192
 #define V4_MAX_OPS          16
@@ -368,6 +370,9 @@ struct v4_res {
     uint32_t        data_len;
 
     uint64_t        offset;           /* SEEK */
+
+    uint32_t        ts_ncodes;        /* TEST_STATEID: per-stateid statuses */
+    uint32_t        ts_codes[V4_TS_MAX_SIDS];
 
     /* READ_PLUS segments, as returned.  The server may legally answer with
      * fewer segments than cover the request (the client re-issues from the
@@ -1037,6 +1042,7 @@ struct v4_argscratch {
     uint8_t           ws_pattern[V4_BLOCK_SIZE]; /* WRITE_SAME ADB pattern */
     /* Materialized component names.  Two, because RENAME carries two at once. */
     char              nbuf[2][300];
+    struct stateid4   ts_sids[V4_TS_MAX_SIDS]; /* TEST_STATEID argument array */
 };
 
 
@@ -1727,6 +1733,31 @@ encode_op(
         a->argop = OP_FREE_STATEID;
         set_stateid(&a->opfree_stateid.fsa_stateid,
                     (uint32_t) jf_i64(v, "argSeq"), other);
+        return 0;
+    }
+    if (strcmp(tag, "RTestStateid") == 0) {
+        /* A list of stateid selectors, each resolved as any other stateid
+         * argument is: the special stateids as themselves, a SelRef as the
+         * learned stateid at the seqid the model presents. */
+        json_t *sels = itf_seq(v);
+        json_t *sel;
+        size_t  i;
+
+        if (json_array_size(sels) > V4_TS_MAX_SIDS) {
+            fprintf(stderr, "trace format error: TEST_STATEID of %zu "
+                    "stateids (max %d)\n", json_array_size(sels),
+                    V4_TS_MAX_SIDS);
+            exit(2);
+        }
+        json_array_foreach(sels, i, sel)
+        {
+            if (resolve_sel(o, sel, &s->ts_sids[i], m) < 0) {
+                return -1;
+            }
+        }
+        a->argop                          = OP_TEST_STATEID;
+        a->optest_stateid.num_ts_stateids = (uint32_t) json_array_size(sels);
+        a->optest_stateid.ts_stateids     = s->ts_sids;
         return 0;
     }
     if (strcmp(tag, "ROpen") == 0) {
@@ -2548,6 +2579,20 @@ decode_resop(
             break;
         case OP_FREE_STATEID:
             st = rop->opfree_stateid.fsr_status;
+            break;
+        case OP_TEST_STATEID:
+            st = rop->optest_stateid.tsr_status;
+            if (st == NFS4_OK) {
+                const struct TEST_STATEID4resok *ok =
+                    &rop->optest_stateid.tsr_resok4;
+                uint32_t                         j;
+
+                r->ts_ncodes = ok->num_tsr_status_codes;
+                for (j = 0; j < ok->num_tsr_status_codes &&
+                     j < V4_TS_MAX_SIDS; j++) {
+                    r->ts_codes[j] = ok->tsr_status_codes[j];
+                }
+            }
             break;
         case OP_RECLAIM_COMPLETE:
             st = rop->opreclaim_complete.rcr_status;
@@ -3706,6 +3751,27 @@ check_result(
             }
             if (!found) {
                 mism_add(m, "listxattrs: unexpected '%s'", r->names[j]);
+            }
+        }
+    } else if (strcmp(tag, "STestStateid") == 0) {
+        /* The operation's own status is NFS4_OK whatever the stateids are
+         * (RFC 8881 18.48.3); what it reports is one status per stateid, in
+         * request order, so the array is compared entry for entry. */
+        json_t *codes = itf_seq(json_object_get(v, "codes"));
+        json_t *jc;
+        size_t  i;
+
+        if (r->ts_ncodes != json_array_size(codes)) {
+            mism_add(m, "test_stateid: expected %zu status codes, got %u",
+                     json_array_size(codes), r->ts_ncodes);
+        } else {
+            json_array_foreach(codes, i, jc)
+            {
+                if (i < V4_TS_MAX_SIDS &&
+                    r->ts_codes[i] != (uint32_t) itf_i64(jc)) {
+                    mism_add(m, "test_stateid[%zu]: expected %" PRId64
+                             ", got %u", i, itf_i64(jc), r->ts_codes[i]);
+                }
             }
         }
     }
