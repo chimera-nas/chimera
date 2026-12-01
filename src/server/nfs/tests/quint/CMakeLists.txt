@@ -1463,3 +1463,31 @@ if(Python3_FOUND)
     set_tests_properties(chimera/server/nfs/mbt/coverage_nfs4 PROPERTIES
         LABELS "quint;model_coverage" TIMEOUT 120)
 endif()
+
+# The session lifetime model: one NFSv4.1 session and two requests, replayed
+# against the real session code (test_session_lifetime_trace, built in the
+# parent directory).  The corpus is the eight seeded walks and the six named
+# scenarios of configs/session_ref.json, one ctest per trace.  Like every cell
+# here it exists only when the specs corpus can be generated.
+specs_corpus(NAME    nfssession/ref
+             FAMILY  nfssession
+             CONFIG  ${CMAKE_CURRENT_SOURCE_DIR}/configs/session_ref.json
+             OUT_DIR SESSION_LIFETIME_TRACES)
+
+set(SESSION_LIFETIME_TRACE_NAMES)
+foreach(seed RANGE 1 8)
+    list(APPEND SESSION_LIFETIME_TRACE_NAMES nfssessionRef_step_16_0x${seed}_0)
+endforeach()
+foreach(scenario hydratingRefusesTest retireWaitsForAdmittedTest
+                 retireWaitsForBothTest retireBetweenHalvesTest
+                 backOutLeavesAdmittedTest lateRequestRefusedTest)
+    list(APPEND SESSION_LIFETIME_TRACE_NAMES
+         nfssessionRef_step_scenario_${scenario}_0)
+endforeach()
+foreach(trace ${SESSION_LIFETIME_TRACE_NAMES})
+    add_test(NAME chimera/server/nfs/session_lifetime_trace/${trace}
+        COMMAND $<TARGET_FILE:test_session_lifetime_trace>
+                ${SESSION_LIFETIME_TRACES}/${trace}.itf.json)
+    set_tests_properties(chimera/server/nfs/session_lifetime_trace/${trace}
+        PROPERTIES LABELS "quint;nfs4_mbt" TIMEOUT 60)
+endforeach()
