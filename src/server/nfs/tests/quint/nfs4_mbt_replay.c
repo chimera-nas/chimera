@@ -616,6 +616,18 @@ caps_mismatch(
 
 /* ---- identity helpers ---------------------------------------------------- */
 
+/* What RPutfhBad sends: bytes the server never issued as a filehandle.  A wire
+ * handle is authenticated when PUTFH decodes it, so these must be refused
+ * there with NFS4ERR_BADHANDLE.  The length is an ordinary one on purpose:
+ * over NFS4_FHSIZE the handle would be refused for its length, which is not
+ * the check under test. */
+static const uint8_t mbt_bad_fh[32] = {
+    0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee,
+    0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee,
+    0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee,
+    0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee,
+};
+
 static const struct mbt_fh *
 real_fh(
     struct oracle *o,
@@ -1409,6 +1421,12 @@ encode_op(
         a->argop               = OP_PUTFH;
         a->opputfh.object.data = (void *) fh->data;
         a->opputfh.object.len  = fh->len;
+        return 0;
+    }
+    if (strcmp(tag, "RPutfhBad") == 0) {
+        a->argop               = OP_PUTFH;
+        a->opputfh.object.data = (void *) mbt_bad_fh;
+        a->opputfh.object.len  = sizeof(mbt_bad_fh);
         return 0;
     }
     if (strcmp(tag, "RGetfh") == 0) {
@@ -4225,6 +4243,8 @@ run_compound(
 
         if (strcmp(eop, "RPutfh") == 0) {
             ctx.cur = itf_i64(jf_val(json_array_get(ops, i)));
+        } else if (strcmp(eop, "RPutfhBad") == 0) {
+            ctx.cur = -1;
         } else if (strcmp(eop, "RPutrootfh") == 0) {
             ctx.cur = 0;
         } else if (strcmp(eop, "RSecinfo") == 0) {
