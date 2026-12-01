@@ -95,6 +95,10 @@ jobs:
           ref: ${{ steps.manifest.outputs.baseline }}
           path: _vcpkg
           persist-credentials: false
+      # The bootstrap fetches vcpkg.exe from a GitHub release with one request
+      # and fails on any status but 200.  That request is refused now and then
+      # while a job seconds away is served, so it is tried again here, as the
+      # downloads below are.  This retries a tool download, not a test.
       - name: Select the publisher's toolchain and bootstrap vcpkg
         shell: pwsh
         run: |
@@ -102,8 +106,13 @@ jobs:
           $vs = & $vswhere -latest -products '*' -version $env:VS_VERSION_RANGE -property installationPath
           if ($LASTEXITCODE -ne 0 -or -not $vs) { throw "Visual Studio $env:VS_VERSION_RANGE is required" }
           "VCPKG_VISUAL_STUDIO_PATH=$vs" >> $env:GITHUB_ENV
-          & ./_vcpkg/bootstrap-vcpkg.bat -disableMetrics
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          for ($attempt = 1; ; $attempt++) {
+            & ./_vcpkg/bootstrap-vcpkg.bat -disableMetrics
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 5) { exit $LASTEXITCODE }
+            Write-Warning "vcpkg bootstrap failed (attempt $attempt of 5); retrying in 10 seconds."
+            Start-Sleep -Seconds 10
+          }
       # Ninja drives cl.exe directly rather than through MSBuild, so the job
       # needs what a Developer Command Prompt provides: the environment of the
       # same Visual Studio the prebuilt dependencies were published with,
