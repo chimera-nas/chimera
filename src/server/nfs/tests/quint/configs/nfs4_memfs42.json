@@ -30,6 +30,10 @@
     {
       "run": "testStateidRegression",
       "flavor": "step"
+    },
+    {
+      "run": "staleFilehandleRegression",
+      "flavor": "step"
     }
   ],
   "traceStem": "nfs4Memfs42",
@@ -89,6 +93,12 @@
     },
     {
       "flavor": "stepNamespace",
+      "steps": 80,
+      "traces": 8,
+      "seed": "0x7"
+    },
+    {
+      "flavor": "stepFilehandle",
       "steps": 80,
       "traces": 8,
       "seed": "0x7"
