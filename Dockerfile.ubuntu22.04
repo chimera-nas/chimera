@@ -130,3 +130,22 @@ RUN if [ "$ENABLE_XLIO" = "1" ] ; then \
     make install ; \
     fi
 
+# gcc 11's AddressSanitizer runtime tracks the dynamic TLS blocks of dlopen'ed
+# modules -- every VFS backend is one -- by guessing at a header in front of
+# each block: when a block sits 16 bytes into a page it reads the 16 bytes
+# before it as a {size, start} header from glibc.  This glibc writes no such
+# header; the block comes from malloc, so what is read is ASan's own chunk
+# header, and a nonsense range goes into the thread's DTLS table.
+# LeakSanitizer scans that range at exit and its tracer dies:
+#   Tracer caught signal 11: addr=0x3800008 ...
+#   LeakSanitizer has encountered a fatal error.
+# which fails whichever test happened to place a block that way, after it had
+# passed.  Turning the tracking off loses nothing: on this glibc it records a
+# size of zero for every block it does not misread, so it never contributed a
+# range to scan.  gcc 14 replaced the guess with an allocator lookup; this
+# image and the two others built with an older gcc (ubuntu24, rocky9) set the
+# same option.
+#
+# A test that sets ASAN_OPTIONS itself replaces this.  Of those, the ones that
+# load a backend turn the leak check off, so they never reach the scan.
+ENV ASAN_OPTIONS=intercept_tls_get_addr=0
