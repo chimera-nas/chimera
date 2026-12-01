@@ -1549,6 +1549,126 @@ chimera_smb_direct_negotiate(
     conn->flags |= CHIMERA_SMB_CONN_FLAG_SMB_DIRECT_NEGOTIATED;
 } /* chimera_smb_direct_negotiate */
 
+/* Release the buffers that the parse took for the requests already in the
+ * compound: a WRITE's data, a SESSION_SETUP's security blob, a TRANSCEIVE_PIPE
+ * IOCTL's input, a SET_INFO's FileFullEaInformation buffer.  Each command's
+ * handler releases them when it runs.  The parse-time disconnect for MS-SMB2
+ * 3.3.5.7 frees the compound without running any of it.  A request marked
+ * PARSE_FAILED is skipped: the parse may have failed it before it set these
+ * fields, which then still hold an earlier use's values. */
+static inline void
+chimera_smb_compound_release_parsed(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_compound      *compound)
+{
+    struct chimera_smb_request *request;
+    int                         i;
+
+    for (i = 0; i < compound->num_requests; i++) {
+        request = compound->requests[i];
+
+        if (request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED) {
+            continue;
+        }
+
+        switch (request->smb2_hdr.command) {
+            case SMB2_WRITE:
+                evpl_iovecs_release(thread->evpl, request->write.iov, request->write.niov);
+                break;
+            case SMB2_SESSION_SETUP:
+                evpl_iovecs_release(thread->evpl, request->session_setup.input_iov,
+                                    request->session_setup.input_niov);
+                break;
+            case SMB2_IOCTL:
+                if (request->ioctl.ctl_code == SMB2_FSCTL_TRANSCEIVE_PIPE) {
+                    evpl_iovecs_release(thread->evpl, request->ioctl.input_iov,
+                                        request->ioctl.input_niov);
+                }
+                break;
+            case SMB2_SET_INFO:
+                free(request->set_info.ea_buf);
+                request->set_info.ea_buf = NULL;
+                break;
+            default:
+                break;
+        } /* switch */
+    }
+} /* chimera_smb_compound_release_parsed */
+
+enum chimera_smb_tcon_protection {
+    CHIMERA_SMB_TCON_PASS,          /* left to the checks that follow */
+    CHIMERA_SMB_TCON_DISCONNECT,
+    CHIMERA_SMB_TCON_DENY,
+};
+
+/* What MS-SMB2 3.3.5.7's disconnect rule does with an unsigned, unencrypted
+ * TREE_CONNECT on a 3.1.1 connection.  The rule covers an established session
+ * that is not a null session.
+ *
+ * A compound related operation inherits its session from the request before
+ * it (MS-SMB2 3.3.5.2.7.2), which the parse has not resolved for it: it is the
+ * session of the last unrelated request already in the compound, as that
+ * session stands before any of the compound has run.  A SESSION_SETUP between
+ * that request and the TREE_CONNECT, or as that request, can change the
+ * session by the time the TREE_CONNECT runs (it may complete the
+ * authentication), so such a TREE_CONNECT is disconnected.  Clients do not
+ * compound a TREE_CONNECT after a SESSION_SETUP.
+ *
+ * A session still in SESSION_SETUP, or one a reconnect closed out, is answered
+ * by the session checks of MS-SMB2 3.3.5.2.9 instead.
+ *
+ * MS-SMB2 3.3.5.2.4 and 3.3.5.2.9 come before 3.3.5.7, and fail the request
+ * with STATUS_ACCESS_DENIED on a connection that requires signing or a session
+ * that requires encryption.  For an unrelated request the ACCESS_DENIED branch
+ * after this one gives that answer.  That branch skips related requests, so
+ * for a related TREE_CONNECT this returns DENY and the caller gives it. */
+static inline enum chimera_smb_tcon_protection
+chimera_smb_tree_connect_protection(
+    struct chimera_smb_conn     *conn,
+    struct chimera_smb_compound *compound,
+    struct chimera_smb_request  *request)
+{
+    struct chimera_smb_session_handle *session_handle = request->session_handle;
+    struct chimera_smb_request        *prior;
+    int related;
+    uint32_t flags;
+    int i;
+
+    related = !!(request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS);
+
+    if (related) {
+        session_handle = NULL;
+        for (i = compound->num_requests - 1; i >= 0; i--) {
+            prior = compound->requests[i];
+            if (prior->smb2_hdr.command == SMB2_SESSION_SETUP) {
+                return CHIMERA_SMB_TCON_DISCONNECT;
+            }
+            if (!(prior->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS)) {
+                session_handle = prior->session_handle;
+                break;
+            }
+        }
+    }
+
+    if (!session_handle || !session_handle->session) {
+        return CHIMERA_SMB_TCON_PASS;
+    }
+
+    flags = session_handle->session->flags;
+
+    if (!(flags & CHIMERA_SMB_SESSION_AUTHORIZED) ||
+        (flags & (CHIMERA_SMB_SESSION_DELETED | CHIMERA_SMB_SESSION_NULL))) {
+        return CHIMERA_SMB_TCON_PASS;
+    }
+
+    if ((conn->flags & CHIMERA_SMB_CONN_FLAG_SIGNING_REQUIRED) ||
+        (flags & CHIMERA_SMB_SESSION_ENCRYPT_DATA)) {
+        return related ? CHIMERA_SMB_TCON_DENY : CHIMERA_SMB_TCON_PASS;
+    }
+
+    return CHIMERA_SMB_TCON_DISCONNECT;
+} /* chimera_smb_tree_connect_protection */
+
 static void
 chimera_smb_server_handle_smb2(
     struct evpl                      *evpl,
@@ -1566,6 +1686,7 @@ chimera_smb_server_handle_smb2(
     /* Snapshot of the cursor at the SMB2 message start, for the 3.1.1
      * preauth-integrity hash (covers the whole received message). */
     struct evpl_iovec_cursor           preauth_cursor = *request_cursor;
+    enum chimera_smb_tcon_protection   tcon_protection;
     int                                more_requests, rc, left = length, payload_length;
 
     compound = chimera_smb_compound_alloc(thread);
@@ -2001,6 +2122,39 @@ chimera_smb_server_handle_smb2(
             }
         } else if (!received_encrypted &&
                    !(request->smb2_hdr.flags & SMB2_FLAGS_SIGNED) &&
+                   request->smb2_hdr.command == SMB2_TREE_CONNECT &&
+                   conn->dialect == SMB2_DIALECT_3_1_1 &&
+                   (tcon_protection = chimera_smb_tree_connect_protection(conn, compound, request)) !=
+                   CHIMERA_SMB_TCON_PASS) {
+            /* MS-SMB2 3.3.5.7: "If Connection.Dialect is "3.1.1" and
+            * Session.IsAnonymous and Session.IsGuest are set to FALSE and the
+            * request is not signed or not encrypted, then the server MUST
+            * disconnect the connection."  Where signing is required, or the
+            * session requires encryption, MS-SMB2 3.3.5.2.4 and 3.3.5.2.9
+            * fail the request with STATUS_ACCESS_DENIED first.  The
+            * ACCESS_DENIED branch below does that for an unrelated request;
+            * it skips related ones, so a related TREE_CONNECT is answered
+            * here (DENY).  The disconnect covers the rest: a 3.1.1 connection
+            * that does not require signing, where an unsigned TREE_CONNECT on
+            * an authenticated session was otherwise served.  Chimera's guest
+            * logons are null sessions, which the rule leaves out. */
+            if (tcon_protection == CHIMERA_SMB_TCON_DENY) {
+                chimera_smb_error("Unsigned, unencrypted related TREE_CONNECT on a "
+                                  "protected 3.1.1 session");
+                request->status                              = SMB2_STATUS_ACCESS_DENIED;
+                request->flags                              |= CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED;
+                compound->requests[compound->num_requests++] = request;
+                goto next_compound_request;
+            }
+            chimera_smb_error("Unsigned, unencrypted TREE_CONNECT on an authenticated "
+                              "3.1.1 session, disconnecting");
+            chimera_smb_compound_release_parsed(thread, compound);
+            chimera_smb_request_free(thread, request);
+            chimera_smb_compound_free(thread, compound);
+            evpl_close(evpl, conn->bind);
+            return;
+        } else if (!received_encrypted &&
+                   !(request->smb2_hdr.flags & SMB2_FLAGS_SIGNED) &&
                    !(request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS) &&
                    request->smb2_hdr.command != SMB2_NEGOTIATE &&
                    request->smb2_hdr.command != SMB2_SESSION_SETUP &&
@@ -2012,7 +2166,7 @@ chimera_smb_server_handle_smb2(
                     (request->session_handle && request->session_handle->session &&
                      (request->session_handle->session->flags &
                       CHIMERA_SMB_SESSION_ENCRYPT_DATA)))) {
-            /* MS-SMB2 §3.3.5.2.9 / §3.3.5.7: once a session requires protection —
+            /* MS-SMB2 §3.3.5.2.9: once a session requires protection —
              * because signing is required, or because global encryption marked
              * the session encrypt-all (Session.EncryptData) — every
              * post-authentication request must be either signed or encrypted.
