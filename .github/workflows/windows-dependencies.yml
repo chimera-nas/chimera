@@ -77,14 +77,21 @@ jobs:
           path: _vcpkg
           persist-credentials: false
 
+      # The bootstrap's one unretried request for vcpkg.exe is refused now and
+      # then, so it is tried again here; see the same step in windows.yml.
       - name: Select the runner's Visual Studio and bootstrap vcpkg
         run: |
           $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
           $vs = & $vswhere -latest -products '*' -version $env:VS_VERSION_RANGE -property installationPath
           if ($LASTEXITCODE -ne 0 -or -not $vs) { throw "Visual Studio $env:VS_VERSION_RANGE is required" }
           "VCPKG_VISUAL_STUDIO_PATH=$vs" >> $env:GITHUB_ENV
-          & ./_vcpkg/bootstrap-vcpkg.bat -disableMetrics
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          for ($attempt = 1; ; $attempt++) {
+            & ./_vcpkg/bootstrap-vcpkg.bat -disableMetrics
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 5) { exit $LASTEXITCODE }
+            Write-Warning "vcpkg bootstrap failed (attempt $attempt of 5); retrying in 10 seconds."
+            Start-Sleep -Seconds 10
+          }
 
           $msvcTools = (Get-Content "$vs/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
           $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
