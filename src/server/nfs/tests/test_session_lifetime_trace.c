@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: LGPL-2.1-only
 
 /*
- * Replays one Quint trace of the session lifetime model against the real
- * session code.  The model is one session and two requests that use it: the
+ * Replays one Quint trace of the session lifetime model (the nfssession family
+ * in ext/specs) against the real session code.  The model is one session and two requests that use it: the
  * session has a lifecycle state, a count of admitted work and a reference
  * count, and each request moves through referenced / counted / admitted /
  * refused / ended / released.  Every state of the trace is compared with the
@@ -36,12 +36,24 @@
  *                      NFS4ERR_BADSESSION (retiring or later) when it refuses.
  *   end_compound(r)    nfs4_session_unadmit().
  *   release(r)         nfs4_session_put() of the request's reference.
- *   retire             nfs4_destroy_session(), then the table's reclaim list
- *                      is drained the way DESTROY_SESSION and the lease sweep
- *                      drain it.
+ *   retire             nfs4_destroy_session().  The session is not reclaimed
+ *                      here: with nothing admitted it is parked on the table's
+ *                      reclaim list, which a later step drains.
+ *   retire_check       NO REAL OPERATION.  The model's retirement is two
+ *                      steps (unhash and switch to RETIRING, then read the
+ *                      admitted count); nfs4_destroy_session() does both under
+ *                      the table lock.  See "retirement is one call" below.
+ *   reclaim_cleanup    the table's reclaim list is drained the way
+ *                      DESTROY_SESSION and the lease sweep drain it, which
+ *                      runs the cleanup and drops the table's reference.
+ *                      The list is drained after every step in which the
+ *                      model's table reference goes, a no-op when nothing is
+ *                      parked.
  *   unbind_conn        nfs4_session_put() of the reference the connection
  *                      cache holds (the one nfs4_create_session returned).
- *   finish_hydration   nfs4_session_hydrate_done().
+ *   finish_hydration   nfs4_session_hydrate_done() whenever the model's
+ *                      restore completes, which can be after the retire; the
+ *                      real session stays retired then.
  *
  * Reference classes (nfs4_session_ref_kind): this test holds the connection's
  * reference and every request's reference in its own variables, so it names
@@ -59,11 +71,25 @@
  *                       interleaving itself (a retire landing between the two
  *                       halves) cannot be driven through any interface; the
  *                       session lifetime probe's race checks exercise it
- *                       without a guarantee of landing in the window.
- *   table reference     the model drops the table's reference at retire; the
- *                       real session keeps it until it is RECLAIMABLE, so the
- *                       real count is one higher while the real state is
- *                       RETIRING.
+ *                       without a guarantee of landing in the window.  A trace
+ *                       that has it replays as a request refused after the
+ *                       retire, so the path where the back-out completes the
+ *                       retirement is not reached from here.
+ *   retirement is one  The model unhashes the session and reads the admitted
+ *   call                count in two steps, with the last unadmit or back-out
+ *                       free to land between them.  nfs4_destroy_session()
+ *                       takes both under the table lock, so that interleaving
+ *                       cannot be driven, and the server can be a step ahead
+ *                       of the model: a compound that ends between the
+ *                       model's retire and retire_check completes the real
+ *                       retirement and runs the cleanup at once, dropping the
+ *                       table's reference while the model still owes it.  So
+ *                       the real reference count is the model's less the
+ *                       table's reference once the real cleanup has run
+ *                       (tracked here as real_table_ref), and when that leaves
+ *                       no reference the real session is expected to be freed
+ *                       while the model still holds the owed one.  The test
+ *                       does not touch the session after that.
  *
  * Usage: test_session_lifetime_trace <trace.itf.json>
  */
@@ -130,6 +156,9 @@ struct mstate {
     int64_t          admitted;
     bool             in_table;
     bool             conn_bound;
+    bool             table_ref;
+    bool             retire_pending;
+    bool             restore_done;
     enum phase       phase[NREQ];
     bool             holds_ref[NREQ];
 };
@@ -211,10 +240,13 @@ parse_state(
 
     m->state = lookup_name(state_names, 5,
                            json_string_value(trace_var(js, "session_state")));
-    m->refs       = trace_int(trace_var(js, "refs"));
-    m->admitted   = trace_int(trace_var(js, "admitted"));
-    m->in_table   = json_is_true(trace_var(js, "in_table"));
-    m->conn_bound = json_is_true(trace_var(js, "conn_bound"));
+    m->refs           = trace_int(trace_var(js, "refs"));
+    m->admitted       = trace_int(trace_var(js, "admitted"));
+    m->in_table       = json_is_true(trace_var(js, "in_table"));
+    m->conn_bound     = json_is_true(trace_var(js, "conn_bound"));
+    m->table_ref      = json_is_true(trace_var(js, "table_ref"));
+    m->retire_pending = json_is_true(trace_var(js, "retire_pending"));
+    m->restore_done   = json_is_true(trace_var(js, "restore_done"));
     for (int r = 0; r < NREQ; r++) {
         m->phase[r] = lookup_name(phase_names, 7,
                                   json_string_value(trace_map_get(phase, r + 1)));
@@ -229,6 +261,8 @@ static struct nfs4_session     *sess;             /* valid until the model frees
 static struct nfs4_session     *held[NREQ];       /* each request's reference */
 static uint8_t                  sessionid[NFS4_SESSIONID_SIZE];
 static int                      step_no;
+static bool                     real_table_ref;   /* the cleanup has not run */
+static bool                     sess_alive;       /* sess may be touched */
 
 #define FAIL(...) do { \
             fprintf(stderr, "step %d: ", step_no); \
@@ -254,6 +288,8 @@ build_session(bool hydrating)
                                hydrating ? restore : NULL, false);
     CHECK(sess != NULL);
     memcpy(sessionid, sess->nfs4_session_id, sizeof(sessionid));
+    real_table_ref = true;
+    sess_alive     = true;
 } /* build_session */
 
 static void
@@ -264,6 +300,9 @@ drain_reclaim_list(void)
     evpl_mutex_lock(&table.nfs4_ct_lock);
     list = nfs4_client_take_reclaimable_locked(&table);
     evpl_mutex_unlock(&table.nfs4_ct_lock);
+    if (list) {
+        real_table_ref = false;
+    }
     nfs4_session_reclaim_run(NULL, list);
 } /* drain_reclaim_list */
 
@@ -318,10 +357,17 @@ compare(const struct mstate *m)
     enum model_state     exp      = expected_real_state(m);
     int                  admitted = 0;
 
-    if (m->state == M_FREED) {
+    int64_t              expect_refs = m->refs - (m->table_ref ? 1 : 0) +
+        (real_table_ref ? 1 : 0);
+
+    if (m->state == M_FREED || expect_refs == 0) {
+        /* Freed in the model, or the real session has dropped its last
+         * reference ahead of the model (see "retirement is one call"). */
+        sess_alive = false;
         if (live_sessions() != 0) {
-            FAIL("model has freed the session, %lld still live",
-                 (long long) live_sessions());
+            FAIL("session freed (model %s, real refs expected %lld), "
+                 "%lld still live", state_names[m->state],
+                 (long long) expect_refs, (long long) live_sessions());
         }
         return;
     }
@@ -347,14 +393,10 @@ compare(const struct mstate *m)
              admitted, atomic_load(&sess->admitted));
     }
 
-    {
-        int64_t expect_refs = m->refs + (exp == M_RETIRING ? 1 : 0);
-
-        if ((int64_t) atomic_load(&sess->refcount) != expect_refs) {
-            FAIL("refs: model %lld, real expected %lld, real %u",
-                 (long long) m->refs, (long long) expect_refs,
-                 atomic_load(&sess->refcount));
-        }
+    if ((int64_t) atomic_load(&sess->refcount) != expect_refs) {
+        FAIL("refs: model %lld, real expected %lld, real %u",
+             (long long) m->refs, (long long) expect_refs,
+             atomic_load(&sess->refcount));
     }
 
     found = nfs4_session_lookup(&table, sessionid);
@@ -366,6 +408,18 @@ compare(const struct mstate *m)
         nfs4_session_put_for(found, NFS4_REF_CALLER);
     }
 } /* compare */
+
+/* An admission, back-out or unadmit on a RETIRING session may bring the
+ * admitted count to zero and run the cleanup itself, dropping the table's
+ * reference.  The request holds its own reference, so the session is still
+ * there to read. */
+static void
+note_inline_cleanup(enum model_state before)
+{
+    if (before == M_RETIRING && real_state() != M_RETIRING) {
+        real_table_ref = false;
+    }
+} /* note_inline_cleanup */
 
 /* Apply the one model action that turns `a` into `b`, to the real session. */
 static void
@@ -403,17 +457,22 @@ apply(
             /* admit_count: no real operation; see the header. */
         } else if (from == P_COUNTED && (to == P_ADMITTED || to == P_REFUSED)) {
             /* admit_check */
-            nfsstat4 expect = to == P_ADMITTED ? NFS4_OK :
+            nfsstat4         expect = to == P_ADMITTED ? NFS4_OK :
                 (a->state == M_HYDRATING ? NFS4ERR_DELAY : NFS4ERR_BADSESSION);
-            nfsstat4 got = nfs4_session_admit(NULL, held[r]);
+            enum model_state before = real_state();
+            nfsstat4         got    = nfs4_session_admit(NULL, held[r]);
 
             if (got != expect) {
                 FAIL("admit_check(%d): model %s, expected status %u, got %u",
                      r + 1, phase_names[to], expect, got);
             }
+            note_inline_cleanup(before);
         } else if (from == P_ADMITTED && to == P_ENDED) {
             /* end_compound */
+            enum model_state before = real_state();
+
             nfs4_session_unadmit(NULL, held[r]);
+            note_inline_cleanup(before);
         } else if ((from == P_REFERENCED || from == P_ENDED ||
                     from == P_REFUSED) && to == P_RELEASED) {
             /* release */
@@ -426,22 +485,32 @@ apply(
                     step_no, r + 1, phase_names[from], phase_names[to]);
             exit(2);
         }
-        return;
-    }
-
-    if (a->in_table && !b->in_table) {
-        /* retire */
+    } else if (a->in_table && !b->in_table) {
+        /* retire: the unhash and the read of the admitted count together */
         nfs4_destroy_session(&table, sessionid);
-        drain_reclaim_list();
+    } else if (a->retire_pending && !b->retire_pending) {
+        /* retire_check: no real operation; see the header. */
     } else if (a->conn_bound && !b->conn_bound) {
         /* unbind_conn */
         nfs4_session_put_for(sess, NFS4_REF_CALLER);
-    } else if (a->state == M_HYDRATING && b->state == M_ACTIVE) {
-        /* finish_hydration */
-        nfs4_session_hydrate_done(sess);
+    } else if (!a->restore_done && b->restore_done) {
+        /* finish_hydration: nothing is left to restore into once the real
+         * session has been freed ahead of the model. */
+        if (sess_alive) {
+            nfs4_session_hydrate_done(sess);
+        }
+    } else if (a->table_ref && !b->table_ref) {
+        /* reclaim_cleanup: drained below */
     } else {
         fprintf(stderr, "step %d: no mapping for this model step\n", step_no);
         exit(2);
+    }
+
+    /* The model's cleanup has run: drain what the real session parked.  A
+     * no-op when the real cleanup already ran, as it does when the server is
+     * a step ahead. */
+    if (a->table_ref && !b->table_ref) {
+        drain_reclaim_list();
     }
 } /* apply */
 

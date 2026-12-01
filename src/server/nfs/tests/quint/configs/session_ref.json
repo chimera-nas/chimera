@@ -1,0 +1,24 @@
+{
+  "family": "nfssession",
+  "description": "one NFSv4.1 session and two requests, replayed against the real session code. Eight seeded random walks, each run until the session is freed, plus the six self-test scenarios that pin the retirement interleavings.",
+  "traceStem": "nfssessionRef",
+  "policies": { "requests": "TWO_REQS" },
+  "batches": [
+    { "flavor": "step", "steps": 16, "traces": 1, "seed": "0x1" },
+    { "flavor": "step", "steps": 16, "traces": 1, "seed": "0x2" },
+    { "flavor": "step", "steps": 16, "traces": 1, "seed": "0x3" },
+    { "flavor": "step", "steps": 16, "traces": 1, "seed": "0x4" },
+    { "flavor": "step", "steps": 16, "traces": 1, "seed": "0x5" },
+    { "flavor": "step", "steps": 16, "traces": 1, "seed": "0x6" },
+    { "flavor": "step", "steps": 16, "traces": 1, "seed": "0x7" },
+    { "flavor": "step", "steps": 16, "traces": 1, "seed": "0x8" }
+  ],
+  "scenarios": [
+    { "module": "nfssessionTestRef", "run": "hydratingRefusesTest",       "flavor": "step" },
+    { "module": "nfssessionTestRef", "run": "retireWaitsForAdmittedTest", "flavor": "step" },
+    { "module": "nfssessionTestRef", "run": "retireWaitsForBothTest",     "flavor": "step" },
+    { "module": "nfssessionTestRef", "run": "retireBetweenHalvesTest",    "flavor": "step" },
+    { "module": "nfssessionTestRef", "run": "backOutLeavesAdmittedTest",  "flavor": "step" },
+    { "module": "nfssessionTestRef", "run": "lateRequestRefusedTest",     "flavor": "step" }
+  ]
+}
