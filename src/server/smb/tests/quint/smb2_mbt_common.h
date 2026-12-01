@@ -727,6 +727,11 @@ struct smb2_conn {
      * session for preauth-hash purposes. */
     int                             ss_in_progress;
     int                             signing_on;    /* sign requests */
+    /* Sign TREE_CONNECT even when signing_on is clear: set on an authenticated
+     * 3.1.1 session that does not encrypt, where MS-SMB2 3.3.5.7 has the
+     * server disconnect an unsigned one.  What a 3.1.1 client does whether or
+     * not it signs anything else (MS-SMB2 3.2.4.2.4). */
+    int                             sign_tree_connect;
     /* Also check the signature on every signed reply (smb2c_check_signatures).
      * Opt-in for now: the signed base replay draws a signed
      * STATUS_USER_SESSION_DELETED reply whose signature this check rejects,
@@ -3108,8 +3113,17 @@ smb2c_arm_protection(
     const uint8_t    *preauth_at_auth)
 {
     const struct smb2_wire_profile *w = c->wire;
+    int                             tcon_only;
 
-    if (!w || (!w->sign && !w->encrypt)) {
+    if (!w) {
+        return;
+    }
+
+    /* An authenticated 3.1.1 session signs its TREE_CONNECTs even when the
+     * profile signs nothing else, so it needs the signing key regardless. */
+    tcon_only = !w->sign && !w->encrypt && w->ntlmv2 && c->dialect == 0x0311;
+
+    if (!w->sign && !w->encrypt && !tcon_only) {
         return;
     }
 
@@ -3125,9 +3139,10 @@ smb2c_arm_protection(
     /* An encrypted request is not additionally signed (MS-SMB2 3.1.4.3: the
      * AEAD tag is the integrity check), which is also what the server expects
      * -- it strips SMB2_FLAGS_SIGNED off anything it decrypted. */
-    c->signing_on    = w->sign && !w->encrypt;
-    c->encrypt_on    = w->encrypt;
-    c->nonce_counter = 1;
+    c->signing_on        = w->sign && !w->encrypt;
+    c->encrypt_on        = w->encrypt;
+    c->sign_tree_connect = tcon_only;
+    c->nonce_counter     = 1;
 } /* smb2c_arm_protection */
 
 /* SESSION_SETUP as a NAMED account.  The probes that care about identity (who
@@ -3144,6 +3159,11 @@ smb2_session_setup_as(
     uint8_t                         preauth_at_auth[SMB2W_PREAUTH_HASH_SIZE];
     int                             n;
     uint32_t                        st;
+
+    /* Set again by smb2c_arm_protection if this logon arms it.  A logon that
+     * does not (an anonymous one, or one whose profile signs nothing) must not
+     * inherit it from the session set up before it on this connection. */
+    c->sign_tree_connect = 0;
 
     n  = w ? smb2w_ntlm_negotiate(blob, !w->ntlmv2, !w->no_key_exch) : ntlm_type1(blob);
     st = smb2c_session_setup_leg(c, blob, n);
@@ -3196,17 +3216,22 @@ smb2_tree_connect(
     struct smb2_conn *c,
     const char       *unc)
 {
-    int      b        = smb2c_begin(c, SMB2_TREE_CONNECT, 0);
-    uint8_t *body     = c->sbuf + b;
-    int      path_off = SMB2_HDR_SIZE + 8;
-    int      plen     = utf16le(unc, body + 8);
+    int      b          = smb2c_begin(c, SMB2_TREE_CONNECT, 0);
+    uint8_t *body       = c->sbuf + b;
+    int      path_off   = SMB2_HDR_SIZE + 8;
+    int      plen       = utf16le(unc, body + 8);
+    int      signing_on = c->signing_on;
     uint32_t st;
 
     p16(body, 0, 9);                  /* StructureSize */
     p16(body, 4, path_off);           /* PathOffset */
     p16(body, 6, plen);               /* PathLength */
 
-    st = smb2c_xfer(c, 8 + plen);
+    if (c->sign_tree_connect && !c->encrypt_on) {
+        c->signing_on = 1;
+    }
+    st            = smb2c_xfer(c, 8 + plen);
+    c->signing_on = signing_on;
     if (st == ST_SUCCESS) {
         c->tree_id = g32(c->rbuf + 4, 36);
     }
