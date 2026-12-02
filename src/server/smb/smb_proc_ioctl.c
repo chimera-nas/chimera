@@ -718,6 +718,12 @@ chimera_smb_parse_ioctl(
      * over-limit COPYCHUNK is rejected). */
     request->ioctl.cc_limit_response = 0;
 
+    /* No input vectors until a TRANSCEIVE_PIPE input moves some in.  The
+     * TRANSCEIVE_PIPE handler and the compound teardown release
+     * input_iov[0..input_niov) unconditionally, and a recycled request still
+     * carries the previous command's union bytes here. */
+    request->ioctl.input_niov = 0;
+
     /* Parse IOCTL-specific input data if present */
     if (request->ioctl.input_count > 0) {
         /* Seek to the client-declared input offset and fence the cursor to
