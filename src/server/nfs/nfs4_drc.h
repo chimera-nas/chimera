@@ -134,6 +134,15 @@ nfs4_drc_session_hydrate(
     struct chimera_server_nfs_thread *thread,
     const uint8_t                    *sessionid);
 
+/* True when a hydrate of this sessionid has started and not yet published the
+* session (scan running, or deferred and waiting for a request to restart it).
+* A caller whose table lookup missed uses it to tell "not yet" from "never":
+* the session may still appear, rebuilt from records that are still stored. */
+bool
+nfs4_drc_session_hydrate_pending(
+    struct chimera_server_nfs_shared *shared,
+    const uint8_t                    *sessionid);
+
 /* A request found its session still HYDRATING (the state owns that answer,
  * NFS4ERR_DELAY).  A session whose reply scan failed is rescanned on `thread`
  * from here; otherwise this does nothing. */

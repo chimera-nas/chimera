@@ -262,6 +262,12 @@ target_include_directories(test_nfs_failover PRIVATE
     ${NFS_COMMON_INCLUDE_DIR})
 target_link_libraries(test_nfs_failover chimera_vfs chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
 add_dependencies(test_nfs_failover chimera_nfs_common)
+# The DESTROY_SESSION handler is exercised by tests that define a libevpl
+# function, which a DLL build cannot do (see test_nfs_failover.c).
+if(NOT WIN32)
+    target_sources(test_nfs_failover PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_destroy_session.c)
+endif()
 # Built from the NFS server's own sources rather than linked against it, so
 # the server's exported data (the NFSv3 cache's test gate) is defined here, and
 # must be declared as the library declares it: dllexport, not dllimport.
