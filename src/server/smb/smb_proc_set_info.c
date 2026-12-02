@@ -660,6 +660,24 @@ chimera_smb_set_info(struct chimera_smb_request *request)
             switch (request->set_info.info_class) {
                 case SMB2_FILE_BASIC_INFO:
 
+                    /* FILE_ATTRIBUTE_DIRECTORY says what the object is and
+                     * cannot be given to a data stream: MS-FSA 2.1.5.15.2
+                     * fails the set with STATUS_INVALID_PARAMETER before it
+                     * applies anything.  Dropping the bit and applying the
+                     * rest would clear every attribute the request leaves
+                     * out.  Only a directory open may carry it; a named
+                     * stream's open is never one, whatever it is a stream
+                     * of. */
+                    if ((request->set_info.attrs.smb_attributes &
+                         SMB2_FILE_ATTRIBUTE_DIRECTORY) &&
+                        !(request->set_info.open_file->flags &
+                          CHIMERA_SMB_OPEN_FILE_FLAG_DIRECTORY)) {
+                        chimera_smb_open_file_release(request, request->set_info.open_file);
+                        chimera_smb_complete_request(request,
+                                                     SMB2_STATUS_INVALID_PARAMETER);
+                        break;
+                    }
+
                     /* FILE_ATTRIBUTE_TEMPORARY is meaningful only for a data
                      * stream; a directory has none, so setting it on a directory
                      * is STATUS_INVALID_PARAMETER (MS-FSCC 2.6 / smb2.create

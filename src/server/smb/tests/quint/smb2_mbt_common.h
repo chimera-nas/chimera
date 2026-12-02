@@ -210,6 +210,7 @@
 #define MBT_DELETE                              0x00010000u
 #define MBT_FILE_ATTRIBUTE_NORMAL               0x00000080u
 #define MBT_FILE_ATTRIBUTE_READONLY             0x00000001u
+#define MBT_FILE_ATTRIBUTE_NOT_CONTENT_INDEXED  0x00002000u
 #define MBT_FILE_DIRECTORY_FILE                 0x00000001u
 #define MBT_FILE_DELETE_ON_CLOSE                0x00001000u
 #define MBT_FILE_NON_DIRECTORY_FILE             0x00000040u
