@@ -1436,6 +1436,33 @@ nfs4_drc_session_hydrate(
     return NFS4_DRC_HYDRATE_INFLIGHT;
 } /* nfs4_drc_session_hydrate */
 
+bool
+nfs4_drc_session_hydrate_pending(
+    struct chimera_server_nfs_shared *shared,
+    const uint8_t                    *sessionid)
+{
+    struct nfs4_drc_hydra *h;
+    bool                   pending;
+
+    /* Same condition as nfs4_drc_session_hydrate: nothing is hydrated then. */
+    if (!shared->nfs4_recovery.nfs4_drc ||
+        shared->nfs4_recovery.persistence_disabled) {
+        return false;
+    }
+
+    /* INFLIGHT: a scan is running and will publish the session.  RETRY: a
+     * scan found nothing published yet and stays owed until a request restarts
+     * it.  DONE is settled (no session), and REPLY_RETRY only exists for a
+     * session that was published, which a table lookup would have found. */
+    evpl_mutex_lock(&shared->nfs4_drc_hydra_lock);
+    HASH_FIND(hh, shared->nfs4_drc_hydra, sessionid, NFS4_SESSIONID_SIZE, h);
+    pending = h && (h->state == NFS4_DRC_HYDRA_INFLIGHT ||
+                    h->state == NFS4_DRC_HYDRA_RETRY);
+    evpl_mutex_unlock(&shared->nfs4_drc_hydra_lock);
+
+    return pending;
+} /* nfs4_drc_session_hydrate_pending */
+
 void
 nfs4_drc_session_hydrate_resume(
     struct chimera_server_nfs_thread *thread,

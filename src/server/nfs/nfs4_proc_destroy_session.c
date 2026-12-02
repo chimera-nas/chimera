@@ -44,9 +44,29 @@ chimera_nfs4_destroy_session(
     session = nfs4_session_lookup(&shared->nfs4_shared_clients,
                                   args->dsa_sessionid);
     if (session == NULL) {
-        res->dsr_status = NFS4ERR_BADSESSION;
-        chimera_nfs4_compound_complete(req, res->dsr_status);
-        return;
+        /* A hydrate of this id that has not published the session yet would
+         * rebuild it from its stored records and undo a destroy answered now.
+         * Hold the client off: its retry finds the session in the table and
+         * takes the checks and retirement below.  A deferred hydrate is
+         * restarted here, as a SEQUENCE would, so the wait is bounded. */
+        if (nfs4_drc_session_hydrate_pending(shared, args->dsa_sessionid) &&
+            nfs4_drc_session_hydrate(thread, args->dsa_sessionid) ==
+            NFS4_DRC_HYDRATE_INFLIGHT) {
+            res->dsr_status = NFS4ERR_DELAY;
+            chimera_nfs4_compound_complete(req, res->dsr_status);
+            return;
+        }
+        /* A hydrate on another thread may have published the session after
+         * the lookup above and settled before the check here.  It publishes
+         * before it sets DONE or REPLY_RETRY under the hydrate lock, so a
+         * fresh lookup finds it. */
+        session = nfs4_session_lookup(&shared->nfs4_shared_clients,
+                                      args->dsa_sessionid);
+        if (session == NULL) {
+            res->dsr_status = NFS4ERR_BADSESSION;
+            chimera_nfs4_compound_complete(req, res->dsr_status);
+            return;
+        }
     }
 
     /* RFC 8881 §18.37.3: DESTROY_SESSION must arrive over a connection

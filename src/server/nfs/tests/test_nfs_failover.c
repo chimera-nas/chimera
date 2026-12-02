@@ -28,6 +28,7 @@
 #include "nfs4_lease.h"
 #include "nfs4_recovery.h"
 #include "nfs4_drc.h"
+#include "nfs4_procs.h"
 #include "nfs_kv_keys.h"
 
 #define CHECK(cond) do { \
@@ -63,19 +64,29 @@ struct kv_wait {
     uint32_t value_len;
 };
 
+/* async_threads > 0 posts each KV request to a delegation thread, so it
+ * completes only when the caller's loop next runs. */
 static void
-kv_env_init(struct kv_env *env)
+kv_env_init_threads(
+    struct kv_env *env,
+    int            async_threads)
 {
     struct chimera_vfs_module_cfg cfg;
 
     env->metrics = prometheus_metrics_create(NULL, NULL, 0);
     memset(&cfg, 0, sizeof(cfg));
     strncpy(cfg.module_name, "memkv", sizeof(cfg.module_name) - 1);
-    env->vfs = chimera_vfs_init(1, 0, &cfg, 1, "memkv", 60, 1, 1, 0,
+    env->vfs = chimera_vfs_init(1, async_threads, &cfg, 1, "memkv", 60, 1, 1, 0,
                                 env->metrics);
     CHECK(env->vfs != NULL);
     env->evpl       = evpl_create(NULL);
     env->vfs_thread = chimera_vfs_thread_init(env->evpl, env->vfs);
+} /* kv_env_init_threads */
+
+static void
+kv_env_init(struct kv_env *env)
+{
+    kv_env_init_threads(env, 0);
 } /* kv_env_init */
 
 static void
@@ -1034,10 +1045,376 @@ test_reclaim_complete_persisted(void)
     printf("ok: reclaim_complete_persisted\n");
 } /* test_reclaim_complete_persisted */
 
+#ifndef _WIN32
+/* The handler under test reads its connection's session through
+ * evpl_rpc2_conn_get_private_data, which these tests stand in for by defining
+ * it here.  A DLL import cannot be redefined, so they are not built where
+ * libevpl is a DLL. */
+
+/* ------------------------------------------------------------------ *
+*  destroying a session whose hydrate is in flight                   *
+* ------------------------------------------------------------------ */
+
+/* The connection DESTROY_SESSION arrives on is bound to one session, which
+ * the handler reads back through the connection's private data.  There is no
+ * RPC transport here, so the lookup is answered from this pointer. */
+static struct nfs4_session *bound_session;
+static nfsstat4             compound_status;
+
+void *
+evpl_rpc2_conn_get_private_data(struct evpl_rpc2_conn *conn)
+{
+    (void) conn;
+    return bound_session;
+} /* evpl_rpc2_conn_get_private_data */
+
+/* The handler's reply path; the status is all the tests look at. */
+void
+chimera_nfs4_compound_process(
+    struct nfs_request *req,
+    nfsstat4            status)
+{
+    (void) req;
+    compound_status = status;
+} /* chimera_nfs4_compound_process */
+
+struct hydrate_fix {
+    struct kv_env                     env;
+    struct chimera_server_nfs_shared *shared;
+    struct chimera_server_nfs_thread *thread;
+    uint8_t                           target[NFS4_SESSIONID_SIZE];
+    uint8_t                           peer[NFS4_SESSIONID_SIZE];
+    uint8_t                           skey[CHIMERA_KV_SESSION_KEY_LEN];
+    uint8_t                           rkey[CHIMERA_KV_REPLY_KEY_LEN];
+};
+
+static bool
+kv_has(
+    struct kv_env *env,
+    const void    *key,
+    uint32_t       key_len)
+{
+    struct kv_wait w = { 0 };
+
+    chimera_vfs_get_key(env->vfs_thread, key, key_len, kv_get_done, &w);
+    kv_wait_loop(env, &w);
+    return w.error == CHIMERA_VFS_OK && w.value_len > 0;
+} /* kv_has */
+
+/* Fire-and-forget deletes have no completion: poll until the key is gone. */
+static bool
+kv_gone_eventually(
+    struct kv_env *env,
+    const void    *key,
+    uint32_t       key_len)
+{
+    int i;
+
+    for (i = 0; i < 1000; i++) {
+        if (!kv_has(env, key, key_len)) {
+            return true;
+        }
+    }
+    return false;
+} /* kv_gone_eventually */
+
+/* Persist two sessions of one client, as an earlier instance of the server
+ * would have left them, and a cached reply for the first; then start this
+ * instance with an empty session table. */
+static void
+hydrate_fix_init(struct hydrate_fix *f)
+{
+    struct nfs4_client_table       old;
+    struct nfs4_session           *s1, *s2;
+    struct nfs4_drc_session_record srec;
+    struct nfs4_client            *c;
+    static const uint8_t           owner[] = "co_owner_destroy_hydrate";
+    uint8_t                        buf[4096];
+    uint32_t                       len;
+    uint64_t                       clientid;
+
+    memset(f, 0, sizeof(*f));
+    kv_env_init_threads(&f->env, 1);
+
+    nfs4_client_table_init(&old);
+    /* A type 1, version 0 client ID: node 1, generation 1, sequence 1. */
+    clientid = nfs4_client_register(&old, (1ULL << 60) | (1ULL << 48) |
+                                    (1ULL << 24) | 1ULL,
+                                    owner, (int) sizeof(owner) - 1,
+                                    0x7777ULL, 41, NULL, NULL);
+    evpl_mutex_lock(&old.nfs4_ct_lock);
+    HASH_FIND(nfs4_client_hh_by_id, old.nfs4_ct_clients_by_id,
+              &clientid, sizeof(clientid), c);
+    CHECK(c != NULL);
+    c->nfs4_client_confirmed = 1;
+    evpl_mutex_unlock(&old.nfs4_ct_lock);
+
+    s1 = nfs4_create_session(&old, clientid, 0, 8, 4096, NULL, NULL, NULL,
+                             true);
+    s2 = nfs4_create_session(&old, clientid, 0, 8, 4096, NULL, NULL, NULL,
+                             true);
+    CHECK(s1 && s2);
+    memcpy(f->target, s1->nfs4_session_id, NFS4_SESSIONID_SIZE);
+    memcpy(f->peer, s2->nfs4_session_id, NFS4_SESSIONID_SIZE);
+
+    memset(&srec, 0, sizeof(srec));
+    srec.clientid              = clientid;
+    srec.verifier              = 0x7777ULL;
+    srec.princ_flavor          = 1;
+    srec.replay_max_slots      = s1->replay_max_slots;
+    srec.replay_maxresp_cached = s1->replay_maxresp_cached;
+    srec.owner_len             = sizeof(owner) - 1;
+    memcpy(srec.owner, owner, srec.owner_len);
+
+    len = nfs4_drc_session_serialize(buf, sizeof(buf), &srec);
+    CHECK(len > 0);
+    {
+        uint8_t  k[CHIMERA_KV_SESSION_KEY_LEN];
+        uint32_t kl = nfs_kv_session_key(k, f->peer);
+
+        kv_put(&f->env, k, kl, buf, len);
+        kl = nfs_kv_session_key(f->skey, f->target);
+        kv_put(&f->env, f->skey, kl, buf, len);
+    }
+    len = nfs4_drc_reply_serialize(buf, sizeof(buf), 5, "CACHED-REPLY", 12);
+    CHECK(len > 0);
+    kv_put(&f->env, f->rkey,
+           nfs_kv_reply_key(f->rkey, f->target, 1, 5), buf, len);
+
+    nfs4_session_put_for(s1, NFS4_REF_CALLER);
+    nfs4_session_put_for(s2, NFS4_REF_CALLER);
+    nfs4_client_table_destroy_unified(&old, NULL, NULL);
+    nfs4_client_table_free(&old);
+
+    /* --- this instance --- */
+    f->shared = calloc(1, sizeof(*f->shared));
+    f->thread = calloc(1, sizeof(*f->thread));
+    CHECK(f->shared && f->thread);
+    f->thread->shared         = f->shared;
+    f->thread->evpl           = f->env.evpl;
+    f->thread->vfs_thread     = f->env.vfs_thread;
+    f->shared->nfs4_max_slots = NFS4_MAX_REPLY_CACHE_SLOTS;
+    nfs4_client_table_init(&f->shared->nfs4_shared_clients);
+    nfs4_drc_hydra_init(f->shared);
+    node_start(&f->shared->nfs4_recovery, &f->env, 1);
+} /* hydrate_fix_init */
+
+static void
+hydrate_fix_destroy(struct hydrate_fix *f)
+{
+    if (bound_session) {
+        nfs4_session_put_for(bound_session, NFS4_REF_CALLER);
+        bound_session = NULL;
+    }
+    nfs4_client_table_destroy_unified(&f->shared->nfs4_shared_clients, NULL,
+                                      NULL);
+    nfs4_client_table_free(&f->shared->nfs4_shared_clients);
+    nfs4_drc_hydra_destroy(f->shared);
+    nfs_recovery_free(&f->shared->nfs4_recovery);
+    free(f->thread);
+    free(f->shared);
+    kv_env_destroy(&f->env);
+} /* hydrate_fix_destroy */
+
+/* Run the loop until no hydrate is in flight. */
+static void
+hydrate_settle(struct hydrate_fix *f)
+{
+    int i;
+
+    for (i = 0; i < 100000 &&
+         atomic_load(&f->shared->nfs4_drc_hydrating) != 0; i++) {
+        evpl_continue(f->env.evpl);
+    }
+    CHECK(atomic_load(&f->shared->nfs4_drc_hydrating) == 0);
+} /* hydrate_settle */
+
+/* What a SEQUENCE for the session would be answered. */
+static nfsstat4
+sequence_probe(
+    struct hydrate_fix *f,
+    const uint8_t      *sessionid)
+{
+    struct nfs4_session *session;
+    nfsstat4             status;
+
+    session = nfs4_session_lookup(&f->shared->nfs4_shared_clients, sessionid);
+    if (!session) {
+        return nfs4_drc_session_hydrate(f->thread, sessionid) ==
+               NFS4_DRC_HYDRATE_ABSENT ? NFS4ERR_BADSESSION : NFS4ERR_DELAY;
+    }
+    status = nfs4_session_admit(NULL, session);
+    if (status == NFS4_OK) {
+        nfs4_session_unadmit(NULL, session);
+    }
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
+    return status;
+} /* sequence_probe */
+
+/* Bring the peer session in, and bind the connection to it. */
+static void
+hydrate_peer(struct hydrate_fix *f)
+{
+    CHECK(nfs4_drc_session_hydrate(f->thread, f->peer) ==
+          NFS4_DRC_HYDRATE_INFLIGHT);
+    hydrate_settle(f);
+    bound_session = nfs4_session_lookup(&f->shared->nfs4_shared_clients,
+                                        f->peer);
+    CHECK(bound_session != NULL);
+    CHECK(!nfs4_session_is_hydrating(bound_session));
+} /* hydrate_peer */
+
+/* DESTROY_SESSION for `sessionid`, through the real handler, over the
+ * connection bound to the peer session. */
+static nfsstat4
+destroy_session_op(
+    struct hydrate_fix *f,
+    const uint8_t      *sessionid)
+{
+    struct nfs_request  *req   = calloc(1, sizeof(*req));
+    struct nfs_argop4   *argop = calloc(1, sizeof(*argop));
+    struct nfs_resop4   *resop = calloc(1, sizeof(*resop));
+    struct COMPOUND4args args;
+    nfsstat4             status;
+
+    CHECK(req && argop && resop);
+    memset(&args, 0, sizeof(args));
+    args.num_argarray              = 1;
+    args.argarray                  = argop;
+    req->args_compound             = &args;
+    req->res_compound.resarray     = resop;
+    req->res_compound.num_resarray = 1;
+    req->thread                    = f->thread;
+    req->index                     = 0;
+    argop->argop                   = OP_DESTROY_SESSION;
+    memcpy(argop->opdestroy_session.dsa_sessionid, sessionid,
+           NFS4_SESSIONID_SIZE);
+
+    compound_status = NFS4ERR_SERVERFAULT;
+    chimera_nfs4_destroy_session(f->thread, req, argop, resop);
+    status = resop->opdestroy_session.dsr_status;
+    CHECK(compound_status == status || status == NFS4_OK);
+
+    free(resop);
+    free(argop);
+    free(req);
+    return status;
+} /* destroy_session_op */
+
+/* A session another of the client's sessions destroys while its own hydrate is
+ * still looking for its record is not in the table to be found.  Answering
+ * BADSESSION would let the hydrate rebuild it, so the destroy is answered
+ * DELAY; once the hydrate has published the session the retry destroys it. */
+static void
+test_destroy_during_hydrate_before_rebuild(void)
+{
+    struct hydrate_fix f;
+    nfsstat4           first, retry, seq_status;
+
+    hydrate_fix_init(&f);
+    hydrate_peer(&f);
+
+    CHECK(nfs4_drc_session_hydrate(f.thread, f.target) ==
+          NFS4_DRC_HYDRATE_INFLIGHT);
+    CHECK(nfs4_session_lookup(&f.shared->nfs4_shared_clients, f.target) ==
+          NULL);
+
+    first = destroy_session_op(&f, f.target);
+    CHECK(first == NFS4ERR_DELAY);
+    CHECK(nfs4_session_lookup(&f.shared->nfs4_shared_clients, f.target) ==
+          NULL);
+
+    hydrate_settle(&f);
+    CHECK(sequence_probe(&f, f.target) == NFS4_OK);
+
+    retry      = destroy_session_op(&f, f.target);
+    seq_status = sequence_probe(&f, f.target);
+    fprintf(stderr, "destroy_during_hydrate_before_rebuild: DESTROY_SESSION "
+            "-> %d then %d, later SEQUENCE -> %d\n", (int) first,
+            (int) retry, (int) seq_status);
+
+    CHECK(retry == NFS4_OK);
+    CHECK(seq_status == NFS4ERR_BADSESSION);
+    CHECK(kv_gone_eventually(&f.env, f.skey, sizeof(f.skey)));
+    CHECK(kv_gone_eventually(&f.env, f.rkey, sizeof(f.rkey)));
+
+    hydrate_fix_destroy(&f);
+    printf("ok: destroy_during_hydrate_before_rebuild\n");
+} /* test_destroy_during_hydrate_before_rebuild */
+
+/* The same once the session has been rebuilt and is only waiting for its
+ * reply records: the destroy retires it, and the hydrate finishing does not
+ * revive it. */
+static void
+test_destroy_during_hydrate_after_rebuild(void)
+{
+    struct hydrate_fix   f;
+    struct nfs4_session *session;
+    nfsstat4             destroy_status, seq_status;
+    int                  i;
+
+    hydrate_fix_init(&f);
+    hydrate_peer(&f);
+
+    CHECK(nfs4_drc_session_hydrate(f.thread, f.target) ==
+          NFS4_DRC_HYDRATE_INFLIGHT);
+
+    /* Step the loop until the rebuilt session appears: its reply scan is then
+     * the only part of the hydrate left, and it cannot finish before the loop
+     * runs again. */
+    for (i = 0; i < 100000; i++) {
+        session = nfs4_session_lookup(&f.shared->nfs4_shared_clients,
+                                      f.target);
+        if (session) {
+            break;
+        }
+        evpl_continue(f.env.evpl);
+    }
+    CHECK(session != NULL);
+    CHECK(nfs4_session_is_hydrating(session));
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
+
+    destroy_status = destroy_session_op(&f, f.target);
+    CHECK(destroy_status == NFS4_OK);
+    hydrate_settle(&f);
+    seq_status = sequence_probe(&f, f.target);
+    fprintf(stderr, "destroy_during_hydrate_after_rebuild: DESTROY_SESSION "
+            "-> %d, later SEQUENCE -> %d\n", (int) destroy_status,
+            (int) seq_status);
+
+    CHECK(seq_status == NFS4ERR_BADSESSION);
+    CHECK(kv_gone_eventually(&f.env, f.skey, sizeof(f.skey)));
+    CHECK(kv_gone_eventually(&f.env, f.rkey, sizeof(f.rkey)));
+
+    hydrate_fix_destroy(&f);
+    printf("ok: destroy_during_hydrate_after_rebuild\n");
+} /* test_destroy_during_hydrate_after_rebuild */
+#endif /* ifndef _WIN32 */
+
+/* With an argument, run only the destroy-during-hydrate test it names. */
 int
-main(void)
+main(
+    int   argc,
+    char *argv[])
 {
     chimera_log_init();
+
+#ifndef _WIN32
+    if (argc > 1) {
+        if (strcmp(argv[1], "before_rebuild") == 0) {
+            test_destroy_during_hydrate_before_rebuild();
+        } else if (strcmp(argv[1], "after_rebuild") == 0) {
+            test_destroy_during_hydrate_after_rebuild();
+        } else {
+            fprintf(stderr, "unknown test %s\n", argv[1]);
+            return 2;
+        }
+        return 0;
+    }
+#else  /* ifndef _WIN32 */
+    (void) argc;
+    (void) argv;
+#endif /* ifndef _WIN32 */
 
     test_cold_start_filters_and_migrates();
     test_forget_only_owned();
@@ -1049,5 +1426,9 @@ main(void)
     test_first_read_cannot_prove_alive();
     test_import_retires_moved_clients();
     test_reclaim_complete_persisted();
+#ifndef _WIN32
+    test_destroy_during_hydrate_before_rebuild();
+    test_destroy_during_hydrate_after_rebuild();
+#endif /* ifndef _WIN32 */
     return 0;
 } /* main */
