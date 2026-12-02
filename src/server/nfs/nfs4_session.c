@@ -2327,6 +2327,10 @@ nfs4_session_retire_locked(
      * holds, to unlink before it drops the table reference. */
     memcpy(session_id, session->nfs4_session_id, sizeof(session_id));
 
+    chimera_nfs_abort_if(!table->nfs4_ct_sessions,
+                         "nfs4_session_retire_locked: session %p is hashed "
+                         "but the session table is empty", session);
+
     HASH_DELETE(nfs4_session_hh, table->nfs4_ct_sessions, session);
 
     chimera_nfs_abort_if(!nfs4_session_retire(session),
