@@ -660,6 +660,14 @@ chimera_vfs_open_cache_release(
                 struct chimera_vfs_close_ref close_ref;
                 int                          routed;
 
+                /* The detached list is circular through prev: its head's prev
+                 * is the tail, so a head with no next is the only element and
+                 * must point at itself. */
+                chimera_vfs_abort_if(handle == shard->detached &&
+                                     !handle->next && handle->prev != handle,
+                                     "detached list corrupt: head %p has no next but is not the tail",
+                                     handle);
+
                 DL_DELETE(shard->detached, handle);
 
                 /* The close thread closes it, and counts it out of its file's
