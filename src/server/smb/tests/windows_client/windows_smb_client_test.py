@@ -207,6 +207,7 @@ OPEN_EXISTING = 3
 CREATE_ALWAYS = 2
 FILE_ATTRIBUTE_NORMAL = 0x80
 FILE_ATTRIBUTE_HIDDEN = 0x2
+FILE_ATTRIBUTE_NOT_CONTENT_INDEXED = 0x2000
 FILE_FLAG_DELETE_ON_CLOSE = 0x04000000
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 ERROR_SHARING_VIOLATION = 32
@@ -378,6 +379,17 @@ def check_hidden_attribute(d):
     assert attrs != 0xFFFFFFFF and attrs & FILE_ATTRIBUTE_HIDDEN, f"attributes {attrs:#x}"
     win_check(kernel32.SetFileAttributesW(str(path), FILE_ATTRIBUTE_NORMAL), "SetFileAttributes")
     assert not kernel32.GetFileAttributesW(str(path)) & FILE_ATTRIBUTE_HIDDEN
+
+
+def check_not_content_indexed_attribute(d):
+    path = d / "notindexed.txt"
+    path.write_text("i")
+    win_check(kernel32.SetFileAttributesW(str(path), FILE_ATTRIBUTE_NOT_CONTENT_INDEXED),
+              "SetFileAttributes")
+    attrs = kernel32.GetFileAttributesW(str(path))
+    assert attrs != 0xFFFFFFFF and attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, f"attributes {attrs:#x}"
+    win_check(kernel32.SetFileAttributesW(str(path), FILE_ATTRIBUTE_NORMAL), "SetFileAttributes")
+    assert not kernel32.GetFileAttributesW(str(path)) & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
 
 
 def check_enumeration(d):
@@ -572,6 +584,7 @@ CHECKS = [
     check_timestamps,
     check_readonly_attribute,
     check_hidden_attribute,
+    check_not_content_indexed_attribute,
     check_enumeration,
     check_unicode_names,
     check_long_name,

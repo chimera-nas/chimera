@@ -7373,7 +7373,7 @@ chimera_smb_parse_create(
      *
      * va_dos_attributes is cleared for the same reason: the create path ORs
      * FILE_ATTRIBUTE_ARCHIVE into it, and it is only assigned when the client's
-     * FileAttributes carry a settable bit.  A plain create (FILE_ATTRIBUTE_NORMAL)
+     * FileAttributes carry a creatable bit.  A plain create (FILE_ATTRIBUTE_NORMAL)
      * therefore stamped the new file with whatever the slot last held -- a new
      * file came out READONLY (0x21) after an earlier request on the same slot
      * carried 0x21, and every later write open of it was refused. */
@@ -7398,10 +7398,10 @@ chimera_smb_parse_create(
     memset(request->create.app_instance_id, 0,
            sizeof(request->create.app_instance_id));
 
-    /* Persist any settable DOS attribute bits supplied at create time. */
-    if (request->create.file_attributes & SMB_DOS_ATTR_SETTABLE) {
+    /* Persist the DOS attribute bits a create may supply. */
+    if (request->create.file_attributes & SMB_DOS_ATTR_CREATABLE) {
         request->create.set_attr.va_dos_attributes =
-            request->create.file_attributes & SMB_DOS_ATTR_SETTABLE;
+            request->create.file_attributes & SMB_DOS_ATTR_CREATABLE;
         request->create.set_attr.va_req_mask |= CHIMERA_VFS_ATTR_DOS_ATTRIBUTES;
         request->create.set_attr.va_set_mask |= CHIMERA_VFS_ATTR_DOS_ATTRIBUTES;
     }
