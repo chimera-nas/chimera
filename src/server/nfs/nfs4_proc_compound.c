@@ -230,6 +230,9 @@ nfs4_compound_gate_thread_destroy(struct chimera_server_nfs_thread *thread)
     {
         evpl_remove_timer(thread->evpl, &gc->timer);
         atomic_fetch_sub(&chimera_nfs4_compound_test_gate.parked, 1);
+        chimera_nfs_abort_if(!thread->compound_parked,
+                             "nfs4_compound_gate_thread_destroy: parked "
+                             "compound %p but the parked list is empty", gc);
         DL_DELETE2(thread->compound_parked, gc, prev, next);
         evpl_rpc2_discard_request(thread->evpl, gc->req->encoding);
         nfs4_release_write_args(thread, gc->req, gc->req->args_compound);
