@@ -78,9 +78,17 @@ set_tests_properties(chimera/server/smb/mbt/rename_disconnect_probe_memfs PROPER
     LABELS "functional;probe;smb_mbt;memfs"
     TIMEOUT 60)
 
-# A client that disconnects while an SMB Direct READ is held at the backend, or
-# while the CREATE ahead of a related RDMA WRITE is, must not abort the server
-# when the request is released and its RDMA transfer is due.
+# A client that disconnects while an SMB Direct READ is held at the backend must
+# not abort the server when the request is released and its RDMA Write is due.
+# The write mode holds a FLUSH ahead of an RDMA WRITE in one compound; the
+# disconnect bumps the connection generation, so the request stops at the
+# generation check in chimera_smb_compound_advance and completes with
+# STATUS_CONNECTION_DISCONNECTED, and the mode only checks that the compound
+# completes and the server keeps serving.  The
+# write_guard and read_guard modes keep the client connected and flag its
+# connection disconnecting while a FLUSH ahead of an RDMA WRITE or READ is held,
+# so the open still resolves and the request reaches the guard in
+# chimera_smb_write or chimera_smb_read, which must end it before any backend I/O.
 add_executable(smb2_direct_disconnect_probe smb2_direct_disconnect_probe.c
     smb2_direct_disconnect_server.c)
 target_include_directories(smb2_direct_disconnect_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
@@ -99,6 +107,20 @@ add_test(NAME chimera/server/smb/mbt/direct_disconnect_write_probe_memfs
     COMMAND $<TARGET_FILE:smb2_direct_disconnect_probe> write)
 set_tests_properties(chimera/server/smb/mbt/direct_disconnect_write_probe_memfs PROPERTIES
     ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_disconnect_write_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 60)
+
+add_test(NAME chimera/server/smb/mbt/direct_disconnect_write_guard_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_direct_disconnect_probe> write_guard)
+set_tests_properties(chimera/server/smb/mbt/direct_disconnect_write_guard_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_disconnect_write_guard_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 60)
+
+add_test(NAME chimera/server/smb/mbt/direct_disconnect_read_guard_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_direct_disconnect_probe> read_guard)
+set_tests_properties(chimera/server/smb/mbt/direct_disconnect_read_guard_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_disconnect_read_guard_probe_memfs"
     LABELS "functional;probe;smb_mbt;memfs"
     TIMEOUT 60)
 
