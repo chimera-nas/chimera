@@ -836,6 +836,15 @@ nfs4_cb_layoutrecall(
     uint8_t                          fhwire[CHIMERA_NFS_FH_MAX];
     int                              fhwire_len;
 
+    if (conn && conn->thread != thread->rpc2_thread) {
+        /* A rebind is repointing the backchannel right now: the session
+         * already names the new connection but not yet the thread that owns
+         * it (the owner is written after the connection).  libevpl allows a
+         * send only from the connection's owner thread, so treat this as no
+         * usable connection; the holder waits for the recall deadline. */
+        conn = NULL;
+    }
+
     if (!conn) {
         return false;
     }
@@ -1070,8 +1079,26 @@ nfs4_cb_getattr_complete(
     free(w);
 } /* nfs4_cb_getattr_complete */
 
-/* Runs on the delegation holder's thread: send CB_COMPOUND{[CB_SEQUENCE,]
- * CB_GETATTR} to the holder. */
+/* Queue a CB_GETATTR request on `holder`'s thread.  Both callers pass
+ * nfs4_cb_send_thread(chan), which can lag the connection during a repoint, so
+ * nfs4_cb_getattr_send re-queues to the current send thread if it changed.
+ * The doorbell drain on `holder`'s thread calls nfs4_cb_getattr_send. */
+static void
+nfs4_cb_getattr_enqueue(
+    struct chimera_server_nfs_thread *holder,
+    struct nfs4_cb_getattr           *w)
+{
+    evpl_mutex_lock(&holder->cb_recall_lock);
+    w->next                  = holder->cb_getattr_queue;
+    holder->cb_getattr_queue = w;
+    evpl_mutex_unlock(&holder->cb_recall_lock);
+
+    evpl_ring_doorbell(&holder->cb_doorbell);
+} /* nfs4_cb_getattr_enqueue */
+
+/* Runs on the thread the work was queued to: send CB_COMPOUND{[CB_SEQUENCE,]
+ * CB_GETATTR} to the holder.  If nfs4_cb_send_thread(chan) has changed since
+ * it was queued, re-queue it to that thread instead. */
 static void
 nfs4_cb_getattr_send(
     struct chimera_server_nfs_thread *thread,
@@ -1086,6 +1113,24 @@ nfs4_cb_getattr_send(
     int                     nops     = 0;
     uint8_t                 fhwire[CHIMERA_NFS_FH_MAX];
     int                     fhwire_len;
+
+    if (chan && nfs4_cb_send_thread(chan) != thread) {
+        /* The connection this query rides belongs to another thread: a
+         * rebind (BIND_CONN_TO_SESSION, CREATE_SESSION or BACKCHANNEL_CTL)
+         * moved the backchannel or rebuilt the channel after the request was
+         * queued here.  Hand it to that thread rather than send it from here,
+         * as nfs4_cb_recall_send does. */
+        nfs4_cb_getattr_enqueue(nfs4_cb_send_thread(chan), w);
+        return;
+    }
+
+    if (conn && conn->thread != thread->rpc2_thread) {
+        /* A rebind is repointing the backchannel right now: the session
+         * already names the new connection but not yet the thread that owns
+         * it.  Do not send on it from here; treat it as no connection, and
+         * the requester falls back to the server's attributes. */
+        conn = NULL;
+    }
 
     if (!conn) {
         /* No usable callback path: no RPC is issued, so the request item can
@@ -1238,7 +1283,7 @@ nfs4_cb_getattr(
         return;
     }
 
-    holder = chan->owner_thread;
+    holder = nfs4_cb_send_thread(chan);
 
     w                   = calloc(1, sizeof(*w));
     w->phase            = NFS4_CB_GETATTR_REQUEST;
@@ -1247,12 +1292,7 @@ nfs4_cb_getattr(
     w->priv             = priv;
     w->resume           = resume;
 
-    evpl_mutex_lock(&holder->cb_recall_lock);
-    w->next                  = holder->cb_getattr_queue;
-    holder->cb_getattr_queue = w;
-    evpl_mutex_unlock(&holder->cb_recall_lock);
-
-    evpl_ring_doorbell(&holder->cb_doorbell);
+    nfs4_cb_getattr_enqueue(holder, w);
 } /* nfs4_cb_getattr */
 
 /* ---------------------------------------------------------------------- */
@@ -1406,7 +1446,8 @@ nfs4_cb_doorbell_drain(
         w->next = NULL;
 
         if (w->phase == NFS4_CB_GETATTR_REQUEST) {
-            /* This thread owns the holder's callback channel. */
+            /* Queued to this thread; nfs4_cb_getattr_send re-queues it if
+             * the channel's send thread has changed. */
             nfs4_cb_getattr_send(thread, w);
         } else {
             /* Back on the requester's thread: deliver the result and release
