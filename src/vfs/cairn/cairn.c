@@ -6904,12 +6904,14 @@ cairn_open_stream(
         }
     }
 
-    /* A stream shares its file's metadata: attributes requested by a create
-     * or overwrite of the stream land on the base file, as a regular create
-     * stamps them (smb2.streams.attributes2). */
+    /* A stream shares its file's metadata, and a create or overwrite of the
+     * stream changes a file that already exists: the caller's DOS attributes
+     * are added to the ones the base holds, and nothing else in set_attr is
+     * applied (see chimera_vfs_open_stream). */
     if (request->open_stream.set_attr &&
+        (request->open_stream.set_attr->va_set_mask & CHIMERA_VFS_ATTR_DOS_ATTRIBUTES) &&
         (created || (flags & CHIMERA_VFS_OPEN_TRUNCATE))) {
-        cairn_apply_attrs(base, request->open_stream.set_attr);
+        base->dos_attributes |= request->open_stream.set_attr->va_dos_attributes;
     }
 
     stream->refcnt++;

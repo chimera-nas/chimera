@@ -1549,7 +1549,7 @@ struct chimera_vfs_request {
             const char                     *name;         /* stream name (no ":$DATA") */
             uint32_t                        namelen;
             uint32_t                        flags;        /* CHIMERA_VFS_OPEN_* */
-            struct chimera_vfs_attrs       *set_attr;
+            struct chimera_vfs_attrs       *set_attr;     /* DOS bits to add to the base's, or NULL */
             struct chimera_vfs_attrs        r_attr;       /* base meta + stream size; va_fh = stream fh */
             uint64_t                        r_vfs_private;
             uint8_t                         r_created;

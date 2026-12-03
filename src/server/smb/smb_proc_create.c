@@ -3025,14 +3025,25 @@ chimera_smb_create_open_stream_chain(
 
     request->create.base_oh = base_oh;
 
-    /* The base is open and, if this create brought it into existence, already
-     * carries the creator's SID companions from the base open.  The stream
-     * open applies the create's set_attr to the BASE again, through the open
-     * path where no chown gate runs, so the companions must not ride along:
-     * on a base another user made they would hand that user's ownership --
-     * the SID half of it -- to whoever creates a stream on it. */
-    chimera_vfs_attrs_drop_owner_sid(&request->create.set_attr);
-    chimera_vfs_attrs_drop_group_sid(&request->create.set_attr);
+    /* The base file exists by now.  If this CREATE's disposition could make
+     * it and did, the base open stamped it then with the create's attributes,
+     * its security descriptor and its owner.  What is left for the stream open
+     * is what MS-FSA 2.1.5.1.2 does to a file that gains a stream: set
+     * FILE_ATTRIBUTE_ARCHIVE and change nothing else.  So the stream open is
+     * handed ARCHIVE alone, which the backend adds to the attributes the file
+     * holds, under the lock that creates the stream.
+     *
+     * The create's own set_attr must not travel with it.  Its FileAttributes
+     * describe a file being created: stored on a file that exists they take
+     * its READONLY, HIDDEN and SYSTEM for the create's, and clear what no
+     * CREATE can carry (SPARSE_FILE, REPARSE_POINT).  Its security descriptor
+     * and owner would land on the file through the open path, where no
+     * WRITE_DAC or WRITE_OWNER check runs, and hand another user's file to
+     * whoever can add a stream to it. */
+    memset(&request->create.stream_set_attr, 0, sizeof(request->create.stream_set_attr));
+    request->create.stream_set_attr.va_dos_attributes = SMB2_FILE_ATTRIBUTE_ARCHIVE;
+    request->create.stream_set_attr.va_req_mask       = CHIMERA_VFS_ATTR_DOS_ATTRIBUTES;
+    request->create.stream_set_attr.va_set_mask       = CHIMERA_VFS_ATTR_DOS_ATTRIBUTES;
 
     chimera_vfs_open_stream(
         vfs_thread,
@@ -3041,11 +3052,7 @@ chimera_smb_create_open_stream_chain(
         request->create.stream_name,
         request->create.stream_name_len,
         sflags,
-        /* The create's FileAttributes (e.g. HIDDEN|ARCHIVE) live on the base
-         * file, shared by all its streams.  Stamp them when the stream open
-         * creates or overwrites the stream so a stream create reflects the
-         * requested attributes on the base (smb2.streams.attributes2). */
-        &request->create.set_attr,
+        &request->create.stream_set_attr,
         CHIMERA_VFS_ATTR_MASK_STAT | CHIMERA_VFS_ATTR_BTIME | CHIMERA_VFS_ATTR_ACL,
         chimera_smb_create_open_stream_callback,
         request);
@@ -4993,11 +5000,9 @@ chimera_smb_create_issue_open(struct chimera_smb_request *request)
      * That holds for the base open of a named-stream create too: it carries
      * OPEN_CREATE when the disposition can create, and stamps the base only
      * if this open is what brings it into existence -- an ordinary create
-     * that happens to open a stream next.  It is the STREAM open that must
-     * not carry the companions, because the backends apply a stream create's
-     * set_attr to the BASE file through the open path, where no chown gate
-     * runs, and an existing base belongs to whoever made it.
-     * chimera_smb_create_open_stream_chain strips them before that open.
+     * that happens to open a stream next.  The STREAM open carries none of
+     * this: an existing base belongs to whoever made it, and
+     * chimera_smb_create_open_stream_chain hands that open ARCHIVE alone.
      *
      * Never a resolve: the SIDs were captured on the session at logon, so the
      * seed is two struct copies and a create never waits on the identity

@@ -780,6 +780,10 @@ struct chimera_smb_request {
             uint8_t                            trunc_deferred;
             uint8_t                            gen_truncating;
             struct chimera_vfs_attrs           trunc_attr;
+            /* What a named-stream CREATE hands the stream open to put on the
+             * base file: ARCHIVE and nothing else (see
+             * chimera_smb_create_open_stream_chain). */
+            struct chimera_vfs_attrs           stream_set_attr;
             /* Set by chimera_smb_create_gen_open_file_normal when the share
              * conflict it could not resolve is against a durable holder that will
              * park+yield shortly: an enum chimera_smb_durable_yield value telling

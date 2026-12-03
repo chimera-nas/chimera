@@ -168,6 +168,18 @@ must return it in private, writable storage (see below).  The request
 layout changes, so modules built against earlier SDK versions must be
 rebuilt.  The open flags change no layout and ignoring them is fail-closed
 (see the open parent gate contract below), so they need no further bump.
+Version 7 changes what a module does with `open_stream.set_attr`.  It is
+no longer applied to the base file the way an `open_at` create applies its
+`set_attr`: when the open creates the stream, the module adds the DOS
+attributes it carries to the ones the base file holds, in the step that
+makes the stream, and ignores every other attribute.  A module may add them
+as well when the open truncates a stream that exists, and on no other open:
+memfs and cairn do, diskfs does not.  SMB now passes
+`FILE_ATTRIBUTE_ARCHIVE` alone, so a module that still stored the word over
+the file's would clear the file's READONLY, HIDDEN, SYSTEM and SPARSE_FILE
+each time it gained a stream.  No layout changes, but registration refuses
+a module built against any other SDK version, so all modules must be
+rebuilt; one that implements named streams must also take up the new rule.
 
 ## Windows-identity ACLs (`CHIMERA_VFS_CAP_ACL_WINDOWS`)
 

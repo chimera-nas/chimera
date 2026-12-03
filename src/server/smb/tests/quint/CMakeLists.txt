@@ -368,6 +368,17 @@ set_tests_properties(chimera/server/smb/mbt/stream_probe_memfs PROPERTIES
     LABELS "functional;probe;smb_mbt;memfs"
     TIMEOUT 120)
 
+# The cairn leg: what a stream CREATE does to the file it is added to, which
+# each backend's stream ops decide for themselves.  Exits 77 and is reported
+# as skipped where cairn is not built.
+add_test(NAME chimera/server/smb/mbt/stream_probe_cairn
+    COMMAND $<TARGET_FILE:smb2_stream_probe> cairn)
+set_tests_properties(chimera/server/smb/mbt/stream_probe_cairn PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_stream_probe_cairn"
+    LABELS "functional;probe;smb_mbt;cairn"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120)
+
 # Transport-compression ground-truth probe: the MS-XCA codecs (LZ77, LZNT1,
 # LZ77+Huffman) against Microsoft reference vectors, and the whole
 # COMPRESSION_TRANSFORM path -- negotiate context, algorithm selection, the
