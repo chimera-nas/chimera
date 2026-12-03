@@ -1254,8 +1254,11 @@ chimera_smb_complete_request(
 
 /* Release the request payloads that parsing took and that only a command's
  * handler would otherwise release, for every request of `compound` from
- * `first` on.  For a compound torn down before those requests ran.  A request
- * whose parse failed took nothing. */
+ * `first` on.  For a compound torn down before those requests ran.  Requests
+ * flagged PARSE_FAILED are skipped.  Most of them were rejected before their
+ * parse took a payload; the exception is a WRITE failed by the CreditCharge
+ * check after its parse, which is left as its normal error completion leaves
+ * it. */
 static void
 chimera_smb_compound_release_payloads(
     struct chimera_smb_compound *compound,
