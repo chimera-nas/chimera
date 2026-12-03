@@ -115,7 +115,12 @@ set(CHIMERA_TEST_TIER "${_acl_saved_tier}")
 add_executable(vfs_attr_gate_test vfs_attr_gate_test.c)
 target_link_libraries(vfs_attr_gate_test chimera_vfs chimera_vfs_memfs_objs evpl)
 set_target_properties(vfs_attr_gate_test PROPERTIES ENABLE_EXPORTS ON)
+# Sub-second, unprivileged, and not exercised by the protocol models, so keep
+# it quick.
+set(_attr_gate_saved_tier "${CHIMERA_TEST_TIER}")
+set(CHIMERA_TEST_TIER quick)
 add_test(chimera/vfs/attr_gate_test vfs_attr_gate_test)
+set(CHIMERA_TEST_TIER "${_attr_gate_saved_tier}")
 
 # Same shim arrangement as attr_gate_test: "splitblk" wraps an embedded memfs
 # and is found in the executable's own exports.
