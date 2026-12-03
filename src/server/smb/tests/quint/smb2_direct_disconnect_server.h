@@ -17,3 +17,7 @@ int
 probe_server_saw_disconnect(
     void    *conn,
     uint64_t generation);
+
+void
+probe_server_mark_disconnecting(
+    void *smb_request);

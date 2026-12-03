@@ -40,3 +40,14 @@ probe_server_saw_disconnect(
     return chimera_atomic_load_n(&conn->disconnecting, CHIMERA_MEMORY_ACQUIRE) ||
            chimera_atomic_load_n(&conn->generation, CHIMERA_MEMORY_ACQUIRE) != generation;
 } /* probe_server_saw_disconnect */
+
+/* Flag the held request's connection disconnecting while its client is still
+ * connected, so the request's opens still resolve but the connection counts as
+ * gone.  Runs on the server thread, the one that owns the conn. */
+void
+probe_server_mark_disconnecting(void *smb_request)
+{
+    struct chimera_smb_request *request = smb_request;
+
+    request->compound->conn->disconnecting = 1;
+} /* probe_server_mark_disconnecting */
