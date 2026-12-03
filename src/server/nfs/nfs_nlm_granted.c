@@ -23,6 +23,7 @@
  */
 
 #include "common/compiler.h"
+#include "common/rpc2_drain.h"
 #include "common/thread_name.h"
 #include <string.h>
 #include <stdlib.h>
@@ -618,7 +619,7 @@ nlm_granter_thread_shutdown(
         {
             nlm_grant_job_finish(job);
         }
-        evpl_rpc2_thread_destroy(ctx->rpc2_thread, 30000);
+        evpl_rpc2_thread_destroy(ctx->rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
     }
 
     if (!granter) {

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: LGPL-2.1-only
 
 #include "common/thread.h"
+#include "common/rpc2_drain.h"
 #include "server/server_inspect.h"
 #include <utlist.h>
 #include <fcntl.h>
@@ -1200,9 +1201,12 @@ nfs_server_thread_destroy(void *data)
      * drain below would wait on forever; release it unrun. */
     nfs4_compound_gate_thread_destroy(thread);
 
-    /* Drain all in-flight NFS requests before destroying RPC2 thread.
-     * This prevents use-after-free when request callbacks try to free
-     * to the RPC2 thread's free list after it has been destroyed. */
+    /* Let the in-flight NFS requests finish before destroying the RPC2
+     * thread.  The destroy closes the connections first, so the replies to
+     * requests still running would be dropped; waiting here sends them.  NLM
+     * requests never allocate an nfs_request, so active_requests does not
+     * count them.  evpl_rpc2_thread_destroy's drain waits for them, aborting
+     * at the deadline, and their replies are dropped. */
     while (thread->active_requests > 0) {
         evpl_continue(thread->evpl);
     }
@@ -1212,7 +1216,7 @@ nfs_server_thread_destroy(void *data)
      * their rpc2 thread goes. */
     nfs3_drc_thread_destroy(thread);
 
-    evpl_rpc2_thread_destroy(thread->rpc2_thread, 30000);
+    evpl_rpc2_thread_destroy(thread->rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
 
     /* After the request drain and the rpc2 teardown: a CB_LAYOUTRECALL failed
      * there (CONN_LOST) re-arms a retry, and nothing can complete one after

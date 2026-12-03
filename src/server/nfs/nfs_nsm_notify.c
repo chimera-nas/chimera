@@ -13,6 +13,7 @@
 #include "portmap_xdr.h"
 #include "sm_inter_xdr.h"
 #include "common/tcp_flavor.h"
+#include "common/rpc2_drain.h"
 #include "common/thread_name.h"
 #include "evpl/evpl.h"
 #include "evpl/evpl_rpc2.h"
@@ -379,7 +380,7 @@ nsm_notify_thread_init(
         job->done(job);
     }
 
-    evpl_rpc2_thread_destroy(rpc2_thread, 30000);
+    evpl_rpc2_thread_destroy(rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
     while (keep) {
         rs   = keep;
         keep = rs->next;
