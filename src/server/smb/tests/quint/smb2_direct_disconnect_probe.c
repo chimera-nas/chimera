@@ -32,11 +32,14 @@
  * first.  Without the guard the request starts its backend I/O and the probe
  * fails.
  *
- * Either way the probe closes the client's connection, waits until the server
- * has run its disconnect callback for that connection, then releases the held
- * request.  The server must drop the request and keep serving a new
- * connection.  The in-process datagram transport stands in for RDMA, as in
- * the SMB Direct probe.
+ * In the modes "read" and "write" the probe closes the client's connection,
+ * waits until the server thread has begun its disconnect callback for that
+ * connection, then releases the held request.  The release is a doorbell on
+ * that same server thread, so the request resumes only after the callback has
+ * returned.  The probe then waits, bounded, for the released request to
+ * complete at the backend.  The server must drop the request and keep serving
+ * a new connection.  The in-process datagram transport stands in for RDMA, as
+ * in the SMB Direct probe.
  */
 
 #include <stdatomic.h>
@@ -48,7 +51,6 @@ extern struct chimera_vfs_module vfs_memfs;
 
 #define FILE_SIZE       4096
 #define CHANNEL_RDMA_V1 1
-#define SETTLE_MS       300
 
 enum probe_mode {
     MODE_READ,
@@ -67,6 +69,9 @@ static atomic_int                  hold_armed;
 static uint32_t                    hold_opcode;
 static void                       *held_smb;
 static atomic_int                  read_held;
+static atomic_int                  released_done;
+static void                        (*held_complete)(
+    struct chimera_vfs_request *);
 static atomic_int                  guard_mode;
 static atomic_int                  backend_reads;
 static atomic_int                  backend_writes;
@@ -86,6 +91,16 @@ static int                         failures;
             }                                                \
 } while (0)
 
+/* The held request's completion: run the server's own, then say the released
+ * request got through.  The probe waits on this, so a regression that strands
+ * the released request fails it. */
+static void
+held_done(struct chimera_vfs_request *request)
+{
+    held_complete(request);
+    atomic_store(&released_done, 1);
+} /* held_done */
+
 static void
 resume_dispatch(
     struct evpl          *evpl,
@@ -95,6 +110,8 @@ resume_dispatch(
     if (atomic_load(&guard_mode)) {
         probe_server_mark_disconnecting(held_smb);
     }
+    held_complete       = held_read->complete;
+    held_read->complete = held_done;
     memfs_dispatch(held_read, held_private);
 } /* resume_dispatch */
 
@@ -129,21 +146,14 @@ hold_read_dispatch(
     memfs_dispatch(request, private_data);
 } /* hold_read_dispatch */
 
-/* Wait until the server thread has run its disconnect callback for the
- * connection the held request belongs to.  Without this the release could
- * outrun the server noticing the drop, and the probe would pass without
- * reaching the guarded path. */
-/* Pump the client side while the server finishes the released request. */
-static void
-settle(struct smb2_env *env)
-{
-    uint64_t until = smb2c_now_ms() + SETTLE_MS;
-
-    while (smb2c_now_ms() < until) {
-        smb2_pump(env);
-    }
-} /* settle */
-
+/* Wait until the server thread has begun its disconnect callback for the
+ * connection the held request belongs to: the loop sees conn->disconnecting,
+ * which the callback sets first, or the generation once the callback has
+ * freed the conn (recycling comes later, if at all).  That is enough, because
+ * the release is a doorbell on the same server thread, so it runs only after
+ * the callback has returned.  Without this wait the release could outrun the
+ * server noticing the drop, and the probe would pass without reaching the
+ * guarded path. */
 static void
 wait_server_saw_disconnect(struct smb2_env *env)
 {
@@ -161,6 +171,22 @@ wait_server_saw_disconnect(struct smb2_env *env)
     }
 } /* wait_server_saw_disconnect */
 
+/* Pump the client side until the released request has completed at the
+ * backend.  Bounded: a request that never resumes fails the probe. */
+static void
+wait_released_done(struct smb2_env *env)
+{
+    uint64_t deadline = smb2c_now_ms() + SMB2C_HANG_MS;
+
+    while (!atomic_load(&released_done)) {
+        smb2_pump(env);
+        if (smb2c_now_ms() >= deadline) {
+            fprintf(stderr, "the released request did not complete\n");
+            smb2c_exit(1);
+        }
+    }
+} /* wait_released_done */
+
 /* Post an RDMA READ of FILE_SIZE bytes through one descriptor; the caller
  * decides when to wait for the reply. */
 static void
@@ -176,7 +202,7 @@ post_rdma_read(
 
     if (evpl_iovec_alloc(c->env->evpl, FILE_SIZE, 4096, 1, 0, buf) != 1) {
         fprintf(stderr, "could not allocate the RDMA buffer\n");
-        exit(1);
+        smb2c_exit(1);
     }
     evpl_rdma_get_address(c->env->evpl, c->bind, buf, &token, &addr);
 
@@ -349,7 +375,7 @@ main(
     c = smb2_conn_open_direct(&env, 8192);
     if (!c->direct_negotiated) {
         fprintf(stderr, "SMB Direct negotiate failed\n");
-        return 1;
+        smb2c_exit(1);
     }
     smb2_handshake(c);
     st = smb2_create(c, "gone.bin", MBT_FILE_OPEN_IF, MBT_FILE_ALL_ACCESS,
@@ -358,12 +384,11 @@ main(
     st = smb2_write(c, co.file_id, 0, data, FILE_SIZE, &count);
     CHECK(st == ST_SUCCESS && count == FILE_SIZE, "write: 0x%08x", st);
 
+    hold_opcode = mode == MODE_READ ? CHIMERA_VFS_OP_READ : CHIMERA_VFS_OP_COMMIT;
     atomic_store(&hold_armed, 1);
     if (mode == MODE_READ) {
-        hold_opcode = CHIMERA_VFS_OP_READ;
         post_rdma_read(c, co.file_id, &buf);
     } else {
-        hold_opcode = CHIMERA_VFS_OP_COMMIT;
         /* The guard modes write different bytes, so a WRITE that gets
          * through shows in the file the new connection reads back. */
         post_flush_rdma(c, co.file_id, write_mode, guard,
@@ -373,18 +398,18 @@ main(
     while (!atomic_load(&read_held)) {
         smb2_pump(&env);
         if (c->reply_ready || smb2c_now_ms() >= deadline) {
-            fprintf(stderr, "the READ did not reach the backend hold\n");
+            fprintf(stderr, "the %s did not reach the backend hold\n",
+                    mode == MODE_READ ? "READ" : "FLUSH's commit");
             smb2c_exit(1);
         }
     }
 
-    /* The client leaves with the request still at the backend.  Release it
-     * only once the server thread has run the disconnect callback. */
     if (guard) {
         /* The client stays; the server thread flags its connection
          * disconnecting as it resumes the FLUSH.  Wait for the second FLUSH,
          * which follows the guarded request. */
         evpl_ring_doorbell(&resume_read);
+        wait_released_done(&env);
         deadline = smb2c_now_ms() + SMB2C_HANG_MS;
         while (!atomic_load(&tail_seen)) {
             smb2_pump(&env);
@@ -402,10 +427,14 @@ main(
         }
         smb2_conn_disconnect(c);
     } else {
+        /* The client leaves with the request still at the backend.  Release
+         * it only once the server thread has begun the disconnect callback;
+         * the release is a doorbell on that thread, so the request resumes
+         * after the callback has returned. */
         smb2_conn_disconnect(c);
         wait_server_saw_disconnect(&env);
         evpl_ring_doorbell(&resume_read);
-        settle(&env);
+        wait_released_done(&env);
     }
 
     /* The server must still be up and serve a new SMB Direct connection. */
