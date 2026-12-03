@@ -368,21 +368,27 @@ chimera_smb_read(struct chimera_smb_request *request)
         return;
     }
 
+    /* The connection's disconnect may have begun (disconnecting) while an
+     * earlier request in the compound ran asynchronously, or its bind may be
+     * closing before DISCONNECTED arrives.  A freed or recycled conn never
+     * gets here: chimera_smb_compound_advance stops it on the generation.
+     * For a closing bind libevpl does not abort (it aborts only on
+     * DISCONNECTING or CLOSED); a queued RDMA operation completes with
+     * ECONNRESET into the error branch of chimera_smb_rdma_read_callback.
+     * The read below would only be dropped, so end the request first. */
+    if (chimera_smb_channel_is_rdma(request->read.channel) &&
+        chimera_smb_compound_conn_gone(request->compound)) {
+        chimera_smb_open_file_release(request, request->read.open_file);
+        chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
+        return;
+    }
+
     /* MS-SMB2 §3.3.5.12: an RDMA channel is only valid when the connection was
      * established over an RDMA transport.  The Channel field is fully
      * client-controlled, so a plain-TCP client can request RDMA_V1 and supply a
      * parseable descriptor list; dispatching that to evpl_rdma_write on a
      * non-RDMA bind would call through a NULL rdma op and crash the thread.
      * Reject before issuing the read. */
-    if (chimera_smb_channel_is_rdma(request->read.channel) &&
-        chimera_smb_compound_conn_gone(request->compound)) {
-        /* An earlier request in the compound ran asynchronously and the
-         * client has since gone; its bind is no longer safe to inspect. */
-        chimera_smb_open_file_release(request, request->read.open_file);
-        chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
-        return;
-    }
-
     if (chimera_smb_channel_is_rdma(request->read.channel) &&
         !evpl_bind_is_rdma(request->compound->conn->bind)) {
         chimera_smb_open_file_release(request, request->read.open_file);
