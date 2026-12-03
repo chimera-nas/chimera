@@ -195,8 +195,11 @@ chimera_smb_rdma_read_callback(
         }
 
         if (request->write.r_rdma_status) {
-            /* Error path: release the allocated iovec since VFS won't */
+            /* Error path: release the allocated iovec since VFS won't, and the
+             * open: chimera_smb_write_callback, which releases it on the
+             * other outcomes, is not going to run. */
             evpl_iovec_release(evpl, &request->write.iov[0]);
+            chimera_smb_open_file_release(request, request->write.open_file);
             chimera_smb_complete_request(private_data, SMB2_STATUS_INTERNAL_ERROR);
             return;
         }
