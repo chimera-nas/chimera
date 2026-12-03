@@ -350,9 +350,10 @@ nfs4_v40_drc_conn_close(
 
 struct nfs4_v40_drc_capture_ctx {
     struct nfs4_v40_drc         *drc;
-    /* The key's connection.  Read once, for its closed flag: libevpl keeps a
-     * connection until its last server request ends, and this capture runs
-     * inside that request's reply. */
+    /* The key's connection.  Read once, for its state: libevpl keeps a
+     * connection (CLOSING) until its last server request ends, and this
+     * capture runs inside that request's reply, before rpc2 drops a reply to a
+     * connection that is not OPEN. */
     const struct evpl_rpc2_conn *conn;
     uint32_t                     xid;
     uint64_t                     cksum;
