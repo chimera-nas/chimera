@@ -10,6 +10,7 @@
  * started without parking the spawning thread, and shutdown must be able to
  * cut a running notify short. */
 #include "common/tcp_flavor.h"
+#include "common/rpc2_drain.h"
 static int                     test_portmap_port;
 static enum chimera_tcp_flavor test_flavor = CHIMERA_TCP_FLAVOR_PLAIN;
 #define NFS_PEER_PORTMAP_PORT         test_portmap_port
@@ -166,7 +167,7 @@ fixture_fini(struct fixture *f)
 {
     struct nsm_rpc_state *rs;
 
-    evpl_rpc2_thread_destroy(f->rpc2_thread, 30000);
+    evpl_rpc2_thread_destroy(f->rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
     while (f->keep) {
         rs      = f->keep;
         f->keep = rs->next;

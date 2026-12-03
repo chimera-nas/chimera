@@ -10,6 +10,7 @@
 #include <unistd.h>
 #endif /* ifdef _WIN32 */
 #include "common/thread.h"
+#include "common/rpc2_drain.h"
 
 #include "nfs_internal.h"
 #include "nfs_common.h"
@@ -131,7 +132,7 @@ portmap_init_context(struct portmap_reg_ctx *ctx)
                                                  NFS_EXTERNAL_PORTMAP_PORT);
     if (!ctx->portmap_endpoint) {
         chimera_nfs_error("Failed to create portmap endpoint");
-        evpl_rpc2_thread_destroy(ctx->rpc2_thread, 30000);
+        evpl_rpc2_thread_destroy(ctx->rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
         evpl_destroy(ctx->evpl);
         return -1;
     }
@@ -143,7 +144,7 @@ portmap_init_context(struct portmap_reg_ctx *ctx)
     if (!ctx->portmap_conn) {
         chimera_nfs_error("Failed to connect to external portmap at 127.0.0.1:%d",
                           NFS_EXTERNAL_PORTMAP_PORT);
-        evpl_rpc2_thread_destroy(ctx->rpc2_thread, 30000);
+        evpl_rpc2_thread_destroy(ctx->rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
         evpl_destroy(ctx->evpl);
         return -1;
     }
@@ -161,7 +162,7 @@ portmap_cleanup_context(struct portmap_reg_ctx *ctx)
         evpl_rpc2_client_disconnect(ctx->rpc2_thread, ctx->portmap_conn);
     }
     if (ctx->rpc2_thread) {
-        evpl_rpc2_thread_destroy(ctx->rpc2_thread, 30000);
+        evpl_rpc2_thread_destroy(ctx->rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
     }
     if (ctx->evpl) {
         evpl_destroy(ctx->evpl);
