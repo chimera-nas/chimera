@@ -2039,8 +2039,12 @@ chimera_smb_create_release_parent(struct chimera_smb_request *request)
 } /* chimera_smb_create_release_parent */
 
 /* True when the connection this CREATE arrived on has gone away while its VFS
- * open was in flight -- the same test chimera_smb_compound_reply uses to drop a
- * reply.  An in-flight CREATE holds no tree reference, so the disconnect has
+ * open was in flight: the generation and disconnecting parts of
+ * chimera_smb_compound_conn_gone.  It ignores a closing bind on purpose: until
+ * the disconnect callback runs, the tree and its opens are still there, and
+ * the callback sweeps an open hashed in the meantime, so only the callback
+ * itself (disconnecting) or a freed (possibly recycled) conn makes hashing
+ * unsafe.  An in-flight CREATE holds no tree reference, so the disconnect has
  * already torn the session's trees down and swept their opens; hashing a new
  * open into that tree would leave its VFS handle referenced forever (and the
  * tree may already be back in the free pool).  The client never saw a reply,

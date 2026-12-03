@@ -1653,12 +1653,17 @@ chimera_smb_conn_is_direct(const struct chimera_smb_conn *conn)
 } /* chimera_smb_conn_is_direct */
 
 /* Has the connection this compound arrived on gone away since the compound
- * was created?  True when the conn was freed (and possibly recycled) while
- * work was in flight, when its disconnect has begun, or when the peer closed
- * the bind; a server-initiated flush-then-close (conn->finishing) does not
- * count.  The reply path drops the reply when this holds, and any code that
- * would start an RDMA transfer on conn->bind after an asynchronous step must
- * check it first: libevpl aborts on an RDMA call against a disconnected bind.
+ * was created?  True when the conn was freed (possibly recycled) while work
+ * was in flight, when its disconnect has begun, or when its bind is closing,
+ * whether the peer closed it or this server called evpl_close; a
+ * server-initiated flush-then-close (conn->finishing) does not count.  The
+ * checks run in that order and short-circuit, so a recycled conn's bind, which
+ * belongs to another connection by then, is never dereferenced.  The reply
+ * path drops the reply when this holds, and any code that would start an RDMA
+ * transfer on conn->bind after an asynchronous step must check it first.
+ * libevpl aborts on an RDMA call against a disconnected bind, but only until
+ * it reuses the bind (evpl_rdma.h says so); after that the call would go to
+ * another connection, which is what the generation check protects against.
  * Runs on conn->thread. */
 static inline int
 chimera_smb_compound_conn_gone(const struct chimera_smb_compound *compound)

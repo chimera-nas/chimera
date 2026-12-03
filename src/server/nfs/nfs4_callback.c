@@ -176,22 +176,33 @@ nfs4_cb_client_ref(struct nfs4_cb_client *chan)
     atomic_fetch_add_explicit(&chan->refcount, 1, memory_order_relaxed);
 } /* nfs4_cb_client_ref */
 
-/* Free a callback channel.  MUST run on chan->owner_thread (except at server
- * shutdown, synchronous): it clears the 4.0 conn's back-pointer, which the
- * libevpl owner rule allows only on the conn's owner thread, releases the
- * 4.1 backchannel session ref and frees the struct whose embedded cb_prog an
- * owner-thread reply dispatch may otherwise still reference.  Until this runs
- * the conn's private data still points at the (unlinked but live) channel, so
- * a disconnect notify in the meantime reaches nfs4_cb_conn_lost safely, which
- * also NULLs chan->conn, so a non-NULL chan->conn here is a live conn. */
+/* Free a callback channel.  rpc2_gone says the owner's rpc2 thread has already
+ * been destroyed: both true callers run after that, at server shutdown (main
+ * thread, after the threadpool is gone) and from nfs4_cb_thread_destroy (after
+ * evpl_rpc2_thread_destroy).  Otherwise a 4.0 channel MUST be freed on
+ * chan->owner_thread, which owns chan->conn: the free clears the conn's
+ * back-pointer, which the libevpl owner rule allows only on the conn's owner
+ * thread.  A 4.1 channel is freed on the thread whose completion dropped the
+ * last reference or, through nfs4_cb_path_teardown, on chan->owner_thread; it
+ * owns no conn, and once a completion has dropped its reference nothing on the
+ * sending thread reads cb_prog again.  Either way the free releases the 4.1
+ * backchannel session ref and frees the struct.  Until this runs the conn's
+ * private data still points at the (unlinked but live) channel, so a disconnect
+ * notify in the meantime reaches nfs4_cb_conn_lost, which NULLs chan->conn.  A
+ * non-NULL chan->conn here can still be a conn mid-disconnect, because a
+ * CONN_LOST completion runs before the notify; its memory is still valid,
+ * which is what clearing the private data needs. */
 static void
 nfs4_cb_client_destroy(
     struct nfs4_cb_client *chan,
-    bool                   synchronous)
+    bool                   rpc2_gone)
 {
-    /* Skipped at server shutdown: the rpc2 thread (and this conn) is already
-     * freed by the threadpool teardown, so chan->conn is stale. */
-    if (!synchronous && chan->owns_conn && chan->conn) {
+    /* Skipped once the rpc2 thread is gone, and chan->conn is NULL by then:
+     * the private data was still set during evpl_rpc2_thread_destroy, so the
+     * DISCONNECTED notify reached nfs4_cb_conn_lost.  So the skip is
+     * defensive, as is the chan->conn = NULL below, made just before the
+     * channel is freed. */
+    if (!rpc2_gone && chan->owns_conn && chan->conn) {
         evpl_rpc2_conn_set_private_data(chan->conn, NULL);
         chan->conn = NULL;
     }
@@ -209,8 +220,9 @@ nfs4_cb_client_unref(struct nfs4_cb_client *chan)
                                      memory_order_acq_rel) == 1;
 } /* nfs4_cb_client_unref */
 
-/* Drop an in-flight CB RPC's reference from its completion (which runs on the
- * channel's owner thread), freeing the channel here if it was the last. */
+/* Drop an in-flight CB RPC's reference from its completion, freeing the
+ * channel on the completing thread if it was the last (see
+ * nfs4_cb_client_destroy for which thread a 4.0 channel needs). */
 static void
 nfs4_cb_client_unref_complete(struct nfs4_cb_client *chan)
 {
@@ -1378,13 +1390,13 @@ nfs4_cb_session_retired(
 static void
 nfs4_cb_teardown_list_free(
     struct nfs4_cb_client *tq,
-    bool                   synchronous)
+    bool                   rpc2_gone)
 {
     while (tq) {
         struct nfs4_cb_client *chan = tq;
         tq                  = chan->teardown_next;
         chan->teardown_next = NULL;
-        nfs4_cb_client_destroy(chan, synchronous);
+        nfs4_cb_client_destroy(chan, rpc2_gone);
     }
 } /* nfs4_cb_teardown_list_free */
 
@@ -1675,18 +1687,18 @@ nfs4_cb_path_teardown(
     atomic_store_explicit(&cb->cb_session, 0, memory_order_release);
 
     /* 4.0: the conn's back-pointer is cleared in nfs4_cb_client_destroy, on
-     * the owner thread: libevpl allows conn APIs only there, and this may run
-     * on the lease sweeper.  We do not disconnect the conn; evpl drains/frees
+     * the thread that owns the conn: libevpl allows conn APIs only there, and
+     * this may run on the lease sweeper.  We do not disconnect the conn; evpl drains/frees
      * it at thread teardown. */
     chan->cb_path = NULL;
 
     /* Drop the owning path's reference.  If CB RPCs are still in flight they
-     * hold the remaining references, and their completions (which run on the
-     * owner thread) free the channel once the last reply has dispatched.  If
-     * we are the last reference we may be running on a different thread (the
-     * lease sweeper), so hand the free to the owner thread via its cb_doorbell
-     * rather than freeing here, where it could race in-flight reply handling
-     * on the owner thread.  The 4.1 session ref is released by
+     * hold the remaining references, and their completions free the channel
+     * once the last reply has dispatched.  If we are the last reference we may
+     * be running on a different thread (the lease sweeper), so hand the free
+     * to the owner thread via its cb_doorbell rather than freeing here: a 4.0
+     * channel clears its conn's private data, which only the conn's owner
+     * thread may do.  The 4.1 session ref is released by
      * nfs4_cb_client_destroy() at the actual free. */
     if (nfs4_cb_client_unref(chan)) {
         if (synchronous) {
