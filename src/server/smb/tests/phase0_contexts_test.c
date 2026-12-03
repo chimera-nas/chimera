@@ -1415,38 +1415,38 @@ static void
 test_constrained_connection_refused(void)
 {
     static const struct {
+        const char *name;
         int         allow;
         uint32_t    flags;
         uint16_t    command;
         int         want;
-        const char *name;
     } cases[] = {
-        { 1, 0,                                   SMB2_TREE_CONNECT,                                    0,
-          "allowed: TREE_CONNECT on a constrained connection" },
-        { 0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_TREE_CONNECT,                                    0,
-          "closed: TREE_CONNECT after a real logon"                     },
-        { 0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_CREATE,                                          0,
-          "closed: CREATE after a real logon"                                                                      },
-        { 0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_LOGOFF,                                          0,
-          "closed: LOGOFF after a real logon"                                                                                                                 },
-        { 0, 0,                                   SMB2_TREE_CONNECT,                                    1,
-          "closed: TREE_CONNECT on a constrained connection"                                                                                                                                             },
-        { 0, 0,                                   SMB2_CREATE,                                          1,
-          "closed: CREATE on a constrained connection"                                                                                                                                                                                              },
-        { 0, 0,                                   SMB2_LOGOFF,                                          1,
-          "closed: LOGOFF on a constrained connection"                                                                                                                                                                                                                                         },
-        { 0, 0,                                   SMB2_IOCTL,                                           1,
-          "closed: IOCTL on a constrained connection"                                                                                                                                                                                                                                                                                     },
-        { 0, 0,                                   SMB2_WRITE,                                           1,
-          "closed: WRITE on a constrained connection"                                                                                                                                                                                                                                                                                                                                },
-        { 0, 0,                                   SMB2_NEGOTIATE,                                       0,
-          "closed: NEGOTIATE on a constrained connection"                                                                                                                                                                                                                                                                                                                                                                       },
-        { 0, 0,                                   SMB2_SESSION_SETUP,                                   0,
-          "closed: SESSION_SETUP on a constrained connection"                                                                                                                                                                                                                                                                                                                                                                                                              },
-        { 0, 0,                                   SMB2_ECHO,                                            0,
-          "closed: ECHO on a constrained connection"                                                                                                                                                                                                                                                                                                                                                                                                                                                                  },
-        { 0, 0,                                   SMB2_CANCEL,                                          0,
-          "closed: CANCEL on a constrained connection"                                                                                                                                                                                                                                                                                                                                                                                                                                                                },
+        { "allowed: TREE_CONNECT on a constrained connection, setting on",
+          1, 0, SMB2_TREE_CONNECT, 0 },
+        { "kept: TREE_CONNECT after a real logon",
+          0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_TREE_CONNECT, 0 },
+        { "kept: CREATE after a real logon",
+          0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_CREATE, 0 },
+        { "kept: LOGOFF after a real logon",
+          0, CHIMERA_SMB_CONN_FLAG_AUTHENTICATED, SMB2_LOGOFF, 0 },
+        { "closed: TREE_CONNECT on a constrained connection",
+          0, 0, SMB2_TREE_CONNECT, 1 },
+        { "closed: CREATE on a constrained connection",
+          0, 0, SMB2_CREATE, 1 },
+        { "closed: LOGOFF on a constrained connection",
+          0, 0, SMB2_LOGOFF, 1 },
+        { "closed: IOCTL on a constrained connection",
+          0, 0, SMB2_IOCTL, 1 },
+        { "closed: WRITE on a constrained connection",
+          0, 0, SMB2_WRITE, 1 },
+        { "kept: NEGOTIATE on a constrained connection",
+          0, 0, SMB2_NEGOTIATE, 0 },
+        { "kept: SESSION_SETUP on a constrained connection",
+          0, 0, SMB2_SESSION_SETUP, 0 },
+        { "kept: ECHO on a constrained connection",
+          0, 0, SMB2_ECHO, 0 },
+        { "kept: CANCEL on a constrained connection",
+          0, 0, SMB2_CANCEL, 0 },
     };
     unsigned int i;
 
