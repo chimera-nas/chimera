@@ -849,6 +849,244 @@ probe_default_stream_create_doc(struct smb2_conn *c)
     }
 } /* probe_default_stream_create_doc */
 
+#define ATTR_READONLY 0x00000001u
+#define ATTR_HIDDEN   0x00000002u
+#define ATTR_SYSTEM   0x00000004u
+#define ATTR_ARCHIVE  0x00000020u
+#define ATTR_SPARSE   0x00000200u
+
+/* FileBasicInformation.FileAttributes of the named file, read through a
+ * handle of its own; ~0 when it cannot be read, which no check accepts. */
+static uint32_t
+file_attributes(
+    struct smb2_conn *c,
+    const char       *name)
+{
+    struct smb2_create_out o;
+    uint8_t                out[64];
+    uint32_t               st, len = 0, attrs = ~0u;
+
+    st = smb2_create(c, name, MBT_FILE_OPEN,
+                     MBT_FILE_READ_ATTRIBUTES | MBT_SYNCHRONIZE,
+                     MBT_FILE_SHARE_RWD, NULL, &o);
+    if (st != ST_SUCCESS) {
+        return attrs;
+    }
+    memset(out, 0, sizeof(out));
+    /* FILE_BASIC_INFORMATION: 4 timestamps (32) then FileAttributes(4). */
+    if (smb2_query_info(c, SMB2_INFO_FILE_T, SMB2_FILE_BASIC_INFO_T, o.file_id,
+                        0, out, sizeof(out), &len) == ST_SUCCESS && len >= 36) {
+        attrs = g32(out, 32);
+    }
+    smb2_close(c, o.file_id);
+    return attrs;
+} /* file_attributes */
+
+/* Make `name` and give it exactly `attrs`, plus SPARSE_FILE when `sparse`.
+ * The set carries only FileAttributes: the four times are 0, which leaves
+ * them alone (MS-FSCC 2.4.7). */
+static int
+make_file_with_attributes(
+    struct smb2_conn *c,
+    const char       *name,
+    uint32_t          attrs,
+    int               sparse)
+{
+    struct smb2_create_out o;
+    uint8_t                basic[40];
+    uint32_t               st;
+
+    st = smb2_create(c, name, MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &o);
+    if (st != ST_SUCCESS) {
+        return -1;
+    }
+    memset(basic, 0, sizeof(basic));
+    p32(basic, 32, attrs);
+    st = smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_BASIC_INFO_T, o.file_id,
+                       basic, sizeof(basic));
+    if (st == ST_SUCCESS && sparse) {
+        st = smb2_ioctl(c, SMB2_FSCTL_SET_SPARSE, o.file_id, NULL, 0);
+    }
+    smb2_close(c, o.file_id);
+    return st == ST_SUCCESS ? 0 : -1;
+} /* make_file_with_attributes */
+
+/* One file, the attributes it holds, the FileAttributes of the CREATE that
+ * adds a stream to it, and the attributes it must hold afterwards. */
+struct base_attr_case {
+    const char *file;
+    const char *stream;
+    uint32_t    have;
+    int         sparse;
+    uint32_t    create_attrs;
+    uint32_t    want;
+    const char *what;
+};
+
+static const struct base_attr_case base_attr_cases[] = {
+    { "sba-none.bin",   "sba-none.bin:s",   MBT_FILE_ATTRIBUTE_NORMAL,   0,
+      MBT_FILE_ATTRIBUTE_NORMAL, ATTR_ARCHIVE,
+      "a file with no attribute gains ARCHIVE" },
+    { "sba-hidden.bin", "sba-hidden.bin:s", ATTR_HIDDEN | ATTR_SYSTEM,   0,
+      MBT_FILE_ATTRIBUTE_NORMAL, ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE,
+      "a HIDDEN|SYSTEM file keeps both and gains ARCHIVE" },
+    { "sba-ro.bin",     "sba-ro.bin:s",     ATTR_ARCHIVE,                0,
+      ATTR_READONLY | ATTR_HIDDEN | ATTR_SYSTEM, ATTR_ARCHIVE,
+      "the CREATE's READONLY|HIDDEN|SYSTEM do not land on the file" },
+    { "sba-sparse.bin", "sba-sparse.bin:s", ATTR_ARCHIVE,                1,
+      MBT_FILE_ATTRIBUTE_NORMAL, ATTR_ARCHIVE | ATTR_SPARSE,
+      "a sparse file stays sparse" },
+};
+
+/* A named stream is added to a file; it does not take the file's place.  For
+ * an open of an existing file that finds no such stream, MS-FSA 2.1.5.1.2
+ * creates the stream and sets FILE_ATTRIBUTE_ARCHIVE on the file, and changes
+ * no other attribute.  The CREATE's own FileAttributes describe a file being
+ * created, and here the file already exists: a server that stores them over
+ * the file's attributes un-hides a hidden file that gains a stream, makes a
+ * file read-only because the stream's CREATE said so, and clears SPARSE_FILE,
+ * which no CREATE can carry.  They are the file's attributes only when the
+ * same CREATE makes the file. */
+static void
+probe_stream_create_base_attrs(
+    struct smb2_conn *c,
+    const char       *leg)
+{
+    const struct base_attr_case *k;
+    struct smb2_create_out       o;
+    uint32_t                     st, attrs;
+    unsigned int                 i;
+
+    printf("# --- %s: what a stream CREATE does to the file's attributes ---\n",
+           leg);
+
+    for (i = 0; i < sizeof(base_attr_cases) / sizeof(base_attr_cases[0]); i++) {
+        k = &base_attr_cases[i];
+
+        if (make_file_with_attributes(c, k->file, k->have, k->sparse) != 0) {
+            CHECK(0, "%s: setup: make %s", leg, k->file);
+            continue;
+        }
+
+        /* CreateAction (MS-SMB2 2.2.14): FILE_OPENED 1, FILE_CREATED 2. */
+        st = smb2_create_attrs(c, k->stream, MBT_FILE_OPEN_IF,
+                               MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD,
+                               k->create_attrs, &o);
+        CHECK(st == ST_SUCCESS && o.action == 2,
+              "%s: CREATE %s, FileAttributes 0x%08x -> 0x%08x, CreateAction %u "
+              "(want 2)", leg, k->stream, k->create_attrs, st, o.action);
+        if (st != ST_SUCCESS) {
+            continue;
+        }
+        smb2_close(c, o.file_id);
+
+        attrs = file_attributes(c, k->file);
+        CHECK(attrs == k->want, "%s:   ... %s (0x%08x, want 0x%08x)", leg,
+              k->what, attrs, k->want);
+    }
+
+    /* Only the CREATE that makes the stream changes the file.  With ARCHIVE
+     * taken off again, one that finds the stream there leaves it off. */
+    if (make_file_with_attributes(c, "sba-again.bin", ATTR_ARCHIVE, 0) != 0) {
+        CHECK(0, "%s: setup: make sba-again.bin", leg);
+        return;
+    }
+    st = smb2_create(c, "sba-again.bin:s", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &o);
+    CHECK(st == ST_SUCCESS, "%s: setup: CREATE sba-again.bin:s -> 0x%08x", leg,
+          st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    smb2_close(c, o.file_id);
+    st = smb2_create(c, "sba-again.bin", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &o);
+    if (st == ST_SUCCESS) {
+        uint8_t basic[40];
+
+        memset(basic, 0, sizeof(basic));
+        p32(basic, 32, ATTR_HIDDEN);
+        st = smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_BASIC_INFO_T,
+                           o.file_id, basic, sizeof(basic));
+        smb2_close(c, o.file_id);
+    }
+    CHECK(st == ST_SUCCESS, "%s: setup: SET sba-again.bin to HIDDEN alone "
+          "-> 0x%08x", leg, st);
+    st = smb2_create_attrs(c, "sba-again.bin:s", MBT_FILE_OPEN_IF,
+                           MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD,
+                           ATTR_READONLY, &o);
+    CHECK(st == ST_SUCCESS && o.action == 1,
+          "%s: OPEN_IF of a stream that exists -> 0x%08x, CreateAction %u "
+          "(want 1)", leg, st, o.action);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    attrs = file_attributes(c, "sba-again.bin");
+    CHECK(attrs == ATTR_HIDDEN,
+          "%s:   ... leaves the file's attributes alone (0x%08x, want 0x%08x)",
+          leg, attrs, ATTR_HIDDEN);
+
+    /* A stream CREATE that also makes the file makes a new file, and that
+     * file takes the CREATE's attributes. */
+    st = smb2_create_attrs(c, "sba-new.bin:s", MBT_FILE_CREATE,
+                           MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD,
+                           ATTR_HIDDEN, &o);
+    CHECK(st == ST_SUCCESS && o.action == 2,
+          "%s: CREATE sba-new.bin:s HIDDEN, sba-new.bin new -> 0x%08x, "
+          "CreateAction %u (want 2)", leg, st, o.action);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    attrs = file_attributes(c, "sba-new.bin");
+    CHECK(attrs == (ATTR_HIDDEN | ATTR_ARCHIVE),
+          "%s:   ... the new file is HIDDEN|ARCHIVE (0x%08x, want 0x%08x)",
+          leg, attrs, ATTR_HIDDEN | ATTR_ARCHIVE);
+} /* probe_stream_create_base_attrs */
+
+/* Exit status that tells ctest the run was skipped (SKIP_RETURN_CODE). */
+#define PROBE_SKIPPED 77
+
+/* The cairn leg: the stream ops are each backend's own, so what a stream
+ * CREATE does to the file is checked on cairn as well. */
+static int
+cairn_main(void)
+{
+#ifdef HAVE_CAIRN
+    struct smb2_env      env;
+    struct smb2_env_opts opts = { .named_streams = 1, .cairn = 1 };
+    struct smb2_conn    *c;
+
+    smb2_env_open_opts(&env, &opts);
+
+    if (chimera_server_mkfs(env.server, "cairn", "cairnfs", NULL) != 0 ||
+        chimera_server_mount(env.server, "share", "cairn", "cairnfs", NULL) != 0) {
+        fprintf(stderr, "cannot make and mount a cairn filesystem\n");
+        smb2c_exit(1);
+    }
+    chimera_server_create_share(env.server, "share", "share", 0);
+
+    c = smb2_conn_open(&env);
+    smb2_handshake(c);
+    probe_stream_create_base_attrs(c, "cairn");
+    smb2_conn_disconnect(c);
+
+    chimera_server_remove_share(env.server, "share");
+    chimera_server_unmount(env.server, "share");
+    smb2_env_stop(&env);
+
+    if (failures) {
+        fprintf(stderr, "%d ADS stream check(s) FAILED\n", failures);
+        return 1;
+    }
+    printf("all SMB2 named-stream checks passed\n");
+    return 0;
+#else  /* ifdef HAVE_CAIRN */
+    printf("# skipped: cairn is not built\n");
+    return PROBE_SKIPPED;
+#endif /* ifdef HAVE_CAIRN */
+} /* cairn_main */
+
 int
 main(
     int   argc,
@@ -861,10 +1099,11 @@ main(
     struct smb2_conn    *c;
     int                  opens, closes;
 
-    (void) argc;
-    (void) argv;
-
     setvbuf(stdout, NULL, _IONBF, 0);
+
+    if (argc > 1 && strcmp(argv[1], "cairn") == 0) {
+        return cairn_main();
+    }
 
     memfs_dispatch     = vfs_memfs.dispatch;
     vfs_memfs.dispatch = count_stream_dispatch;
@@ -887,6 +1126,7 @@ main(
     probe_file_create_doc_rename(c);
     probe_file_create_doc_reparse(c);
     probe_default_stream_create_doc(c);
+    probe_stream_create_base_attrs(c, "memfs");
 
     /* smb2_env_stop() drains the open cache, closing every handle the server
      * still holds, so once it returns the backend's stream opens and closes

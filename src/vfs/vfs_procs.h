@@ -1333,8 +1333,19 @@ chimera_vfs_remove_xattr(
  * referenced by `handle`.  On success `oh` is a VFS open handle for the
  * stream: read/write/getattr/setattr against it operate on the stream's own
  * data and size, while metadata (mode/owner/timestamps) mirror the base file.
- * `set_attr` may be NULL.  Stream-open `flags` use CHIMERA_VFS_OPEN_* (CREATE/
- * EXCLUSIVE/TRUNCATE) with the same semantics as chimera_vfs_open_at. */
+ * Stream-open `flags` use CHIMERA_VFS_OPEN_* (CREATE/EXCLUSIVE/TRUNCATE) with
+ * the same semantics as chimera_vfs_open_at.
+ *
+ * `set_attr` may be NULL.  It is not the set_attr of chimera_vfs_open_at: the
+ * base file exists before this call, so there is nothing to create with it.
+ * When the open creates the stream, a module takes the DOS attributes from
+ * it and ADDS them to the ones the base file holds, in the same step that
+ * makes the stream.  A module may do the same when the open truncates a
+ * stream that exists (memfs and cairn do, diskfs does not), and does it on
+ * no other open.  A bit is never cleared, and every other attribute in
+ * set_attr is ignored.  SMB passes FILE_ATTRIBUTE_ARCHIVE, which is all
+ * MS-FSA 2.1.5.1.2 changes on a file that gains a stream, and never asks
+ * this call to truncate. */
 typedef void (*chimera_vfs_open_stream_callback_t)(
     enum chimera_vfs_error          error_code,
     struct chimera_vfs_open_handle *oh,

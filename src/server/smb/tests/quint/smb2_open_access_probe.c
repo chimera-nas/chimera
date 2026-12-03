@@ -1107,12 +1107,14 @@ probe_max_allowed_explicit_write(
 #define OA_OTHER_PASSWORD "Chimera!OA1"
 #define OA_OTHER_UID      2001u
 
-/* CREATE `name` with a SecD context carrying one Everyone ACE of `mask`. */
+/* CREATE `name` asking for `access`, with a SecD context carrying one
+ * Everyone ACE of `mask`. */
 static uint32_t
-oa_create_with_dacl(
+oa_create_with_dacl_as(
     struct smb2_conn       *c,
     const char             *name,
     uint32_t                create_options,
+    uint32_t                access,
     uint32_t                mask,
     struct smb2_create_out *o)
 {
@@ -1135,12 +1137,25 @@ oa_create_with_dacl(
     ctx.name_len = 4;
     ctx.data     = sd;
     ctx.data_len = len;
-    smb2c_send(c, smb2c_build_create_full(c, name, MBT_FILE_CREATE,
-                                          MBT_MAXIMUM_ALLOWED, MBT_FILE_SHARE_RWD,
-                                          create_options, 0, NULL, &ctx, 1));
+    smb2c_send(c, smb2c_build_create_full(c, name, MBT_FILE_CREATE, access,
+                                          MBT_FILE_SHARE_RWD, create_options, 0,
+                                          NULL, &ctx, 1));
     smb2c_wait(c);
     smb2c_parse_create(c, o);
     return o->status;
+} /* oa_create_with_dacl_as */
+
+/* The same, asking for MAXIMUM_ALLOWED. */
+static uint32_t
+oa_create_with_dacl(
+    struct smb2_conn       *c,
+    const char             *name,
+    uint32_t                create_options,
+    uint32_t                mask,
+    struct smb2_create_out *o)
+{
+    return oa_create_with_dacl_as(c, name, create_options, MBT_MAXIMUM_ALLOWED,
+                                  mask, o);
 } /* oa_create_with_dacl */
 
 /* A connection as a second user, registered once, so a case can make a file
@@ -1170,6 +1185,8 @@ oa_other_conn(struct smb2_env *env)
 } /* oa_other_conn */
 
 #define OA_DACL_SECURITY_INFO 0x00000004u
+/* FILE_GENERIC_READ | FILE_GENERIC_WRITE: no WRITE_DAC, no WRITE_OWNER. */
+#define OA_READ_WRITE         0x0012019fu
 
 /* Full access is the creator's only when the CREATE makes the file (MS-FSA
  * 2.1.5.1.1).  A MAXIMUM_ALLOWED CREATE of a new named stream on an existing
@@ -1188,7 +1205,7 @@ probe_max_allowed_new_stream(
     struct smb2_create_out o;
     struct smb2_sd_ace     ace[1];
     uint8_t                sd[256];
-    uint32_t               st, ga, mxac = 0;
+    uint32_t               st, ga, mxac = 0, before;
     int                    len;
 
     printf("# max_allowed_new_stream\n");
@@ -1234,6 +1251,46 @@ probe_max_allowed_new_stream(
     CHECK(st == ST_ACCESS_DENIED, "  SET security (DACL) through the stream "
           "handle -> ACCESS_DENIED (0x%08x)", st);
     smb2_close(c, o.file_id);
+
+    /* Nor through the CREATE that makes a stream.  A CREATE's security
+     * descriptor describes the file being created (MS-SMB2 2.2.13.2.2), and
+     * ns3 exists: a server that stores it on the file hands the file's DACL
+     * to whoever can add a stream to it.  ns3 lets Everyone read and write
+     * it, which is what adding a stream takes, and the CREATE asks for no
+     * more than that. */
+    st = oa_create_with_dacl(other, "ns3", MBT_FILE_NON_DIRECTORY_FILE,
+                             OA_READ_WRITE, &o);
+    CHECK(st == ST_SUCCESS, "setup: %s CREATEs ns3, Everyone read and write "
+          "-> 0x%08x", OA_OTHER_USER, st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    smb2_close(other, o.file_id);
+    before = 0;
+    st     = oa_open(c, "ns3", MBT_FILE_OPEN, MBT_MAXIMUM_ALLOWED, 0, 0, &before,
+                     &o);
+    CHECK(st == ST_SUCCESS && (before & OA_FILE_WRITE_DATA) &&
+          !(before & OA_WRITE_DAC), "  a non-owner's MxAc on ns3 0x%08x has "
+          "WRITE_DATA and no WRITE_DAC -> 0x%08x", before, st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    st = oa_create_with_dacl_as(c, "ns3:s1", MBT_FILE_NON_DIRECTORY_FILE,
+                                MBT_FILE_READ_DATA | MBT_FILE_WRITE_DATA,
+                                MBT_FILE_ALL_ACCESS, &o);
+    CHECK(st == ST_SUCCESS && o.action == MBT_FILE_ACT_CREATED,
+          "CREATE new stream ns3:s1 as a non-owner, with a descriptor "
+          "granting Everyone full access -> 0x%08x, action %u", st, o.action);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    mxac = 0;
+    st   = oa_open(c, "ns3", MBT_FILE_OPEN, MBT_MAXIMUM_ALLOWED, 0, 0, &mxac, &o);
+    CHECK(st == ST_SUCCESS && mxac == before, "  ns3 keeps its own descriptor: "
+          "MxAc 0x%08x, was 0x%08x -> 0x%08x", mxac, before, st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
 
     /* A stream CREATE that also makes the base file makes a new file. */
     st = oa_open(c, "ns2:s1", MBT_FILE_CREATE, MBT_MAXIMUM_ALLOWED, 0, 0, NULL,

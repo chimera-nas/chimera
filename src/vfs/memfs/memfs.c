@@ -6939,13 +6939,15 @@ memfs_open_stream(
     }
 
     /* Named streams share the base file's metadata (mode/owner/timestamps and
-     * DOS attributes).  When a stream open creates or overwrites the stream,
-     * apply the caller's requested attributes (e.g. the create's
-     * FileAttributes -> ARCHIVE/HIDDEN) to the base inode, mirroring how a
-     * regular create stamps them (smb2.streams.attributes2). */
+     * DOS attributes), and a stream open that creates or overwrites the stream
+     * changes a file that already exists.  The caller's DOS attributes are
+     * therefore added to the ones the base holds, under the lock taken to
+     * make the stream, and nothing else in set_attr is applied (see
+     * chimera_vfs_open_stream). */
     if (request->open_stream.set_attr &&
+        (request->open_stream.set_attr->va_set_mask & CHIMERA_VFS_ATTR_DOS_ATTRIBUTES) &&
         (request->open_stream.r_created || (flags & CHIMERA_VFS_OPEN_TRUNCATE))) {
-        memfs_apply_attrs(inode, request->open_stream.set_attr);
+        inode->dos_attributes |= request->open_stream.set_attr->va_dos_attributes;
     }
 
     /* A stream open pins both the stream node and the base inode. */
