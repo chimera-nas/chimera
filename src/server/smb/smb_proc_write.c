@@ -372,21 +372,26 @@ chimera_smb_write(struct chimera_smb_request *request)
         return;
     }
 
-    /* MS-SMB2 §3.3.5.13: an RDMA channel is only valid over an RDMA transport.
-    * The Channel field is client-controlled; honoring RDMA_V1 on a plain-TCP
-    * connection would dispatch evpl_rdma_read on a non-RDMA bind.  Reject with
-    * INVALID_PARAMETER (the spec-required status) before touching the data. */
+    /* The connection's disconnect may have begun (disconnecting) while an
+     * earlier request in the compound ran asynchronously, or its bind may be
+     * closing before DISCONNECTED arrives.  A freed or recycled conn never
+     * gets here: chimera_smb_compound_advance stops it on the generation.
+     * For a closing bind libevpl does not abort (it aborts only on
+     * DISCONNECTING or CLOSED); a queued RDMA operation completes with
+     * ECONNRESET into the error branch of chimera_smb_rdma_read_callback.
+     * Check before the RDMA Read is issued. */
     if (chimera_smb_channel_is_rdma(request->write.channel) &&
         chimera_smb_compound_conn_gone(request->compound)) {
-        /* An earlier request in the compound ran asynchronously and the
-         * client has since gone.  libevpl aborts on an RDMA Read against a
-         * disconnected bind, and the bind is no longer safe to inspect. */
         evpl_iovecs_release(evpl, request->write.iov, request->write.niov);
         chimera_smb_open_file_release(request, request->write.open_file);
         chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
         return;
     }
 
+    /* MS-SMB2 §3.3.5.13: an RDMA channel is only valid over an RDMA transport.
+    * The Channel field is client-controlled; honoring RDMA_V1 on a plain-TCP
+    * connection would dispatch evpl_rdma_read on a non-RDMA bind.  Reject with
+    * INVALID_PARAMETER (the spec-required status) before touching the data. */
     if (chimera_smb_channel_is_rdma(request->write.channel) &&
         !evpl_bind_is_rdma(request->compound->conn->bind)) {
         evpl_iovecs_release(evpl, request->write.iov, request->write.niov);
