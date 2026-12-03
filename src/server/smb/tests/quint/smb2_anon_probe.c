@@ -538,6 +538,88 @@ tree_connect_or_drop(
     return pump_reply_or_drop(c);
 } /* tree_connect_or_drop */
 
+/* One leg of a channel bind carrying `blob`, signed with `signing_key` (the
+ * session's key, MS-SMB2 3.2.4.2.3).  Returns the status. */
+static uint32_t
+bind_leg(
+    struct smb2_conn *c,
+    uint64_t          target_session_id,
+    const uint8_t     signing_key[16],
+    const uint8_t    *blob,
+    int               blob_len)
+{
+    int      b;
+    uint8_t *body;
+
+    c->session_id = target_session_id;
+    b             = smb2c_begin(c, SMB2_SESSION_SETUP, 0);
+    body          = c->sbuf + b;
+    p16(body, 0, 25);                   /* StructureSize */
+    body[2] = 0x01;                     /* Flags = SMB2_SESSION_FLAG_BINDING */
+    body[3] = 1;                        /* SecurityMode = SIGNING_ENABLED */
+    p16(body, 12, SMB2_HDR_SIZE + 24);  /* SecurityBufferOffset */
+    p16(body, 14, (uint16_t) blob_len); /* SecurityBufferLength */
+    memcpy(body + 24, blob, blob_len);
+
+    memcpy(c->signing_key, signing_key, 16);
+    c->signing_on = 1;
+    smb2c_send(c, 24 + blob_len);
+    c->signing_on = 0;
+    return smb2c_wait(c);
+} /* bind_leg */
+
+/* MS-SMB2 3.3.5.5.3 step 4: a successful non-anonymous logon, a channel bind
+ * included, ends the connection's constrained state.  So with
+ * AllowAnonymousAccess FALSE, a connection whose only logon is a bind to a
+ * real user's session must still be served. */
+static void
+probe_closed_bound_channel(struct smb2_env *env)
+{
+    static const struct smb2_wire_profile w = {
+        .name = "anon", .max_dialect = 0x0300, .ntlmv2 = 1
+    };
+    struct smb2_conn                     *a, *b;
+    uint8_t                               key[16], blob[2048], bind_key[16];
+    int                                   n, r;
+    uint32_t                              st;
+
+    a       = smb2_conn_open(env);
+    a->wire = &w;
+    st      = smb2_negotiate(a);
+    CHECK(st == ST_SUCCESS, "closed_bound: NEGOTIATE A -> 0x%08x", st);
+    st = smb2_session_setup(a);
+    CHECK(st == ST_SUCCESS, "closed_bound: user SESSION_SETUP A -> 0x%08x", st);
+    smb2w_derive_signing_key(a->dialect, a->session_key, NULL, key);
+
+    b       = smb2_conn_open(env);
+    b->wire = &w;
+    st      = smb2_negotiate(b);
+    CHECK(st == ST_SUCCESS, "closed_bound: NEGOTIATE B -> 0x%08x", st);
+
+    n  = smb2w_ntlm_negotiate(blob, 0, 1);
+    st = bind_leg(b, a->session_id, key, blob, n);
+    CHECK(st == ST_MORE_PROCESSING_REQUIRED,
+          "closed_bound: bind leg 1 -> 0x%08x", st);
+    {
+        const uint8_t *rbody = b->rbuf + 4 + SMB2_HDR_SIZE;
+        uint16_t       soff  = g16(rbody, 4);
+        uint16_t       slen  = g16(rbody, 6);
+
+        n = smb2w_ntlm_auth_ntlmv2(b->rbuf + 4 + soff, slen, SMB2W_USER,
+                                   SMB2W_PASSWORD, SMB2W_DOMAIN, 1, blob,
+                                   bind_key);
+    }
+    st = bind_leg(b, a->session_id, key, blob, n);
+    CHECK(st == ST_SUCCESS, "closed_bound: bind leg 2 -> 0x%08x", st);
+
+    r  = tree_connect_or_drop(b, IPC_UNC);
+    st = r == 1 ? g32(b->rbuf + 4, 8) : 0xFFFFFFFFu;
+    CHECK(r == 1,
+          "closed_bound_served: TREE_CONNECT on a bound channel -> %s 0x%08x "
+          "(want a reply)",
+          r == 1 ? "reply" : r == 0 ? "connection closed" : "no reply", st);
+} /* probe_closed_bound_channel */
+
 /* MS-SMB2 3.3.5.2.9: with AllowAnonymousAccess FALSE, a request that verifies
  * its session on a connection where no non-anonymous logon has succeeded
  * (ConstrainedConnection TRUE) disconnects the connection, with no reply.
@@ -620,6 +702,8 @@ probe_server_closed(struct smb2_env *env)
           "closed_mixed_null_admitted: null session TREE_CONNECT IPC$ after a "
           "real logon -> %s 0x%08x",
           r == 1 ? "reply" : r == 0 ? "connection closed" : "no reply", st);
+
+    probe_closed_bound_channel(env);
 } /* probe_server_closed */
 
 int

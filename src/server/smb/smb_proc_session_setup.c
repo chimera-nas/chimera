@@ -833,11 +833,17 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
                 session->flags |= CHIMERA_SMB_SESSION_NULL;
             } else {
                 session->flags &= ~CHIMERA_SMB_SESSION_NULL;
-                /* A real (non-anonymous) session lifts the connection out of the
-                 * MS-SMB2 constrained-connection state, permitting encrypted
-                 * traffic on its other (including null) sessions thereafter. */
-                conn->flags |= CHIMERA_SMB_CONN_FLAG_AUTHENTICATED;
             }
+        }
+
+        /* A real (non-anonymous) logon lifts the connection out of the MS-SMB2
+         * constrained-connection state (3.3.5.5.3 step 4), permitting
+         * encrypted traffic on its other (including null) sessions, and its
+         * requests when AllowAnonymousAccess is FALSE.  The step has no
+         * binding condition: a successful channel bind, which is never to an
+         * anonymous session, lifts the binding connection too. */
+        if (!is_anonymous) {
+            conn->flags |= CHIMERA_SMB_CONN_FLAG_AUTHENTICATED;
         }
 
         if (!(session->flags & CHIMERA_SMB_SESSION_AUTHORIZED)) {
