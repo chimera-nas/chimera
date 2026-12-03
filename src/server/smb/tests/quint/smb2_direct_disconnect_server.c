@@ -23,10 +23,13 @@ probe_server_conn_of(
     *generation = request->compound->conn_generation;
 } /* probe_server_conn_of */
 
-/* The server's disconnect callback sets conn->disconnecting, and the
- * connection's generation moves on when it is recycled.  Either means the
- * server thread has seen the drop.  The server owns the fields, so read them
- * atomically. */
+/* Has the server thread begun its disconnect callback for this connection?
+ * chimera_smb_conn_free, which the callback calls straight away, bumps the
+ * generation; a later chimera_smb_conn_alloc that reuses the conn clears
+ * disconnecting again, so either moving means the drop was seen.  The server
+ * writes both fields with plain stores, so the atomic loads only stop the
+ * compiler from caching them across the caller's poll loop; they do not make
+ * the read race-free. */
 int
 probe_server_saw_disconnect(
     void    *conn_ptr,
@@ -34,6 +37,6 @@ probe_server_saw_disconnect(
 {
     struct chimera_smb_conn *conn = conn_ptr;
 
-    return __atomic_load_n(&conn->disconnecting, __ATOMIC_ACQUIRE) ||
-           __atomic_load_n(&conn->generation, __ATOMIC_ACQUIRE) != generation;
+    return chimera_atomic_load_n(&conn->disconnecting, CHIMERA_MEMORY_ACQUIRE) ||
+           chimera_atomic_load_n(&conn->generation, CHIMERA_MEMORY_ACQUIRE) != generation;
 } /* probe_server_saw_disconnect */
