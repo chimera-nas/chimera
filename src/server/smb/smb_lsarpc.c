@@ -4,6 +4,7 @@
 
 #include "smb_lsarpc.h"
 #include "smb_dcerpc.h"
+#include "smb_dssetup.h"
 #include "smb_lsarpc_names.h"
 #include "smb_async_interim.h"
 #include "smb_pipe.h"
@@ -1106,6 +1107,21 @@ chimera_smb_lsarpc_report_round(const struct chimera_smb_lsarpc_pending *pending
     }
 } /* chimera_smb_lsarpc_report_round */
 
+/* The interfaces the lsarpc pipe serves: LSA, and DSSETUP, which clients bind
+ * on this pipe too.  The pipe's presentation contexts name them by index, so
+ * every pass builds the table in this order. */
+#define CHIMERA_SMB_LSARPC_NIFACES 2
+
+static void
+chimera_smb_lsarpc_ifaces(
+    dce_rpc_iface_t                *ifaces,
+    struct chimera_smb_lsarpc_call *call)
+{
+    ifaces[0] = (dce_rpc_iface_t) { &LSA_INTERFACE, chimera_smb_lsarpc_handler, call };
+    ifaces[1] = (dce_rpc_iface_t) { &CHIMERA_SMB_DSSETUP_INTERFACE,
+                                    chimera_smb_dssetup_handler, call->request };
+} /* chimera_smb_lsarpc_ifaces */
+
 /* Pass 2: the same request PDU again, each miss answered from its record. */
 static int
 chimera_smb_lsarpc_final_pass(
@@ -1120,12 +1136,15 @@ chimera_smb_lsarpc_final_pass(
         .final       = 1,
         .pending     = pending,
     };
+    dce_rpc_iface_t                ifaces[CHIMERA_SMB_LSARPC_NIFACES];
     int                            status;
 
     chimera_smb_lsarpc_report_round(pending);
 
-    status = dce_rpc(&LSA_INTERFACE, input_iov, input_niov, output_iov,
-                     chimera_smb_lsarpc_handler, &call);
+    chimera_smb_lsarpc_ifaces(ifaces, &call);
+    status = dce_rpc(ifaces, CHIMERA_SMB_LSARPC_NIFACES,
+                     &pending->request->pipe.open_file->rpc_assoc,
+                     input_iov, input_niov, output_iov);
 
     if (status != 0) {
         chimera_smb_error("LSA RPC transceive failed");
@@ -1369,9 +1388,13 @@ chimera_smb_lsarpc_transceive(
         .final       = 0,
         .pending     = NULL,
     };
+    dce_rpc_iface_t                ifaces[CHIMERA_SMB_LSARPC_NIFACES];
     int                            status;
 
-    status = dce_rpc(&LSA_INTERFACE, input_iov, input_niov, output_iov, chimera_smb_lsarpc_handler, &call);
+    chimera_smb_lsarpc_ifaces(ifaces, &call);
+    status = dce_rpc(ifaces, CHIMERA_SMB_LSARPC_NIFACES,
+                     &request->pipe.open_file->rpc_assoc,
+                     input_iov, input_niov, output_iov);
 
     if (status != 0) {
         free(call.pending);
