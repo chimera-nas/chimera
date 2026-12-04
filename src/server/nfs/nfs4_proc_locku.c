@@ -167,6 +167,9 @@ chimera_nfs4_locku(
 
             chimera_vfs_claim_release_ranged(req->thread->vfs_thread,
                                              vfs_state, fs, &match->claim);
+            /* The records this lease carried hold bytes of grants it was
+             * built from; the unlock ends them with it. */
+            nfs4_range_lease_drop_carried(vfs_state, match);
 
             if (e_start < u_start) {
                 /* Left remainder [e_start, u_start): reuse this entry. */
