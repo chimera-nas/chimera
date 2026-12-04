@@ -877,6 +877,18 @@ chimera_vfs_claim_backend_release_token(
     struct chimera_vfs_file_state *file,
     uint64_t                       token);
 
+/* Take a claim's backend RANGE token off it and return it (0 if the claim
+ * was not projected).  For a protocol that reshapes an owner's ranges on the
+ * node -- merging two grants into one claim, cutting one where a new grant
+ * overlaps it -- and must keep the backend holding the bytes meanwhile: the
+ * reshaped claims are node-local, so the records of the grants they came from
+ * are what still backs them.  The caller releases the token with
+ * chimera_vfs_claim_backend_release_token(). */
+SYMBOL_EXPORT uint64_t
+chimera_vfs_claim_backend_take_token(
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim);
+
 /* Dispatch every queued backend release for `file` on `thread` and invoke
 * `cb` once the backend has completed all of them (immediately when there
 * are none).  An unlock path must wait for this before reporting success:

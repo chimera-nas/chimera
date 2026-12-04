@@ -1816,6 +1816,78 @@ nfs4_range_lease_insert(
     return rl;
 } /* nfs4_range_lease_insert */
 
+static void
+nfs4_range_lease_carry_token(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *rl,
+    uint64_t                  token)
+{
+    uint64_t *grown;
+
+    if (!token) {
+        return;
+    }
+
+    grown = realloc(rl->carried, ((size_t) rl->n_carried + 1) * sizeof(*grown));
+
+    if (!grown) {
+        /* Nowhere to remember the record: let it go now instead of leaving
+         * the range locked against everyone for good. */
+        chimera_vfs_claim_backend_release_token(vfs_state, rl->file_state,
+                                                token);
+        return;
+    }
+
+    grown[rl->n_carried++] = token;
+    rl->carried            = grown;
+} /* nfs4_range_lease_carry_token */
+
+void
+nfs4_range_lease_carry(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *dst,
+    struct nfs4_range_lease  *src,
+    bool                      own)
+{
+    uint32_t i;
+
+    if (own) {
+        nfs4_range_lease_carry_token(
+            vfs_state, dst,
+            chimera_vfs_claim_backend_take_token(src->file_state,
+                                                 &src->claim));
+    }
+
+    if (dst == src) {
+        return;
+    }
+
+    for (i = 0; i < src->n_carried; i++) {
+        nfs4_range_lease_carry_token(vfs_state, dst, src->carried[i]);
+    }
+
+    free(src->carried);
+    src->carried   = NULL;
+    src->n_carried = 0;
+} /* nfs4_range_lease_carry */
+
+void
+nfs4_range_lease_drop_carried(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *rl)
+{
+    uint32_t i;
+
+    for (i = 0; i < rl->n_carried; i++) {
+        chimera_vfs_claim_backend_release_token(vfs_state, rl->file_state,
+                                                rl->carried[i]);
+    }
+
+    free(rl->carried);
+    rl->carried   = NULL;
+    rl->n_carried = 0;
+} /* nfs4_range_lease_drop_carried */
+
 /* Release the claim backing `rl` and free it.  Caller has already
  * unlinked it from lock_state->range_leases. */
 void
@@ -1823,6 +1895,7 @@ nfs4_range_lease_free(
     struct chimera_vfs_state *vfs_state,
     struct nfs4_range_lease  *rl)
 {
+    nfs4_range_lease_drop_carried(vfs_state, rl);
     chimera_vfs_claim_release(vfs_state, rl->file_state, &rl->claim);
     chimera_vfs_state_put(vfs_state, rl->file_state);
     free(rl);
@@ -1844,9 +1917,11 @@ lock_state_cleanup(
     while (rl) {
         tmp = rl->next;
         if (vfs_state) {
+            nfs4_range_lease_drop_carried(vfs_state, rl);
             chimera_vfs_claim_release(vfs_state, rl->file_state, &rl->claim);
             chimera_vfs_state_put(vfs_state, rl->file_state);
         }
+        free(rl->carried);
         free(rl);
         rl = tmp;
     }

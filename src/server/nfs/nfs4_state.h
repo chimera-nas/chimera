@@ -31,6 +31,13 @@ struct nfs4_range_lease {
     struct chimera_vfs_pending_acquire ticket;
     struct chimera_vfs_file_state     *file_state;
     struct nfs4_range_lease           *next;
+    /* Backend range records this lease holds besides its claim's own token:
+     * those of the grants it absorbed in a merge or cut by overlapping them.
+     * Merge and cut re-take the reshaped extent node-locally, so these
+     * records are what keeps the backend holding the bytes.  Released when
+     * the lease is released or cut. */
+    uint64_t                          *carried;
+    uint32_t                           n_carried;
 };
 
 struct nfs_lock_state;
@@ -51,6 +58,23 @@ nfs4_range_lease_insert(
 
 void
 nfs4_range_lease_free(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *rl);
+
+/* Move the backend records `src` holds onto `dst`: the ones it carries and,
+ * with `own`, the one behind its own claim, which then no longer releases it.
+ * `dst` may be `src`, to turn its own record into a carried one before its
+ * claim is re-taken at a new extent. */
+void
+nfs4_range_lease_carry(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *dst,
+    struct nfs4_range_lease  *src,
+    bool                      own);
+
+/* Release every backend record `rl` carries. */
+void
+nfs4_range_lease_drop_carried(
     struct chimera_vfs_state *vfs_state,
     struct nfs4_range_lease  *rl);
 

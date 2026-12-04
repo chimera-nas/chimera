@@ -888,10 +888,23 @@ chimera_vfs_claim_backend_range_projects(
      * thread.  The NLM and NFSv4 handlers cannot: they run on protocol
      * threads that must not block, so making them wait means restructuring
      * their unlock paths into continuations that reply from the release
-     * completion.  Until that is done they keep arbitrating node-locally,
-     * exactly as they did before ranges projected at all, rather than
-     * reporting an unlock the backend has not performed yet. */
-    if (claim && claim->owner.proto != CHIMERA_CLAIM_PROTO_POSIX) {
+     * completion.
+     *
+     * NFSv4 projects anyway, without the wait: its LOCKU dispatches the
+     * backend release on the handler's thread and replies without waiting
+     * for it, so another node can still see the range held for a moment
+     * after the client has its LOCKU reply.  A LOCK sent there in that
+     * moment is denied once and succeeds when the client retries, which an
+     * NFSv4 client does anyway.  That is a weaker promise than the POSIX
+     * client's, and the price of the backend arbitrating NFSv4 locks across
+     * nodes at all.
+     *
+     * NLM keeps arbitrating node-locally, exactly as it did before ranges
+     * projected at all: it also cancels, and a cancel of a projected ticket
+     * is not exercised by anything yet. */
+    if (claim &&
+        claim->owner.proto != CHIMERA_CLAIM_PROTO_POSIX &&
+        claim->owner.proto != CHIMERA_CLAIM_PROTO_NFSV4) {
         return false;
     }
 
@@ -1151,6 +1164,25 @@ chimera_vfs_claim_backend_release_token(
 
     chimera_vfs_bl_work_enqueue(state, work);
 } /* chimera_vfs_claim_backend_release_token */
+
+/* Take a claim's backend RANGE token off it.  The claim stays linked and
+ * held on this node, but releasing it no longer releases the backend record:
+ * the caller owns the record from here and hands the token to
+ * chimera_vfs_claim_backend_release_token() once nothing depends on it. */
+SYMBOL_EXPORT uint64_t
+chimera_vfs_claim_backend_take_token(
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim)
+{
+    uint64_t token;
+
+    evpl_mutex_lock(&file->lock);
+    token                = claim->backend_token;
+    claim->backend_token = 0;
+    evpl_mutex_unlock(&file->lock);
+
+    return token;
+} /* chimera_vfs_claim_backend_take_token */
 
 /* Queue a projectable RANGE acquire confirm on the same ordered lane. */
 void

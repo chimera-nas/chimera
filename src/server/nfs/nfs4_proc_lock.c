@@ -212,6 +212,23 @@ chimera_nfs4_lock_replace_coverage(
         return;
     }
 
+    /* A hit the new range only partly covers leaves a remainder, which the
+     * core links node-locally: it releases the hit's backend record and the
+     * remainder gets none.  Take that record over first, so the backend keeps
+     * holding the remainder's bytes for as long as the new lease lives.  A hit
+     * the new range covers whole needs nothing kept: the new grant's own
+     * record holds those bytes.  Records a hit carries move over either way,
+     * since they may hold bytes outside it. */
+    for (e = hits; e; e = e->next) {
+        uint64_t e_start = e->claim.offset;
+        uint64_t e_end   =
+            (e->claim.offset + e->claim.length < e->claim.offset)
+            ? UINT64_MAX : e->claim.offset + e->claim.length;
+
+        nfs4_range_lease_carry(vfs_state, rl, e,
+                               e_start < n_start || n_end < e_end);
+    }
+
     chimera_vfs_claim_range_replace(vfs_state, fs, &rl->claim.owner,
                                     /* except   */ &rl->claim,
                                     rl->claim.offset, rl->claim.length,
@@ -303,6 +320,10 @@ chimera_nfs4_lock_complete(
                     n_end = e_end;
                 }
                 *pp = e->next;
+                /* The coalesced extent is re-taken node-locally below, so
+                 * the absorbed grant's backend record is what keeps holding
+                 * its bytes: it moves to the surviving lease. */
+                nfs4_range_lease_carry(vfs_state, rl, e, true);
                 nfs4_range_lease_free(vfs_state, e);
             } else {
                 pp = &e->next;
@@ -313,6 +334,9 @@ chimera_nfs4_lock_complete(
             /* Grew via merge: re-take the claim at the coalesced extent.
              * Release+reacquire surgery, result ignored (a later step moves
              * this to chimera_vfs_claim_range_replace). */
+            /* Likewise this grant's own record: taken off the claim so the
+             * release below does not drop it at the backend. */
+            nfs4_range_lease_carry(vfs_state, rl, rl, true);
             chimera_vfs_claim_release_ranged(req->thread->vfs_thread,
                                              vfs_state, rl->file_state,
                                              &rl->claim);
