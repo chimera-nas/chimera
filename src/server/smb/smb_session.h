@@ -155,6 +155,24 @@ typedef int (*chimera_smb_pipe_transceive_t)(
     int                         input_niov,
     struct evpl_iovec          *output_iov);
 
+/* The most DCE/RPC presentation contexts one pipe holds.  A client binds one
+ * interface per pipe (Windows offers three contexts and one is accepted), so
+ * this is ample; a bind offering more has the rest refused. */
+#define CHIMERA_SMB_RPC_MAX_CONTEXTS 8
+
+/* The presentation contexts the bind on a pipe accepted (DCE C706 12.6.3.1):
+ * each names the client's p_cont_id and the interface, by its index in the
+ * table the pipe's transceive passes to dce_rpc(), that the context selected.
+ * A request is dispatched by its p_cont_id, so one pipe can serve more than
+ * one interface (lsarpc serves LSA and DSSETUP). */
+struct chimera_smb_rpc_assoc {
+    uint32_t ncontexts;
+    struct {
+        uint16_t p_cont_id;
+        uint16_t iface;
+    }        contexts[CHIMERA_SMB_RPC_MAX_CONTEXTS];
+};
+
 /* How a transport finishes a pipe call (smb_pipe.h): status is the
  * transceive's, 0 on success. */
 typedef void (*chimera_smb_pipe_done_t)(
@@ -175,6 +193,10 @@ struct chimera_smb_open_file {
     uint8_t                         *rpc_resp;
     uint32_t                         rpc_resp_len;
     uint32_t                         rpc_resp_off;
+    /* The presentation contexts this pipe's bind accepted; empty until the
+     * bind, and reset when the open is freed (the pool is reused without
+     * zeroing). */
+    struct chimera_smb_rpc_assoc     rpc_assoc;
     struct UT_hash_handle            hh;
     struct chimera_smb_file_id       file_id;
     struct chimera_vfs_open_handle  *handle;

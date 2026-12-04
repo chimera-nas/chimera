@@ -2376,6 +2376,8 @@ chimera_smb_open_file_free(
     }
     open_file->rpc_resp_len = 0;
     open_file->rpc_resp_off = 0;
+    /* Likewise the presentation contexts: a new pipe starts unbound. */
+    open_file->rpc_assoc.ncontexts = 0;
     LL_PREPEND(thread->free_open_files, open_file);
 } /* chimera_smb_open_file_free */
 

@@ -20,6 +20,9 @@
  * nca_s_op_rng_error (e.g. an unknown opnum returning -1). */
 #define DCE_RC_FAULT_CONTEXT_MISMATCH    (-2)
 #define DCE_RC_FAULT_NO_MEMORY           (-3)
+/* Not returned by handlers: dce_rpc() uses it for a request on a presentation
+ * context no bind accepted. */
+#define DCE_RC_FAULT_UNKNOWN_IF          (-4)
 #define DCE_RPC_PTYPE_WORKING            0x04     /* server is processing (progress hint) */
 #define DCE_RPC_PTYPE_NOCALL             0x05     /* server didn’t match the call (legacy) */
 #define DCE_RPC_PTYPE_REJECT             0x06     /* association/call rejected */
@@ -194,14 +197,29 @@ typedef int (*dce_rpc_handler_t)(
     void                     *output,
     void                     *private_data);
 
+/* One interface a pipe serves: its identity, and the handler its calls go to
+ * with that handler's private data. */
+typedef struct {
+    const dce_if_uuid_t *if_uuid;
+    dce_rpc_handler_t    handler;
+    void                *private_data;
+} dce_rpc_iface_t;
+
+/*
+ * Run one PDU through a pipe serving the `nifaces` interfaces in `ifaces`.
+ * A bind accepts each context that names one of them over NDR32 and records
+ * it in `assoc`, which lives as long as the pipe; a request goes to the
+ * interface its p_cont_id selected.  The table must list the interfaces in the
+ * same order on every call for a pipe: `assoc` names them by index.
+ */
 static inline int
 dce_rpc(
-    const dce_if_uuid_t *if_uuid,
-    struct evpl_iovec   *input_iov,
-    int                  input_niov,
-    struct evpl_iovec   *output_iov,
-    dce_rpc_handler_t    handler,
-    void                *private_data)
+    const dce_rpc_iface_t        *ifaces,
+    int                           nifaces,
+    struct chimera_smb_rpc_assoc *assoc,
+    struct evpl_iovec            *input_iov,
+    int                           input_niov,
+    struct evpl_iovec            *output_iov)
 {
     struct evpl_iovec_cursor input_cursor;
     dce_common_t             request_common, *reply_common;
@@ -212,6 +230,7 @@ dce_rpc(
     p_cont_elem_t            request_cont_elem;
     p_result_list_t         *reply_result_list;
     p_result_t              *reply_result;
+    const dce_rpc_iface_t   *iface;
     uint32_t                 i;
     void                    *outputp = output_iov->data;
     int                      rc;
@@ -256,8 +275,14 @@ dce_rpc(
 
     switch (request_common.ptype) {
         case DCE_RPC_PTYPE_BIND:
+        case DCE_RPC_PTYPE_ALTER_CONTEXT:
 
-            reply_common->ptype = DCE_RPC_PTYPE_BIND_ACK;
+            /* An alter-context (C706 12.6.4.1) offers more presentation
+             * contexts on an existing association -- Windows adds DSSETUP to
+             * an LSA pipe this way -- and is answered like a bind, with the
+             * same layout. */
+            reply_common->ptype = request_common.ptype == DCE_RPC_PTYPE_BIND ?
+                DCE_RPC_PTYPE_BIND_ACK : DCE_RPC_PTYPE_ALTER_CONTEXT_RESP;
 
             reply_bind_ack = outputp;
             outputp        = (char *) outputp + sizeof(dce_bind_ack_t);
@@ -295,17 +320,24 @@ dce_rpc(
              * Samba) send several -- e.g. NDR32, NDR64, and the bind-time
              * feature-negotiation pseudo-syntax -- so we must walk every
              * context (skipping its transfer-syntax list, 20 bytes each) and
-             * answer each: accept the one offering our interface over NDR32,
-             * reject the rest.  (Returning a single result, or failing to skip
-             * the transfer syntaxes, desynchronises the parse and drops the
-             * connection.) */
+             * answer each: accept those offering one of our interfaces over
+             * NDR32, reject the rest.  (Returning a single result, or failing
+             * to skip the transfer syntaxes, desynchronises the parse and
+             * drops the connection.) */
             reply_result_list->num_results = request_bind.num_ctx_items;
             reply_result_list->_pad        = 0;
             reply_result_list->_pad2       = 0;
 
+            /* A bind opens the association: it starts with no contexts.  An
+             * alter-context adds to the ones it has. */
+            if (request_common.ptype == DCE_RPC_PTYPE_BIND) {
+                assoc->ncontexts = 0;
+            }
+
             for (i = 0; i < request_bind.num_ctx_items; i++) {
                 p_syntax_id_t ts;
-                int           j, iface_ok, have_ndr32 = 0;
+                int           j, k, iface_idx = -1, have_ndr32 = 0;
+                uint32_t      slot;
 
                 rc = evpl_iovec_cursor_get_blob(&input_cursor, &request_cont_elem, sizeof(p_cont_elem_t));
 
@@ -314,9 +346,14 @@ dce_rpc(
                     return -1;
                 }
 
-                iface_ok = (memcmp(request_cont_elem.if_uuid, if_uuid->if_uuid, 16) == 0 &&
-                            request_cont_elem.if_vers_major == if_uuid->if_vers_major &&
-                            request_cont_elem.if_vers_minor == if_uuid->if_vers_minor);
+                for (k = 0; k < nifaces; k++) {
+                    if (memcmp(request_cont_elem.if_uuid, ifaces[k].if_uuid->if_uuid, 16) == 0 &&
+                        request_cont_elem.if_vers_major == ifaces[k].if_uuid->if_vers_major &&
+                        request_cont_elem.if_vers_minor == ifaces[k].if_uuid->if_vers_minor) {
+                        iface_idx = k;
+                        break;
+                    }
+                }
 
                 for (j = 0; j < request_cont_elem.n_transfer_syn; j++) {
                     rc = evpl_iovec_cursor_get_blob(&input_cursor, &ts, sizeof(p_syntax_id_t));
@@ -334,15 +371,31 @@ dce_rpc(
                 reply_result = outputp;
                 outputp      = (char *) outputp + sizeof(p_result_t);
 
-                if (iface_ok && have_ndr32) {
+                /* A context id the association already holds is re-pointed,
+                 * so an id appears in the table once. */
+                for (slot = 0; slot < assoc->ncontexts; slot++) {
+                    if (assoc->contexts[slot].p_cont_id == request_cont_elem.p_cont_id) {
+                        break;
+                    }
+                }
+
+                if (iface_idx >= 0 && have_ndr32 &&
+                    slot < CHIMERA_SMB_RPC_MAX_CONTEXTS) {
+                    assoc->contexts[slot].p_cont_id = request_cont_elem.p_cont_id;
+                    assoc->contexts[slot].iface     = (uint16_t) iface_idx;
+                    if (slot == assoc->ncontexts) {
+                        assoc->ncontexts++;
+                    }
+
                     reply_result->result                   = 0; /* acceptance */
                     reply_result->reason                   = 0;
                     reply_result->transfer_syntax_accepted = NDR32_SYNTAX;
                 } else {
                     /* provider rejection: abstract syntax (1) or transfer
-                     * syntaxes (2) not supported */
+                     * syntaxes (2) not supported, or the context table is
+                     * full (3, local limit exceeded) */
                     reply_result->result = 2;
-                    reply_result->reason = iface_ok ? 2 : 1;
+                    reply_result->reason = iface_idx < 0 ? 1 : !have_ndr32 ? 2 : 3;
                     memset(&reply_result->transfer_syntax_accepted, 0, sizeof(p_syntax_id_t));
                 }
             }
@@ -370,7 +423,18 @@ dce_rpc(
             reply_call->cancel_count = 0;
             reply_call->reserved     = 0;
 
-            rc = handler(request_call.opnum, &input_cursor, outputp, private_data);
+            /* The interface is the one the request's context selected. */
+            iface = NULL;
+            for (i = 0; i < assoc->ncontexts; i++) {
+                if (assoc->contexts[i].p_cont_id == request_call.p_cont_id) {
+                    iface = &ifaces[assoc->contexts[i].iface];
+                    break;
+                }
+            }
+
+            rc = iface ? iface->handler(request_call.opnum, &input_cursor, outputp,
+                                        iface->private_data)
+                       : DCE_RC_FAULT_UNKNOWN_IF;
 
             if (unlikely(rc < 0)) {
                 /* A failed call replies with a DCE/RPC fault rather than dropping
@@ -381,10 +445,11 @@ dce_rpc(
                  * nca_s_fault_context_mismatch, DCE_RC_FAULT_NO_MEMORY (the
                  * call could not allocate its request or reply) to
                  * nca_s_fault_remote_no_memory; anything else (e.g. an unknown
-                 * opnum) to nca_s_op_rng_error.  The response header already
-                 * written (alloc_hint/p_cont_id/cancel_count/reserved) matches
-                 * the fault PDU's leading fields; append the status + a reserved
-                 * word. */
+                 * opnum) to nca_s_op_rng_error.  A request on a context no bind
+                 * accepted reaches no handler and gets nca_s_unknown_if.  The
+                 * response header already written
+                 * (alloc_hint/p_cont_id/cancel_count/reserved) matches the fault
+                 * PDU's leading fields; append the status + a reserved word. */
                 uint32_t *faultp = outputp;
 
                 reply_common->ptype = DCE_RPC_PTYPE_FAULT;
@@ -392,6 +457,8 @@ dce_rpc(
                                       ? 0x1C00001A  /* nca_s_fault_context_mismatch */
                                       : (rc == DCE_RC_FAULT_NO_MEMORY)
                                       ? 0x1C00001B  /* nca_s_fault_remote_no_memory */
+                                      : (rc == DCE_RC_FAULT_UNKNOWN_IF)
+                                      ? 0x1C010003  /* nca_s_unknown_if */
                                       : 0x1C010002; /* nca_s_op_rng_error */
                 faultp[1] = 0;                    /* reserved / pad */
                 outputp   = (char *) outputp + 2 * sizeof(uint32_t);
