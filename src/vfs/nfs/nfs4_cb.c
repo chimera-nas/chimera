@@ -21,6 +21,7 @@
  */
 
 #include "common/thread.h"
+#include "common/rpc2_drain.h"
 #include "common/thread_name.h"
 #include <errno.h>
 #include <string.h>
@@ -620,7 +621,7 @@ chimera_nfs4_cb_control_shutdown(
     evpl_remove_doorbell(evpl, &shared->cb_doorbell);
 
     if (shared->cb_rpc2_thread) {
-        evpl_rpc2_thread_destroy(shared->cb_rpc2_thread);
+        evpl_rpc2_thread_destroy(shared->cb_rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
         shared->cb_rpc2_thread = NULL;
     }
     if (shared->cb_nfs_thread) {

@@ -21,6 +21,7 @@
  */
 
 #include "common/test_host.h"
+#include "common/rpc2_drain.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1792,7 +1793,7 @@ mbt_env_stop(struct mbt_env *env)
 
     evpl_rpc2_client_disconnect(env->rpc2_thread, env->nfs_conn);
     evpl_rpc2_client_disconnect(env->rpc2_thread, env->mount_conn);
-    evpl_rpc2_thread_destroy(env->rpc2_thread);
+    evpl_rpc2_thread_destroy(env->rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
     evpl_destroy(env->evpl);
 
     /* The proxy is a client of the MDS, so it goes first: destroying the MDS

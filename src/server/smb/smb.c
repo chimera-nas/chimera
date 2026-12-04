@@ -662,10 +662,7 @@ chimera_smb_compound_reply(struct chimera_smb_compound *compound)
      * would silently free exactly the reply that close was meant to deliver,
      * leaving the client a bare FIN.  conn->finishing marks that case; the
      * peer-initiated flags still drop. */
-    if (unlikely(conn->generation != compound->conn_generation ||
-                 conn->disconnecting ||
-                 !conn->bind ||
-                 (evpl_bind_is_closing(conn->bind) && !conn->finishing))) {
+    if (unlikely(chimera_smb_compound_conn_gone(compound))) {
         chimera_smb_compound_free(thread, compound);
         return;
     }

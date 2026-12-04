@@ -195,8 +195,11 @@ chimera_smb_rdma_read_callback(
         }
 
         if (request->write.r_rdma_status) {
-            /* Error path: release the allocated iovec since VFS won't */
+            /* Error path: release the allocated iovec since VFS won't, and the
+             * open: chimera_smb_write_callback, which releases it on the
+             * other outcomes, is not going to run. */
             evpl_iovec_release(evpl, &request->write.iov[0]);
+            chimera_smb_open_file_release(request, request->write.open_file);
             chimera_smb_complete_request(private_data, SMB2_STATUS_INTERNAL_ERROR);
             return;
         }
@@ -366,6 +369,22 @@ chimera_smb_write(struct chimera_smb_request *request)
         evpl_iovecs_release(evpl, request->write.iov, request->write.niov);
         chimera_smb_open_file_release(request, request->write.open_file);
         chimera_smb_complete_request(request, SMB2_STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    /* The connection's disconnect may have begun (disconnecting) while an
+     * earlier request in the compound ran asynchronously, or its bind may be
+     * closing before DISCONNECTED arrives.  A freed or recycled conn never
+     * gets here: chimera_smb_compound_advance stops it on the generation.
+     * For a closing bind libevpl does not abort (it aborts only on
+     * DISCONNECTING or CLOSED); a queued RDMA operation completes with
+     * ECONNRESET into the error branch of chimera_smb_rdma_read_callback.
+     * Check before the RDMA Read is issued. */
+    if (chimera_smb_channel_is_rdma(request->write.channel) &&
+        chimera_smb_compound_conn_gone(request->compound)) {
+        evpl_iovecs_release(evpl, request->write.iov, request->write.niov);
+        chimera_smb_open_file_release(request, request->write.open_file);
+        chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
         return;
     }
 

@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "common/thread.h"
+#include "common/rpc2_drain.h"
 
 #include "vfs/vfs.h"
 #include "nfs.h"
@@ -325,7 +326,7 @@ chimera_nfs_thread_destroy(void *private_data)
      * fires chimera_nfs_notify(DISCONNECTED) -> chimera_nfs4_slot_table_reset,
      * and that walks thread->server_threads.  Freeing the server_threads before
      * this would be a use-after-free. */
-    evpl_rpc2_thread_destroy(thread->rpc2_thread);
+    evpl_rpc2_thread_destroy(thread->rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
 
     for (i = 0; i < thread->max_server_threads; i++) {
         if (thread->server_threads[i]) {

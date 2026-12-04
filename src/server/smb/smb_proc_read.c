@@ -166,6 +166,17 @@ chimera_smb_read_send(struct chimera_smb_request *request)
     if (chimera_smb_channel_is_rdma(request->read.channel) &&
         request->read.num_rdma_elements > 0) {
 
+        /* The VFS read ran asynchronously, so the client may have gone since
+         * the request arrived.  libevpl aborts on an RDMA Write against a
+         * disconnected bind; end the request instead and let the reply path
+         * drop the compound.  The caller already released the open. */
+        if (unlikely(chimera_smb_compound_conn_gone(request->compound))) {
+            evpl_iovecs_release(evpl, iov, niov);
+            chimera_smb_complete_request(request,
+                                         SMB2_STATUS_CONNECTION_DISCONNECTED);
+            return;
+        }
+
         request->read.pending_rdma_writes = 0;
         request->read.r_rdma_status       = 0;
 
@@ -359,6 +370,21 @@ chimera_smb_read(struct chimera_smb_request *request)
         chimera_smb_max_rw_size(request->compound->conn)) {
         chimera_smb_open_file_release(request, request->read.open_file);
         chimera_smb_complete_request(request, SMB2_STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    /* The connection's disconnect may have begun (disconnecting) while an
+     * earlier request in the compound ran asynchronously, or its bind may be
+     * closing before DISCONNECTED arrives.  A freed or recycled conn never
+     * gets here: chimera_smb_compound_advance stops it on the generation.
+     * For a closing bind libevpl does not abort (it aborts only on
+     * DISCONNECTING or CLOSED); a queued RDMA operation completes with
+     * ECONNRESET into the error branch of chimera_smb_rdma_read_callback.
+     * The read below would only be dropped, so end the request first. */
+    if (chimera_smb_channel_is_rdma(request->read.channel) &&
+        chimera_smb_compound_conn_gone(request->compound)) {
+        chimera_smb_open_file_release(request, request->read.open_file);
+        chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
         return;
     }
 
