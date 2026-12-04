@@ -5,6 +5,9 @@
 /*
  * A hand-built LSARPC (MS-LSAT) client for the SMB probes: the PDUs a client
  * sends down an "lsarpc" named pipe, and the decoding of what comes back.
+ * The pipe also serves DSSETUP (MS-DSSP), which a client adds on a second
+ * presentation context with an alter-context; its one call is here too,
+ * written from MS-DSSP and src/server/smb/idl/dssetup.idl.
  *
  * chimera generates its NDR code for the server's end of the pipe only: it
  * decodes requests and encodes replies.  Talking to the server needs the other
@@ -54,33 +57,40 @@
 
 #include "smb2_mbt_common.h"
 
-#define LSAW_FSCTL_PIPE_TRANSCEIVE 0x0011C017u
-#define LSAW_OP_CLOSE              0
-#define LSAW_OP_LOOKUPSIDS         15
-#define LSAW_OP_OPENPOLICY2        44
-#define LSAW_OP_LOOKUPNAMES3       68
+#define LSAW_FSCTL_PIPE_TRANSCEIVE      0x0011C017u
+#define LSAW_OP_CLOSE                   0
+#define LSAW_OP_LOOKUPSIDS              15
+#define LSAW_OP_OPENPOLICY2             44
+#define LSAW_OP_LOOKUPNAMES3            68
 
 /* frag_len is 16 bits, and the client never fragments. */
-#define LSAW_PDU_MAX               65535
+#define LSAW_PDU_MAX                    65535
 /* The 16-byte common header plus the 8-byte request or response header. */
-#define LSAW_CALL_HDR              24
-#define LSAW_STUB_MAX              (LSAW_PDU_MAX - LSAW_CALL_HDR)
+#define LSAW_CALL_HDR                   24
+#define LSAW_STUB_MAX                   (LSAW_PDU_MAX - LSAW_CALL_HDR)
 
-#define LSAW_PTYPE_REQUEST         0x00
-#define LSAW_PTYPE_RESPONSE        0x02
-#define LSAW_PTYPE_FAULT           0x03
-#define LSAW_PTYPE_BIND            0x0B
-#define LSAW_PTYPE_BIND_ACK        0x0C
+#define LSAW_PTYPE_REQUEST              0x00
+#define LSAW_PTYPE_RESPONSE             0x02
+#define LSAW_PTYPE_FAULT                0x03
+#define LSAW_PTYPE_BIND                 0x0B
+#define LSAW_PTYPE_BIND_ACK             0x0C
+#define LSAW_PTYPE_ALTER_CONTEXT        0x0E
+#define LSAW_PTYPE_ALTER_CONTEXT_RESP   0x0F
+
+/* DSSETUP's DsRolerGetPrimaryDomainInformation, and the presentation context
+ * the client adds DSSETUP on (LSA keeps context 0, the bind's). */
+#define LSAW_OP_DS_GETPRIMARYDOMAININFO 0
+#define LSAW_DSSETUP_CONTEXT            1
 
 /* The values the requests carry where the IDL leaves them to the client:
  * OpenPolicy2's system_name and access_mask (MAXIMUM_ALLOWED), the lookups'
  * level (LsapLookupWksta), and LookupNames3's lookup_options and
  * client_revision (LSA_CLIENT_REVISION_2). */
-#define LSAW_SYSTEM_NAME           "\\\\server"
-#define LSAW_ACCESS_MASK           0x02000000u
-#define LSAW_LOOKUP_LEVEL          1
-#define LSAW_LOOKUP_OPTIONS        0
-#define LSAW_CLIENT_REVISION       2
+#define LSAW_SYSTEM_NAME                "\\\\server"
+#define LSAW_ACCESS_MASK                0x02000000u
+#define LSAW_LOOKUP_LEVEL               1
+#define LSAW_LOOKUP_OPTIONS             0
+#define LSAW_CLIENT_REVISION            2
 
 struct lsaw_name {                   /* one LookupSids answer        */
     uint32_t type;
@@ -102,6 +112,11 @@ struct lsaw_sid {                    /* one LookupNames3 answer      */
 static const uint8_t lsaw_lsarpc_uuid[16] = {
     0x78, 0x57, 0x34, 0x12, 0x34, 0x12, 0xcd, 0xab,
     0xef, 0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab
+};
+/* DSSETUP 3919286a-b10c-11d0-9ba8-00c04fd92ef5 v0.0. */
+static const uint8_t lsaw_dssetup_uuid[16] = {
+    0x6a, 0x28, 0x19, 0x39, 0x0c, 0xb1, 0xd0, 0x11,
+    0x9b, 0xa8, 0x00, 0xc0, 0x4f, 0xd9, 0x2e, 0xf5
 };
 static const uint8_t lsaw_ndr32_uuid[16] = {
     0x04, 0x5d, 0x88, 0x8a, 0xeb, 0x1c, 0xc9, 0x11,
@@ -129,14 +144,18 @@ lsaw_common_hdr(
     p32(pdu, 12, call_id);
 } /* lsaw_common_hdr */
 
-/* A bind offering the one LSA presentation context over NDR32.  Returns the
- * PDU length. */
+/* A bind (LSAW_PTYPE_BIND) or an alter-context (LSAW_PTYPE_ALTER_CONTEXT)
+ * offering one presentation context, `p_cont_id`, for the v0.0 interface
+ * `if_uuid` over NDR32.  Returns the PDU length. */
 static inline int
-lsaw_bind_pdu(
-    uint8_t *buf,
-    uint32_t call_id)
+lsaw_context_pdu(
+    uint8_t       *buf,
+    uint8_t        ptype,
+    uint32_t       call_id,
+    uint16_t       p_cont_id,
+    const uint8_t *if_uuid)
 {
-    lsaw_common_hdr(buf, LSAW_PTYPE_BIND, 72, call_id);
+    lsaw_common_hdr(buf, ptype, 72, call_id);
     /* The client takes any single fragment, so it offers the largest. */
     p16(buf, 16, LSAW_PDU_MAX);       /* max_xmit_frag */
     p16(buf, 18, LSAW_PDU_MAX);       /* max_recv_frag */
@@ -144,28 +163,41 @@ lsaw_bind_pdu(
     buf[24] = 1;                      /* n_context_elem */
     buf[25] = 0;
     p16(buf, 26, 0);
-    p16(buf, 28, 0);                  /* p_cont_id */
+    p16(buf, 28, p_cont_id);
     buf[30] = 1;                      /* n_transfer_syn */
     buf[31] = 0;
-    memcpy(buf + 32, lsaw_lsarpc_uuid, 16);
+    memcpy(buf + 32, if_uuid, 16);
     p16(buf, 48, 0);                  /* if_version major */
     p16(buf, 50, 0);                  /* if_version minor */
     memcpy(buf + 52, lsaw_ndr32_uuid, 16);
     p32(buf, 68, 2);                  /* NDR32 version 2.0 */
     return 72;
+} /* lsaw_context_pdu */
+
+/* A bind offering the one LSA presentation context, 0, over NDR32.  Returns
+ * the PDU length. */
+static inline int
+lsaw_bind_pdu(
+    uint8_t *buf,
+    uint32_t call_id)
+{
+    return lsaw_context_pdu(buf, LSAW_PTYPE_BIND, call_id, 0, lsaw_lsarpc_uuid);
 } /* lsaw_bind_pdu */
 
-/* A bind_ack -> 0 when it accepts the bind's one context over NDR32, -1 for
- * anything else: another PDU, a rejection, a result list of the wrong size. */
+/* A bind_ack (ptype LSAW_PTYPE_BIND_ACK) or alter_context_resp
+ * (LSAW_PTYPE_ALTER_CONTEXT_RESP) -> 0 when it accepts the one context
+ * offered over NDR32, -1 for anything else: another PDU, a rejection, a
+ * result list of the wrong size. */
 static inline int
-lsaw_parse_bind_ack(
+lsaw_parse_context_reply(
     const uint8_t *pdu,
-    int            len)
+    int            len,
+    uint8_t        ptype)
 {
     int off;
 
     if (!pdu || len < 26 || pdu[0] != 5 || pdu[1] != 0 ||
-        pdu[2] != LSAW_PTYPE_BIND_ACK || g16(pdu, 8) != len ||
+        pdu[2] != ptype || g16(pdu, 8) != len ||
         g16(pdu, 10) != 0) {
         return -1;
     }
@@ -186,14 +218,23 @@ lsaw_parse_bind_ack(
         return -1;
     }
     return 0;
+} /* lsaw_parse_context_reply */
+
+static inline int
+lsaw_parse_bind_ack(
+    const uint8_t *pdu,
+    int            len)
+{
+    return lsaw_parse_context_reply(pdu, len, LSAW_PTYPE_BIND_ACK);
 } /* lsaw_parse_bind_ack */
 
-/* A request PDU carrying `stub` for `opnum` on the bind's context.  Returns
+/* A request PDU carrying `stub` for `opnum` on context `p_cont_id`.  Returns
  * the PDU length, or -1 if the stub does not fit one fragment. */
 static inline int
-lsaw_request_pdu(
+lsaw_request_pdu_on(
     uint8_t       *buf,
     uint32_t       call_id,
+    uint16_t       p_cont_id,
     uint16_t       opnum,
     const uint8_t *stub,
     int            stub_len)
@@ -203,12 +244,24 @@ lsaw_request_pdu(
     }
     lsaw_common_hdr(buf, LSAW_PTYPE_REQUEST, LSAW_CALL_HDR + stub_len, call_id);
     p32(buf, 16, (uint32_t) stub_len);  /* alloc_hint */
-    p16(buf, 20, 0);                    /* p_cont_id */
+    p16(buf, 20, p_cont_id);
     p16(buf, 22, opnum);
     if (stub_len > 0) {
         memcpy(buf + LSAW_CALL_HDR, stub, (size_t) stub_len);
     }
     return LSAW_CALL_HDR + stub_len;
+} /* lsaw_request_pdu_on */
+
+/* The same on the bind's context, LSA's. */
+static inline int
+lsaw_request_pdu(
+    uint8_t       *buf,
+    uint32_t       call_id,
+    uint16_t       opnum,
+    const uint8_t *stub,
+    int            stub_len)
+{
+    return lsaw_request_pdu_on(buf, call_id, 0, opnum, stub, stub_len);
 } /* lsaw_request_pdu */
 
 /* Response PDU -> stub.  Returns the stub length, or -1 for a fault PDU
@@ -1041,3 +1094,128 @@ lsaw_parse_lookup_names3(
     free(sref);
     return rc;
 } /* lsaw_parse_lookup_names3 */
+
+/* ---- DSSETUP ------------------------------------------------------------ */
+
+/* DsRolerGetPrimaryDomainInformation's [in] DSROLE_PRIMARY_DOMAIN_INFO_LEVEL,
+ * a 16-bit enum. */
+static inline int
+lsaw_stub_ds_role_info(
+    uint8_t *stub,
+    uint16_t level)
+{
+    struct lsaw_w w;
+
+    lsaw_w_init(&w, stub);
+    lsaw_w_u16(&w, level);
+    return w.err ? -1 : w.off;
+} /* lsaw_stub_ds_role_info */
+
+/* A DsRolerGetPrimaryDomainInformation reply (MS-DSSP 3.2.5.1). */
+struct lsaw_ds_role {
+    uint32_t status;              /* the WERROR                              */
+    int      has_info;            /* DomainInfo was not NULL                 */
+    uint16_t level;               /* the union's 16-bit switch               */
+    /* level 1, DSROLER_PRIMARY_DOMAIN_INFO_BASIC (2.2.1) */
+    uint16_t role;                /* DSROLE_MACHINE_ROLE                     */
+    uint32_t flags;
+    int      has_dns_domain, has_forest;
+    char     domain[256];
+    char     dns_domain[256];
+    char     forest[256];
+    uint8_t  domain_guid[16];
+    /* level 2, DSROLE_UPGRADE_STATUS_INFO (2.2.5) */
+    uint32_t upgrading;
+    uint16_t previous_role;       /* DSROLE_SERVER_STATE                     */
+    /* level 3, DSROLE_OPERATION_STATE_INFO (2.2.3) */
+    uint16_t op_state;            /* DSROLE_OPERATION_STATE                  */
+};
+
+/* A [string] wchar_t * body, which must carry its terminator, into `out` as
+ * UTF-8. */
+static inline void
+lsaw_r_wstring(
+    struct lsaw_r *r,
+    char          *out,
+    size_t         cap)
+{
+    uint32_t max    = lsaw_r_u32(r);
+    uint32_t offset = lsaw_r_u32(r);
+    uint32_t actual = lsaw_r_u32(r);
+
+    if (r->err) {
+        return;
+    }
+    if (offset != 0 || actual == 0 || actual != max) {
+        r->err = 1;
+        return;
+    }
+    if (!lsaw_r_have(r, 2 * (int64_t) actual)) {
+        return;
+    }
+    if (g16(r->b, r->off + 2 * (int) (actual - 1)) != 0 ||
+        lsaw_utf16_to_utf8(r->b + r->off, actual - 1, out, cap) < 0) {
+        r->err = 1;
+        return;
+    }
+    r->off += (int) (2 * actual);
+} /* lsaw_r_wstring */
+
+/* The reply stub -> *out.  The [out] DSROLER_PRIMARY_DOMAIN_INFORMATION **
+ * is a reference pointer to a unique one: a referent id, 0 when there is no
+ * information; then the union, its 16-bit switch followed by the arm for
+ * that level, each arm aligned by its own alignment (NDR32, DCE C706
+ * 14.3.2); then the status.  Returns 0, or -1 for a reply that is not
+ * exactly that, a byte left over included. */
+static inline int
+lsaw_parse_ds_role_info(
+    const uint8_t       *stub,
+    int                  len,
+    struct lsaw_ds_role *out)
+{
+    struct lsaw_r r = { stub, len, 0, 0 };
+    uint32_t      domain_ref, dns_ref, forest_ref;
+
+    memset(out, 0, sizeof(*out));
+
+    out->has_info = lsaw_r_u32(&r) != 0;
+    if (out->has_info) {
+        out->level = lsaw_r_u16(&r);
+        switch (out->level) {
+            case 1:
+                lsaw_r_align(&r, 4);         /* a structure holding ULONGs */
+                out->role  = lsaw_r_u16(&r);
+                out->flags = lsaw_r_u32(&r);
+                domain_ref = lsaw_r_u32(&r);
+                dns_ref    = lsaw_r_u32(&r);
+                forest_ref = lsaw_r_u32(&r);
+                if (lsaw_r_have(&r, 16)) {
+                    memcpy(out->domain_guid, r.b + r.off, 16);
+                    r.off += 16;
+                }
+                if (domain_ref) {
+                    lsaw_r_wstring(&r, out->domain, sizeof(out->domain));
+                }
+                if (dns_ref) {
+                    lsaw_r_wstring(&r, out->dns_domain, sizeof(out->dns_domain));
+                }
+                if (forest_ref) {
+                    lsaw_r_wstring(&r, out->forest, sizeof(out->forest));
+                }
+                out->has_dns_domain = dns_ref != 0;
+                out->has_forest     = forest_ref != 0;
+                break;
+            case 2:
+                out->upgrading     = lsaw_r_u32(&r);
+                out->previous_role = lsaw_r_u16(&r);
+                break;
+            case 3:
+                out->op_state = lsaw_r_u16(&r);
+                break;
+            default:
+                return -1;
+        } /* switch */
+    }
+    out->status = lsaw_r_u32(&r);
+    return r.err || r.off != len ? -1 : 0;
+} /* lsaw_parse_ds_role_info */

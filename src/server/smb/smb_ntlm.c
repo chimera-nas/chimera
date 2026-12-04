@@ -450,7 +450,7 @@ smb_ntlm_resolve_server_identity(
     if (auth_config && auth_config->winbind_enabled) {
         if (smb_wbclient_netbios_identity(id->netbios_name, sizeof(id->netbios_name),
                                           id->netbios_domain, sizeof(id->netbios_domain),
-                                          NULL, 0) != 0) {
+                                          id->dns_domain, sizeof(id->dns_domain)) != 0) {
             smb_ntlm_error(
                 "NTLM: winbind join identity unavailable; advertising fallback "
                 "CHALLENGE target names, pass-through logons may fail against "
@@ -487,10 +487,11 @@ smb_ntlm_resolve_server_identity(
         }
     }
 
-    smb_ntlm_info("NTLM CHALLENGE identity: computer '%s' (%s) domain '%s' (%s) dns '%s'",
+    smb_ntlm_info("NTLM CHALLENGE identity: computer '%s' (%s) domain '%s' (%s) dns '%s' "
+                  "AD domain '%s'",
                   id->netbios_name, winbind_name ? "winbind" : "fallback",
                   id->netbios_domain, winbind_domain ? "winbind" : "fallback",
-                  id->dns_name);
+                  id->dns_name, id->dns_domain[0] ? id->dns_domain : "(none)");
 } /* smb_ntlm_resolve_server_identity */
 
 // Build NTLMv2 target info (AV_PAIR list) for CHALLENGE message

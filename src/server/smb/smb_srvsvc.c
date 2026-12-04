@@ -273,10 +273,11 @@ chimera_smb_srvsvc_transceive(
     int                         input_niov,
     struct evpl_iovec          *output_iov)
 {
-    int status;
+    const dce_rpc_iface_t iface = { &SRV_INTERFACE, chimera_smb_srvsvc_handler, request };
+    int                   status;
 
-    status = dce_rpc(&SRV_INTERFACE, input_iov, input_niov, output_iov,
-                     chimera_smb_srvsvc_handler, request);
+    status = dce_rpc(&iface, 1, &request->pipe.open_file->rpc_assoc,
+                     input_iov, input_niov, output_iov);
 
     if (status != 0) {
         chimera_smb_error("SRVSVC RPC transceive failed");
