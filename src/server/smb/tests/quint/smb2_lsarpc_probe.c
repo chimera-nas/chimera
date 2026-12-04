@@ -16,6 +16,13 @@
  *   S1  LookupSids of a Unix user SID names the server's local account, over
  *       both transports
  *   S2  LookupNames3 resolves the well-known name Everyone
+ *   D1-D5  DSSETUP, added to the LSA pipe by an alter-context as the Windows
+ *       permission editor adds it, answers DsRolerGetPrimaryDomainInformation
+ *       at each level with the octets MS-DSSP describes: a standalone server
+ *       in WORKGROUP at level 1, no upgrade at 2, an idle operation state at
+ *       3, and no information for a level it does not define (0 or 4), each
+ *       reply on the DSSETUP context; every LSA call after it runs on the same
+ *       pipe, on the bind's context
  *   M1-M13  every lookup goes through the naming rules: well-known, Unix and
  *       account-domain SIDs and names each come back with the domain and type
  *       they belong to, over both transports and on a null session; a name
@@ -26,6 +33,9 @@
  * Built as smb2_lsarpc_probe_wbstub (SMB2W_WBSTUB), --winbind runs S0 and
  * opens the pipe as a domain user the server validates through
  * wbclient_stub.c, then:
+ *
+ *   D1-D5  as above, the server a member of the stub's domain: level 1 names
+ *       its flat name, and its DNS name as the DNS domain and the forest
  *
  *   W1-W16  a SID or name no cache knows is resolved through winbind before
  *       the reply: on the first request, over both transports, behind an
@@ -848,6 +858,124 @@ run_selftest(void)
 static const char *const s1_sids[]  = { "S-1-22-1-1000" };
 static const char *const s2_names[] = { "Everyone" };
 
+/* ---- D: DSSETUP on the LSA pipe ----------------------------------------- */
+
+/* DSROLE_MACHINE_ROLE (MS-DSSP 2.2.2) and ERROR_INVALID_PARAMETER. */
+#define D_STANDALONE_SERVER 2
+#define D_MEMBER_SERVER     3
+#define D_INVALID_PARAMETER 0x00000057u
+
+/* DsRolerGetPrimaryDomainInformation at `level`, on the DSSETUP context:
+ * *rlen is the reply stub's length, and the result lsaw_parse_ds_role_info's,
+ * or -2 when the response names a context other than DSSETUP's.  Dies on an
+ * SMB error or a reply that is not a response PDU. */
+static int
+d_role_info(
+    struct lsa_session  *s,
+    uint16_t             level,
+    struct lsaw_ds_role *out,
+    int                 *rlen)
+{
+    static uint8_t stub[LSAW_STUB_MAX];
+    static uint8_t pdu[LSAW_PDU_MAX];
+    const uint8_t *reply, *r = NULL;
+    uint32_t       st;
+    int            len;
+
+    /* Every return leaves *out defined: the checks print it on failure. */
+    memset(out, 0, sizeof(*out));
+
+    len = lsaw_request_pdu_on(pdu, ++s->call_id, LSAW_DSSETUP_CONTEXT,
+                              LSAW_OP_DS_GETPRIMARYDOMAININFO, stub,
+                              lsaw_stub_ds_role_info(stub, level));
+    lsa_post_pdu(s, pdu, len);
+    smb2c_wait(s->c);
+    st    = lsa_fsctl_output(s->c, &reply, &len);
+    *rlen = -1;
+    if (reply) {
+        lsa_unframe(s, reply, len, &r, rlen);
+    }
+    if (st != ST_SUCCESS || *rlen < 0) {
+        lsa_die("DsRolerGetPrimaryDomainInformation level %u -> 0x%08x", level, st);
+    }
+    if (g16(reply, 20) != LSAW_DSSETUP_CONTEXT) {
+        printf("# DSSETUP level %u was answered on context %u\n", level, g16(reply, 20));
+        return -2;
+    }
+    return lsaw_parse_ds_role_info(r, *rlen, out);
+} /* d_role_info */
+
+/* D1-D5 on the session's pipe.  `flat` is the domain level 1 names, `dns` the
+ * AD domain the server is a member of, NULL for a standalone server. */
+static void
+run_dssetup(
+    struct lsa_session *s,
+    const char         *flat,
+    const char         *dns)
+{
+    static const uint8_t no_guid[16] = { 0 };
+    struct lsaw_ds_role  ds;
+    uint8_t              alter[72];
+    const uint8_t       *r;
+    uint32_t             st;
+    int                  len, rlen, rc, ok, member = dns != NULL;
+    uint16_t             level;
+
+    /* D1 "an alter-context adds DSSETUP to the LSA pipe" */
+    len = lsaw_context_pdu(alter, LSAW_PTYPE_ALTER_CONTEXT, ++s->call_id,
+                           LSAW_DSSETUP_CONTEXT, lsaw_dssetup_uuid);
+    lsa_post_pdu(s, alter, len);
+    smb2c_wait(s->c);
+    st = lsa_fsctl_output(s->c, &r, &rlen);
+    ok = st == ST_SUCCESS && r &&
+        lsaw_parse_context_reply(r, rlen, LSAW_PTYPE_ALTER_CONTEXT_RESP) == 0 &&
+        g32(r, 12) == s->call_id;
+    CHECK(ok, "D1 an alter-context adds DSSETUP to the LSA pipe: 0x%08x, a %d-byte reply",
+          st, rlen);
+    if (!ok) {
+        return;
+    }
+
+    /* D2 "level 1 names the server's role and domains" */
+    rc = d_role_info(s, 1, &ds, &rlen);
+    CHECK(rc == 0 && ds.status == 0 && ds.has_info && ds.level == 1 &&
+          ds.role == (member ? D_MEMBER_SERVER : D_STANDALONE_SERVER) &&
+          ds.flags == 0 && strcmp(ds.domain, flat) == 0 &&
+          ds.has_dns_domain == member && ds.has_forest == member &&
+          (!member || (strcmp(ds.dns_domain, dns) == 0 && strcmp(ds.forest, dns) == 0)) &&
+          memcmp(ds.domain_guid, no_guid, 16) == 0,
+          "D2 level 1 names a %s server of %s%s%s: parse %d, status 0x%08x, role %u, "
+          "flags 0x%x, domain \"%s\", dns domain \"%s\", forest \"%s\"",
+          member ? "member" : "standalone", flat, member ? " / " : "", member ? dns : "",
+          rc, ds.status, ds.role, ds.flags, ds.domain, ds.dns_domain, ds.forest);
+
+    /* D3 "level 2: no upgrade" -- referent, switch and pad, the two-field
+     * structure, the status. */
+    rc = d_role_info(s, 2, &ds, &rlen);
+    CHECK(rc == 0 && rlen == 20 && ds.status == 0 && ds.has_info && ds.level == 2 &&
+          ds.upgrading == 0 && ds.previous_role == 0,
+          "D3 level 2 reports no upgrade in 20 octets: parse %d, %d octets, status 0x%08x, "
+          "upgrading %u, previous role %u", rc, rlen, ds.status, ds.upgrading,
+          ds.previous_role);
+
+    /* D4 "level 3: idle" -- referent, the switch, the 16-bit state right
+     * after it with no pad, the status. */
+    rc = d_role_info(s, 3, &ds, &rlen);
+    CHECK(rc == 0 && rlen == 12 && ds.status == 0 && ds.has_info && ds.level == 3 &&
+          ds.op_state == 0,
+          "D4 level 3 reports an idle operation state in 12 octets: parse %d, %d octets, "
+          "status 0x%08x, state %u", rc, rlen, ds.status, ds.op_state);
+
+    /* D5 "a level MS-DSSP does not define: no information", on either side
+     * of the levels it does */
+    for (level = 0; level <= 4; level += 4) {
+        rc = d_role_info(s, level, &ds, &rlen);
+        CHECK(rc == 0 && rlen == 8 && !ds.has_info && ds.status == D_INVALID_PARAMETER,
+              "D5 level %u has no information and ERROR_INVALID_PARAMETER: parse %d, "
+              "%d octets, status 0x%08x", level, rc, rlen, ds.status);
+    }
+} /* run_dssetup */
+
 /* ---- M: every lookup through the naming rules --------------------------- */
 
 #define LSA_ST_SOME_NOT_MAPPED   0x00000107u
@@ -1178,6 +1306,8 @@ run_memfs(void)
     c = smb2_conn_open(&env);
     smb2_handshake_as(c, SMB2W_USER, SMB2W_PASSWORD);
     lsa_open(c, &s);
+
+    run_dssetup(&s, "WORKGROUP", NULL);
 
     /* S1 "a unix sid names its cached user" */
     st = lsa_lookup_sids(&s, s1_sids, 1, name, &nd);
@@ -2683,6 +2813,8 @@ run_winbind(void)
     CHECK(memcmp(s.handle, zero, sizeof(zero)) != 0 && wbstub_auth_calls > 0,
           "lsa_open over a signed session of a winbind user returns a policy "
           "handle (%u winbind logons)", wbstub_auth_calls);
+
+    run_dssetup(&s, WBSTUB_DOMAIN, WBSTUB_DNS_DOMAIN);
 
     run_resolve(&env, c, &s);
     run_behind(&env);

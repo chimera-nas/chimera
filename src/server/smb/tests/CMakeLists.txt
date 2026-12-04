@@ -707,12 +707,17 @@ set_tests_properties(chimera/server/smb/rpcclient_lsa PROPERTIES
 #                        NULL-name and policy-handle cases.
 #   rpc.wkssvc...NetWkstaGetInfo : workstation info levels 100/101/102/502,
 #                        exercising a multi-arm [switch_is] union.
+#   rpc.dssetup         : DsRoleGetPrimaryDomainInformation levels 1-3 over
+#                        the DSSETUP interface, which binds on the lsarpc pipe
+#                        (the Windows permission editor asks it before its
+#                        user picker opens).
 set(SMBTORTURE_RPC_SUITES_ENABLED
     rpc.lsa.lookupsids
     rpc.lsa.lookupnames
     rpc.handles.lsarpc
     "rpc.srvsvc.srvsvc (admin access).NetShareEnumAll"
-    rpc.wkssvc.wkssvc.NetWkstaGetInfo)
+    rpc.wkssvc.wkssvc.NetWkstaGetInfo
+    rpc.dssetup)
 
 foreach(SUITE ${SMBTORTURE_RPC_SUITES_ENABLED})
     string(REGEX REPLACE "[^A-Za-z0-9]" "_" SUITE_ID ${SUITE})
