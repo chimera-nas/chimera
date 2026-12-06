@@ -762,6 +762,8 @@ chimera_vfs_bl_range_complete(
         cb(CHIMERA_CLAIM_GRANTED, claim, NULL, cb_private);
     } else {
         struct chimera_vfs_claim_conflict conflict;
+        uint64_t                          req_offset = claim->offset;
+        uint64_t                          req_length = claim->length;
 
         /* Rollback the optimistic local insert; the conflict is remote and
          * reported empty (whole-file, no local holder to describe). */
@@ -773,7 +775,16 @@ chimera_vfs_bl_range_complete(
          * report no conflict type, and the record degrades to the honest
          * whole-file "somewhere remote". */
         memset(&conflict, 0, sizeof(conflict));
-        if (bconflict && bconflict->type != CHIMERA_VFS_LOCK_UNLOCK) {
+        if (error_code != CHIMERA_VFS_OK) {
+            /* The backend could not decide at all (I/O or transport error),
+             * so nothing names a holder.  The grant is still denied, since it
+             * is not confirmed, but only the requested range: a whole-file
+             * conflict would misreport the file as locked. */
+            chimera_vfs_error("range confirm failed (error %d): denying the requested range",
+                              (int) error_code);
+            conflict.offset = req_offset;
+            conflict.length = req_length;
+        } else if (bconflict && bconflict->type != CHIMERA_VFS_LOCK_UNLOCK) {
             conflict.offset = bconflict->offset;
             conflict.length = bconflict->length;
             conflict.used   = (bconflict->type == CHIMERA_VFS_LOCK_WRITE)

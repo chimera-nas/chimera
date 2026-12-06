@@ -7,6 +7,7 @@
 #include <xxhash.h>
 
 #include "nfs4_procs.h"
+#include "nfs4_cb.h"
 #include "nfs4_status.h"
 #include "nfs4_session.h"
 #include "nfs4_state.h"
@@ -517,10 +518,18 @@ chimera_nfs4_regrant_finish(struct nfs4_regrant *g)
 } /* chimera_nfs4_regrant_finish */
 
 static void
+chimera_nfs4_regrant_finish_run(void *arg)
+{
+    chimera_nfs4_regrant_finish(arg);
+} /* chimera_nfs4_regrant_finish_run */
+
+static void
 chimera_nfs4_regrant_settle(struct nfs4_regrant *g)
 {
+    /* The last piece to answer may be on any thread; the reply belongs to the
+     * request's thread. */
     if (chimera_atomic_sub_fetch(&g->pending, 1, CHIMERA_MEMORY_ACQ_REL) == 0) {
-        chimera_nfs4_regrant_finish(g);
+        nfs4_thread_run(g->req->thread, chimera_nfs4_regrant_finish_run, g);
     }
 } /* chimera_nfs4_regrant_settle */
 
@@ -568,22 +577,27 @@ chimera_nfs4_regrant_start(struct nfs4_regrant *g)
 } /* chimera_nfs4_regrant_start */
 
 
+/* The claim answer may come from any thread, but the reply is sent on the
+* request's own evpl.  The answer is copied and run on the home thread. */
+struct nfs4_lock_done {
+    struct nfs_request               *req;
+    enum chimera_vfs_claim_result result;
+    bool                              has_conflict;
+    struct chimera_vfs_claim_conflict conflict;
+};
+
 static void
-chimera_nfs4_lock_complete(
+chimera_nfs4_lock_complete_run(
+    struct nfs_request                      *req,
     enum chimera_vfs_claim_result            result,
-    struct chimera_vfs_claim                *granted,
-    const struct chimera_vfs_claim_conflict *conflict,
-    void                                    *private_data)
+    const struct chimera_vfs_claim_conflict *conflict)
 {
-    struct nfs_request       *req        = private_data;
     struct LOCK4args         *args       = &req->args_compound->argarray[req->index].oplock;
     struct LOCK4res          *res        = &req->res_compound.resarray[req->index].oplock;
     struct nfs_state_table   *table      = &req->thread->shared->nfs4_state_table;
     struct nfs_lock_state    *lock_state = req->nfs_state_ref;
     struct nfs4_range_lease  *rl         = req->nfs_inflight_range;
     struct chimera_vfs_state *vfs_state  = req->thread->vfs->vfs_state;
-
-    (void) granted;
 
     req->nfs_inflight_range = NULL;
 
@@ -635,6 +649,38 @@ chimera_nfs4_lock_complete(
                            conflict, &res->denied.owner,
                            req->encoding->dbuf);
     chimera_nfs4_lock_finish(req, res->status);
+} /* chimera_nfs4_lock_complete_run */
+
+static void
+chimera_nfs4_lock_done_run(void *arg)
+{
+    struct nfs4_lock_done *d = arg;
+
+    chimera_nfs4_lock_complete_run(d->req, d->result,
+                                   d->has_conflict ? &d->conflict : NULL);
+    free(d);
+} /* chimera_nfs4_lock_done_run */
+
+static void
+chimera_nfs4_lock_complete(
+    enum chimera_vfs_claim_result            result,
+    struct chimera_vfs_claim                *granted,
+    const struct chimera_vfs_claim_conflict *conflict,
+    void                                    *private_data)
+{
+    struct nfs_request    *req = private_data;
+    struct nfs4_lock_done *d   = malloc(sizeof(*d));
+
+    (void) granted;
+
+    chimera_nfs_abort_if(!d, "out of memory deferring an NFSv4 LOCK reply");
+    d->req          = req;
+    d->result       = result;
+    d->has_conflict = conflict != NULL;
+    if (conflict) {
+        d->conflict = *conflict;
+    }
+    nfs4_thread_run(req->thread, chimera_nfs4_lock_done_run, d);
 } /* chimera_nfs4_lock_complete */
 
 /*
