@@ -641,6 +641,66 @@ test_layout_stateid_epoch_and_refcount(void)
     printf("ok: layout_stateid_epoch_and_refcount\n");
 } /* test_layout_stateid_epoch_and_refcount */
 
+/* A LOCK pin and a LOCKU walk exclude each other in both orders, and pins
+ * nest.  Deterministic: each interleaving is driven in sequence on one state,
+ * with no threads. */
+static void
+test_locku_gate_vs_lock_pin(void)
+{
+    struct nfs_state_table table;
+    struct nfs_client     *client;
+    struct nfs_open_owner *oo;
+    struct nfs_open_state *os;
+    struct nfs_lock_owner *lo;
+    struct nfs_lock_state *ls;
+    struct stateid4        sid, lock_sid;
+    bool                   created;
+    uint8_t                fh[4] = { 0x0F, 0x5E, 0xED, 0x04 };
+
+    nfs_state_table_init(&table, 1);
+    client = nfs_client_alloc(10, "client-gate", 11, 0x7925, /*minor*/ 1);
+    oo     = nfs_open_owner_find_or_create(client, "owner-G", 7, &created);
+    os     = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+                                   OPEN4_SHARE_ACCESS_BOTH,
+                                   OPEN4_SHARE_DENY_NONE,
+                                   /*handle_dup*/ NULL, &table, &sid);
+    lo = nfs_lock_owner_find_or_create(client, "lockowner-G", 11, &created);
+    ls = nfs_lock_state_create(lo, os, NULL, &table, &lock_sid);
+    CHECK(ls != NULL);
+
+    /* LOCKU walks: a LOCK arriving now must not pin. */
+    CHECK(nfs_lock_state_locku_begin(ls));
+    CHECK(!nfs_lock_state_lock_begin(ls));
+    nfs_lock_state_locku_end(ls);
+
+    /* A LOCK pins: a LOCKU arriving now must not walk. */
+    CHECK(nfs_lock_state_lock_begin(ls));
+    CHECK(!nfs_lock_state_locku_begin(ls));
+    nfs_lock_state_lock_end(ls);
+
+    /* Pins are counted: the gate reopens only after the last one ends. */
+    CHECK(nfs_lock_state_lock_begin(ls));
+    CHECK(nfs_lock_state_lock_begin(ls));
+    CHECK(!nfs_lock_state_locku_begin(ls));
+    nfs_lock_state_lock_end(ls);
+    CHECK(!nfs_lock_state_locku_begin(ls));
+    nfs_lock_state_lock_end(ls);
+
+    /* Gate open again, then a second LOCKU is refused until the first ends. */
+    CHECK(nfs_lock_state_locku_begin(ls));
+    CHECK(!nfs_lock_state_locku_begin(ls));
+    nfs_lock_state_locku_end(ls);
+    CHECK(nfs_lock_state_locku_begin(ls));
+    nfs_lock_state_locku_end(ls);
+
+    nfs_open_state_destroy(os, &table, NULL);
+    nfs_lock_owner_put(lo);
+    nfs_open_owner_put(oo);
+    nfs_client_destroy(client, &table, NULL, true);
+    nfs_state_table_free(&table, NULL);
+    printf("ok: locku_gate_vs_lock_pin\n");
+} /* test_locku_gate_vs_lock_pin */
+
 int
 main(
     int   argc,
@@ -659,6 +719,8 @@ main(
     test_lock_pin_refused_after_close();
     test_lock_abandon_keeps_reused_state();
     test_layout_stateid_epoch_and_refcount();
+
+    test_locku_gate_vs_lock_pin();
     printf("PASS: all state table tests\n");
     return 0;
 } /* main */

@@ -23,6 +23,8 @@ struct nfs_request;
 #include "vfs/vfs_ref.h"
 #include "common/macros.h"
 
+struct nfs4_regrant;
+
 /* One held NFSv4 byte-range, tracked so it can be released on LOCKU or
  * cascaded at lock_state teardown.  The claim core coordinates the range
  * across NLM and SMB; the claim lives here for the lock_state's lifetime. */
@@ -38,6 +40,10 @@ struct nfs4_range_lease {
      * the lease is released or cut. */
     uint64_t                          *carried;
     uint32_t                           n_carried;
+    /* Set while a downgrade gives this remainder its own backend record;
+     * see chimera_nfs4_lock_complete. */
+    struct nfs4_regrant               *regrant;
+    bool                               regrant_failed;
 };
 
 struct nfs_lock_state;
@@ -60,6 +66,14 @@ void
 nfs4_range_lease_free(
     struct chimera_vfs_state *vfs_state,
     struct nfs4_range_lease  *rl);
+
+/* Take ownership of a backend RANGE token that `dst` must keep holding,
+ * released with its other carried records. */
+void
+nfs4_range_lease_adopt(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *dst,
+    uint64_t                  token);
 
 /* Move the backend records `src` holds onto `dst`: the ones it carries and,
  * with `own`, the one behind its own claim, which then no longer releases it.
@@ -442,6 +456,13 @@ struct nfs_lock_state {
      * While nonzero, FREE_STATEID answers NFS4ERR_DELAY rather than destroy
      * a state a LOCK is about to link a range onto. */
     uint32_t                        locks_inflight;
+
+    /* Set while a LOCKU walks range_leases (nfs_lock_state_locku_begin/_end).
+     * Protected by lock_owner->lock.  Excludes LOCK and LOCKU in both
+     * directions: a LOCK cannot pin while it is set, and a LOCKU cannot start
+     * while locks_inflight is nonzero, so a LOCK's carve and regrant never run
+     * beside the walk. */
+    bool                            locku_inflight;
 
     /* utlist LL chains.  *_in_open is rooted on open_state->locks (CLOSE
      * cascade); *_in_owner is rooted on lock_owner->states (RELEASE_LOCKOWNER
@@ -1235,15 +1256,28 @@ nfs_lock_state_destroy(
     struct chimera_vfs_thread *vfs_thread);
 
 /* Pin `state` for a LOCK whose range claim is about to be dispatched, so a
- * concurrent FREE_STATEID cannot destroy it before the LOCK completes.
- * Returns false, and takes no pin, if the state is already being torn down.
- * Every successful begin is paired with one nfs_lock_state_lock_end. */
+ * concurrent FREE_STATEID cannot destroy it before the LOCK completes.  The
+ * pin covers the whole LOCK, regrant included.  Returns false, and takes no
+ * pin, if the state is being torn down or a LOCKU is walking it.  Every
+ * successful begin is paired with one nfs_lock_state_lock_end. */
 SYMBOL_EXPORT bool
 nfs_lock_state_lock_begin(
     struct nfs_lock_state *state);
 
 SYMBOL_EXPORT void
 nfs_lock_state_lock_end(
+    struct nfs_lock_state *state);
+
+/* Gate `state` for a LOCKU's walk of range_leases.  Returns false, and takes
+ * no gate, while a LOCK holds a pin on it: the LOCK's carve and regrant run
+ * under that pin.  Every successful begin is paired with one
+ * nfs_lock_state_locku_end. */
+SYMBOL_EXPORT bool
+nfs_lock_state_locku_begin(
+    struct nfs_lock_state *state);
+
+SYMBOL_EXPORT void
+nfs_lock_state_locku_end(
     struct nfs_lock_state *state);
 
 /* Drop a LOCK's acquire ref on `state` when the LOCK establishes no lock (a

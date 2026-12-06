@@ -1800,6 +1800,41 @@ chimera_vfs_claim_acquire(
        private_data);
 } /* chimera_vfs_claim_acquire */
 
+/* Confirm a range claim the core already holds with the backend, in place.
+ * Unlike a ticketed acquire the claim is neither released nor admitted again,
+ * so nothing can slip into its bytes while the backend answers.  cb fires
+ * once: GRANTED with claim->backend_token set, or DENIED after the claim is
+ * unlinked, as for a refused acquire.  A claim that does not project is
+ * GRANTED inline. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_project_held(
+    struct chimera_vfs_thread          *thread,
+    struct chimera_vfs_state           *state,
+    struct chimera_vfs_file_state      *file,
+    struct chimera_vfs_claim           *claim,
+    struct chimera_vfs_pending_acquire *ticket,
+    chimera_vfs_claim_acquire_cb_t      cb,
+    void                               *private_data)
+{
+    ticket->claim        = claim;
+    ticket->cb           = cb;
+    ticket->private_data = private_data;
+    ticket->file         = file;
+    ticket->queued       = false;
+    ticket->wait         = false;
+    ticket->wait_hard    = false;
+    ticket->prev         = NULL;
+    ticket->next         = NULL;
+
+    if (claim->klass == CHIMERA_CLAIM_CLASS_RANGE &&
+        chimera_vfs_claim_backend_range_projects(state, file, thread, claim)) {
+        chimera_vfs_claim_backend_project_range(thread, state, ticket, false);
+        return;
+    }
+
+    cb(CHIMERA_CLAIM_GRANTED, claim, NULL, private_data);
+} /* chimera_vfs_claim_project_held */
+
 /* Historical alias: ordering is now structural (releases enqueue under
  * file->lock; confirms drain matching releases first), so the thread is
  * unused and this is plain release. */

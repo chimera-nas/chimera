@@ -257,6 +257,15 @@ chimera_vfs_claim_backend_drain_releases(
     struct chimera_vfs_state      *state,
     struct chimera_vfs_file_state *file);
 
+/* The same, keyed by the file handle, for a caller with no file state. */
+void
+chimera_vfs_claim_backend_drain_releases_fh(
+    struct chimera_vfs_thread *thread,
+    struct chimera_vfs_state  *state,
+    const uint8_t             *fh,
+    uint8_t                    fh_len,
+    uint64_t                   fh_hash);
+
 /* chimera_vfs_claim_backend_release_token() is declared in vfs_claim.h:
  * holders outside the core (the posix client's SEEK_END records) release
  * by token too. */

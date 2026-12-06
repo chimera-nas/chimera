@@ -115,6 +115,19 @@ chimera_nfs4_locku(
         return;
     }
 
+    /* A LOCK still pinned on this state is carving and regranting range_leases
+     * under its pin; walking beside it could release a piece that is still
+     * being confirmed.  DELAY leaves the seqid and the ranges untouched, and
+     * the client retries. */
+    if (!nfs_lock_state_locku_begin(lock_state)) {
+        nfs_state_table_release(table, lock_state, NFS4_SLOT_TYPE_LOCK,
+                                thread->vfs_thread);
+        req->nfs_state_ref = NULL;
+        res->status        = NFS4ERR_DELAY;
+        chimera_nfs4_compound_complete(req, res->status);
+        return;
+    }
+
     /* NFSv4 and the VFS range layer share UINT64_MAX as the to-EOF sentinel. */
     vfs_length = args->length;
 
@@ -212,6 +225,7 @@ chimera_nfs4_locku(
             }
         }
     }
+    nfs_lock_state_locku_end(lock_state);
 
     lock_state->seqid = nfs4_stateid_seqid_next(lock_state->seqid);
     nfs4_stateid_encode(&res->lock_stateid, lock_state->seqid,

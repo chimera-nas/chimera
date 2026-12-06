@@ -1473,6 +1473,29 @@ chimera_vfs_claim_acquire_backend(
     chimera_vfs_claim_acquire_backend_cb_t callback,
     void                                  *private_data);
 
+/* Ask the RANGE arbiter whether a byte-range lock would conflict, without
+ * taking one (NFSv4 LOCKT).  Use after the node-local probe found nothing:
+ * the backend is the only place that sees holders on other nodes.  `file`
+ * may be NULL when this node tracks no state for the file.  Queued releases
+ * for `file` are dispatched first, so an unlock this node has already
+ * answered cannot look still held.  `callback` fires exactly once, possibly
+ * inline: ENOTSUP means the backend does not arbitrate ranges, and a refusal
+ * arrives as GRANTED=0 with the conflict fields set. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_test_range(
+    struct chimera_vfs_thread             *thread,
+    struct chimera_vfs_state              *state,
+    struct chimera_vfs_file_state         *file,
+    const uint8_t                         *fh,
+    uint8_t                                fh_len,
+    uint64_t                               fh_hash,
+    uint8_t                                exclusive,
+    uint64_t                               offset,
+    uint64_t                               length,
+    const struct chimera_claim_owner      *owner,
+    chimera_vfs_claim_acquire_backend_cb_t callback,
+    void                                  *private_data);
+
 SYMBOL_EXPORT void
 chimera_vfs_claim_release_backend(
     struct chimera_vfs_thread             *thread,

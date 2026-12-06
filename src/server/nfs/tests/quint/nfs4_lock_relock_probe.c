@@ -614,6 +614,26 @@ static const struct cell cells[] = {
         { S_LOCKT, OC, WRITE_LT,    0,    100, NFS4ERR_DENIED, READ_LT,     0,    100 },
         { S_LOCKT, OC, READ_LT,     0,    100, NFS4_OK },
     } },
+    /* A LOCK from another owner is denied by a lock it overlaps, and the
+     * reply names that lock; once A lets go the same LOCK is granted. */
+    { "other-owner-lock-denied", {
+        { S_LOCK,  OA, READ_LT,     0,    100, NFS4_OK },
+        { S_LOCK,  OB, WRITE_LT,    0,    100, NFS4ERR_DENIED, READ_LT,     0,    100 },
+        { S_LOCK,  OB, WRITE_LT,   50,    100, NFS4ERR_DENIED, READ_LT,     0,    100 },
+        { S_LOCKU, OA, READ_LT,     0,    100, NFS4_OK },
+        { S_LOCK,  OB, WRITE_LT,    0,    100, NFS4_OK },
+    } },
+    /* A denied LOCK takes no part of its range: the bytes it asked for past
+     * A's lock stay free for C, and once B's LOCK is granted it names only
+     * B's own range. */
+    { "refused-lock-takes-nothing", {
+        { S_LOCK,  OA, WRITE_LT,    0,    100, NFS4_OK },
+        { S_LOCK,  OB, WRITE_LT,   50,    150, NFS4ERR_DENIED, WRITE_LT,    0,    100 },
+        { S_LOCKT, OC, WRITE_LT,  100,    100, NFS4_OK },
+        { S_LOCKU, OA, WRITE_LT,    0,    100, NFS4_OK },
+        { S_LOCK,  OB, WRITE_LT,   50,    150, NFS4_OK },
+        { S_LOCKT, OC, WRITE_LT,    0,    300, NFS4ERR_DENIED, WRITE_LT,   50,    150 },
+    } },
     /* A downgrade next to a READ lock coalesces with it into one READ lock. */
     { "downgrade-merges-read-neighbour", {
         { S_LOCK,  OA, READ_LT,     0,    100, NFS4_OK },
