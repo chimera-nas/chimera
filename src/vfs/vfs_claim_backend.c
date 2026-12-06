@@ -17,6 +17,11 @@
 #include "vfs_procs.h"
 #include "common/macros.h"
 
+static void
+chimera_vfs_release_wait_complete(
+    enum chimera_vfs_error error_code,
+    void                  *private_data);
+
 /*
  * vfs_claim_backend.c — the CHIMERA_VFS_CAP_CLAIM_AGGREGATE projection.
  *
@@ -637,7 +642,10 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
                                                   CHIMERA_VFS_CLAIM_KLASS_RANGE,
                                                   w->token, 0,
                                                   SEEK_SET, 0, 0, NULL,
-                                                  NULL, NULL);
+                                                  w->wait ?
+                                                  chimera_vfs_release_wait_complete :
+                                                  NULL,
+                                                  w->wait);
                 evpl_mutex_unlock(&state->bl_dispatch_lock);
                 break;
         } /* switch */
@@ -1005,7 +1013,10 @@ chimera_vfs_claim_backend_drain_releases_fh(
                                           CHIMERA_VFS_CLAIM_KLASS_RANGE,
                                           w->token, 0,
                                           SEEK_SET, 0, 0, NULL,
-                                          NULL, NULL);
+                                          w->wait ?
+                                          chimera_vfs_release_wait_complete :
+                                          NULL,
+                                          w->wait);
         free(w);
     }
 
@@ -1053,6 +1064,28 @@ chimera_vfs_bl_flush_complete(
         free(fl);
     }
 } /* chimera_vfs_bl_flush_complete */
+
+/* One dispatched release of a flush: it reports to the wait the release was
+ * queued with, and then to the flush itself. */
+struct chimera_vfs_bl_flush_item {
+    struct chimera_vfs_bl_flush     *fl;
+    struct chimera_vfs_release_wait *wait;
+};
+
+static void
+chimera_vfs_bl_flush_item_complete(
+    enum chimera_vfs_error error_code,
+    void                  *private_data)
+{
+    struct chimera_vfs_bl_flush_item *it = private_data;
+    struct chimera_vfs_bl_flush      *fl = it->fl;
+
+    if (it->wait) {
+        chimera_vfs_release_wait_complete(error_code, it->wait);
+    }
+    free(it);
+    chimera_vfs_bl_flush_complete(error_code, fl);
+} /* chimera_vfs_bl_flush_item_complete */
 
 SYMBOL_EXPORT void
 chimera_vfs_claim_backend_flush_releases(
@@ -1106,12 +1139,17 @@ chimera_vfs_claim_backend_flush_releases(
     atomic_store(&fl->outstanding, n + 1);
 
     while ((w = mine)) {
-        mine = w->next;
+        struct chimera_vfs_bl_flush_item *it = malloc(sizeof(*it));
+
+        chimera_vfs_abort_if(!it, "out of memory flushing backend releases");
+        it->fl   = fl;
+        it->wait = w->wait;
+        mine     = w->next;
         chimera_vfs_claim_release_backend(thread, w->fh, w->fh_len, w->fh_hash,
                                           CHIMERA_VFS_CLAIM_KLASS_RANGE,
                                           w->token, 0,
                                           SEEK_SET, 0, 0, NULL,
-                                          chimera_vfs_bl_flush_complete, fl);
+                                          chimera_vfs_bl_flush_item_complete, it);
         free(w);
     }
 
@@ -1191,14 +1229,49 @@ chimera_vfs_bl_work_enqueue(
     evpl_mutex_unlock(&state->service_lock);
 } /* chimera_vfs_bl_work_enqueue */
 
+/* Called once per queued RELEASE that carries a wait, when the backend has
+ * completed it (or the attempt failed).  The count is taken before the item
+ * is queued, so it cannot reach zero while a release is still outstanding. */
+static void
+chimera_vfs_release_wait_complete(
+    enum chimera_vfs_error error_code,
+    void                  *private_data)
+{
+    struct chimera_vfs_release_wait *wait = private_data;
+
+    (void) error_code;
+
+    if (atomic_fetch_sub(&wait->outstanding, 1) == 1) {
+        wait->done(wait->private_data);
+    }
+} /* chimera_vfs_release_wait_complete */
+
+SYMBOL_EXPORT void
+chimera_vfs_release_wait_arm(
+    struct chimera_vfs_release_wait *wait,
+    void (                          *done )(void *private_data),
+    void                            *private_data)
+{
+    atomic_store(&wait->outstanding, 1);
+    wait->done         = done;
+    wait->private_data = private_data;
+} /* chimera_vfs_release_wait_arm */
+
+SYMBOL_EXPORT void
+chimera_vfs_release_wait_disarm(struct chimera_vfs_release_wait *wait)
+{
+    chimera_vfs_release_wait_complete(CHIMERA_VFS_OK, wait);
+} /* chimera_vfs_release_wait_disarm */
+
 /* Fire-and-forget release of a projected RANGE token.  Ordered behind every
  * previously queued backend op: a subsequent acquire of the freed range must
  * not overtake this release at the backend. */
-SYMBOL_EXPORT void
-chimera_vfs_claim_backend_release_token(
-    struct chimera_vfs_state      *state,
-    struct chimera_vfs_file_state *file,
-    uint64_t                       token)
+SYMBOL_EXPORT bool
+chimera_vfs_claim_backend_release_token_wait(
+    struct chimera_vfs_state        *state,
+    struct chimera_vfs_file_state   *file,
+    uint64_t                         token,
+    struct chimera_vfs_release_wait *wait)
 {
     struct chimera_vfs_bl_work *work;
 
@@ -1207,7 +1280,7 @@ chimera_vfs_claim_backend_release_token(
      * arbitrating backend does ranges -- leaking the record and leaving a
      * range locked against everyone. */
     if (!state || !token || !chimera_vfs_claim_backend_range_capable(state)) {
-        return;
+        return false;
     }
 
     work       = calloc(1, sizeof(*work));
@@ -1216,8 +1289,23 @@ chimera_vfs_claim_backend_release_token(
     work->fh_len  = file->fh_len;
     work->fh_hash = file->fh_hash;
     work->token   = token;
+    work->wait    = wait;
 
+    if (wait) {
+        atomic_fetch_add(&wait->outstanding, 1);
+    }
     chimera_vfs_bl_work_enqueue(state, work);
+    return true;
+} /* chimera_vfs_claim_backend_release_token_wait */
+
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_release_token(
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    uint64_t                       token)
+{
+    (void) chimera_vfs_claim_backend_release_token_wait(state, file, token,
+                                                        NULL);
 } /* chimera_vfs_claim_backend_release_token */
 
 /* Take a claim's backend RANGE token off it.  The claim stays linked and

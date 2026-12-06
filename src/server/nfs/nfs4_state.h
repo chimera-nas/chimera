@@ -92,6 +92,13 @@ nfs4_range_lease_drop_carried(
     struct chimera_vfs_state *vfs_state,
     struct nfs4_range_lease  *rl);
 
+/* As nfs4_range_lease_drop_carried, with each release counted against `wait`. */
+void
+nfs4_range_lease_drop_carried_wait(
+    struct chimera_vfs_state        *vfs_state,
+    struct nfs4_range_lease         *rl,
+    struct chimera_vfs_release_wait *wait);
+
 /*
  * Unified NFSv4 state model.
  *

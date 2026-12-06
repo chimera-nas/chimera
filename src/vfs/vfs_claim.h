@@ -199,7 +199,20 @@ struct chimera_vfs_state {
 
 enum chimera_vfs_bl_work_type {
     CHIMERA_VFS_BL_WORK_TICKET = 1, /* deferred RANGE acquire confirm      */
-    CHIMERA_VFS_BL_WORK_RELEASE,    /* fire-and-forget token release       */
+    CHIMERA_VFS_BL_WORK_RELEASE,    /* token release, maybe waited on      */
+};
+
+/* Counts the RANGE releases an operation has queued and fires `done` once
+ * every one has reached the backend.  The owner arms it with one reference
+ * of its own, queues releases (each takes a reference while queued), then
+ * disarms.  So `done` cannot fire while the owner is still queuing, however
+ * fast the backend answers.  `done` runs on whichever thread drops the last
+ * reference: the backend's completion, or the owner's disarm. */
+struct chimera_vfs_release_wait {
+    _Atomic int outstanding;
+    void        (*done)(
+        void *private_data);
+    void       *private_data;
 };
 
 struct chimera_vfs_bl_work {
@@ -209,6 +222,7 @@ struct chimera_vfs_bl_work {
     uint8_t                             fh_len;
     uint64_t                            fh_hash;
     uint64_t                            token;  /* RELEASE                 */
+    struct chimera_vfs_release_wait    *wait;   /* RELEASE, NULL if unwaited */
     struct chimera_vfs_bl_work         *next;
 };
 
@@ -411,6 +425,30 @@ chimera_vfs_claim_release_ranged(
     struct chimera_vfs_state      *state,
     struct chimera_vfs_file_state *file,
     struct chimera_vfs_claim      *claim);
+
+/* As chimera_vfs_claim_release_ranged, but the backend release of the
+ * claim's token counts against `wait`.  Returns true when a release was
+ * queued: the caller's wait is then held until the backend has completed it.
+ * Returns false when the claim held no backend record, and nothing was
+ * queued. */
+SYMBOL_EXPORT bool
+chimera_vfs_claim_release_ranged_wait(
+    struct chimera_vfs_state        *state,
+    struct chimera_vfs_file_state   *file,
+    struct chimera_vfs_claim        *claim,
+    struct chimera_vfs_release_wait *wait);
+
+/* chimera_vfs_release_wait: arm takes the owner's reference, disarm drops
+ * it.  Disarm fires `done` if no releases remain outstanding. */
+SYMBOL_EXPORT void
+chimera_vfs_release_wait_arm(
+    struct chimera_vfs_release_wait *wait,
+    void (                          *done )(void *private_data),
+    void                            *private_data);
+
+SYMBOL_EXPORT void
+chimera_vfs_release_wait_disarm(
+    struct chimera_vfs_release_wait *wait);
 
 SYMBOL_EXPORT void
 chimera_vfs_claim_release(
@@ -891,6 +929,16 @@ chimera_vfs_claim_backend_release_token(
     struct chimera_vfs_state      *state,
     struct chimera_vfs_file_state *file,
     uint64_t                       token);
+
+/* As chimera_vfs_claim_backend_release_token, counted against `wait` when
+ * one is queued (returns true).  Returns false, queueing nothing, when the
+ * token is 0 or the backend does not arbitrate ranges. */
+SYMBOL_EXPORT bool
+chimera_vfs_claim_backend_release_token_wait(
+    struct chimera_vfs_state        *state,
+    struct chimera_vfs_file_state   *file,
+    uint64_t                         token,
+    struct chimera_vfs_release_wait *wait);
 
 /* Take a claim's backend RANGE token off it and return it (0 if the claim
  * was not projected).  For a protocol that reshapes an owner's ranges on the

@@ -1879,20 +1879,31 @@ nfs4_range_lease_carry(
 } /* nfs4_range_lease_carry */
 
 void
-nfs4_range_lease_drop_carried(
-    struct chimera_vfs_state *vfs_state,
-    struct nfs4_range_lease  *rl)
+nfs4_range_lease_drop_carried_wait(
+    struct chimera_vfs_state        *vfs_state,
+    struct nfs4_range_lease         *rl,
+    struct chimera_vfs_release_wait *wait)
 {
     uint32_t i;
 
     for (i = 0; i < rl->n_carried; i++) {
-        chimera_vfs_claim_backend_release_token(vfs_state, rl->file_state,
-                                                rl->carried[i]);
+        (void) chimera_vfs_claim_backend_release_token_wait(vfs_state,
+                                                            rl->file_state,
+                                                            rl->carried[i],
+                                                            wait);
     }
 
     free(rl->carried);
     rl->carried   = NULL;
     rl->n_carried = 0;
+} /* nfs4_range_lease_drop_carried_wait */
+
+void
+nfs4_range_lease_drop_carried(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *rl)
+{
+    nfs4_range_lease_drop_carried_wait(vfs_state, rl, NULL);
 } /* nfs4_range_lease_drop_carried */
 
 /* Release the claim backing `rl` and free it.  Caller has already
