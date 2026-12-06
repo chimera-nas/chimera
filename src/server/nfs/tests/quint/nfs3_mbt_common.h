@@ -426,6 +426,11 @@ struct mbt_env {
      * every other suite. */
     struct evpl_http_agent      *rest_agent;
     const char                  *module; /* backend for mkfs/mount/rmfs */
+    int                          ext_module; /* module is an external VFS
+                                              * module (--backend ext) */
+    const char                  *ext_path;   /* its shared object, or NULL */
+    const char                  *ext_config; /* its config JSON, or NULL */
+    const char                  *ext_mount;  /* mount path template */
 
     int                          rdma;   /* NFS carried over RPC-over-RDMA */
 
@@ -1129,6 +1134,29 @@ mbt_env_open_opts(
 
     env->module = (opts && opts->module) ? opts->module : "memfs";
 
+    /* --backend ext: an external VFS module, loaded by name and/or shared
+     * object path and configured through the environment:
+     *   CHIMERA_MBT_EXT_NAME   module name (required)
+     *   CHIMERA_MBT_EXT_PATH   shared object to dlopen (optional)
+     *   CHIMERA_MBT_EXT_CONFIG module config JSON (optional)
+     *   CHIMERA_MBT_EXT_MOUNT  path handed to the mount; a "%s" is replaced
+     *                          by the per-trace filesystem name (default "/")
+     * The module has no mkfs: each trace gets a fresh mount of that path. */
+    if (strcmp(env->module, "ext") == 0) {
+        env->ext_module = 1;
+        env->module     = getenv("CHIMERA_MBT_EXT_NAME");
+        if (!env->module || !env->module[0]) {
+            fprintf(stderr, "--backend ext needs CHIMERA_MBT_EXT_NAME\n");
+            exit(1);
+        }
+        env->ext_path   = getenv("CHIMERA_MBT_EXT_PATH");
+        env->ext_config = getenv("CHIMERA_MBT_EXT_CONFIG");
+        env->ext_mount  = getenv("CHIMERA_MBT_EXT_MOUNT");
+        if (!env->ext_mount || !env->ext_mount[0]) {
+            env->ext_mount = "/";
+        }
+    }
+
     /* Deliberately NOT raising common.umount_timeout_ms here.
      *
      * chimera_vfs_umount already purges the mount's cached opens and dispatches
@@ -1223,7 +1251,12 @@ mbt_env_open_opts(
      * default-registered and need a config pointing at scratch storage, which
      * we self-provision under the per-process session_dir so every replay
      * process is isolated and is cleaned up with its temp dir. */
-    if (strcmp(env->module, "diskfs") == 0) {
+    if (env->ext_module) {
+        chimera_server_config_add_module(config, env->module,
+                                         env->ext_path && env->ext_path[0] ?
+                                         env->ext_path : NULL,
+                                         env->ext_config);
+    } else if (strcmp(env->module, "diskfs") == 0) {
         char img[300], cfg[512];
         int  fd;
 
@@ -1549,6 +1582,28 @@ mbt_env_fs_setup_as(
                     env->module, dir, mrc);
             _exit(1);
         }
+    } else if (env->ext_module) {
+        char        mpath[300];
+        const char *pct = strstr(env->ext_mount, "%s");
+        int         mrc;
+
+        /* Substitute the fs name for the first "%s" of the template; a
+         * template without one is used verbatim.  The template comes from the
+         * environment, so it is never used as a printf format. */
+        if (pct) {
+            snprintf(mpath, sizeof(mpath), "%.*s%s%s",
+                     (int) (pct - env->ext_mount), env->ext_mount, fsname,
+                     pct + 2);
+        } else {
+            snprintf(mpath, sizeof(mpath), "%s", env->ext_mount);
+        }
+        mrc = chimera_server_mount(env->server, path + 1, env->module, mpath,
+                                   NULL);
+        if (mrc != 0) {
+            fprintf(stderr, "mount %s at %s failed: status=%d\n",
+                    env->module, mpath, mrc);
+            _exit(1);
+        }
     } else {
         if (chimera_server_mkfs(env->server, env->module, fsname, NULL) != 0) {
             fprintf(stderr, "failed to create %s filesystem %s\n", env->module,
@@ -1708,7 +1763,7 @@ mbt_env_fs_teardown_as(
      * mid-run, see mbt_env_fs_setup) and is reaped with the session_dir.
      * Unlike a leaked named fs, an unmounted host dir is inert -- the VFS does
      * not walk it -- so there is no quadratic cost. */
-    if (mbt_module_is_passthrough(env->module)) {
+    if (mbt_module_is_passthrough(env->module) || env->ext_module) {
         return;
     }
 

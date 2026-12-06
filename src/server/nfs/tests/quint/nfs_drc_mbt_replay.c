@@ -1587,7 +1587,7 @@ main(
             default:
                 fprintf(stderr,
                         "usage: %s [--trace FILE ...] [--trace-dir DIR] "
-                        "[--backend memfs|diskfs|cairn|linux|io_uring] "
+                        "[--backend memfs|diskfs|cairn|linux|io_uring|ext] "
                         "[--rdma] [--no-nfs3-drc] "
                         "[--dry-run] [--verbose] [--paranoid]\n", argv[0]);
                 mbt_free_traces(traces, ntraces);
