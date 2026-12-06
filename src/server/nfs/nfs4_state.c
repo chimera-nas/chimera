@@ -1824,19 +1824,17 @@ nfs4_range_lease_carry_token(
 {
     uint64_t *grown;
 
+    (void) vfs_state;
+
     if (!token) {
         return;
     }
 
     grown = realloc(rl->carried, ((size_t) rl->n_carried + 1) * sizeof(*grown));
 
-    if (!grown) {
-        /* Nowhere to remember the record: let it go now instead of leaving
-         * the range locked against everyone for good. */
-        chimera_vfs_claim_backend_release_token(vfs_state, rl->file_state,
-                                                token);
-        return;
-    }
+    /* Releasing the record here would hand its bytes to other nodes while the
+     * local lease still holds them, so out of memory stops the server instead. */
+    chimera_nfs_abort_if(!grown, "out of memory carrying an NFSv4 range token");
 
     grown[rl->n_carried++] = token;
     rl->carried            = grown;
