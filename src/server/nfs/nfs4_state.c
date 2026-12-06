@@ -1843,6 +1843,15 @@ nfs4_range_lease_carry_token(
 } /* nfs4_range_lease_carry_token */
 
 void
+nfs4_range_lease_adopt(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *dst,
+    uint64_t                  token)
+{
+    nfs4_range_lease_carry_token(vfs_state, dst, token);
+} /* nfs4_range_lease_adopt */
+
+void
 nfs4_range_lease_carry(
     struct chimera_vfs_state *vfs_state,
     struct nfs4_range_lease  *dst,
@@ -2010,9 +2019,11 @@ nfs_lock_state_lock_begin(struct nfs_lock_state *state)
     bool                   pinned     = false;
 
     /* Off the owner list means a FREE_STATEID committed (or a CLOSE /
-     * expiry / RELEASE_LOCKOWNER teardown unlinked it): too late to pin. */
+     * expiry / RELEASE_LOCKOWNER teardown unlinked it): too late to pin.  A
+     * LOCKU walking range_leases also refuses the pin: retry after it. */
     evpl_mutex_lock(&lock_owner->lock);
     if (state->on_owner_list &&
+        !state->locku_inflight &&
         !atomic_load_explicit(&state->destroyed, memory_order_acquire)) {
         state->locks_inflight++;
         pinned = true;
@@ -2021,6 +2032,37 @@ nfs_lock_state_lock_begin(struct nfs_lock_state *state)
 
     return pinned;
 } /* nfs_lock_state_lock_begin */
+
+bool
+nfs_lock_state_locku_begin(struct nfs_lock_state *state)
+{
+    struct nfs_lock_owner *lock_owner = state->lock_owner;
+    bool                   gated      = false;
+
+    /* A LOCK holding a pin has its carve and regrant running on
+     * range_leases; refuse until it completes.  Check and set under one
+     * lock, so a LOCK cannot pin in between. */
+    evpl_mutex_lock(&lock_owner->lock);
+    if (state->locks_inflight == 0 && !state->locku_inflight) {
+        state->locku_inflight = true;
+        gated                 = true;
+    }
+    evpl_mutex_unlock(&lock_owner->lock);
+
+    return gated;
+} /* nfs_lock_state_locku_begin */
+
+void
+nfs_lock_state_locku_end(struct nfs_lock_state *state)
+{
+    struct nfs_lock_owner *lock_owner = state->lock_owner;
+
+    evpl_mutex_lock(&lock_owner->lock);
+    chimera_nfs_abort_if(!state->locku_inflight,
+                         "lock_state locku_end without locku_begin");
+    state->locku_inflight = false;
+    evpl_mutex_unlock(&lock_owner->lock);
+} /* nfs_lock_state_locku_end */
 
 void
 nfs_lock_state_lock_end(struct nfs_lock_state *state)

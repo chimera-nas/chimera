@@ -388,6 +388,21 @@ chimera_vfs_claim_acquire(
     chimera_vfs_claim_blocked_cb_t      blocked_cb,
     void                               *private_data);
 
+/* Confirm a range claim the core already holds with the backend, in place: it
+ * is neither released nor admitted again, so no waiter can take its bytes
+ * meanwhile.  cb fires once, GRANTED (claim->backend_token set) or DENIED (the
+ * claim already unlinked).  The ticket is the caller's and must stay valid
+ * until cb fires. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_project_held(
+    struct chimera_vfs_thread          *thread,
+    struct chimera_vfs_state           *state,
+    struct chimera_vfs_file_state      *file,
+    struct chimera_vfs_claim           *claim,
+    struct chimera_vfs_pending_acquire *ticket,
+    chimera_vfs_claim_acquire_cb_t      cb,
+    void                               *private_data);
+
 /* Always synchronous; pumps waiters.  Callers may free the embedding
  * struct immediately after. */
 SYMBOL_EXPORT void

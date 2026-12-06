@@ -833,6 +833,38 @@ chimera_vfs_claim_backend_project_range(
         chimera_vfs_bl_range_complete, op);
 } /* chimera_vfs_claim_backend_project_range */
 
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_test_range(
+    struct chimera_vfs_thread             *thread,
+    struct chimera_vfs_state              *state,
+    struct chimera_vfs_file_state         *file,
+    const uint8_t                         *fh,
+    uint8_t                                fh_len,
+    uint64_t                               fh_hash,
+    uint8_t                                exclusive,
+    uint64_t                               offset,
+    uint64_t                               length,
+    const struct chimera_claim_owner      *owner,
+    chimera_vfs_claim_acquire_backend_cb_t callback,
+    void                                  *private_data)
+{
+    /* Same ordering as an acquire confirm: queued releases for this file go
+    * out before the probe, so the answer reflects every unlock this node
+    * has already replied to.  Drain by handle: a node with no file state
+    * can still hold a queued release for the file (a CLOSE just before). */
+    (void) file;
+    chimera_vfs_claim_backend_drain_releases_fh(thread, state, fh, fh_len,
+                                                fh_hash);
+
+    chimera_vfs_claim_acquire_backend(
+        thread, fh, fh_len, fh_hash,
+        CHIMERA_VFS_CLAIM_KLASS_RANGE, 0, 0,
+        exclusive, CHIMERA_VFS_CLAIM_TEST, SEEK_SET,
+        offset, length, owner, 0,
+        chimera_vfs_claim_backend_recall, state,
+        callback, private_data);
+} /* chimera_vfs_claim_backend_test_range */
+
 /* True when a RANGE claim on `file` must be confirmed with a backend before
  * its grant completes.  Resolves/caches the module's RANGE capability per
  * file, separately from the AGGREGATE probe: a backend commonly arbitrates
@@ -917,10 +949,12 @@ chimera_vfs_claim_backend_range_projects(
  * enqueue runs under file->lock), so draining here closes every
  * release-then-relock ordering regardless of which path released. */
 void
-chimera_vfs_claim_backend_drain_releases(
-    struct chimera_vfs_thread     *thread,
-    struct chimera_vfs_state      *state,
-    struct chimera_vfs_file_state *file)
+chimera_vfs_claim_backend_drain_releases_fh(
+    struct chimera_vfs_thread *thread,
+    struct chimera_vfs_state  *state,
+    const uint8_t             *fh,
+    uint8_t                    fh_len,
+    uint64_t                   fh_hash)
 {
     struct chimera_vfs_bl_work *w, **pp;
     struct chimera_vfs_bl_work *mine = NULL, **mtail = &mine;
@@ -932,9 +966,9 @@ chimera_vfs_claim_backend_drain_releases(
     pp = &state->work_head;
     while ((w = *pp)) {
         if (w->type == CHIMERA_VFS_BL_WORK_RELEASE &&
-            w->fh_hash == file->fh_hash &&
-            w->fh_len == file->fh_len &&
-            memcmp(w->fh, file->fh, w->fh_len) == 0) {
+            w->fh_hash == fh_hash &&
+            w->fh_len == fh_len &&
+            memcmp(w->fh, fh, w->fh_len) == 0) {
             *pp = w->next;
             if (state->work_tail == w) {
                 state->work_tail = NULL; /* fixed below */
@@ -965,6 +999,16 @@ chimera_vfs_claim_backend_drain_releases(
     }
 
     evpl_mutex_unlock(&state->bl_dispatch_lock);
+} /* chimera_vfs_claim_backend_drain_releases_fh */
+
+void
+chimera_vfs_claim_backend_drain_releases(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file)
+{
+    chimera_vfs_claim_backend_drain_releases_fh(thread, state, file->fh,
+                                                file->fh_len, file->fh_hash);
 } /* chimera_vfs_claim_backend_drain_releases */
 
 /* The same drain, but tells the caller when the backend has actually let
