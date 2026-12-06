@@ -6,12 +6,48 @@
 #include <stdlib.h>
 
 #include "nfs4_procs.h"
+#include "nfs4_cb.h"
 #include "nfs4_status.h"
 #include "nfs4_session.h"
 #include "nfs4_state.h"
 #include "vfs/vfs_procs.h"
 #include "vfs/vfs_release.h"
 #include "vfs/vfs_claim.h"
+
+/* LOCKU replies only once the backend has dropped every RANGE record the
+ * unlock released: the reply tells the client the bytes are free, and no
+ * other node may still see them held.  The wait is armed before the surgery
+ * and disarmed after it, so nothing completes during the surgery.  The last
+ * release to finish (on any thread) hands the reply back to the request's
+ * thread. */
+struct chimera_nfs4_locku_finish {
+    struct chimera_vfs_release_wait   wait;
+    struct chimera_server_nfs_thread *thread;
+    struct nfs_request               *req;
+    struct nfs_state_table           *table;
+    struct nfs_lock_state            *lock_state;
+};
+
+static void
+chimera_nfs4_locku_finish_run(void *arg)
+{
+    struct chimera_nfs4_locku_finish *fin = arg;
+    struct nfs_request               *req = fin->req;
+
+    nfs_state_table_release(fin->table, fin->lock_state, NFS4_SLOT_TYPE_LOCK,
+                            fin->thread->vfs_thread);
+    req->nfs_state_ref = NULL;
+    free(fin);
+    chimera_nfs4_compound_complete(req, NFS4_OK);
+} /* chimera_nfs4_locku_finish_run */
+
+static void
+chimera_nfs4_locku_wait_done(void *private_data)
+{
+    struct chimera_nfs4_locku_finish *fin = private_data;
+
+    nfs4_thread_run(fin->thread, chimera_nfs4_locku_finish_run, fin);
+} /* chimera_nfs4_locku_wait_done */
 
 void
 chimera_nfs4_locku(
@@ -20,18 +56,19 @@ chimera_nfs4_locku(
     struct nfs_argop4                *argop,
     struct nfs_resop4                *resop)
 {
-    struct LOCKU4args        *args      = &argop->oplocku;
-    struct LOCKU4res         *res       = &resop->oplocku;
-    struct nfs_state_table   *table     = &thread->shared->nfs4_state_table;
-    struct chimera_vfs_state *vfs_state = thread->vfs->vfs_state;
-    bool                      is_v40    = (req->minorversion == 0);
-    void                     *state_void;
-    uint8_t                   state_type;
-    struct nfs_lock_state    *lock_state;
-    struct nfs_lock_owner    *lock_owner;
-    struct nfs4_range_lease  *rl, *match;
-    uint64_t                  vfs_length;
-    nfsstat4                  status;
+    struct LOCKU4args                *args      = &argop->oplocku;
+    struct LOCKU4res                 *res       = &resop->oplocku;
+    struct nfs_state_table           *table     = &thread->shared->nfs4_state_table;
+    struct chimera_vfs_state         *vfs_state = thread->vfs->vfs_state;
+    bool                              is_v40    = (req->minorversion == 0);
+    void                             *state_void;
+    uint8_t                           state_type;
+    struct nfs_lock_state            *lock_state;
+    struct nfs_lock_owner            *lock_owner;
+    struct nfs4_range_lease          *rl, *match;
+    struct chimera_nfs4_locku_finish *fin;
+    uint64_t                          vfs_length;
+    nfsstat4                          status;
 
     /* RFC 7530 §16.12.3: current filehandle must be set */
     if (req->fhlen == 0) {
@@ -128,6 +165,14 @@ chimera_nfs4_locku(
         return;
     }
 
+    fin = calloc(1, sizeof(*fin));
+    chimera_nfs_abort_if(!fin, "out of memory deferring LOCKU");
+    fin->thread     = thread;
+    fin->req        = req;
+    fin->table      = table;
+    fin->lock_state = lock_state;
+    chimera_vfs_release_wait_arm(&fin->wait, chimera_nfs4_locku_wait_done, fin);
+
     /* NFSv4 and the VFS range layer share UINT64_MAX as the to-EOF sentinel. */
     vfs_length = args->length;
 
@@ -178,11 +223,12 @@ chimera_nfs4_locku(
             match = hits;
             hits  = hits->next;
 
-            chimera_vfs_claim_release_ranged(req->thread->vfs_thread,
-                                             vfs_state, fs, &match->claim);
+            (void) chimera_vfs_claim_release_ranged_wait(vfs_state, fs,
+                                                         &match->claim,
+                                                         &fin->wait);
             /* The records this lease carried hold bytes of grants it was
              * built from; the unlock ends them with it. */
-            nfs4_range_lease_drop_carried(vfs_state, match);
+            nfs4_range_lease_drop_carried_wait(vfs_state, match, &fin->wait);
 
             if (e_start < u_start) {
                 /* Left remainder [e_start, u_start): reuse this entry. */
@@ -244,9 +290,8 @@ chimera_nfs4_locku(
         evpl_mutex_unlock(&lock_owner->lock);
     }
 
-    nfs_state_table_release(table, lock_state, NFS4_SLOT_TYPE_LOCK,
-                            thread->vfs_thread);
-    req->nfs_state_ref = NULL;
-
-    chimera_nfs4_compound_complete(req, NFS4_OK);
+    /* The compound completes in chimera_nfs4_locku_finish_run, after the
+     * backend has released the bytes.  The request and its lock_state
+     * reference stay with the finish; nothing here touches req after this. */
+    chimera_vfs_release_wait_disarm(&fin->wait);
 } /* chimera_nfs4_locku */
