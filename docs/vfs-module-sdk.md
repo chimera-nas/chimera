@@ -321,3 +321,32 @@ queue that callback on another thread. Use `chimera_vfs_request_alloc_memory()`
 for result data that would otherwise refer to reusable scratch; the core frees
 these allocations when it recycles the request. Check its return value for
 allocation failure, and do not free the returned storage yourself.
+
+## Running the model-based NFS tests against an out-of-tree module
+
+The NFS trace replayers (`nfs3_mbt_replay`, `nfs4_mbt_replay`) take a built-in
+backend with `--backend memfs|diskfs|cairn|linux|io_uring`.  `--backend ext`
+runs the same traces against a module loaded from a shared object, so an
+out-of-tree module can be held to the same model as the in-tree backends.  The
+module is configured through the environment:
+
+| Variable | Meaning |
+|---|---|
+| `CHIMERA_MBT_EXT_NAME` | Module name (required), as for `server.vfs`. |
+| `CHIMERA_MBT_EXT_PATH` | Shared object to load, if it is not in the module directory. |
+| `CHIMERA_MBT_EXT_CONFIG` | Module configuration JSON. |
+| `CHIMERA_MBT_EXT_MOUNT` | Path passed to the module's mount (default `/`).  The first `%s` is replaced by the name of the per-trace filesystem. |
+
+The module has no `mkfs`, so every trace is a fresh mount of that path.  The
+module therefore has to give each mount an empty tree of its own, for example
+by mounting a new subdirectory per trace; mounting the same tree again would
+carry one trace's files into the next.  Replay one process per trace if the
+module keeps state that outlives a mount.
+
+```sh
+CHIMERA_MBT_EXT_NAME=mymod \
+CHIMERA_MBT_EXT_PATH=/path/to/vfs_mymod.so \
+CHIMERA_MBT_EXT_CONFIG='{"root": "/scratch"}' \
+CHIMERA_MBT_EXT_MOUNT='/scratch/run1-%s' \
+    nfs4_mbt_replay --backend ext --trace-dir <corpus>/nfs4/memfs41
+```

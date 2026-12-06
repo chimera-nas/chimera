@@ -1979,7 +1979,7 @@ main(
                 fprintf(stderr,
                         "usage: %s [--trace FILE ...] [--trace-dir DIR] "
                         "[--block-size N] [--max-attr-skip-rate F] "
-                        "[--backend memfs|diskfs|cairn|linux|io_uring] "
+                        "[--backend memfs|diskfs|cairn|linux|io_uring|ext] "
                         "[--sec sys|krb5|krb5i|krb5p] "
                         "[--rdma] [--pnfs-proxy] [--dry-run] [--verbose]\n",
                         argv[0]);
