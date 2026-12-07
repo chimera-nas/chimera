@@ -106,19 +106,27 @@ A minimal example that exports a single in-memory filesystem over NFS at
 
 ```json
 {
-    "server": {
-        "nfs_enabled": true,
-        "threads": 32,
+    "common": {
         "sync_delegation_threads": 32,
         "async_delegation": false,
         "async_delegation_threads": 8,
         "preallocate_slabs": 8,
-        "preallocate_threads": 4,
+        "preallocate_threads": 4
+    },
+    "server": {
+        "threads": 32,
         "max_open_files": 262144,
-        "external_portmap": 0,
-        "rdma": true,
-        "rdma_hostname": "0.0.0.0",
-        "rdma_port": 20049
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "rdma": true,
+                "rdma_hostname": "0.0.0.0",
+                "rdma_port": 20049,
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     "filesystems": {
         "memfs": { "module": "memfs" }
@@ -145,21 +153,13 @@ Chimera uses JSON configuration files to define shares and runtime parameters:
 
 ```json
 {
-    "server": {
-        "nfs_enabled": true,
-        "smb_enabled": true,
-        "s3_enabled": true,
-        "threads": 16,
+    "common": {
         "sync_delegation_threads": 64,
         "async_delegation": false,
-        "async_delegation_threads": 8,
-        "rdma": true,
-        "smb_multichannel": [
-            {
-                "address": "192.168.1.1",
-                "speed": 200
-            }
-        ],
+        "async_delegation_threads": 8
+    },
+    "server": {
+        "threads": 16,
         "vfs": {
             "diskfs": {
                 "config": {
@@ -167,6 +167,24 @@ Chimera uses JSON configuration files to define shares and runtime parameters:
                         { "type": "io_uring", "path": "/dev/nvme0n1" }
                     ]
                 }
+            }
+        },
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "rdma": true
+            },
+            "smb": {
+                "enabled": true,
+                "multichannel": [
+                    {
+                        "address": "192.168.1.1",
+                        "speed": 200
+                    }
+                ]
+            },
+            "s3": {
+                "enabled": true
             }
         }
     },

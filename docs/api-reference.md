@@ -266,7 +266,7 @@ a single path component, out-of-range `export_id`, an unrecognized
 `access`/`squash` value, a non-integer or out-of-range `anonuid`/`anongid`,
 a malformed `sec` array or unknown sec flavor, or the legacy `options`
 field), `409` (export name or `export_id`
-already in use, or the `nfs_max_exports` limit is reached), `500`
+already in use, or the `server.protocols.nfs.max_exports` limit is reached), `500`
 (creation failed).
 
 ```bash

@@ -177,7 +177,8 @@ before the loop it is owed to goes away:
 
 ### Configuration
 
-One JSON object, `server.nfs4_clientid_allocator` in the Chimera config:
+One JSON object, `server.protocols.nfs.versions.4.clientid_allocator` in the
+Chimera config:
 
 ```json
 {
@@ -212,7 +213,8 @@ Type 1 from all three (they must all be decimal).
   program is not registered, so clients get an RPC `PROG_MISMATCH` (versions
   3..3) and fall back to NFSv3 instead of mounting and failing every
   registration. The log says so and `chimera_nfs4_offered` is 0. With NFSv3
-  also disabled (`nfs3_disabled`) there is nothing to serve and startup fails.
+  also disabled (`server.protocols.nfs.versions.3.enabled` false) there is
+  nothing to serve and startup fails.
 
 An existing deployment that upgrades without a grant therefore serves NFSv3
 only until one is supplied (`docs/configuration.md`).

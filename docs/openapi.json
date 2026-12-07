@@ -468,7 +468,7 @@
             }
           },
           "409": {
-            "description": "Conflict - export name or export_id already in use, or the configured nfs_max_exports limit is reached",
+            "description": "Conflict - export name or export_id already in use, or the configured server.protocols.nfs.max_exports limit is reached",
             "content": {
               "application/json": {
                 "schema": {
