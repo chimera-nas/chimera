@@ -1467,10 +1467,11 @@ chimera_smb_create_after_share(
 
         if (request->create.ctx_present_mask & CHIMERA_SMB_CREATE_CTX_RQLS) {
             via_rqls = true;
-            /* SMB2 leases are opt-in (smb_leases).  When disabled, grant no
-             * caching bits: via_rqls stays set so the open still reports a lease
-             * with state NONE (the existing bare-RqLs path), but nothing is
-             * cached, so no lease break can ever stall a conflicting open. */
+            /* SMB2 leases are opt-in (server.protocols.smb.leases).  When
+             * disabled, grant no caching bits: via_rqls stays set so the open
+             * still reports a lease with state NONE (the existing bare-RqLs
+             * path), but nothing is cached, so no lease break can ever stall a
+             * conflicting open. */
             req_smb = thread->shared->config.leases
                 ? (uint8_t) (request->create.rqls.state & 0x07) : 0;
             /* MS-SMB2 3.3.5.9.8 / smb2.lease.request: WRITE- and HANDLE-caching
@@ -1481,8 +1482,9 @@ chimera_smb_create_after_share(
                 req_smb = 0;
             }
         } else if (thread->shared->config.oplocks) {
-            /* Legacy SMB oplocks are opt-in (smb_oplocks); when disabled no
-             * oplock is granted (req_smb stays 0 -> reply OPLOCK_LEVEL_NONE). */
+            /* Legacy SMB oplocks are opt-in (server.protocols.smb.oplocks);
+             * when disabled no oplock is granted (req_smb stays 0 -> reply
+             * OPLOCK_LEVEL_NONE). */
             switch (request->create.requested_oplock_level) {
                 case SMB2_OPLOCK_LEVEL_II:
                     req_smb = SMB2_LEASE_READ_CACHING;
@@ -2428,11 +2430,11 @@ chimera_smb_create_mkdir_open_callback(
      * under LEASE1 and expects STATUS_INVALID_PARAMETER). */
     /* Gated on leasing actually being advertised: MS-SMB2 3.3.5.9.8 conditions
      * RqLs processing -- and with it the lease-key binding -- on the server
-     * supporting leases.  With smb_leases off the context is answered with a
-     * bare, cacheless RqLs reply and binds nothing, so enforcing the binding
-     * would refuse an open no lease was ever granted for.  (Found by replaying
-     * the spec corpus: the model made the same mistake, and Samba with
-     * `leases = no` ignores the context outright.) */
+     * supporting leases.  With server.protocols.smb.leases off the context is
+     * answered with a bare, cacheless RqLs reply and binds nothing, so
+     * enforcing the binding would refuse an open no lease was ever granted
+     * for.  (Found by replaying the spec corpus: the model made the same
+     * mistake, and Samba with `leases = no` ignores the context outright.) */
     if (request->compound->thread->shared->config.leases &&
         (request->create.ctx_present_mask & CHIMERA_SMB_CREATE_CTX_RQLS) &&
         chimera_smb_session_lease_key_conflict(request->session_handle->session,
@@ -3464,11 +3466,11 @@ chimera_smb_create_open_at_callback(
      * key coalesces and is not a conflict. */
     /* Gated on leasing actually being advertised: MS-SMB2 3.3.5.9.8 conditions
      * RqLs processing -- and with it the lease-key binding -- on the server
-     * supporting leases.  With smb_leases off the context is answered with a
-     * bare, cacheless RqLs reply and binds nothing, so enforcing the binding
-     * would refuse an open no lease was ever granted for.  (Found by replaying
-     * the spec corpus: the model made the same mistake, and Samba with
-     * `leases = no` ignores the context outright.) */
+     * supporting leases.  With server.protocols.smb.leases off the context is
+     * answered with a bare, cacheless RqLs reply and binds nothing, so
+     * enforcing the binding would refuse an open no lease was ever granted
+     * for.  (Found by replaying the spec corpus: the model made the same
+     * mistake, and Samba with `leases = no` ignores the context outright.) */
     if (request->compound->thread->shared->config.leases &&
         (request->create.ctx_present_mask & CHIMERA_SMB_CREATE_CTX_RQLS) &&
         chimera_smb_session_lease_key_conflict(request->session_handle->session,

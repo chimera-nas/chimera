@@ -6,8 +6,9 @@
 # Usage: pynfs_cold_restart_test_wrapper.sh <chimera_binary> <pynfs_dir> <client.py>
 #
 # Cold restarts against a PERSISTENT KV store (server.kv_module = cairn,
-# nfs4_drc = true).  Every other pynfs run uses memkv, where the recovery load
-# is skipped outright, so this is the only client-visible coverage of:
+# server.protocols.nfs.versions.4.drc = true).  Every other pynfs run uses
+# memkv, where the recovery load is skipped outright, so this is the only
+# client-visible coverage of:
 #
 #   1. the load finishing before the listeners start -- the first EXCHANGE_ID
 #      after a restart is NFS4_OK, never NFS4ERR_DELAY (the client driver
@@ -81,19 +82,22 @@ generate_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
         "kv_module": "cairn",
-        "nfs4_drc": true,
-        "nfs4_lease_time": ${LEASE_S},
-        "nfs4_grace_time": ${GRACE_S},
         "vfs": {
             "cairn": {
                 "config": {"initialize":$1,"path":"${CAIRN_DIR}"}
             }
         },
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "drc": true, "lease_time": ${LEASE_S}, "grace_time": ${GRACE_S} }
+                }
+            }
+        }
     },
     "filesystems": {
         "fs0": { "module": "cairn" }

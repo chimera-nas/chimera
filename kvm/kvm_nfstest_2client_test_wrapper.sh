@@ -176,12 +176,17 @@ generate_config() {
 {
     "common": { "rcu_reclaim_threads": 4 },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
-        "nfs4_delegations": ${KVM_NFS4_DELEGATIONS:-$deleg_default},
         $vfs_section
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "delegations": ${KVM_NFS4_DELEGATIONS:-$deleg_default} }
+                }
+            }
+        }
     },
     $fs_section
     "mounts": { "share": { "module": "$BACKEND", "path": "$mount_path" } },

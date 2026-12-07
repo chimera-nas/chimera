@@ -37,7 +37,7 @@
  *     inherently per-node.  An NSM monitor record names a peer whose NLM locks
  *     this node granted, so a restarting node reloads -- and sends SM_NOTIFY
  *     to -- only the clients it served.  See nfs_kv_node_prefix and
- *     server.nfs4_node_id.
+ *     server.protocols.nfs.node_id.
  *
  *   - FLEET-scoped (client recovery, FH signing keyring): the tail is the
  *     record's own identity with no node_id, so every node sees the same key.

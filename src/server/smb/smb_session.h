@@ -68,9 +68,10 @@ struct chimera_smb_file_id {
  * the open has not completed.  A replayed durable create whose create_guid
  * matches a still-pending open is answered from the pending open rather than
  * parking a second time and timing out: STATUS_FILE_NOT_AVAILABLE by default,
- * STATUS_ACCESS_DENIED under the Windows profile (smb_replay_pending_windows --
- * MS-SMB2 3.3.5.9 / 3.3.5.9.10 do not cover a create that has not completed, so
- * the two implementations diverge).  Covers both halves of
+ * STATUS_ACCESS_DENIED under the Windows profile
+ * (server.protocols.smb.replay_pending_windows -- MS-SMB2 3.3.5.9 /
+ * 3.3.5.9.10 do not cover a create that has not completed, so the two
+ * implementations diverge).  Covers both halves of
  * smb2.replay.dhv2-pending{1,2,3}{l,n,o}-vs-{lease,oplock}-{sane,windows}.
  * Cleared on resume / break-deadline.  A create deferred BEFORE it is hashed
  * (share conflict) is not covered here -- see tree->pending_creates. */

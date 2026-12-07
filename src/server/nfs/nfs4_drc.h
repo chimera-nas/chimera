@@ -16,7 +16,8 @@ struct nfs4_session;
 struct nfs4_client_principal;
 
 /*
- * Persistent NFSv4.1 reply cache (DRC), gated by server.nfs4_drc.
+ * Persistent NFSv4.1 reply cache (DRC), gated by
+ * server.protocols.nfs.versions.4.drc.
  *
  * Write path (hot, write-only): when a persistent session caches a reply,
  * nfs4_drc_persist_reply write-throughs {sessionid,slot,seqid -> bytes} to the

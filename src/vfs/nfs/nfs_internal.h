@@ -303,7 +303,8 @@ struct chimera_nfs_client_server {
      * (ca_maxrequests).  The client partitions slots one block per evpl thread,
      * so this should be >= the client thread count or surplus threads share a
      * slot and collide (NFS4ERR_SEQ_MISORDERED).  Set from the `slots=` mount
-     * option; the server clamps it to its own nfs4_session_slots. */
+     * option; the server clamps it to its own
+     * server.protocols.nfs.versions.4.session_slots. */
     int                                 requested_session_slots;
 
     /* NFS4-specific fields (only used when nfsvers == 4) */

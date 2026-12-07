@@ -383,7 +383,8 @@ smb2_env_opts_eq(
            a->memfs_block_size == b->memfs_block_size;
 } /* smb2_env_opts_eq */
 
-/* smb2_wire_profile.server_encryption: the server's smb_encryption mode. */
+/* smb2_wire_profile.server_encryption: the server's encryption mode
+ * (server.protocols.smb.encryption). */
 #define SMB2W_SERVER_ENC_DEFAULT   0  /* required if the profile encrypts, else off */
 #define SMB2W_SERVER_ENC_OFF       1
 #define SMB2W_SERVER_ENC_AVAILABLE 2
@@ -411,8 +412,9 @@ struct smb2_wire_profile {
     int         ntlmv2;
     int         sign;
     int         encrypt;
-    /* The server's smb_encryption mode, as SMB2W_SERVER_ENC_*.  The default
-     * (0) is "required" when the profile encrypts, off otherwise.  The other values set the mode explicitly, so a
+    /* The server's encryption mode (server.protocols.smb.encryption), as
+     * SMB2W_SERVER_ENC_*.  The default (0) is "required" when the profile
+     * encrypts, off otherwise.  The other values set the mode explicitly, so a
      * probe can pair a client that encrypts on its own with a server that only
      * offers encryption, or with one that does not offer it at all. */
     int         server_encryption;
@@ -440,8 +442,8 @@ struct smb2_wire_profile {
      * first (MS-SMB2 2.2.3.1.2).  ncipher 0 offers `cipher` alone. */
     uint16_t    ciphers[4];
     int         ncipher;
-    /* The server's smb_encryption_ciphers, as CHIMERA_SMB_CIPHER_* bits.  0
-     * keeps the server default (all four). */
+    /* The server's server.protocols.smb.encryption_ciphers, as
+     * CHIMERA_SMB_CIPHER_* bits.  0 keeps the server default (all four). */
     uint32_t    server_ciphers;
     /* Authenticate through winbind against this NetBIOS domain instead of as
      * the registered local account: the server gets winbind enabled for the

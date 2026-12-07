@@ -242,7 +242,8 @@ nfs_fh_keyring_mint_put_cb(
 /* Every node that finds an empty ring stores a candidate kid=1 with
  * put-if-absent; exactly one is stored and the others adopt it.  The candidate
  * is derived from the node key, so nodes with their own stores and the same
- * configured nfs_fh_key agree, and a recreated store gets the same key back. */
+ * configured server.protocols.nfs.fh_key agree, and a recreated store gets
+ * the same key back. */
 static void
 nfs_fh_keyring_mint_first(struct nfs_fh_keyring_load_ctx *ctx)
 {

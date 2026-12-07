@@ -8,7 +8,7 @@
 # Cross-reboot persistence test.  Exercises the NFSv4 recovery-record + DRC
 # persistence end to end across a real chimera server restart, backed by a
 # persistent cairn store (initialize=true on first boot, false on restart) with
-# server.kv_module=cairn and server.nfs4_drc=true:
+# server.kv_module=cairn and server.protocols.nfs.versions.4.drc=true:
 #
 #   1. Start chimera A; a guest mounts NFSv4.1 and creates a known tree under
 #      /mnt/persist (writing a file => OPEN => confirmed client => a recovery
@@ -121,18 +121,22 @@ generate_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
         "kv_module": "cairn",
-        "nfs4_drc": true,
-        "nfs4_grace_time": 2,
         "vfs": {
             "cairn": {
                 "config": {"initialize":${init},"path":"$CAIRN_DIR"}
             }
         },
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "drc": true, "grace_time": 2 }
+                }
+            }
+        }
     },
     "filesystems": {
         "fs0": {

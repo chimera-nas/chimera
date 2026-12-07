@@ -91,8 +91,9 @@ chimera_nfs4_create_session(
     }
 
     /* RFC 8881 §18.36.3: echo CREATE_SESSION4_FLAG_PERSIST only if the server
-     * will honor it.  We do when nfs4_drc is enabled (the per-slot reply cache
-     * is written through to the KV store and reloaded across a restart). */
+     * will honor it.  We do when server.protocols.nfs.versions.4.drc is
+     * enabled (the per-slot reply cache is written through to the KV store
+     * and reloaded across a restart). */
     if ((args->csa_flags & CREATE_SESSION4_FLAG_PERSIST) &&
         chimera_server_config_get_nfs4_drc(shared->config)) {
         flags |= CREATE_SESSION4_FLAG_PERSIST;

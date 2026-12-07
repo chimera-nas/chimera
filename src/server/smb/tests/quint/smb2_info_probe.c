@@ -176,7 +176,7 @@ probe_query_sweep(
  * smbtorture never reads it (it opens streams directly), so a wrong word is
  * invisible to the whole conformance suite -- only a real client notices.
  * The word must follow the serving module's capabilities and the
- * smb_named_streams knob, so the probe pins it under both knob settings.
+ * server.named_streams knob, so the probe pins it under both knob settings.
  *
  * MS-FSCC names, spelled with an FSA_ prefix so they cannot collide with the
  * harness's own FILE_* constants. */
@@ -232,8 +232,9 @@ probe_fs_attributes(
           "%s: MaximumComponentNameLength %u (want 255)", what, g32(buf, 4));
 } /* probe_fs_attributes */
 
-/* The knob half of the gate: with smb_named_streams off the same memfs share
- * must drop FILE_NAMED_STREAMS and nothing else.  Needs its own server. */
+/* The knob half of the gate: with server.named_streams off the same memfs
+ * share must drop FILE_NAMED_STREAMS and nothing else.  Needs its own
+ * server. */
 static void
 probe_fs_attributes_streams_off(void)
 {
@@ -252,7 +253,7 @@ probe_fs_attributes_streams_off(void)
     if (st == ST_SUCCESS) {
         probe_fs_attributes(c, file.file_id,
                             FSA_MEMFS_STREAMS_ON & ~FSA_NAMED_STREAMS,
-                            "memfs, smb_named_streams off");
+                            "memfs, named_streams off");
         smb2_close(c, file.file_id);
     } else {
         CHECK(0, "setup: CREATE fsattr.bin -> 0x%08x", st);
@@ -2730,7 +2731,7 @@ main(
     if (st == ST_SUCCESS) {
         probe_query_sweep(c, file.file_id, "a file");
         probe_fs_attributes(c, file.file_id, FSA_MEMFS_STREAMS_ON,
-                            "memfs, smb_named_streams on");
+                            "memfs, named_streams on");
         smb2_close(c, file.file_id);
     } else {
         CHECK(0, "setup: CREATE sweep.bin -> 0x%08x", st);

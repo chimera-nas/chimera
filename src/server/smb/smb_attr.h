@@ -128,7 +128,7 @@ struct chimera_smb_fs_attrs {
 
 /*
  * Does this share serve named streams?  Both halves are required: the
- * smb_named_streams knob (the operator's choice) and the serving module's
+ * server.named_streams knob (the operator's choice) and the serving module's
  * CHIMERA_VFS_CAP_NAMED_STREAMS (the backend's ability).  FileStreamInformation
  * and FileFsAttributeInformation test the conjunction here; the stream CREATE
  * path tests the two halves separately, on purpose -- the knob before the base

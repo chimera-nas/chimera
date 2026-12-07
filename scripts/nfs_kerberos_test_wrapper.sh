@@ -241,17 +241,21 @@ generate_config() {
 {
     "common": { "rcu_reclaim_threads": 4 },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
-        "nfs4_lease_time": 5,
-        "nfs4_grace_time": 10,
         ${vfs_section}
-        "nfs_auth": {
-            "kerberos_enabled": true,
-            "kerberos_keytab": "${KEYTAB_FILE}"
-        },
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "auth": {
+                    "kerberos_enabled": true,
+                    "kerberos_keytab": "${KEYTAB_FILE}"
+                },
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "lease_time": 5, "grace_time": 10 }
+                }
+            }
+        }
     },
     ${fs_section}
     "mounts": {

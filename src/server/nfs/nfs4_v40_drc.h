@@ -140,8 +140,8 @@ nfs4_v40_drc_destroy(
  * Wrap the generated NFS_V4 call dispatcher.  Unconditional: the cache is
  * bounded by the connections that are open, so there is nothing to opt out of,
  * and a server without it would answer a retransmitted CREATE with
- * NFS4ERR_EXIST.  server.nfs4_drc gates NFSv4.1 reply-cache *persistence* and
- * has no bearing here.
+ * NFS4ERR_EXIST.  server.protocols.nfs.versions.4.drc gates NFSv4.1
+ * reply-cache *persistence* and has no bearing here.
  */
 void
 nfs4_v40_drc_install(

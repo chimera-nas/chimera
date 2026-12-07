@@ -81,10 +81,11 @@ def daemon_config(backends, scratch, smb_port, metrics_port):
         "common": {"huge_pages": False, "sync_delegation_threads": 2},
         "server": {
             "threads": 2,
-            "nfs_enabled": False,
-            "s3_enabled": False,
-            "smb_enabled": True,
-            "smb_port": smb_port,
+            "protocols": {
+                "nfs": {"enabled": False},
+                "s3": {"enabled": False},
+                "smb": {"enabled": True, "port": smb_port},
+            },
             "metrics_port": metrics_port,
             "state_dir": (scratch / "state").as_posix(),
             "vfs": {},

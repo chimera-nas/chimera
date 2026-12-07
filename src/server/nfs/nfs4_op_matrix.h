@@ -150,7 +150,8 @@ static const struct nfs4_op_info nfs4_op_support[NFS4_OP_MAX + 1] = {
     [OP_TEST_STATEID] =         { NFS4_OP_V41 | NFS4_OP_V42,               0
     },
     /* Explicit post-OPEN delegation requests are not implemented.  OPEN may
-     * still grant file delegations when nfs4_delegations is enabled. */
+     * still grant file delegations when
+     * server.protocols.nfs.versions.4.delegations is enabled. */
     [OP_DESTROY_CLIENTID] =     { NFS4_OP_V41 | NFS4_OP_V42,               NFS4_OP_FLAG_NO_REQ_SESSION
     },
     [OP_RECLAIM_COMPLETE] =     { NFS4_OP_V41 | NFS4_OP_V42,               0

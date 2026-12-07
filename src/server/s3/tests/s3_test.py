@@ -67,8 +67,12 @@ class ChimeraServer:
         """Create a JSON configuration for the test server."""
         config = {
             "server": {
-                "s3_enabled": True,
-                "s3_port": 5000,
+                "protocols": {
+                    "s3": {
+                        "enabled": True,
+                        "port": 5000,
+                    },
+                },
             },
             # Bind the key to the identity that owns the backing store.  An
             # S3 key naming no user is unbound and acts as the anonymous

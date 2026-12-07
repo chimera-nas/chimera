@@ -1,14 +1,15 @@
 import os
 # SPDX-FileCopyrightText: 2026 Chimera-NAS Project Contributors
 # SPDX-License-Identifier: LGPL-2.1-only
-"""Run the real daemon with nfs3_disabled and expect NFSv4 alone.
+"""Run the real daemon with NFSv3 disabled and expect NFSv4 alone.
 
 No MOUNT, NLM or NSM listener, no portmap traffic, and an NFSv3 call answered
 PROG_MISMATCH.  Runs in its own network namespace, so the well-known ports it
-checks are free.  The control runs with the option off show each check can fail.
+checks are free.  The control runs with NFSv3 on show each check can fail.
+The option is server.protocols.nfs.versions.3.enabled.
 
-Run 1, nfs3_disabled true (a fake portmap on 127.0.0.1:111 that records and
-closes any connection):
+Run 1, versions.3.enabled false (a fake portmap on 127.0.0.1:111 that records
+and closes any connection):
 
   check               how                                  proves
   NFSv4 served        v4 NULL -> SUCCESS, v4.0 COMPOUND    NFS still starts and
@@ -23,7 +24,7 @@ closes any connection):
                                                            no UNSET at stop
   option applied      "NFSv3 disabled" in the log          JSON key parsed
 
-Run 2, nfs3_disabled true, built-in portmap (external_portmap left out):
+Run 2, versions.3.enabled false, built-in portmap (external_portmap left out):
 
   check               how                                  proves
   as run 1, and       connect to 111 refused               built-in portmapper
@@ -38,7 +39,7 @@ Run 3, data_server true (fake portmap on 111):
   no portmap traffic  fake portmap never contacted         stop sends no UNSET
                                                            for a data server
 
-Run 4, control, nfs3_disabled false (nothing on 111):
+Run 4, control, versions.3.enabled true (nothing on 111):
 
   check               how                                  proves
   NFSv4 and v3        v4 and v3 NULL -> SUCCESS            run 1's v3 check
@@ -50,7 +51,7 @@ Run 4, control, nfs3_disabled false (nothing on 111):
   registration tried  "not reachable" in the log           runs 1 and 3 portmap
                                                            checks can fail
 
-Run 5, control, nfs3_disabled false, built-in portmap:
+Run 5, control, versions.3.enabled true, built-in portmap:
 
   check               how                                  proves
   portmapper up       connect to 111 accepted              run 2's 111 check
@@ -160,9 +161,12 @@ def run_daemon(daemon, nfs3_disabled, check, external_portmap=True, data_server=
         config = {
             "common": {"huge_pages": False, "sync_delegation_threads": 2},
             "server": {
-                "threads": 2, "nfs_enabled": True, "nfs_port": nfs_port,
-                "external_portmap": external_portmap, "nfs3_disabled": nfs3_disabled,
-                "data_server": data_server,
+                "threads": 2,
+                "protocols": {"nfs": {
+                    "enabled": True, "port": nfs_port, "data_server": data_server,
+                    "versions": {"3": {"enabled": not nfs3_disabled,
+                                       "external_portmap": external_portmap}},
+                }},
                 "metrics_port": 0, "state_dir": root.as_posix(),
             },
             "filesystems": {"fs0": {"module": "memfs"}},
@@ -246,11 +250,11 @@ def main():
         # Overrides any startup failure a contact caused, so a regression
         # reports the real cause.
         assert not portmap.contacted, "daemon contacted portmap"
-    assert "NFSv3 disabled: serving only NFSv4" in text, "nfs3_disabled not applied"
-    print("PASS: nfs3_disabled serves NFSv4 only", flush=True)
+    assert "NFSv3 disabled: serving only NFSv4" in text, "versions.3.enabled not applied"
+    print("PASS: NFSv3 disabled serves NFSv4 only", flush=True)
 
     run_daemon(daemon, True, check_disabled_builtin, external_portmap=False)
-    print("PASS: nfs3_disabled starts no built-in portmapper", flush=True)
+    print("PASS: NFSv3 disabled starts no built-in portmapper", flush=True)
 
     portmap = FakePortmap()
     try:

@@ -716,9 +716,10 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
          * session key.
          *
          * Keys are derived whenever encryption is possible at all -- either the
-         * global smb_encryption knob OR any per-share encrypt_data share --
-         * because a client may tree-connect to a per-share-encrypted share even
-         * when global encryption is off.  The global knob alone decides whether
+         * global server.protocols.smb.encryption knob OR any per-share
+         * encrypt_data share -- because a client may tree-connect to a
+         * per-share-encrypted share even when global encryption is off.  The
+         * global knob alone decides whether
          * the whole session is marked encrypt-all (CHIMERA_SMB_SESSION_ENCRYPT_
          * DATA): enabled and required mark it, available does not; per-share
          * encryption leaves the flag clear and encrypts per tree (see the
@@ -776,8 +777,9 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
             }
         }
 
-        /* smb_encryption "required" REQUIRES encryption ("enabled" merely
-         * turns it on for clients that can).  A client that never advertised
+        /* server.protocols.smb.encryption "required" REQUIRES encryption
+         * ("enabled" merely turns it on for clients that can).  A client that
+         * never advertised
          * an encryption capability negotiates cipher_id 0, so the block above
          * derives no keys and the session is never marked encrypt-all; this
          * check refuses that session rather than serving it in cleartext.

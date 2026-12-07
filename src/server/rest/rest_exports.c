@@ -364,7 +364,7 @@ chimera_rest_handle_exports_create(
 
     if (rc == -ENOSPC) {
         chimera_rest_send_error(evpl, request, 409, "Conflict",
-                                "Export limit reached (server nfs_max_exports)");
+                                "Export limit reached (server.protocols.nfs.max_exports)");
         return;
     }
 

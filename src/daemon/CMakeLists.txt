@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: LGPL-2.1-only
 
-add_library(chimera_daemon_params STATIC daemon_params.c)
+add_library(chimera_daemon_params STATIC daemon_params.c daemon_server_params.c)
 
 target_link_libraries(chimera_daemon_params PUBLIC chimera_server jansson PRIVATE chimera_common chimera_metrics ${CHIMERA_OTEL_LIBS})
 

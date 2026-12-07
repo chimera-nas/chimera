@@ -82,12 +82,16 @@ def chimera_server():
 
     # Create a temporary config file
     config = {
+        "common": {
+            "sync_delegation_threads": 4,
+        },
         "server": {
             "threads": 2,
-            "nfs_enabled": True,
-            "smb_enabled": True,
-            "s3_enabled": True,
-            "sync_delegation_threads": 4,
+            "protocols": {
+                "nfs": {"enabled": True},
+                "smb": {"enabled": True},
+                "s3": {"enabled": True},
+            },
             "rest_http_port": rest_port,
             "rest_auth_enabled": False,
         },
@@ -182,9 +186,11 @@ def chimera_server_https():
 
     # Create a temporary config file
     config = {
+        "common": {
+            "sync_delegation_threads": 4,
+        },
         "server": {
             "threads": 2,
-            "sync_delegation_threads": 4,
             "rest_http_port": http_port,
             "rest_https_port": https_port,
             "rest_auth_enabled": False,

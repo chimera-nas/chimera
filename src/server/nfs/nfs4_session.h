@@ -424,9 +424,10 @@ struct nfs4_session {
      * here from a session whose backchannel it was.  Touched only on that
      * connection's thread.  See nfs4_session_backchannel_conn. */
     bool                              nfs4_session_conn_rebound;
-    /* CREATE_SESSION4_FLAG_PERSIST was advertised for this session (server
-     * nfs4_drc on AND client requested it): the per-slot reply cache is
-     * written through to the KV store so retransmits replay across a restart. */
+    /* CREATE_SESSION4_FLAG_PERSIST was advertised for this session
+     * (server.protocols.nfs.versions.4.drc on AND client requested it): the
+     * per-slot reply cache is written through to the KV store so retransmits
+     * replay across a restart. */
     bool                              nfs4_session_persist;
     struct UT_hash_handle             nfs4_session_hh;
     /* Link on nfs4_ct_reclaim (table lock). */

@@ -19,7 +19,8 @@
 
 /* Default fore-channel slots requested at CREATE_SESSION when the `slots=`
  * mount option is absent.  Generous so the client is not the artificial limit;
- * the server clamps it to its own nfs4_session_slots. */
+ * the server clamps it to its own
+ * server.protocols.nfs.versions.4.session_slots. */
 #define CHIMERA_NFS4_DEFAULT_SESSION_SLOTS 1024
 
 struct chimera_nfs4_mount_ctx {

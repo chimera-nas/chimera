@@ -75,10 +75,12 @@ trap cleanup EXIT
 cat > "$DS_CONFIG" << EOF
 {
     "common": { "rcu_reclaim_threads": 4 },
-    "server": { "nfs_enabled": true, "threads": 2, "nfs_port": ${DS_PORT}, "data_server": true,
-                "nfs4_lease_time": ${PYNFS_NFS4_LEASE_TIME},
-                "nfs4_grace_time": ${PYNFS_NFS4_GRACE_TIME},
-                "external_portmap": true, "metrics_port": 9001 },
+    "server": { "threads": 2, "metrics_port": 9001,
+                "protocols": { "nfs": { "enabled": true, "port": ${DS_PORT}, "data_server": true,
+                    "versions": {
+                        "3": { "external_portmap": true },
+                        "4": { "lease_time": ${PYNFS_NFS4_LEASE_TIME},
+                               "grace_time": ${PYNFS_NFS4_GRACE_TIME} } } } } },
     "filesystems": { "fs0": { "module": "memfs" } },
     "mounts": { "ds_data": { "module": "memfs", "path": "fs0" } },
     "exports": { "/ds_export": { "path": "/ds_data" } }
@@ -89,12 +91,21 @@ cat > "$MDS_CONFIG" << EOF
 {
     "common": { "rcu_reclaim_threads": 4 },
     "server": {
-        "nfs_enabled": true,
-        "threads": 4, "external_portmap": false,
-        "nfs4_lease_time": ${PYNFS_NFS4_LEASE_TIME},
-        "nfs4_grace_time": ${PYNFS_NFS4_GRACE_TIME},
-        "pnfs": { "enabled": true,
-                  "data_servers": [ { "tcp": "127.0.0.1:${DS_PORT}", "backing_path": "/ds0" } ] }
+        "threads": 4,
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": {
+                        "lease_time": ${PYNFS_NFS4_LEASE_TIME},
+                        "grace_time": ${PYNFS_NFS4_GRACE_TIME},
+                        "pnfs": { "enabled": true,
+                                  "data_servers": [ { "tcp": "127.0.0.1:${DS_PORT}", "backing_path": "/ds0" } ] }
+                    }
+                }
+            }
+        }
     },
     "filesystems": { "fs0": { "module": "memfs" } },
     "mounts": {

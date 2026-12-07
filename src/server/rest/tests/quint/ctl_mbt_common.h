@@ -62,7 +62,7 @@ struct ctl_env_opts {
     int         smb_enabled;
     int         s3_enabled;
     int         metrics_enabled; /* stand up the scrape endpoint */
-    int         max_exports;     /* nfs_max_exports; 0 = server default */
+    int         max_exports;     /* server.protocols.nfs.max_exports; 0 = default */
     const char *state_dir;       /* NULL = a fresh mkdtemp */
 };
 

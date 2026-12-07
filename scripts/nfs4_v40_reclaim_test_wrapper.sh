@@ -77,18 +77,22 @@ generate_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
         "kv_module": "cairn",
-        "nfs4_lease_time": ${LEASE_S},
-        "nfs4_grace_time": ${GRACE_S},
         "vfs": {
             "cairn": {
                 "config": {"initialize":$1,"path":"${CAIRN_DIR}"}
             }
         },
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "lease_time": ${LEASE_S}, "grace_time": ${GRACE_S} }
+                }
+            }
+        }
     },
     "filesystems": {
         "fs0": { "module": "cairn" }

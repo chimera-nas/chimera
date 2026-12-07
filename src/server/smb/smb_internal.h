@@ -264,7 +264,8 @@ struct chimera_smb_config {
     int                            compression;
     /* SMB2 leases (RqLs) and legacy SMB oplocks: 0 = the server grants none
      * (clients run uncached, so no caching break can stall a conflicting open),
-     * 1 = grant on request.  Both default off; opt in via smb_leases/smb_oplocks. */
+     * 1 = grant on request.  Both default off; opt in via
+     * server.protocols.smb.leases / server.protocols.smb.oplocks. */
     int                            leases;
     int                            oplocks;
     /* When set, CHANGE_NOTIFY is disabled for the server's shares: the
@@ -340,13 +341,13 @@ struct chimera_smb_share {
     /* Continuous-availability share: advertised to clients (SMB2_SHARE_CAP_
      * CONTINUOUS_AVAILABILITY) and required before a persistent (as opposed to
      * merely durable) handle may be granted.  For this initial pass it is set
-     * from the global smb_persistent_handles flag; a per-share config knob
-     * will replace that later. */
+     * from the global server.protocols.smb.persistent_handles flag; a
+     * per-share config knob will replace that later. */
     bool                               continuous_availability;
     /* Per-share SMB3 encryption (MS-SMB2 §2.2.10 SMB2_SHAREFLAG_ENCRYPT_DATA):
      * advertised at TREE_CONNECT and enforced so all traffic on this tree must
      * be encrypted (an unsigned, unencrypted access is rejected).  Independent
-     * of the global smb_encryption knob. */
+     * of the global server.protocols.smb.encryption knob. */
     bool                               encrypt_data;
     /* Per-share SMB2_SHAREFLAG_FORCE_LEVELII_OPLOCK (MS-SMB2 §2.2.10): the share
      * forces level-2 oplocks, so the server grants at most a read (LEVEL_II)
@@ -2009,11 +2010,12 @@ struct chimera_server_smb_shared {
     evpl_mutex_t                      sessions_lock;
     struct chimera_smb_share         *shares;
     evpl_mutex_t                      shares_lock;
-    /* Set when any share has encrypt_data enabled.  With smb_encryption off
-     * the server still supports encryption when this is set (a client may
-     * tree-connect to a per-share-encrypted share): NEGOTIATE then selects a
-     * cipher and, for 3.0/3.0.2, echoes SMB2_GLOBAL_CAP_ENCRYPTION, and
-     * SESSION_SETUP derives per-session encryption keys. */
+    /* Set when any share has encrypt_data enabled.  With
+     * server.protocols.smb.encryption off the server still supports
+     * encryption when this is set (a client may tree-connect to a
+     * per-share-encrypted share): NEGOTIATE then selects a cipher and, for
+     * 3.0/3.0.2, echoes SMB2_GLOBAL_CAP_ENCRYPTION, and SESSION_SETUP derives
+     * per-session encryption keys. */
     int                               any_share_encrypt;
     struct chimera_smb_tree          *free_trees;
     evpl_mutex_t                      trees_lock;

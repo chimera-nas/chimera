@@ -49,7 +49,7 @@ nsm_state_init(
 
     chimera_nfs_debug("NSM state init: my_name='%s' persistence=%s",
                       state->my_name,
-                      !persist ? "disabled (nfs3_nsm_persist=false)" :
+                      !persist ? "disabled (server.protocols.nfs.versions.3.nsm_persist=false)" :
                       state->persistence_disabled ? "disabled (kv_module is non-persistent)" :
                       "enabled");
 } /* nsm_state_init */

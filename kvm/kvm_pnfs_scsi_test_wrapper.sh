@@ -178,9 +178,7 @@ generate_mds_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "external_portmap": false,
         "vfs": {
             "diskfs": {
                 "config": {
@@ -196,7 +194,15 @@ generate_mds_config() {
                 }
             }
         },
-        "pnfs": { "enabled": true }
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "pnfs": { "enabled": true } }
+                }
+            }
+        }
     },
     "filesystems": { "fs0": { "module": "diskfs" } },
     "mounts": { "share": { "module": "diskfs", "path": "fs0" } },

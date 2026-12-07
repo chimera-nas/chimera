@@ -337,10 +337,10 @@ struct mbt_env_opts {
      * and write chunk paths -- the RDMA framing is genuinely under test here,
      * not emulated away. */
     int             rdma;
-    /* server.portmap_hostname: when set, portmap universal addresses are
-     * built from this host instead of the connection's local address.  The
-     * aux suite uses it to make the uaddr predictable (the inproc local
-     * address is not an IP). */
+    /* server.protocols.nfs.versions.3.portmap_hostname: when set, portmap
+     * universal addresses are built from this host instead of the
+     * connection's local address.  The aux suite uses it to make the uaddr
+     * predictable (the inproc local address is not an IP). */
     const char     *portmap_hostname;
     int             pnfs_num_ds;  /* >0: run as a pNFS metadata server with
                                    * this many in-process data servers */
@@ -405,9 +405,10 @@ struct mbt_env_opts {
      * anything else stands a Kerberos realm up in this process and runs every
      * call under a context established against the server's own acceptor. */
     int             sec;
-    /* server.nfs3_drc: the NFSv3 duplicate-request cache.  Off by default in
-     * the server and here; the DRC suite is the only caller that turns it on.
-     * The NFSv4.0 cache needs no flag -- it is always installed. */
+    /* server.protocols.nfs.versions.3.drc: the NFSv3 duplicate-request cache.
+     * Off by default in the server and here; the DRC suite is the only caller
+     * that turns it on.  The NFSv4.0 cache needs no flag -- it is always
+     * installed. */
     int             nfs3_drc;
 };
 
@@ -585,13 +586,14 @@ mbt_module_is_passthrough(const char *module)
 /*
  * Bring up one in-process pNFS data server.
  *
- * A DS is a whole second chimera server living in this process: nfs_enabled,
+ * A DS is a whole second chimera server living in this process: NFS enabled,
  * inproc, and in data_server mode so it binds only the NFSv4 service (no
  * mountd/portmap/NLM) and can therefore share the process with the MDS -- the
  * inproc registry keys services by port, exactly as a host does, so the MDS's
- * 2049/20048 and each DS's 12050+i coexist.  nfs_server_scope is distinct from
- * the MDS's for the same reason the split KVM topology gives its DS a distinct
- * scope: a real client keys server identity on it.
+ * 2049/20048 and each DS's 12050+i coexist.  Its server scope
+ * (server.protocols.nfs.server_scope) is distinct from the MDS's for the same
+ * reason the split KVM topology gives its DS a distinct scope: a real client
+ * keys server identity on it.
  *
  * The DS exports "/ds_export"; the MDS mounts that through the nfs client
  * module and creates one backing file per pNFS file under it.
