@@ -523,6 +523,39 @@ chimera_vfs_bl_recall_drive(
 /* Service drain and attach                                           */
 /* ------------------------------------------------------------------ */
 
+static void chimera_vfs_release_wait_complete(
+    enum chimera_vfs_error error_code,
+    void                  *private_data);
+
+/* A RANGE release dispatched by the drain.  Its completion logs a failed
+ * release with the handle and token, then counts down the wait it was queued
+ * with, if any. */
+struct chimera_vfs_bl_release_report {
+    struct chimera_vfs_release_wait *wait;
+    uint64_t                         fh_hash;
+    uint64_t                         token;
+};
+
+static void
+chimera_vfs_bl_release_report_complete(
+    enum chimera_vfs_error error_code,
+    void                  *private_data)
+{
+    struct chimera_vfs_bl_release_report *r = private_data;
+
+    if (error_code != CHIMERA_VFS_OK) {
+        chimera_vfs_error("range release failed (error %d, fh_hash %llx, "
+                          "token %llu): the backend may still hold the range",
+                          (int) error_code,
+                          (unsigned long long) r->fh_hash,
+                          (unsigned long long) r->token);
+    }
+    if (r->wait) {
+        chimera_vfs_release_wait_complete(error_code, r->wait);
+    }
+    free(r);
+} /* chimera_vfs_bl_release_report_complete */
+
 SYMBOL_EXPORT void
 chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
 {
@@ -636,18 +669,39 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
                 chimera_vfs_claim_backend_project_range(state->service_thread,
                                                         state, w->ticket, true);
                 break;
-            case CHIMERA_VFS_BL_WORK_RELEASE:
-                chimera_vfs_claim_release_backend(state->service_thread,
-                                                  w->fh, w->fh_len, w->fh_hash,
-                                                  CHIMERA_VFS_CLAIM_KLASS_RANGE,
-                                                  w->token, 0,
-                                                  SEEK_SET, 0, 0, NULL,
-                                                  w->wait ?
-                                                  chimera_vfs_release_wait_complete :
-                                                  NULL,
-                                                  w->wait);
+            case CHIMERA_VFS_BL_WORK_RELEASE: {
+                struct chimera_vfs_bl_release_report *r =
+                    calloc(1, sizeof(*r));
+
+                if (r) {
+                    r->wait    = w->wait;
+                    r->fh_hash = w->fh_hash;
+                    r->token   = w->token;
+                    chimera_vfs_claim_release_backend(state->service_thread,
+                                                      w->fh, w->fh_len,
+                                                      w->fh_hash,
+                                                      CHIMERA_VFS_CLAIM_KLASS_RANGE,
+                                                      w->token, 0,
+                                                      SEEK_SET, 0, 0, NULL,
+                                                      chimera_vfs_bl_release_report_complete,
+                                                      r);
+                } else {
+                    /* Out of memory for the report: release without it, as
+                     * before, so the wait is still counted down. */
+                    chimera_vfs_claim_release_backend(state->service_thread,
+                                                      w->fh, w->fh_len,
+                                                      w->fh_hash,
+                                                      CHIMERA_VFS_CLAIM_KLASS_RANGE,
+                                                      w->token, 0,
+                                                      SEEK_SET, 0, 0, NULL,
+                                                      w->wait ?
+                                                      chimera_vfs_release_wait_complete :
+                                                      NULL,
+                                                      w->wait);
+                }
                 evpl_mutex_unlock(&state->bl_dispatch_lock);
                 break;
+            }
         } /* switch */
         free(w);
     }
@@ -788,8 +842,12 @@ chimera_vfs_bl_range_complete(
              * so nothing names a holder.  The grant is still denied, since it
              * is not confirmed, but only the requested range: a whole-file
              * conflict would misreport the file as locked. */
-            chimera_vfs_error("range confirm failed (error %d): denying the requested range",
-                              (int) error_code);
+            chimera_vfs_error("range confirm failed (error %d, fh_hash %llx, "
+                              "range %llu+%llu): denying the requested range",
+                              (int) error_code,
+                              (unsigned long long) file->fh_hash,
+                              (unsigned long long) claim->offset,
+                              (unsigned long long) claim->length);
             conflict.offset = req_offset;
             conflict.length = req_length;
         } else if (bconflict && bconflict->type != CHIMERA_VFS_LOCK_UNLOCK) {
@@ -936,19 +994,15 @@ chimera_vfs_claim_backend_range_projects(
      * returns, so whoever releases a projected range has to wait for the
      * backend to actually drop it (chimera_vfs_claim_backend_flush_releases).
      * The POSIX client can wait -- it is a synchronous API on an application
-     * thread.  The NLM and NFSv4 handlers cannot: they run on protocol
-     * threads that must not block, so making them wait means restructuring
-     * their unlock paths into continuations that reply from the release
-     * completion.
+     * thread.  The NLM and NFSv4 handlers cannot block, so they wait by
+     * continuation instead: the unlock path arms a release wait and replies
+     * from its completion.
      *
-     * NFSv4 projects anyway, without the wait: its LOCKU dispatches the
-     * backend release on the handler's thread and replies without waiting
-     * for it, so another node can still see the range held for a moment
-     * after the client has its LOCKU reply.  A LOCK sent there in that
-     * moment is denied once and succeeds when the client retries, which an
-     * NFSv4 client does anyway.  That is a weaker promise than the POSIX
-     * client's, and the price of the backend arbitrating NFSv4 locks across
-     * nodes at all.
+     * NFSv4 projects, and its LOCKU answers only after the backend has
+     * dropped the released records (nfs4_proc_locku.c), so no other node sees
+     * those bytes held once the client has its reply.  A partial unlock is
+     * the exception: its remainder is re-taken node-locally and is not
+     * projected yet, a known limit tracked as a follow-up.
      *
      * NLM keeps arbitrating node-locally, exactly as it did before ranges
      * projected at all: it also cancels, and a cancel of a projected ticket
@@ -1263,9 +1317,10 @@ chimera_vfs_release_wait_disarm(struct chimera_vfs_release_wait *wait)
     chimera_vfs_release_wait_complete(CHIMERA_VFS_OK, wait);
 } /* chimera_vfs_release_wait_disarm */
 
-/* Fire-and-forget release of a projected RANGE token.  Ordered behind every
- * previously queued backend op: a subsequent acquire of the freed range must
- * not overtake this release at the backend. */
+/* Release of a projected RANGE token, queued behind every previously queued
+ * backend op: a subsequent acquire of the freed range must not overtake this
+ * release at the backend.  When wait is given, it is counted down when the
+ * backend answers; the caller does not block here. */
 SYMBOL_EXPORT bool
 chimera_vfs_claim_backend_release_token_wait(
     struct chimera_vfs_state        *state,
