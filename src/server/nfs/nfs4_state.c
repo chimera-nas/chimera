@@ -2029,9 +2029,13 @@ nfs_lock_state_lock_begin(struct nfs_lock_state *state)
 
     /* Off the owner list means a FREE_STATEID committed (or a CLOSE /
      * expiry / RELEASE_LOCKOWNER teardown unlinked it): too late to pin.  A
-     * LOCKU walking range_leases also refuses the pin: retry after it. */
+     * LOCKU walking range_leases also refuses the pin, and so does another
+     * LOCK's pin: its carve and regrant write range_leases, and a second LOCK
+     * carving beside them would see a half-applied coverage.  Refusing for any
+     * pin, not only a regrant, covers both orders.  The client retries. */
     evpl_mutex_lock(&lock_owner->lock);
     if (state->on_owner_list &&
+        state->locks_inflight == 0 &&
         !state->locku_inflight &&
         !atomic_load_explicit(&state->destroyed, memory_order_acquire)) {
         state->locks_inflight++;
