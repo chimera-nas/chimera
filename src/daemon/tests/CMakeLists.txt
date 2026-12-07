@@ -93,3 +93,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
                 $<TARGET_FILE:chimera>)
     set_tests_properties(chimera/daemon/connections PROPERTIES TIMEOUT 180)
 endif()
+
+# The generic configuration parameter walker: type, range and unknown-key
+# reporting, nested paths, and continuing past a problem.
+add_executable(daemon_params_test daemon_params_test.c)
+target_link_libraries(daemon_params_test chimera_daemon_params)
+if(MSVC)
+    target_compile_options(daemon_params_test PRIVATE /UNDEBUG)
+else()
+    target_compile_options(daemon_params_test PRIVATE -UNDEBUG)
+endif()
+add_test(NAME chimera/daemon/params COMMAND daemon_params_test)
+set_tests_properties(chimera/daemon/params PROPERTIES TIMEOUT 60)
