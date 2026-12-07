@@ -30,7 +30,7 @@ scratch = Path(tempfile.mkdtemp(prefix="ifstest-chimera-"))
 port, metrics = t.free_ports(2)
 config = t.daemon_config(backends, scratch, port, metrics)
 # IFSTest's stream tests need named streams, which the daemon leaves off.
-config["server"]["smb_named_streams"] = True
+config["server"]["named_streams"] = True
 # Windows Server's NTFS leaves last-access times alone on read
 # (NtfsDisableLastAccessUpdate), which is what IFSTest's NTFS baseline runs
 # with; run the backends the same way rather than with relatime.

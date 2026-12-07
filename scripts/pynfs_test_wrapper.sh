@@ -163,15 +163,18 @@ generate_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
-        "nfs4_delegations": $DELEG_ENABLE,
-        "nfs4_lease_time": $PYNFS_NFS4_LEASE_TIME,
-        "nfs4_grace_time": $PYNFS_NFS4_GRACE_TIME,
         $vfs_section
         $rest_section
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "delegations": $DELEG_ENABLE, "lease_time": $PYNFS_NFS4_LEASE_TIME, "grace_time": $PYNFS_NFS4_GRACE_TIME }
+                }
+            }
+        }
     },
     $fs_section
     "mounts": {

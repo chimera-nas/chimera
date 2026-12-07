@@ -70,17 +70,22 @@ if [ ! -f "${PYNFS_DIR}/nfs4.0/nfs4lib.py" ]; then
     exit 77
 fi
 
-# write_config <file> <extra server JSON members, may be empty>
+# write_config <file> <extra members of server.protocols.nfs.versions.4, may be empty>
 write_config() {
     cat > "$1" << EOF
 {
     "common": { "rcu_reclaim_threads": 4 },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
-        "nfs4_grace_time": 1,
-        "external_portmap": false$2
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "grace_time": 1$2 }
+                }
+            }
+        }
     },
     "filesystems": { "fs0": { "module": "memfs" } },
     "mounts": { "share": { "module": "memfs", "path": "fs0" } },
@@ -113,7 +118,7 @@ EOF
 export PYTHONPATH="${PYCOMPAT_DIR}:${PYNFS_DIR}:${PYTHONPATH:-}"
 export PYNFS_DIR
 
-# run_scenario <name> <extra server JSON> <log line that must appear> [env...]
+# run_scenario <name> <extra versions.4 members> <log line that must appear> [env...]
 run_scenario() {
     local scenario=$1 extra=$2 must=$3; shift 3
     local config="${SESSION_DIR}/${scenario}.json"
@@ -195,13 +200,13 @@ run_scenario default "" "No NFSv4 client ID namespace"
 run_scenario type1 "" "Type 1 (supervisor grant) node 42 instance 0" \
     CHIMERA_NODE_ID=42 CHIMERA_INSTANCE=0 CHIMERA_GENERATION=105
 run_scenario coalesce ',
-        "nfs4_clientid_allocator": { "schema": 1, "backend": "test", "type": 1,
+        "clientid_allocator": { "schema": 1, "backend": "test", "type": 1,
             "kwargs": { "version": 0, "node_id": 7, "instance": 0, "generation": 3,
                         "delay_us": 400000 } }' "Type 1 (supervisor grant) node 7" \
     CHIMERA_CLIENTID_TEST_BACKEND=1
 
 run_scenario disconnect ',
-        "nfs4_clientid_allocator": { "schema": 1, "backend": "test", "type": 1,
+        "clientid_allocator": { "schema": 1, "backend": "test", "type": 1,
             "kwargs": { "version": 0, "node_id": 8, "instance": 0, "generation": 3,
                         "delay_us": 400000 } }' "Type 1 (supervisor grant) node 8" \
     CHIMERA_CLIENTID_TEST_BACKEND=1
@@ -214,7 +219,7 @@ echo "scenario shutdown"
 SHUT_CONFIG="${SESSION_DIR}/shutdown.json"
 SHUT_LOG="${SESSION_DIR}/chimera.shutdown.log"
 write_config "$SHUT_CONFIG" ',
-        "nfs4_clientid_allocator": { "schema": 1, "backend": "test", "type": 1,
+        "clientid_allocator": { "schema": 1, "backend": "test", "type": 1,
             "kwargs": { "version": 0, "node_id": 9, "instance": 0, "generation": 3,
                         "delay_us": 2000000 } }'
 if [ -n "${SAVED_LD_PRELOAD}" ]; then
@@ -264,7 +269,7 @@ if [ "$SHUT_RC" != "0" ] ||
 fi
 echo "    clean shutdown with a pending allocation and a coalesced waiter  ok"
 
-# expect_refusal <name> <extra server JSON> <log line that must appear> [env...]
+# expect_refusal <name> <extra versions.4 members> <log line that must appear> [env...]
 # The daemon must exit 1 at startup with the reason logged, and never report
 # itself ready.
 expect_refusal() {
@@ -303,23 +308,23 @@ expect_refusal() {
 
 echo "scenario refusals"
 GOOD_T1=',
-        "nfs4_clientid_allocator": { "schema": 1, "backend": "local", "type": 1,
+        "clientid_allocator": { "schema": 1, "backend": "local", "type": 1,
             "kwargs": { "version": 0, "node_id": 7, "instance": 0, "generation": 3 } }'
 expect_refusal partial_env "" "must all be set to decimal" CHIMERA_NODE_ID=42
 expect_refusal non_decimal "" "must all be set to decimal" \
     CHIMERA_NODE_ID=42 CHIMERA_INSTANCE=0 CHIMERA_GENERATION=12a
 expect_refusal node_zero ',
-        "nfs4_clientid_allocator": { "schema": 1, "backend": "local", "type": 1,
+        "clientid_allocator": { "schema": 1, "backend": "local", "type": 1,
             "kwargs": { "version": 0, "node_id": 0, "instance": 0, "generation": 3 } }' \
     "configuration rejected"
 expect_refusal typo_key ',
-        "nfs4_clientid_allocator": { "schema": 1, "backend": "local", "type": 1,
+        "clientid_allocator": { "schema": 1, "backend": "local", "type": 1,
             "kwargs": { "version": 0, "node_id": 7, "instnce": 0, "generation": 3 } }' \
     "configuration rejected"
 expect_refusal config_and_env "$GOOD_T1" "are both set" \
     CHIMERA_NODE_ID=42 CHIMERA_INSTANCE=0 CHIMERA_GENERATION=105
 expect_refusal test_backend_no_optin ',
-        "nfs4_clientid_allocator": { "schema": 1, "backend": "test", "type": 1,
+        "clientid_allocator": { "schema": 1, "backend": "test", "type": 1,
             "kwargs": { "version": 0, "node_id": 7, "instance": 0, "generation": 3 } }' \
     "for the test suite only"
 

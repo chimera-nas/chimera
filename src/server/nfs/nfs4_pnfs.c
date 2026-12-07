@@ -666,8 +666,8 @@ ff_lg_emit(struct ff_layoutget_ctx *ctx)
          * DS's on-wire handle (signed by the DS itself), so strip the proxy's
          * mount wrapper and pass it through unchanged.  Re-wrapping here would
          * double-wrap it and the DS would fail to decode.  (A split-DS cluster
-         * must share one nfs_fh_key so the DS-minted handle verifies after the
-         * round-trip through the client.) */
+         * must share one server.protocols.nfs.fh_key so the DS-minted handle
+         * verifies after the round-trip through the client.) */
         native_fh     = backing_fh + FF_BLOB_FH_SKIP;
         native_fh_len = backing_fh_len - FF_BLOB_FH_SKIP;
     }

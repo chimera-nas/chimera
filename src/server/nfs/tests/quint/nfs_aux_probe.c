@@ -180,8 +180,9 @@ probe_portmap(struct mbt_env *env)
     }
 
     /* rpcbind GETADDR: the port is encoded as the last two components of
-     * the universal address; the host half comes from server.portmap_hostname
-     * because the harness sets it (the inproc local address is not an IP). */
+     * the universal address; the host half comes from
+     * server.protocols.nfs.versions.3.portmap_hostname because the harness
+     * sets it (the inproc local address is not an IP). */
     r = mbt_rb_getaddr(env, 3, 100003, 3, "tcp");
     check_str("rpcbproc_getaddr 100003.3 tcp", r->uaddr,
               PROBE_UADDR_HOST ".8.1");

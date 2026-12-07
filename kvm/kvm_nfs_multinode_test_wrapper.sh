@@ -6,10 +6,10 @@
 # Usage: kvm_nfs_multinode_test_wrapper.sh <vmlinuz> <rootfs.qcow2> <chimera_binary>
 #
 # Shared-store multi-instance semantics test.  Two chimera instances with
-# distinct server.nfs4_node_id values drive ONE shared cairn store (a stand-in
-# for the out-of-tree shared FS+KV the product targets).  cairn is single-writer
-# RocksDB, so the instances run one at a time (sequentially) -- which is exactly
-# enough to prove the on-store NAMESPACING is right:
+# distinct server.protocols.nfs.node_id values drive ONE shared cairn store (a
+# stand-in for the out-of-tree shared FS+KV the product targets).  cairn is
+# single-writer RocksDB, so the instances run one at a time (sequentially) --
+# which is exactly enough to prove the on-store NAMESPACING is right:
 #
 #   1. node_id=1 (initialize=true): mount NFSv4.1, create /mnt/from_node1 + write
 #      state (=> a confirmed client => a recovery record under node 1's prefix).
@@ -123,19 +123,23 @@ generate_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
         "kv_module": "cairn",
-        "nfs4_drc": true,
-        "nfs4_node_id": ${node_id},
-        "nfs4_grace_time": 2,
         "vfs": {
             "cairn": {
                 "config": {"initialize":${init},"path":"$CAIRN_DIR"}
             }
         },
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "node_id": ${node_id},
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "drc": true, "grace_time": 2 }
+                }
+            }
+        }
     },
     "filesystems": {
         "fs0": {

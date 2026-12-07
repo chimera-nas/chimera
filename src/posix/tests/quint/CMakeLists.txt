@@ -254,11 +254,14 @@ foreach(cell "compressed|--client-compress --compress"
         TIMEOUT 300)
 endforeach()
 
-# The one cell whose answer is a refusal.  smb_encryption=2 REQUIRES encryption;
-# this client negotiates none, so the session setup must be denied.  Before the
-# enforcement fix that ships with this test, the knob was read as a boolean
-# everywhere in the server and mode 2 behaved exactly like mode 1 -- the whole
-# session was served in cleartext while configured to require encryption.
+# The one cell whose answer is a refusal.  --encrypt-required sets the
+# server's SMB encryption mode to CHIMERA_SMB_ENCRYPTION_REQUIRED, which a
+# configuration file spells server.protocols.smb.encryption "required"; this
+# client negotiates none, so the session setup must be denied.  Before the
+# enforcement fix that ships with this test, the mode was read as a boolean
+# everywhere in the server and REQUIRED behaved exactly like ENABLED -- the
+# whole session was served in cleartext while configured to require
+# encryption.
 add_test(NAME chimera/posix/smb/loopback_wire_encrypt_required_refused
     COMMAND $<TARGET_FILE:smb_loopback_probe>
             --encrypt-required --expect-mount-failure)

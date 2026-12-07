@@ -64,10 +64,15 @@ cat > "$CONFIG_FILE" << EOF
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     "filesystems": {
         "fs0": {

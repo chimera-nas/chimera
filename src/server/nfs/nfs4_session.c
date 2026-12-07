@@ -3526,8 +3526,9 @@ nfs4_replay_slot_finalize(struct nfs_request *req)
          * to an async put; the in-memory slot stays authoritative for
          * retransmit detection.  A returning client's hydrate reloads these
          * (nfs4_drc_session_hydrate).  nfs4_session_persist is only set when
-         * nfs4_drc is enabled.  Done while the slot is still IN_PROGRESS: once
-         * it is published, a seqid+1 may free the bytes and reads `persisted`. */
+         * server.protocols.nfs.versions.4.drc is enabled.  Done while the slot
+         * is still IN_PROGRESS: once it is published, a seqid+1 may free the
+         * bytes and reads `persisted`. */
         if (new_state == NFS4_SLOT_CACHED && session->nfs4_session_persist &&
             req->thread) {
             nfs4_drc_persist_reply(req->thread->vfs_thread, session,

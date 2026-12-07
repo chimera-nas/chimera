@@ -24,8 +24,8 @@
  *      than silently ignored; squash aliases are accepted
  *  11. A sec restriction round-trips; no/empty restriction omits the field;
  *      malformed sec shapes are rejected with 400
- *  12. Creating past the configured nfs_max_exports cap returns 409 and a
- *      delete frees a slot under the cap again
+ *  12. Creating past the configured server.protocols.nfs.max_exports cap
+ *      returns 409 and a delete frees a slot under the cap again
  */
 
 #include "common/logging.h"
@@ -45,7 +45,8 @@
 
 #define REST_PORT        18082
 
-/* Concurrent-export cap configured for this test (nfs_max_exports). */
+/* Concurrent-export cap configured for this test
+ * (server.protocols.nfs.max_exports). */
 #define TEST_MAX_EXPORTS 8
 
 static int tests_passed = 0;
@@ -216,9 +217,10 @@ main(
     /* Disable auth so the export endpoints can be exercised directly,
      * mirroring the admin pytest setup. */
     chimera_server_config_set_rest_auth_enabled(config, 0);
-    /* Small concurrent-export cap so the nfs_max_exports enforcement can be
-     * exercised without thousands of creates; test 11 queries the live
-     * export count and fills the remaining slots up to this cap. */
+    /* Small concurrent-export cap so the server.protocols.nfs.max_exports
+     * enforcement can be exercised without thousands of creates; test 11
+     * queries the live export count and fills the remaining slots up to this
+     * cap. */
     chimera_server_config_set_nfs_max_exports(config, TEST_MAX_EXPORTS);
 
     server = chimera_server_init(config, metrics);
@@ -540,12 +542,12 @@ main(
     check_code("DELETE empty-sec export returns 204",
                "DELETE", "/api/v1/exports/expsece", NULL, 204, &failures);
 
-    /* ===== Test 12: nfs_max_exports count cap =====
+    /* ===== Test 12: server.protocols.nfs.max_exports count cap =====
      * Fill from the live export count (queried, so inserting a create in an
      * earlier test cannot break the arithmetic here) up to the configured
      * cap of 8; the next create is rejected, and deleting one frees a slot
      * under the cap again. */
-    fprintf(stderr, "\n  Test: nfs_max_exports cap enforcement...\n");
+    fprintf(stderr, "\n  Test: server.protocols.nfs.max_exports cap enforcement...\n");
     {
         long live = count_exports();
 

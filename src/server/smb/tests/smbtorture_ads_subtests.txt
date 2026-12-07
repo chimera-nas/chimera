@@ -6,7 +6,7 @@
 #
 # THIS IS THE SINGLE SOURCE OF TRUTH.  Two consumers read it:
 #
-#   smbtorture_test.c  -- enables chimera's smb_named_streams config knob when
+#   smbtorture_test.c  -- enables chimera's server.named_streams config knob when
 #                         any test named on its command line appears here.
 #   CMakeLists.txt     -- scopes that knob correctly under ctest.  A suite's
 #                         subtests share one server process, so a subtest listed

@@ -212,7 +212,7 @@ generate_config() {
     # the suite exercising the baseline path).
     local persistent_line=""
     if [ "${CHIMERA_SMB_PERSISTENT:-0}" = "1" ]; then
-        persistent_line='"smb_persistent_handles": true,'
+        persistent_line='"persistent_handles": true,'
     fi
 
     # Enable SMB3 transport compression when requested (the SMB2Compression
@@ -220,7 +220,7 @@ generate_config() {
     # exercising the uncompressed path).
     local compression_line=""
     if [ "${CHIMERA_SMB_COMPRESSION:-0}" = "1" ]; then
-        compression_line='"smb_compression": true,'
+        compression_line='"compression": true,'
     fi
 
     # Advertise two NICs for SMB3 multichannel when requested.  The daemon
@@ -230,12 +230,12 @@ generate_config() {
     if [ "${CHIMERA_SMB_MULTICHANNEL:-0}" = "1" ]; then
         # The first NIC is RSS-capable so the interface query returns a
         # non-zero Capability sample (RSS_CAPABLE, 0x1); the others keep 0.
-        multichannel_line="\"smb_multichannel\": [{\"address\": \"${SUT_IP}\", \"speed\": 10, \"rss\": true, \"rdma\": false}, {\"address\": \"${SUT_IP2}\", \"speed\": 10, \"rdma\": false}, {\"address\": \"${SUT_IPV6}\", \"speed\": 10, \"rdma\": false}],"
+        multichannel_line="\"multichannel\": [{\"address\": \"${SUT_IP}\", \"speed\": 10, \"rss\": true, \"rdma\": false}, {\"address\": \"${SUT_IP2}\", \"speed\": 10, \"rdma\": false}, {\"address\": \"${SUT_IPV6}\", \"speed\": 10, \"rdma\": false}],"
         # The MultipleChannel_Negative_SMB2002 case establishes its main channel
         # with the original SMB 2.0.2 dialect (then verifies the bind is refused),
         # so the multichannel harness lowers the dialect floor to 2.0.2.
         multichannel_line="${multichannel_line}
-        \"smb_min_dialect\": \"2.0.2\","
+        \"min_dialect\": \"2.0.2\","
     fi
 
     # Enable SMB3 transport encryption when requested. "enabled" turns on global
@@ -243,7 +243,7 @@ generate_config() {
     # default off keeps the rest of the suite on the cleartext path.
     local encryption_line=""
     if [ "${CHIMERA_SMB_ENCRYPTION:-0}" = "1" ]; then
-        encryption_line='"smb_encryption": "enabled",'
+        encryption_line='"encryption": "enabled",'
     fi
 
     # Enable SMB3 directory leases when requested (the DirectoryLeasing WPTS
@@ -251,24 +251,31 @@ generate_config() {
     # baseline path where directory opens take no lease).
     local dirlease_line=""
     if [ "${CHIMERA_SMB_DIRLEASE:-0}" = "1" ]; then
-        dirlease_line='"smb_directory_leases": true,'
+        dirlease_line='"directory_leases": true,'
     fi
 
     cat > "$CONFIG_FILE" << EOF
 {
     "server": {
-        "smb_enabled": true,
-        ${persistent_line}
-        ${compression_line}
-        ${multichannel_line}
-        ${encryption_line}
-        ${dirlease_line}
-        "smb_named_streams": true,
-        "smb_leases": true,
-        "smb_oplocks": true,
+        "named_streams": true,
         "threads": 4,
-        "delegation_threads": 4,
-        "external_portmap": false
+        "protocols": {
+            "smb": {
+                "enabled": true,
+                ${persistent_line}
+                ${compression_line}
+                ${multichannel_line}
+                ${encryption_line}
+                ${dirlease_line}
+                "leases": true,
+                "oplocks": true
+            },
+            "nfs": {
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     ${filesystems_line}
     "mounts": {

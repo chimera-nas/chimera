@@ -131,17 +131,17 @@ generate_config() {
 
     local persistent_line=""
     if [ "${CHIMERA_SMB_PERSISTENT:-0}" = "1" ]; then
-        persistent_line='"smb_persistent_handles": true,'
+        persistent_line='"persistent_handles": true,'
     fi
     local encryption_line=""
     if [ "${CHIMERA_SMB_ENCRYPTION:-0}" = "1" ]; then
-        encryption_line='"smb_encryption": "enabled",'
+        encryption_line='"encryption": "enabled",'
     fi
     local multichannel_line=""
     if [ "${CHIMERA_SMB_MULTICHANNEL:-0}" = "1" ]; then
         # The first NIC is RSS-capable so the interface query returns a
         # non-zero Capability sample (RSS_CAPABLE, 0x1); the others keep 0.
-        multichannel_line="\"smb_multichannel\": [{\"address\": \"${SUT_IP}\", \"speed\": 10, \"rss\": true, \"rdma\": false}, {\"address\": \"${SUT_IP2}\", \"speed\": 10, \"rdma\": false}, {\"address\": \"${SUT_IPV6}\", \"speed\": 10, \"rdma\": false}],"
+        multichannel_line="\"multichannel\": [{\"address\": \"${SUT_IP}\", \"speed\": 10, \"rss\": true, \"rdma\": false}, {\"address\": \"${SUT_IP2}\", \"speed\": 10, \"rdma\": false}, {\"address\": \"${SUT_IPV6}\", \"speed\": 10, \"rdma\": false}],"
     fi
 
     cat > "$CONFIG_FILE" << EOF
@@ -150,16 +150,23 @@ generate_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "smb_enabled": true,
-        ${persistent_line}
-        ${encryption_line}
-        ${multichannel_line}
-        "smb_named_streams": true,
-        "smb_leases": true,
-        "smb_oplocks": true,
+        "named_streams": true,
         "threads": 4,
-        "delegation_threads": 4,
-        "external_portmap": false
+        "protocols": {
+            "smb": {
+                "enabled": true,
+                ${persistent_line}
+                ${encryption_line}
+                ${multichannel_line}
+                "leases": true,
+                "oplocks": true
+            },
+            "nfs": {
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     ${fs_section}
     "mounts": {

@@ -555,8 +555,8 @@ chimera_smb_ioctl_reply(
 
                 /* MS-SMB2 2.2.32.5 Capability: RSS_CAPABLE (0x1) and
                  * RDMA_CAPABLE (0x2) are independent and each follows its own
-                 * per-interface knob (smb_multichannel[].rss / .rdma).  The
-                 * spec leaves the client's choice of interfaces
+                 * per-interface knob (server.protocols.smb.multichannel[].rss
+                 * / .rdma).  The spec leaves the client's choice of interfaces
                  * implementation-specific (3.2.5.14.11); Windows clients
                  * prefer RDMA-capable pairs, then RSS-capable ones, and open
                  * several channels to an address only when it reports one of

@@ -294,10 +294,10 @@ verifies(
                                       ring, NULL, 1, &authn) == CHIMERA_NFS_FH_OK;
 } /* verifies */
 
-/* Two nodes with their own KV stores and the same configured nfs_fh_key each
- * mint kid=1, and both derive the same key, so a handle minted on one
- * verifies on the other after a failover.  With different node keys they
- * do not, as without the keyring. */
+/* Two nodes with their own KV stores and the same configured
+* server.protocols.nfs.fh_key each mint kid=1, and both derive the same key,
+* so a handle minted on one verifies on the other after a failover.  With
+* different node keys they do not, as without the keyring. */
 static int
 test_load_separate_stores_same_node_key(void)
 {

@@ -25,9 +25,14 @@ with tempfile.TemporaryDirectory(prefix="chimera-mount-create-") as scratch:
     config = {
         "common": {"huge_pages": False, "sync_delegation_threads": 2},
         "server": {
-            "nfs_enabled": True, "threads": 2, "nfs_port": 21049,
-            "data_server": True, "external_portmap": True, "metrics_port": 0,
+            "threads": 2, "metrics_port": 0,
             "state_dir": root.as_posix(),
+            "protocols": {
+                "nfs": {
+                    "enabled": True, "port": 21049, "data_server": True,
+                    "versions": {"3": {"external_portmap": True}},
+                },
+            },
         },
         "filesystems": {"fs0": {"module": "memfs"}},
         "mounts": {

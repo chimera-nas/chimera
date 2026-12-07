@@ -300,10 +300,11 @@ if(CHIMERA_NETNS_TESTING AND WPTS_DOTNET AND WPTS_SMB2_DLL AND WPTS_ARCH_SUPPORT
     set(_wpts_envfrag_compression_encryption  ";CHIMERA_SMB_COMPRESSION=1;CHIMERA_SMB_ENCRYPTION=1")
     set(_wpts_envfrag_multichannel_encryption ";CHIMERA_SMB_MULTICHANNEL=1;CHIMERA_SMB_ENCRYPTION=1")
     # Directory-leasing configs.  CHIMERA_SMB_DIRLEASE=1 turns on
-    # smb_directory_leases + advertises IsDirectoryLeasingSupported.  Two cases
-    # need it combined with other features: the Replay change-notify/query-dir
-    # pair needs persistent handles, and the AppInstanceId failover case also
-    # needs multichannel (a second client NIC).
+    # server.protocols.smb.directory_leases + advertises
+    # IsDirectoryLeasingSupported.  Two cases need it combined with other
+    # features: the Replay change-notify/query-dir pair needs persistent
+    # handles, and the AppInstanceId failover case also needs multichannel (a
+    # second client NIC).
     set(_wpts_envfrag_dirlease                ";CHIMERA_SMB_DIRLEASE=1")
     set(_wpts_envfrag_dirlease_persistent     ";CHIMERA_SMB_DIRLEASE=1;CHIMERA_SMB_PERSISTENT=1")
     set(_wpts_envfrag_dirlease_appinstance    ";CHIMERA_SMB_DIRLEASE=1;CHIMERA_SMB_PERSISTENT=1;CHIMERA_SMB_MULTICHANNEL=1")
@@ -5182,10 +5183,10 @@ set(SMBTORTURE_ISOLATE_SUITES
     smb2.oplock
     # smb2.replay must ALSO stay per-subtest for a second, non-timing reason: the
     # driver selects the replay-vs-pending-create profile per subtest name
-    # (smb_replay_pending_windows for dhv2-pending*-windows, default for
-    # *-sane), and those two profiles cannot coexist in one daemon.  A
-    # consolidated run would put every subtest in whichever profile the batch
-    # happened to select and fail the other half.
+    # (server.protocols.smb.replay_pending_windows for dhv2-pending*-windows,
+    # default for *-sane), and those two profiles cannot coexist in one
+    # daemon.  A consolidated run would put every subtest in whichever profile
+    # the batch happened to select and fail the other half.
     smb2.replay
     # smb2.session needs per-subtest isolation: the anon-encryption* cases make
     # the test driver enable SMB3 transport encryption for the whole daemon, and

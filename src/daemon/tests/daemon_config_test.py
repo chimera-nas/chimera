@@ -34,6 +34,26 @@ def unused_ports(count):
             sock.close()
 
 
+def deep_merge(base, extra):
+    """Merge extra into base in place: a dict merges into a dict key by key,
+    any other value replaces what base holds."""
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            deep_merge(base[key], value)
+        else:
+            base[key] = value
+    return base
+
+
+# Logged once at startup when no protocol is enabled.
+NO_PROTOCOL = "No protocol is enabled: set server.protocols.<nfs|smb|s3|fuse>.enabled to serve"
+
+
+def protocol(name, settings):
+    """A fragment that sets settings in server.protocols.<name>."""
+    return {"server": {"protocols": {name: settings}}}
+
+
 def main():
     daemon = sys.argv[1]
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
@@ -49,12 +69,17 @@ def main():
         env.update(TEMP=scratch, TMP=scratch)
         config_path = root / "config.json"
 
-        def write_config(exports, extra_server=None, sections=None):
+        def write_config(exports, extra=None, sections=None):
             config = {
                 "common": {"huge_pages": False, "sync_delegation_threads": 2},
                 "server": {
-                    "threads": 2, "nfs_enabled": True, "nfs_port": nfs_port,
-                    "data_server": True, "external_portmap": True,
+                    "threads": 2,
+                    "protocols": {
+                        "nfs": {
+                            "enabled": True, "port": nfs_port, "data_server": True,
+                            "versions": {"3": {"external_portmap": True}},
+                        },
+                    },
                     "rest_http_port": http_port, "rest_auth_enabled": False,
                     "metrics_port": 0, "state_dir": state.as_posix(),
                 },
@@ -62,7 +87,8 @@ def main():
                 "mounts": {"data": {"module": "memfs", "path": "fs0"}},
                 "exports": exports,
             }
-            config["server"].update(extra_server or {})
+            # A case's fragment, merged into the whole document.
+            deep_merge(config, extra or {})
             # Whole top-level sections (filesystems, mounts) replaced by a case.
             config.update(sections or {})
             config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -73,139 +99,238 @@ def main():
                 for suffix in ("crt", "key"):
                     Path(f"/tmp/chimera-rest-{pid}.{suffix}").unlink(missing_ok=True)
 
+        def wait_for_rest(proc):
+            """Poll GET /api/v1/exports until it answers 200; return the body."""
+            deadline = time.monotonic() + 60
+            while True:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"daemon exited during startup: {proc.returncode}")
+                try:
+                    with opener.open(
+                        f"http://127.0.0.1:{http_port}/api/v1/exports", timeout=2
+                    ) as response:
+                        assert response.status == 200, response.status
+                        return json.load(response)
+                except (OSError, urllib.error.URLError):
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
+
+        def shutdown(proc):
+            proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
+            assert proc.wait(timeout=30) == 0, "daemon shutdown failed"
+            print("PASS: orderly daemon shutdown", flush=True)
+
         # Preserve every malformed-config case from the original shell test.
+        # The old squash spellings and the old "options" key are refused, not
+        # ignored: ignoring them would serve the export unsquashed or
+        # read-write.
         bad_exports = [
-            ("legacy options", {"path": "/data", "options": "ro"}),
-            ("invalid access", {"path": "/data", "access": "readonly"}),
-            ("invalid squash", {"path": "/data", "squash": "rootsquash"}),
-            ("string root_squash", {"path": "/data", "root_squash": "true"}),
-            ("integer all_squash", {"path": "/data", "all_squash": 1}),
-            ("string no_root_squash", {"path": "/data", "no_root_squash": "yes"}),
-            ("export_id zero", {"path": "/data", "export_id": 0}),
-            ("export_id overflow", {"path": "/data", "export_id": 65536}),
-            ("non-integer export_id", {"path": "/data", "export_id": "abc"}),
-            ("unknown sec flavor", {"path": "/data", "sec": ["krb5x"]}),
-            ("non-array sec", {"path": "/data", "sec": "krb5"}),
-            ("non-string sec entry", {"path": "/data", "sec": [5]}),
-            ("missing path", {}),
-            ("negative anonuid", {"path": "/data", "anonuid": -1}),
+            ("legacy options", {"path": "/data", "options": "ro"},
+             "config: exports./e.options: unknown parameter"),
+            ("invalid access", {"path": "/data", "access": "readonly"}, None),
+            ("invalid squash", {"path": "/data", "squash": "rootsquash"},
+             "Invalid export '/e' squash value"),
+            ("squash synonym", {"path": "/data", "squash": "root_squash"},
+             "Invalid export '/e' squash value"),
+            ("root_squash key", {"path": "/data", "root_squash": True},
+             "config: exports./e.root_squash: unknown parameter"),
+            ("all_squash key", {"path": "/data", "all_squash": True},
+             "config: exports./e.all_squash: unknown parameter"),
+            ("no_root_squash key", {"path": "/data", "no_root_squash": True},
+             "config: exports./e.no_root_squash: unknown parameter"),
+            ("unknown export key", {"path": "/data", "acess": "ro"},
+             "config: exports./e.acess: unknown parameter"),
+            ("export_id zero", {"path": "/data", "export_id": 0}, None),
+            ("export_id overflow", {"path": "/data", "export_id": 65536}, None),
+            ("non-integer export_id", {"path": "/data", "export_id": "abc"}, None),
+            ("unknown sec flavor", {"path": "/data", "sec": ["krb5x"]}, None),
+            ("non-array sec", {"path": "/data", "sec": "krb5"}, None),
+            ("non-string sec entry", {"path": "/data", "sec": [5]}, None),
+            ("missing path", {}, None),
+            ("negative anonuid", {"path": "/data", "anonuid": -1}, None),
         ]
-        # Each case: name, exports, server overrides, replaced top-level
-        # sections, and the error line the rejection must log (None for the
-        # export cases, which only check the exit status).
-        cases = [(name, {"/e": export}, {}, None, None) for name, export in bad_exports]
+        # Each case: name, exports, a fragment merged into the document,
+        # replaced top-level sections, and the error line (or lines) the
+        # rejection must log (None for the export cases that only check the
+        # exit status).
+        cases = [(name, {"/e": export}, None, None, expect)
+                 for name, export, expect in bad_exports]
+        multichannel = "config: server.protocols.smb.multichannel: "
         cases.extend([
             ("duplicate export_id", {
                 "/e1": {"path": "/data", "export_id": 7},
                 "/e2": {"path": "/data", "export_id": 7},
-            }, {}, None, None),
-            ("nfs_max_exports zero", {"/e": {"path": "/data"}},
-             {"nfs_max_exports": 0}, None, None),
+            }, None, None, None),
+            ("max_exports zero", {"/e": {"path": "/data"}},
+             protocol("nfs", {"max_exports": 0}), None,
+             "config: server.protocols.nfs.max_exports: expected an integer 1..65535"),
             # The mount names a memfs filesystem that was never declared, so
             # it fails; serving /e over the missing root must not be the
             # fallback.
-            ("failed mount", {"/e": {"path": "/data"}}, {},
+            ("failed mount", {"/e": {"path": "/data"}}, None,
              {"mounts": {"data": {"module": "memfs", "path": "fs_missing"}}},
              "Failed to mount memfs://fs_missing to /data"),
             # Rejected before the mount is attempted, which would otherwise
             # dereference the missing string.
-            ("mount without module", {"/e": {"path": "/data"}}, {},
+            ("mount without module", {"/e": {"path": "/data"}}, None,
              {"mounts": {"data": {"path": "fs0"}}},
              "Mount data missing module"),
-            ("mount without path", {"/e": {"path": "/data"}}, {},
+            ("mount without path", {"/e": {"path": "/data"}}, None,
              {"mounts": {"data": {"module": "memfs"}}},
              "Mount data missing path"),
             # A filesystem that cannot be created is fatal, and the exit must
             # be a clean 1: plain exit() here runs libevpl's atexit cleanup
             # under live service threads and aborts (134).
-            ("mkfs unknown module", {"/e": {"path": "/data"}}, {},
+            ("mkfs unknown module", {"/e": {"path": "/data"}}, None,
              {"filesystems": {"fs0": {"module": "memfs"}, "bad": {"module": "memf"}}},
              "Failed to create filesystem bad in module memf"),
             # nfs is registered on every platform and holds no named
             # filesystems (linux, the obvious choice, exists only on Linux).
-            ("mkfs unsupported by module", {"/e": {"path": "/data"}}, {},
+            ("mkfs unsupported by module", {"/e": {"path": "/data"}}, None,
              {"filesystems": {"fs0": {"module": "memfs"}, "bad": {"module": "nfs"}}},
              "Failed to create filesystem bad in module nfs"),
             # Malformed even though no mount names it, so it is not caught
             # later as a failed mount.
-            ("filesystem without module", {"/e": {"path": "/data"}}, {},
+            ("filesystem without module", {"/e": {"path": "/data"}}, None,
              {"filesystems": {"fs0": {"module": "memfs"}, "orphan": {}}},
              "Filesystem orphan missing module"),
-            # smb_multichannel must be an array of interface objects. An object
+            # multichannel must be an array of interface objects. An object
             # here used to be ignored silently, so multichannel was never
             # advertised and nothing said why.
-            ("smb_multichannel object", {"/e": {"path": "/data"}},
-             {"smb_multichannel": {"address": "127.0.0.1", "speed": 10}}, None,
-             "smb_multichannel must be an array"),
-            ("smb_multichannel non-object entry", {"/e": {"path": "/data"}},
-             {"smb_multichannel": ["127.0.0.1"]}, None,
-             "interface 0 is not an object"),
+            ("multichannel object", {"/e": {"path": "/data"}},
+             protocol("smb", {"multichannel": {"address": "127.0.0.1", "speed": 10}}),
+             None, multichannel + "must be an array of interface objects"),
+            ("multichannel non-object entry", {"/e": {"path": "/data"}},
+             protocol("smb", {"multichannel": ["127.0.0.1"]}), None,
+             multichannel + "interface 0 is not an object"),
             # The daemon keeps the interfaces in a fixed 16-entry array.
-            ("smb_multichannel too many interfaces", {"/e": {"path": "/data"}},
-             {"smb_multichannel": [{"address": "127.0.0.1", "speed": 10}] * 17},
-             None, "at most 16 interfaces"),
+            ("multichannel too many interfaces", {"/e": {"path": "/data"}},
+             protocol("smb", {"multichannel": [{"address": "127.0.0.1", "speed": 10}] * 17}),
+             None, multichannel + "at most 16 interfaces are supported"),
             # rss and rdma are booleans; a string would silently read as false.
-            ("smb_multichannel string rss", {"/e": {"path": "/data"}},
-             {"smb_multichannel": [{"address": "127.0.0.1", "speed": 10, "rss": "true"}]},
-             None, "rss and rdma on interface 0 must be booleans"),
-            ("smb_multichannel integer rdma", {"/e": {"path": "/data"}},
-             {"smb_multichannel": [{"address": "127.0.0.1", "speed": 10, "rdma": 1}]},
-             None, "rss and rdma on interface 0 must be booleans"),
+            ("multichannel string rss", {"/e": {"path": "/data"}},
+             protocol("smb", {"multichannel": [
+                 {"address": "127.0.0.1", "speed": 10, "rss": "true"}]}),
+             None, multichannel + "rss and rdma on interface 0 must be booleans"),
+            ("multichannel integer rdma", {"/e": {"path": "/data"}},
+             protocol("smb", {"multichannel": [
+                 {"address": "127.0.0.1", "speed": 10, "rdma": 1}]}),
+             None, multichannel + "rss and rdma on interface 0 must be booleans"),
             # speed is an integer in Gbps, 1..1000000. The upper bound is a
             # sanity cap rather than an overflow limit: 10 GbE typed in bps
             # (10^10) is out of range even though 10^10 * 10^9 still fits
             # the 64-bit LinkSpeed.
-            ("smb_multichannel speed in bps", {"/e": {"path": "/data"}},
-             {"smb_multichannel": [{"address": "127.0.0.1", "speed": 10000000000}]},
-             None, "speed on interface 0 must be an integer in Gbps"),
-            ("smb_multichannel missing speed", {"/e": {"path": "/data"}},
-             {"smb_multichannel": [{"address": "127.0.0.1"}]},
-             None, "speed on interface 0 must be an integer in Gbps"),
+            ("multichannel speed in bps", {"/e": {"path": "/data"}},
+             protocol("smb", {"multichannel": [
+                 {"address": "127.0.0.1", "speed": 10000000000}]}),
+             None, multichannel + "speed on interface 0 must be an integer in Gbps"),
+            ("multichannel missing speed", {"/e": {"path": "/data"}},
+             protocol("smb", {"multichannel": [{"address": "127.0.0.1"}]}),
+             None, multichannel + "speed on interface 0 must be an integer in Gbps"),
         ])
         # Each side of the speed range and each non-integer form.
         for label, speed in [("zero", 0), ("above cap", 1000001), ("negative", -1),
                              ("real", 10.0), ("string", "10")]:
-            cases.append((f"smb_multichannel speed {label}", {"/e": {"path": "/data"}},
-                          {"smb_multichannel": [{"address": "127.0.0.1", "speed": speed}]},
-                          None, "speed on interface 0 must be an integer in Gbps"))
+            cases.append((f"multichannel speed {label}", {"/e": {"path": "/data"}},
+                          protocol("smb", {"multichannel": [
+                              {"address": "127.0.0.1", "speed": speed}]}),
+                          None, multichannel + "speed on interface 0 must be an integer in Gbps"))
         cases.extend([
-            ("smb_multichannel missing address", {"/e": {"path": "/data"}},
-             {"smb_multichannel": [{"speed": 10}]},
-             None, "address on interface 0 must be a string"),
-            ("smb_multichannel integer address", {"/e": {"path": "/data"}},
-             {"smb_multichannel": [{"address": 5, "speed": 10}]},
-             None, "address on interface 0 must be a string"),
+            ("multichannel missing address", {"/e": {"path": "/data"}},
+             protocol("smb", {"multichannel": [{"speed": 10}]}),
+             None, multichannel + "address on interface 0 must be a string"),
+            ("multichannel integer address", {"/e": {"path": "/data"}},
+             protocol("smb", {"multichannel": [{"address": 5, "speed": 10}]}),
+             None, multichannel + "address on interface 0 must be a string"),
         ])
-        # smb_encryption is a security setting: a typo must stop the daemon
-        # rather than leave encryption off, and an integer outside 0-2 must
-        # not quietly become a mode.  3 meant "required" before "available"
-        # existed, so it is refused rather than read as "available".
+        # encryption is a security setting: a typo must stop the daemon
+        # rather than leave encryption off.  Only the four mode names are
+        # accepted: a boolean, an integer and the synonyms "on" and
+        # "disabled" are refused, not read as a mode.
         for label, value in [("unknown string", "requried"), ("integer 3", 3),
                              ("integer 4", 4),
                              ("integer -1", -1), ("real", 1.0),
-                             ("object", {"mode": "required"})]:
-            cases.append((f"smb_encryption {label}", {"/e": {"path": "/data"}},
-                          {"smb_encryption": value}, None,
-                          "Invalid smb_encryption value"))
+                             ("object", {"mode": "required"}),
+                             ("boolean", True), ("integer 1", 1), ("integer 0", 0),
+                             ("on", "on"), ("disabled", "disabled")]:
+            cases.append((f"encryption {label}", {"/e": {"path": "/data"}},
+                          protocol("smb", {"encryption": value}), None,
+                          "config: server.protocols.smb.encryption: invalid value"))
         # The same for the cipher list: a misspelt cipher must not quietly
         # drop out of it, and a list that leaves encryption on with no cipher
         # to encrypt with is a contradiction, not a configuration.
+        ciphers = "config: server.protocols.smb.encryption_ciphers: "
         for label, value, expect in [
-                ("unknown name", ["AES-128-GMC"], "Invalid smb_encryption_ciphers entry"),
-                ("non-string entry", [5], "Invalid smb_encryption_ciphers entry"),
-                ("string", "AES-128-GCM", "Invalid smb_encryption_ciphers"),
-                ("empty", [], "smb_encryption_ciphers allows no cipher")]:
-            cases.append((f"smb_encryption_ciphers {label}", {"/e": {"path": "/data"}},
-                          {"smb_encryption": "required", "smb_encryption_ciphers": value},
+                ("unknown name", ["AES-128-GMC"], ciphers + "invalid entry"),
+                ("non-string entry", [5], ciphers + "invalid entry"),
+                ("string", "AES-128-GCM", ciphers + "expected an array of cipher names"),
+                ("empty", [], ciphers + "allows no cipher")]:
+            cases.append((f"encryption_ciphers {label}", {"/e": {"path": "/data"}},
+                          protocol("smb", {"encryption": "required",
+                                           "encryption_ciphers": value}),
                           None, expect))
-        # With smb_encryption off, a share marked encrypt_data still needs a
+        # With encryption off, a share marked encrypt_data still needs a
         # cipher: an empty list would leave it unreachable.
-        cases.append(("smb_encryption_ciphers empty, off, encrypt_data share",
+        cases.append(("encryption_ciphers empty, off, encrypt_data share",
                       {"/e": {"path": "/data"}},
-                      {"smb_enabled": True, "smb_encryption": "off",
-                       "smb_encryption_ciphers": []},
+                      protocol("smb", {"enabled": True, "encryption": "off",
+                                       "encryption_ciphers": []}),
                       {"shares": {"enc": {"path": "/data", "encrypt_data": True}}},
-                      "smb_encryption_ciphers allows no cipher"))
+                      ciphers + "allows no cipher"))
+        # The other keys that refuse to start on a bad value.
+        cases.extend([
+            ("min_dialect 4.0", {"/e": {"path": "/data"}},
+             protocol("smb", {"min_dialect": "4.0"}), None,
+             "config: server.protocols.smb.min_dialect: invalid value"),
+            ("versions.3.enabled string", {"/e": {"path": "/data"}},
+             protocol("nfs", {"versions": {"3": {"enabled": "false"}}}), None,
+             "config: server.protocols.nfs.versions.3.enabled: expected a boolean"),
+            ("clientid_allocator string", {"/e": {"path": "/data"}},
+             protocol("nfs", {"versions": {"4": {"clientid_allocator": "test"}}}), None,
+             "config: server.protocols.nfs.versions.4.clientid_allocator: "
+             "expected a JSON object"),
+            # The walk goes on past a key that refuses to start, so one run
+            # reports every problem in the file before the daemon exits.  The
+            # mistyped fuse key comes after smb in the file, so it is walked
+            # after the fatal one.
+            ("fatal and logged-only both logged", {"/e": {"path": "/data"}},
+             deep_merge(protocol("smb", {"encryption": "bogus"}),
+                        protocol("fuse", {"io_uring": "yes"})), None,
+             ("config: server.protocols.smb.encryption: invalid value",
+              "config: server.protocols.fuse.io_uring: expected a boolean, got a string")),
+            # An unknown key anywhere under server.protocols refuses to start:
+            # a misspelt key would otherwise leave its setting at the default,
+            # here encryption off.
+            ("unknown key under protocols", {"/e": {"path": "/data"}},
+             protocol("smb", {"encrytpion": "required"}), None,
+             "config: server.protocols.smb.encrytpion: unknown parameter"),
+            ("unknown protocol block", {"/e": {"path": "/data"}},
+             protocol("nsf", {"enabled": True}), None,
+             "config: server.protocols.nsf: unknown parameter"),
+            ("unknown key in a multichannel interface", {"/e": {"path": "/data"}},
+             protocol("smb", {"multichannel": [
+                 {"address": "127.0.0.1", "speed": 10, "rmda": True}]}), None,
+             "config: server.protocols.smb.multichannel.0.rmda: unknown parameter"),
+            # An old-form file that declares exports: its flat keys are
+            # unknown parameters, NFS stays off, and the exports refuse to
+            # start rather than go unserved.
+            ("old form with exports", {"/e": {"path": "/data"}}, None,
+             {"server": {
+                 "threads": 2, "nfs_enabled": True, "nfs_port": nfs_port,
+                 "rest_http_port": http_port, "rest_auth_enabled": False,
+                 "metrics_port": 0, "state_dir": state.as_posix(),
+             }},
+             ("config: server.nfs_enabled: unknown parameter",
+              "Config declares NFS exports but server.protocols.nfs.enabled is false")),
+            # The export keys are checked with the server section, before a
+            # fatal problem in either stops the daemon.
+            ("fatal server value and unknown export key both logged",
+             {"/e": {"path": "/data", "acess": "ro"}},
+             protocol("smb", {"encryption": "bogus"}), None,
+             ("config: server.protocols.smb.encryption: invalid value",
+              "config: exports./e.acess: unknown parameter")),
+        ])
         for name, exports, extra, sections, expect in cases:
             write_config(exports, extra, sections)
             with subprocess.Popen(
@@ -230,10 +355,11 @@ def main():
                     # status alone does not show the config was rejected.
                     if "Sanitizer" in text:
                         raise AssertionError(f"{name}: sanitizer report\n{text}")
-                    if expect is not None and expect not in text:
-                        raise AssertionError(
-                            f"{name}: rejected without logging {expect!r}\n{text}"
-                        )
+                    for line in (expect,) if isinstance(expect, str) else expect or ():
+                        if line not in text:
+                            raise AssertionError(
+                                f"{name}: rejected without logging {line!r}\n{text}"
+                            )
                     print(f"PASS: {name} rejected", flush=True)
                 finally:
                     if proc.poll() is None:
@@ -241,8 +367,8 @@ def main():
                         proc.communicate()
                     remove_certificates(proc.pid)
 
-        # A full smb_multichannel list at every accepted boundary must start:
-        # 16 interfaces, speeds 1 and 1000000, rss both ways and one IPv6
+        # A full multichannel list at every accepted boundary must start: 16
+        # interfaces, speeds 1 and 1000000, rss both ways and one IPv6
         # address. SMB stays disabled and rdma false, so nothing listens on
         # these addresses; only the parse is exercised.
         smb_nics = [
@@ -254,36 +380,40 @@ def main():
         smb_nics[15]["address"] = "2001:db8::1"
 
         # Lexical ordering must not let an automatic ID steal the pinned ID.
-        # smb_encryption "available" rides along: the startup line naming the
+        # encryption "available" rides along: the startup line naming the
         # mode shows it was read as available.
-        # So does an smb_encryption_ciphers list without AES-128-CCM, names in
+        # So does an encryption_ciphers list without AES-128-CCM, names in
         # either case: the startup notice that SMB 3.0 and 3.0.2 cannot
         # encrypt shows the list was read.
+        # So do problems that are logged without stopping the daemon: a
+        # string or an integer where the row wants another type, and an
+        # unknown key outside server.protocols, here a delegation key under
+        # server rather than common.
+        logged = [
+            "config: server.protocols.nfs.versions.4.lease_time: "
+            "expected an integer, got a string",
+            "config: server.protocols.smb.compression: expected a boolean, got an integer",
+            "config: server.sync_delegation_threads: unknown parameter",
+        ]
         write_config({
-            "/a_auto": {"path": "/data", "root_squash": True},
+            "/a_auto": {"path": "/data", "squash": "root"},
             "/b_pinned": {"path": "/data", "export_id": 1, "sec": ["krb5"]},
-        }, {"smb_multichannel": smb_nics, "smb_encryption": "available",
-            "smb_encryption_ciphers": ["AES-256-GCM", "aes-256-ccm"]})
+        }, {"server": {
+            "sync_delegation_threads": 2,
+            "protocols": {
+                "nfs": {"versions": {"4": {"lease_time": "90"}}},
+                "smb": {"multichannel": smb_nics, "encryption": "available",
+                        "encryption_ciphers": ["AES-256-GCM", "aes-256-ccm"],
+                        "compression": 1},
+            },
+        }})
         with (root / "daemon.log").open("w+b") as log:
             proc = subprocess.Popen(
                 [daemon, "-c", str(config_path)], stdout=log, stderr=log,
                 env=env, creationflags=flags,
             )
             try:
-                deadline = time.monotonic() + 60
-                while True:
-                    if proc.poll() is not None:
-                        raise RuntimeError(f"valid config exited: {proc.returncode}")
-                    try:
-                        with opener.open(
-                            f"http://127.0.0.1:{http_port}/api/v1/exports", timeout=2
-                        ) as response:
-                            body = json.load(response)
-                        break
-                    except (OSError, urllib.error.URLError):
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.1)
+                body = wait_for_rest(proc)
                 exports = {export["name"]: export for export in body}
                 assert exports["/b_pinned"]["export_id"] == 1, body
                 assert exports["/a_auto"]["export_id"] == 2, body
@@ -295,21 +425,70 @@ def main():
                     config = json.load(response)
                 assert config["exports"]["/b_pinned"]["sec"] == ["krb5"], config
                 print("PASS: export IDs, squash and sec round-trip", flush=True)
-                proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
-                assert proc.wait(timeout=30) == 0, "daemon shutdown failed"
-                print("PASS: orderly daemon shutdown", flush=True)
+                shutdown(proc)
                 # Only the 1000000 Gbps interface reads like a Mbps-era value.
                 log.seek(0)
                 text = log.read().decode("utf-8", errors="replace")
                 assert text.count("is above any current link rate") == 1, text
                 assert "interface 1 speed 1000000 Gbps" in text, text
-                print("PASS: smb_multichannel boundaries accepted", flush=True)
-                assert "Invalid smb_encryption value" not in text, text
+                print("PASS: multichannel boundaries accepted", flush=True)
+                assert "config: server.protocols.smb.encryption:" not in text, text
                 assert "SMB encryption: available" in text, text
-                print("PASS: smb_encryption \"available\" accepted", flush=True)
-                assert "Invalid smb_encryption_ciphers" not in text, text
+                print("PASS: encryption \"available\" accepted", flush=True)
+                assert "config: server.protocols.smb.encryption_ciphers:" not in text, text
                 assert "SMB 3.0 and 3.0.2 clients cannot encrypt" in text, text
-                print("PASS: smb_encryption_ciphers accepted", flush=True)
+                print("PASS: encryption_ciphers accepted", flush=True)
+                for line in logged:
+                    assert line in text, f"{line!r} not logged\n{text}"
+                assert NO_PROTOCOL not in text, text
+                print("PASS: logged problems do not stop startup", flush=True)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                log.seek(0)
+                print(log.read().decode("utf-8", errors="replace"))
+                remove_certificates(proc.pid)
+
+        # A configuration in the old flat form that declares no shares,
+        # exports, buckets or FUSE mounts starts, reports each flat key it no
+        # longer reads, and serves no protocol: NFS is opt-in, and its switch
+        # now lives in server.protocols.nfs.  (One that declares exports
+        # refuses to start; see "old form with exports".)  The port is also
+        # set in the new place, so any NFS listener would land on the probed
+        # port: the refused connect then shows the old switch is not
+        # honoured.
+        config_path.write_text(json.dumps({
+            "common": {"huge_pages": False},
+            "server": {
+                "threads": 2, "nfs_enabled": True, "nfs_port": nfs_port,
+                "protocols": {"nfs": {"port": nfs_port}},
+                "rest_http_port": http_port, "rest_auth_enabled": False,
+                "metrics_port": 0, "state_dir": state.as_posix(),
+            },
+        }), encoding="utf-8")
+        with (root / "old-form.log").open("w+b") as log:
+            proc = subprocess.Popen(
+                [daemon, "-c", str(config_path)], stdout=log, stderr=log,
+                env=env, creationflags=flags,
+            )
+            try:
+                wait_for_rest(proc)
+                try:
+                    socket.create_connection(("127.0.0.1", nfs_port), timeout=5).close()
+                except ConnectionRefusedError:
+                    pass
+                else:
+                    raise AssertionError(f"old-form config serves NFS on {nfs_port}")
+                shutdown(proc)
+                log.seek(0)
+                text = log.read().decode("utf-8", errors="replace")
+                for key in ("nfs_enabled", "nfs_port"):
+                    line = f"config: server.{key}: unknown parameter"
+                    assert line in text, f"{line!r} not logged\n{text}"
+                # Serving nothing is said once, in so many words.
+                assert text.count(NO_PROTOCOL) == 1, f"{NO_PROTOCOL!r} not logged once\n{text}"
+                print("PASS: old form starts and serves nothing", flush=True)
             finally:
                 if proc.poll() is None:
                     proc.kill()

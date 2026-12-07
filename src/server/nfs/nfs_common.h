@@ -430,7 +430,8 @@ struct chimera_server_nfs_shared {
     evpl_mutex_t                        exports_lock;
     int                                 num_exports;
     /* Concurrent-export count cap, snapshotted from the server config
-     * (nfs_max_exports) at init; enforced in chimera_nfs_add_export(). */
+     * (server.protocols.nfs.max_exports) at init; enforced in
+     * chimera_nfs_add_export(). */
     uint32_t                            max_exports;
     /* Direct id -> export index for O(1) per-request attribution.  Sized by
      * the wire-format id space (16-bit id in every file handle), not by the
@@ -471,8 +472,9 @@ struct chimera_server_nfs_shared {
     struct nfs_fh_keyring_state         nfs_fh_keyring;
 
     /* True once the RPCSEC_GSS (Kerberos) acceptor is installed, snapshotted
-     * from server.nfs_kerberos_enabled at init.  Security-flavor advertisement
-     * consults it so we never offer a flavor the RPC layer cannot accept. */
+     * from server.protocols.nfs.auth.kerberos_enabled at init.
+     * Security-flavor advertisement consults it so we never offer a flavor
+     * the RPC layer cannot accept. */
     int                                 gss_enabled;
 
     struct chimera_nfs_mount_entry     *mount_entries;
@@ -497,10 +499,11 @@ struct chimera_server_nfs_shared {
     /* Stable identity of this server instance among any peers sharing the same
      * backing KV store.  Namespaces every persisted record and the stateid
      * epoch so N instances over one store never collide and each reloads only
-     * its own state.  From server.nfs4_node_id, else derived from the machine
-     * name (see nfs_server_init).  Range 1..0xFFFE.  Client IDs are not
-     * namespaced by it: they come from the client ID allocator's grant, and
-     * the Type 1 CHIMERA_NODE_ID (1..1023) is a different, unrelated node id. */
+     * its own state.  From server.protocols.nfs.node_id, else derived from
+     * the machine name (see nfs_server_init).  Range 1..0xFFFE.  Client IDs
+     * are not namespaced by it: they come from the client ID allocator's
+     * grant, and the Type 1 CHIMERA_NODE_ID (1..1023) is a different,
+     * unrelated node id. */
     uint16_t                            node_id;
 
     /* Lease management (Phase 3).  Set from defaults at init; future
@@ -1131,10 +1134,11 @@ chimera_nfs_fill_secinfo(
 
     /* RFC 7530 §3.2.1.1 / §16.31: SECINFO must report flavors the server will
      * actually accept.  Without the Kerberos acceptor installed (default:
-     * server.nfs_kerberos_enabled is off) an RPCSEC_GSS client would be
-     * rejected at the RPC layer, so suppress the krb5 triples -- but only when
-     * AUTH_SYS survives, since an export explicitly configured for GSS alone
-     * must not be silently downgraded to an empty (or AUTH_SYS) list. */
+     * server.protocols.nfs.auth.kerberos_enabled is off) an RPCSEC_GSS
+     * client would be rejected at the RPC layer, so suppress the krb5 triples
+     * -- but only when AUTH_SYS survives, since an export explicitly
+     * configured for GSS alone must not be silently downgraded to an empty
+     * (or AUTH_SYS) list. */
     if (!gss_enabled && (mask & CHIMERA_NFS_SEC_SYS)) {
         mask &= ~(CHIMERA_NFS_SEC_KRB5 | CHIMERA_NFS_SEC_KRB5I |
                   CHIMERA_NFS_SEC_KRB5P);

@@ -95,9 +95,14 @@ def main(daemon):
         config = {
             "common": {"huge_pages": False, "sync_delegation_threads": 1},
             "server": {
-                "threads": 2, "nfs_enabled": True, "nfs_port": nfs_port,
-                "nfs3_disabled": True, "data_server": True, "external_portmap": True,
-                "smb_enabled": False, "s3_enabled": False,
+                "threads": 2,
+                "protocols": {
+                    "nfs": {
+                        "enabled": True, "port": nfs_port, "data_server": True,
+                        "versions": {"3": {"enabled": False, "external_portmap": True}},
+                    },
+                    "smb": {"enabled": False}, "s3": {"enabled": False},
+                },
                 "rest_http_port": rest_port, "rest_auth_enabled": False,
                 "metrics_port": 0, "state_dir": root.as_posix(),
             },

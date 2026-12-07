@@ -163,7 +163,7 @@ chimera_nfs4_open_deleg_none(
  * the OPEN response.  A read open is offered an OPEN_DELEGATE_READ; an open
  * that requests write access is offered an OPEN_DELEGATE_WRITE.  A delegation
  * is granted only when:
- *   - the nfs4_delegations config knob is on,
+ *   - the server.protocols.nfs.versions.4.delegations config knob is on,
  *   - this is a normal open (CLAIM_NULL / CLAIM_FH, not a reclaim),
  *   - the client's callback path has been validated (CB_NULL probe UP), and
  *   - no conflicting access is present on the file (a write delegation also

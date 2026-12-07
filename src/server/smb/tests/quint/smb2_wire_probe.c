@@ -55,8 +55,8 @@
  * as a bad token (MS-NLMP 3.2.5.1.2) rather than keyed with the wrong key.
  * W12 is the allowed side of that refusal: no KEY_EXCH, no key, accepted.
  *
- * The E profiles pin each smb_encryption mode, as the server presents it and
- * as it answers:
+ * The E profiles pin each server.protocols.smb.encryption mode, as the server
+ * presents it and as it answers:
  *   E1, E2    off: no ENCRYPTION_CAPABILITIES context (3.1.1), no
  *             SMB2_GLOBAL_CAP_ENCRYPTION (3.0)
  *   E8, E12   off with a share marked encrypt_data: the cipher (3.1.1) or the
@@ -102,7 +102,8 @@
  *             FileFullEaInformation: disconnected, freeing the EA buffer the
  *             parse allocated
  *
- * The C profiles pin cipher selection against smb_encryption_ciphers:
+ * The C profiles pin cipher selection against
+ * server.protocols.smb.encryption_ciphers:
  *   C1-C3     3.1.1 takes the first cipher in the client's list that the
  *             server allows
  *   C4, C5    3.1.1 with nothing in common: the context carries cipher 0;
@@ -424,10 +425,10 @@ wire_io(
     CHECK(st == ST_SUCCESS, "%s: %s CLOSE -> 0x%08x", name, step, st);
 } /* wire_io */
 
-/* With smb_encryption off the server must not claim to encrypt: a 3.1.1
- * NEGOTIATE that carries an ENCRYPTION_CAPABILITIES context gets none back
- * (MS-SMB2 3.3.5.4: "If IsEncryptionSupported is FALSE, the server MUST
- * ignore the context"), and a 3.0 client that advertises
+/* With server.protocols.smb.encryption off the server must not claim to
+ * encrypt: a 3.1.1 NEGOTIATE that carries an ENCRYPTION_CAPABILITIES context
+ * gets none back (MS-SMB2 3.3.5.4: "If IsEncryptionSupported is FALSE, the
+ * server MUST ignore the context"), and a 3.0 client that advertises
  * SMB2_GLOBAL_CAP_ENCRYPTION does not get it echoed.  A client that sees
  * neither knows at NEGOTIATE that the server does not encrypt, instead of
  * encrypting anyway and being disconnected. */
@@ -489,10 +490,10 @@ run_encryption_off(void)
     smb2_env_stop(&env);
 } /* run_encryption_off */
 
-/* smb_encryption "available": the server offers encryption but does not ask
- * for it.  A client that encrypts on its own is answered encrypted; the
- * session is not marked ENCRYPT_DATA, so the same session's cleartext
- * requests are answered in cleartext. */
+/* server.protocols.smb.encryption "available": the server offers encryption
+ * but does not ask for it.  A client that encrypts on its own is answered
+ * encrypted; the session is not marked ENCRYPT_DATA, so the same session's
+ * cleartext requests are answered in cleartext. */
 static void
 run_encryption_available(const struct smb2_wire_profile *w)
 {
@@ -960,8 +961,9 @@ run_reconnect_other_dialect(void)
     smb2_env_stop(&env);
 } /* run_reconnect_other_dialect */
 
-/* smb_encryption_ciphers: the server selects from the client's list in the
- * client's order, skipping any cipher the setting leaves out. */
+/* server.protocols.smb.encryption_ciphers: the server selects from the
+ * client's list in the client's order, skipping any cipher the setting leaves
+ * out. */
 static void
 run_cipher_list(void)
 {

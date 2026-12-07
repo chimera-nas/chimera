@@ -56,8 +56,10 @@ with tempfile.TemporaryDirectory(prefix="chimera-daemon-log-file-") as scratch:
     config = {
         "common": {"huge_pages": False, "sync_delegation_threads": 1},
         "server": {
-            "threads": 1, "nfs_enabled": False, "smb_enabled": False,
-            "s3_enabled": False, "state_dir": root.as_posix(),
+            "threads": 1,
+            "protocols": {"nfs": {"enabled": False}, "smb": {"enabled": False},
+                          "s3": {"enabled": False}},
+            "state_dir": root.as_posix(),
             "metrics_port": free_port(),
         },
     }

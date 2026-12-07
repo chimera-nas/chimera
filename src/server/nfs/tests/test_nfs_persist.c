@@ -1734,10 +1734,10 @@ recovery_client(
 /*
  * The same zero-count hazard on the RECLAIM_COMPLETE path.  The NFS4ERR_DELAY
  * gates that would keep a client from getting this far during the load are
- * conditioned on server.nfs4_drc (default off), while the load itself runs
- * for any durable KV module: with the reply cache disabled a client whose
- * record has already streamed in can send its global RECLAIM_COMPLETE while
- * another client's record is still in flight.
+ * conditioned on server.protocols.nfs.versions.4.drc (default off), while the
+ * load itself runs for any durable KV module: with the reply cache disabled a
+ * client whose record has already streamed in can send its global
+ * RECLAIM_COMPLETE while another client's record is still in flight.
  *
  * Asserted through nfs_recovery_open_check, i.e. as the second client's
  * CLAIM_PREVIOUS sees it, not through the in_grace flag alone; the populated

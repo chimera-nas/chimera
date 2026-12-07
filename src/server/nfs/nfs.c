@@ -86,13 +86,14 @@ chimera_nfs_init_metrics(
 /*
  * Initialize the node's file-handle key.
  *
- * Honors the nfs_fh_sign config flag and resolves the 128-bit key in priority
- * order: an explicit 32-hex-char config key, then a key persisted under
- * state_dir, otherwise a freshly generated key that is persisted for next
- * time.  The key verifies V1 handles and seeds kid=1 of the fleet keyring,
- * which signs new handles: nodes sharing a KV store need no configured key,
- * and nodes with separate stores agree on kid=1 only if they share
- * nfs_fh_key.  Signing degrades to off if no key can be obtained.
+ * Honors the server.protocols.nfs.fh_sign config flag and resolves the
+ * 128-bit key in priority order: an explicit 32-hex-char config key, then a
+ * key persisted under state_dir, otherwise a freshly generated key that is
+ * persisted for next time.  The key verifies V1 handles and seeds kid=1 of
+ * the fleet keyring, which signs new handles: nodes sharing a KV store need
+ * no configured key, and nodes with separate stores agree on kid=1 only if
+ * they share server.protocols.nfs.fh_key.  Signing degrades to off if no key
+ * can be obtained.
  */
 static void
 nfs_fh_key_init(
@@ -117,7 +118,7 @@ nfs_fh_key_init(
          * fail verification on another.  Fail the same way a bad hex digit
          * does, loudly and with signing off. */
         if (strlen(hexkey) != 32) {
-            chimera_nfs_error("nfs_fh_key must be 32 hex chars (128-bit key), "
+            chimera_nfs_error("server.protocols.nfs.fh_key must be 32 hex chars (128-bit key), "
                               "got %zu; disabling FH signing",
                               strlen(hexkey));
             shared->fh_sign = 0;
@@ -127,7 +128,7 @@ nfs_fh_key_init(
         for (i = 0; i < 16; i++) {
             unsigned int byte;
             if (sscanf(hexkey + i * 2, "%2x", &byte) != 1) {
-                chimera_nfs_error("Invalid nfs_fh_key hex; disabling FH signing");
+                chimera_nfs_error("Invalid server.protocols.nfs.fh_key hex; disabling FH signing");
                 shared->fh_sign = 0;
                 return;
             }
@@ -193,9 +194,9 @@ nfs_clientid_env_uint(
  * Resolve the NFSv4 client ID allocator configuration (clientid_allocator.h).
  * The allocator never reads the environment; startup does, here:
  *
- *   1. server.nfs4_clientid_allocator, if configured, is used as given.  A
- *      JSON file holds a fixed Generation, so it is meant for tests, or for a
- *      supervisor that rewrites the file on every start;
+ *   1. server.protocols.nfs.versions.4.clientid_allocator, if configured, is
+ *      used as given.  A JSON file holds a fixed Generation, so it is meant for
+ *      tests, or for a supervisor that rewrites the file on every start;
  *   2. otherwise CHIMERA_NODE_ID / CHIMERA_INSTANCE / CHIMERA_GENERATION
  *      select local Type 1 (supervisor grant): all three must be present and
  *      decimal.  A unique Node ID and a fresh Generation on every start are
@@ -225,14 +226,15 @@ nfs_clientid_resolve_config(struct chimera_server_nfs_shared *shared)
 
     if (text) {
         if (have_env) {
-            chimera_nfs_fatal("server.nfs4_clientid_allocator and CHIMERA_NODE_ID/"
+            chimera_nfs_fatal("server.protocols.nfs.versions.4.clientid_allocator and CHIMERA_NODE_ID/"
                               "INSTANCE/GENERATION are both set; configure one.  The "
                               "file's Generation is fixed, so it would reissue the "
                               "same client IDs on every restart");
         }
         cfg = json_loads(text, 0, &err);
         if (!cfg) {
-            chimera_nfs_fatal("nfs4_clientid_allocator is not valid JSON: %s", err.text);
+            chimera_nfs_fatal("server.protocols.nfs.versions.4.clientid_allocator is not valid JSON: %s",
+                              err.text);
         }
     } else if (have_env) {
         uint64_t node, instance, generation;
@@ -253,7 +255,7 @@ nfs_clientid_resolve_config(struct chimera_server_nfs_shared *shared)
     } else {
         chimera_nfs_error("No NFSv4 client ID namespace: set CHIMERA_NODE_ID, "
                           "CHIMERA_INSTANCE and CHIMERA_GENERATION (supervisor grant) "
-                          "or configure server.nfs4_clientid_allocator");
+                          "or configure server.protocols.nfs.versions.4.clientid_allocator");
         return NULL;
     }
     chimera_nfs_fatal_if(!cfg, "NFSv4 client ID allocator: out of memory");
@@ -267,7 +269,7 @@ nfs_clientid_resolve_config(struct chimera_server_nfs_shared *shared)
 
         if (backend && strcmp(backend, "test") == 0 &&
             !(optin && strcmp(optin, "1") == 0)) {
-            chimera_nfs_fatal("nfs4_clientid_allocator: the \"test\" backend is for "
+            chimera_nfs_fatal("server.protocols.nfs.versions.4.clientid_allocator: the \"test\" backend is for "
                               "the test suite only (it needs "
                               "CHIMERA_CLIENTID_TEST_BACKEND=1)");
         }
@@ -466,8 +468,8 @@ nfs_server_init(
     shared->portmap_hostname[0] = '\0';
     if (portmap_hostname) {
         if (external_portmap) {
-            chimera_nfs_info("portmap_hostname '%s' is ignored because "
-                             "external_portmap is enabled",
+            chimera_nfs_info("server.protocols.nfs.versions.3.portmap_hostname '%s' is ignored "
+                             "because server.protocols.nfs.versions.3.external_portmap is enabled",
                              portmap_hostname);
         } else {
             if (!data_server && !nfs3_disabled) {
@@ -482,13 +484,14 @@ nfs_server_init(
 
     shared->vfs = vfs;
 
-    /* Resolve this instance's node_id: explicit server.nfs4_node_id wins; else
-     * derive a stable id from the machine name (hostname + /etc/machine-id),
-     * folded into 1..0xFFFE.  This namespaces every persisted KV record and the
-     * stateid epoch, so N instances sharing one backing store never collide and
-     * each reloads only its own state.  It does not namespace client IDs: those
-     * come from the client ID allocator's grant, whose Type 1 CHIMERA_NODE_ID
-     * (1..1023) is unrelated to this node_id despite the name. */
+    /* Resolve this instance's node_id: explicit server.protocols.nfs.node_id
+     * wins; else derive a stable id from the machine name (hostname +
+     * /etc/machine-id), folded into 1..0xFFFE.  This namespaces every
+     * persisted KV record and the stateid epoch, so N instances sharing one
+     * backing store never collide and each reloads only its own state.  It
+     * does not namespace client IDs: those come from the client ID
+     * allocator's grant, whose Type 1 CHIMERA_NODE_ID (1..1023) is unrelated
+     * to this node_id despite the name. */
     {
         int cfg_node = chimera_server_config_get_nfs4_node_id(config);
 
@@ -712,8 +715,8 @@ nfs_server_init(
     /* The NFSv4.0 reply cache is always installed.  It is keyed per connection,
      * so it is bounded by the connections that are open and there is nothing to
      * opt out of; a server without it would answer a retransmitted CREATE with
-     * NFS4ERR_EXIST.  server.nfs4_drc gates NFSv4.1 reply-cache persistence and
-     * has no bearing here. */
+     * NFS4ERR_EXIST.  server.protocols.nfs.versions.4.drc gates NFSv4.1
+     * reply-cache persistence and has no bearing here. */
     nfs4_v40_drc_install(shared);
     evpl_mutex_init(&shared->nfs4_pnfs_devcache.lock, NULL);
     shared->nfs4_pnfs_devcache.count = 0;
@@ -754,7 +757,7 @@ nfs_server_init(
 
         if (cfg_node <= 0 || cfg_node >= 0xFFFF) {
             chimera_nfs_info("NFSv4 client recovery is persisted with a derived "
-                             "node_id: pin nfs4_node_id, or clients lose "
+                             "node_id: pin server.protocols.nfs.node_id, or clients lose "
                              "reclaim across an upgrade or a hostname change");
         }
     }
@@ -783,7 +786,7 @@ nfs_server_init(
         if (cfg_node <= 0 || cfg_node >= 0xFFFF) {
             chimera_nfs_info("NSM persistence is on with a derived node_id: "
                              "NLM lock reclaim across a restart needs a stable "
-                             "id, so pin nfs4_node_id if the hostname, "
+                             "id, so pin server.protocols.nfs.node_id if the hostname, "
                              "machine-id or chimera version can change between "
                              "restarts (an upgrade changes the version)");
         }
@@ -874,7 +877,8 @@ nfs_server_init(
     /* nfs3_disabled asks for NFSv4 only; with NFSv4 unavailable too there is
     * nothing to serve, so refuse to start rather than listen for nothing. */
     chimera_nfs_fatal_if(nprogs == 0,
-                         "NFSv3 is disabled (nfs3_disabled) and NFSv4 is not offered "
+                         "NFSv3 is disabled (server.protocols.nfs.versions.3.enabled is false) "
+                         "and NFSv4 is not offered "
                          "(no client ID namespace was granted): nothing to serve");
 
     shared->nfs_server = evpl_rpc2_server_init(programs, nprogs);
@@ -898,8 +902,9 @@ nfs_server_init(
      * persistent: on a non-persistent KV backend the NSM monitor list is lost
      * across a restart, so there is nothing to reclaim and no notifies are sent
      * -- skip grace to avoid pointlessly blocking fresh locks for 90s.  The
-     * nfs3_nsm_persist switch sets persistence_disabled the same way, so grace
-     * is skipped when NSM state is held in memory on a persistent store too.
+     * server.protocols.nfs.versions.3.nsm_persist switch sets
+     * persistence_disabled the same way, so grace is skipped when NSM state is
+     * held in memory on a persistent store too.
      * Phase 2 holds this window open until the cold-start monitor scan
      * completes and ends it early when the scan finds no monitors.  It also
      * ends NLM_GRACE_SETTLE_SECS after every reloaded host answered the
@@ -1646,8 +1651,9 @@ chimera_nfs_add_export(
         }
     }
 
-    /* Enforce the configured concurrent-export count cap (nfs_max_exports)
-     * before either id path, so explicitly-pinned ids are bounded too. */
+    /* Enforce the configured concurrent-export count cap
+     * (server.protocols.nfs.max_exports) before either id path, so
+     * explicitly-pinned ids are bounded too. */
     if ((uint32_t) shared->num_exports >= shared->max_exports) {
         evpl_mutex_unlock(&shared->exports_lock);
         chimera_nfs_error("Export limit reached (%u); cannot create export '%s'",

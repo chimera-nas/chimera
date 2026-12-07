@@ -98,17 +98,18 @@ chimera_server_config_init(void)
     config->smb_num_nic_info = 0;
 
     /* SMB3 durable/persistent handles are off by default; they are an
-     * opt-in feature gated by the "smb_persistent_handles" config flag. */
+     * opt-in feature gated by the "server.protocols.smb.persistent_handles"
+     * config flag. */
     config->smb_persistent_handles = 0;
 
     /* SMB3 directory leases are off by default; they are an opt-in feature
-     * gated by the "smb_directory_leases" config flag.  When enabled the server
-     * advertises SMB2_GLOBAL_CAP_DIRECTORY_LEASING and grants R/H leases on
-     * directory opens (SMB 3.0+, RqLs v2 only). */
+     * gated by the "server.protocols.smb.directory_leases" config flag.  When
+     * enabled the server advertises SMB2_GLOBAL_CAP_DIRECTORY_LEASING and
+     * grants R/H leases on directory opens (SMB 3.0+, RqLs v2 only). */
     config->smb_directory_leases = 0;
 
     /* Named streams (SMB ADS) are off by default; opt-in via the
-     * "smb_named_streams" config flag and only honored on backends that
+     * "server.named_streams" config flag and only honored on backends that
      * advertise CHIMERA_VFS_CAP_NAMED_STREAMS. */
     config->smb_named_streams = 0;
 
@@ -117,21 +118,24 @@ chimera_server_config_init(void)
      * mandatory (SMB2_SIGNING_REQUIRED). */
     config->smb_signing_required = 0;
 
-    /* SMB3 transport encryption is off by default; the "smb_encryption" config
-     * setting offers it (CHIMERA_SMB_ENCRYPTION_AVAILABLE), enables it
-     * (_ENABLED) or requires it (_REQUIRED). */
+    /* SMB3 transport encryption is off by default; the
+     * "server.protocols.smb.encryption" config setting offers it
+     * (CHIMERA_SMB_ENCRYPTION_AVAILABLE), enables it (_ENABLED) or requires it
+     * (_REQUIRED). */
     config->smb_encryption         = 0;
     config->smb_encryption_ciphers = CHIMERA_SMB_CIPHERS_ALL;
 
-    /* SMB3 transport compression is off by default; the "smb_compression" flag
-     * enables (1) advertising/using it. */
+    /* SMB3 transport compression is off by default; the
+     * "server.protocols.smb.compression" flag enables (1) advertising/using
+     * it. */
     config->smb_compression = 0;
 
     /* SMB2 leases (RqLs) and legacy SMB oplocks are off by default: the server
      * grants neither, so clients run uncached (every op hits the server) and no
      * lease/oplock break can stall a conflicting open.  Opt in via the
-     * "smb_leases" / "smb_oplocks" config flags; the smbtorture and WPTS test
-     * harnesses enable them to exercise the leasing/oplock suites. */
+     * "server.protocols.smb.leases" / "server.protocols.smb.oplocks" config
+     * flags; the smbtorture and WPTS test harnesses enable them to exercise
+     * the leasing/oplock suites. */
     config->smb_leases  = 0;
     config->smb_oplocks = 0;
 
@@ -213,7 +217,8 @@ chimera_server_config_init(void)
     config->nfs_max_exports = CHIMERA_NFS_MAX_EXPORTS_DEFAULT;
 
     /* Sign NFS wire file handles by default (unforgeable handles); the key is
-     * generated/persisted at NFS init unless nfs_fh_key is configured. */
+     * generated/persisted at NFS init unless server.protocols.nfs.fh_key is
+     * configured. */
     config->nfs_fh_sign   = 1;
     config->nfs_fh_key[0] = '\0';
 
@@ -250,7 +255,7 @@ chimera_server_config_init(void)
      * share state -- e.g. a pNFS data server co-deployed with its MDS -- must
      * advertise distinct scopes or the client coalesces them and misroutes I/O.
      * Default preserves the historical value; override per instance via
-     * "nfs_server_scope". */
+     * "server.protocols.nfs.server_scope". */
     config->nfs_server_scope = 42;
 
     config->cache_ttl = 60;
@@ -497,7 +502,7 @@ chimera_server_config_set_smb_encryption(
     /* Anything outside the four modes fails closed: it would otherwise offer a
      * cipher (not off) yet neither force nor refuse anything. */
     if (mode < CHIMERA_SMB_ENCRYPTION_OFF || mode > CHIMERA_SMB_ENCRYPTION_AVAILABLE) {
-        chimera_server_error("smb_encryption mode %d is not one of the "
+        chimera_server_error("server.protocols.smb.encryption mode %d is not one of the "
                              "CHIMERA_SMB_ENCRYPTION_* modes; using required", mode);
         mode = CHIMERA_SMB_ENCRYPTION_REQUIRED;
     }
@@ -1513,10 +1518,9 @@ chimera_server_config_set_smb_min_dialect(
     uint32_t                      min_dialect)
 {
     /* Every SMB2/3 dialect chimera can speak, ascending.  The advertised set is
-     * this list filtered to >= min_dialect, so lowering the floor (e.g. to
-     * SMB 2.0.2) just widens the bottom of the range.  The default floor is
-     * SMB 2.1; SMB 2.0.2 is off by default because it lacks large-MTU/leasing
-     * and is only needed by conformance cases that explicitly request it. */
+     * this list filtered to >= min_dialect, so raising the floor (e.g. to
+     * SMB 2.1) just narrows the bottom of the range.  The default floor is
+     * SMB 2.0.2, so every dialect is offered (see chimera_server_config_init). */
     static const uint32_t all_dialects[] = {
         SMB2_DIALECT_2_0_2,
         SMB2_DIALECT_2_1,
@@ -1577,7 +1581,7 @@ chimera_server_config_set_nfs_max_exports(
     * could never be reached (ids are unique per export).  The daemon config
     * parser validates before calling; this guards direct library callers. */
     if (nfs_max_exports < 1 || nfs_max_exports > CHIMERA_NFS_EXPORT_ID_MAX) {
-        chimera_server_error("nfs_max_exports %u out of range (1..%u); clamping",
+        chimera_server_error("server.protocols.nfs.max_exports %u out of range (1..%u); clamping",
                              nfs_max_exports, CHIMERA_NFS_EXPORT_ID_MAX);
         nfs_max_exports = nfs_max_exports < 1 ?
             1 : CHIMERA_NFS_EXPORT_ID_MAX;

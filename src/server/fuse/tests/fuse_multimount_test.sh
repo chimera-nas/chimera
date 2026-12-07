@@ -46,9 +46,11 @@ mkdir -p "$MNT_A" "$MNT_B"
 cat > "$CFG" <<EOF
 {
     "server": {
-        "fuse_enabled": true,
         "threads": 2,
-        "metrics_port": 0
+        "metrics_port": 0,
+        "protocols": {
+            "fuse": { "enabled": true }
+        }
     },
     "filesystems": {
         "fs0": { "module": "memfs" }

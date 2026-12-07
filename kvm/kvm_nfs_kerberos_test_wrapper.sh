@@ -232,12 +232,17 @@ generate_config() {
 {
     "common": { "rcu_reclaim_threads": 4 },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
         ${vfs_section}
-        "nfs_auth": { "kerberos_enabled": true, "kerberos_keytab": "${SERVER_KEYTAB}" },
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "auth": { "kerberos_enabled": true, "kerberos_keytab": "${SERVER_KEYTAB}" },
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     ${fs_section}
     "mounts": { "share": { "module": "$BACKEND", "path": "$mount_path" } },

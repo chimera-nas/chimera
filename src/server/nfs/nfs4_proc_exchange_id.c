@@ -192,8 +192,8 @@ chimera_nfs4_exchange_id_reply(
      * trunking-detection path keys on the major id.  Independent chimera servers
      * that do not share state -- e.g. a pNFS data server co-deployed with its
      * MDS -- must therefore differ in both, or the client coalesces them and
-     * misroutes the data path.  The "nfs_server_scope" knob sets both (default
-     * 42, preserving prior behavior). */
+     * misroutes the data path.  The "server.protocols.nfs.server_scope" knob
+     * sets both (default 42, preserving prior behavior). */
     uint64_t        server_scope = chimera_server_config_get_nfs_server_scope(
         thread->shared->config);
     uint64_t        owner_major = server_scope;

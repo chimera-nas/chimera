@@ -316,7 +316,8 @@ struct chimera_fuse_mount {
 struct chimera_fuse_shared {
     struct chimera_vfs         *vfs;
     struct prometheus_metrics  *metrics;
-    /* Server config fuse_io_uring: offer FUSE_OVER_IO_URING at INIT. */
+    /* Server config server.protocols.fuse.io_uring: offer FUSE_OVER_IO_URING
+     * at INIT. */
     int                         io_uring;
     /* Default uring_depth for mounts (CHIMERA_FUSE_URING_DEPTH). */
     uint32_t                    uring_depth;

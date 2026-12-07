@@ -164,7 +164,8 @@ def main():
             print("FAIL: %s could not create its file: %s" % (who, name(st)))
             return 1
         holders[who] = (c, verf)
-    # The wrapper's nfs4_lease_time: two leases puts both clients in courtesy.
+    # The wrapper's server.protocols.nfs.versions.4.lease_time: two leases
+    # puts both clients in courtesy.
     lease = 4
     time.sleep(2 * lease)
 

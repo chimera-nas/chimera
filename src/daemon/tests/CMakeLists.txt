@@ -11,9 +11,10 @@ set_tests_properties(chimera/daemon/config_test PROPERTIES
     TIMEOUT 600
     ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_SOURCE_DIR}/src/server/smb/tests/suppressions.txt")
 
-# nfs3_disabled serves NFSv4 alone: no MOUNT/NLM/NSM listener, no portmap
-# traffic, NFSv3 answered PROG_MISMATCH.  Needs its own netns: it binds the
-# portmap port and probes the default MOUNT/NLM/NSM ports.
+# With server.protocols.nfs.versions.3.enabled false the daemon serves NFSv4
+# alone: no MOUNT/NLM/NSM listener, no portmap traffic, NFSv3 answered
+# PROG_MISMATCH.  Needs its own netns: it binds the portmap port and probes
+# the default MOUNT/NLM/NSM ports.
 if(CHIMERA_NETNS_TESTING)
     chimera_add_netns_test(chimera/daemon/nfs3_disabled ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/daemon_nfs3_disabled_test.py
@@ -105,3 +106,15 @@ else()
 endif()
 add_test(NAME chimera/daemon/params COMMAND daemon_params_test)
 set_tests_properties(chimera/daemon/params PROPERTIES TIMEOUT 60)
+
+# The daemon's parameter tables: the new protocols layout applies, the old
+# flat names and removed sections are reported as unknown.
+add_executable(daemon_server_params_test daemon_server_params_test.c)
+target_link_libraries(daemon_server_params_test chimera_daemon_params)
+if(MSVC)
+    target_compile_options(daemon_server_params_test PRIVATE /UNDEBUG)
+else()
+    target_compile_options(daemon_server_params_test PRIVATE -UNDEBUG)
+endif()
+add_test(NAME chimera/daemon/server_params COMMAND daemon_server_params_test)
+set_tests_properties(chimera/daemon/server_params PROPERTIES TIMEOUT 60)

@@ -34,9 +34,9 @@
  *
  *   V1: a per-server 128-bit secret (`shared->fh_key`, persisted under
  *       state_dir or supplied via config).  Unless every node is configured
- *       with the same nfs_fh_key, another node cannot verify them.  Still
- *       accepted, so handles minted before the keyring existed keep working;
- *       new handles are minted V2 once the keyring is loaded.
+ *       with the same server.protocols.nfs.fh_key, another node cannot verify
+ *       them.  Still accepted, so handles minted before the keyring existed
+ *       keep working; new handles are minted V2 once the keyring is loaded.
  *
  *   V2: a keyring loaded from the KV store (KV type
  *       CHIMERA_KV_TYPE_NFS_FH_SIGNING, shared by every node), so a V2

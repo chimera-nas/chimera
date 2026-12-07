@@ -478,9 +478,10 @@ static int posix_test_ro_access_export CHIMERA_UNUSED = 0;
  * export is mounted at; the read-write export sees it as "/share/ro". */
 #define POSIX_TEST_RO_SUBDIR "ro"
 
-/* Explicit export id above the default nfs_max_exports count cap (4096),
- * so tests cover pinned-id file-handle attribution across the whole 16-bit
- * id space rather than only small auto-assigned ids. */
+/* Explicit export id above the default count cap (4096) of
+ * server.protocols.nfs.max_exports, so tests cover pinned-id file-handle
+ * attribution across the whole 16-bit id space rather than only small
+ * auto-assigned ids. */
 #define POSIX_TEST_EXPORT_ID 4242
 
 /* When non-zero (set before posix_test_init), posix_test_start_nfs_server

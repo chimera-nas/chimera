@@ -279,10 +279,11 @@ foreach(image_spec ${KVM_IMAGES})
         # it has nothing to persist across a reboot.
 
         # NFSv3 lock reclaim across a restart: the guest holds an NLM lock, chimera
-        # restarts against the same cairn store, SM_NOTIFY (carrying nfs_nsm_name)
-        # makes the guest reclaim, and the grace window closes early.  The first
-        # stops chimera with SIGTERM (graceful shutdown), the _kill variant with
-        # SIGKILL (a crash); both make the same assertions.
+        # restarts against the same cairn store, SM_NOTIFY (carrying
+        # server.protocols.nfs.versions.3.nsm_name) makes the guest reclaim,
+        # and the grace window closes early.  The first stops chimera with
+        # SIGTERM (graceful shutdown), the _kill variant with SIGKILL (a
+        # crash); both make the same assertions.
         add_test(NAME chimera/kvm/${IMAGE_NAME}/reboot/nlm_reclaim_cairn_nfs3
             COMMAND bash ${NFS3_NLM_RECLAIM_WRAPPER}
                     ${IMAGE_DIR}/vmlinuz ${IMAGE_DIR}/rootfs.qcow2
