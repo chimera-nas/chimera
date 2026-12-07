@@ -41,7 +41,8 @@ struct nfs4_range_lease {
     uint64_t                          *carried;
     uint32_t                           n_carried;
     /* Set while a downgrade gives this remainder its own backend record;
-     * see chimera_nfs4_lock_complete. */
+     * see chimera_nfs4_lock_complete_run and chimera_nfs4_regrant_start in
+     * nfs4_proc_lock.c. */
     struct nfs4_regrant               *regrant;
     bool                               regrant_failed;
 };
@@ -461,7 +462,8 @@ struct nfs_lock_state {
     /* LOCKs whose range claim is dispatched and not yet completed
      * (nfs_lock_state_lock_begin/_end).  Protected by lock_owner->lock.
      * While nonzero, FREE_STATEID answers NFS4ERR_DELAY rather than destroy
-     * a state a LOCK is about to link a range onto. */
+     * a state a LOCK is about to link a range onto, and a further LOCK cannot
+     * pin: at most one LOCK carves range_leases at a time, regrant included. */
     uint32_t                        locks_inflight;
 
     /* Set while a LOCKU walks range_leases (nfs_lock_state_locku_begin/_end).

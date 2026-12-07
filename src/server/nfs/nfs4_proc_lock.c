@@ -1234,13 +1234,16 @@ chimera_nfs4_lock(
         rl->claim.revoked_cb  = nfs_client_lease_revoked_cb;
         rl->claim.cb_private  = lock_state->lock_owner->client;
 
-        /* Pin the lock_state until chimera_nfs4_lock_complete, so a
-         * FREE_STATEID cannot destroy it while this LOCK's claim is in
-         * flight: the Linux client reuses a lock-owner as soon as it frees
-         * its stateid, and under nconnect that FREE can land after this LOCK
-         * re-established the same stateid.  A failed pin means FREE_STATEID,
-         * CLOSE or expiry got there first; DELAY makes the client re-send,
-         * and the retry creates a fresh state. */
+        /* Pin the lock_state until chimera_nfs4_lock_granted or the DENIED
+         * path drops it, so a FREE_STATEID cannot destroy it while this
+         * LOCK's claim is in flight: the Linux client reuses a lock-owner as
+         * soon as it frees its stateid, and under nconnect that FREE can land
+         * after this LOCK re-established the same stateid.  The pin also
+         * keeps a second LOCK on this state from carving range_leases while
+         * this one's carve and regrant are running.  A failed pin means
+         * FREE_STATEID, CLOSE, expiry, or another LOCK still in flight got
+         * there first; DELAY makes the client re-send, and the retry creates
+         * a fresh state or waits for the other LOCK. */
         if (!nfs_lock_state_lock_begin(lock_state)) {
             chimera_vfs_state_put(vfs_state, file_state);
             free(rl);

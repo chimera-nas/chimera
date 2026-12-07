@@ -678,12 +678,13 @@ test_locku_gate_vs_lock_pin(void)
     CHECK(!nfs_lock_state_locku_begin(ls));
     nfs_lock_state_lock_end(ls);
 
-    /* Pins are counted: the gate reopens only after the last one ends. */
+    /* One LOCK pins at a time: a second LOCK is refused until the first
+     * ends, and a LOCKU is refused meanwhile. */
     CHECK(nfs_lock_state_lock_begin(ls));
-    CHECK(nfs_lock_state_lock_begin(ls));
+    CHECK(!nfs_lock_state_lock_begin(ls));
     CHECK(!nfs_lock_state_locku_begin(ls));
     nfs_lock_state_lock_end(ls);
-    CHECK(!nfs_lock_state_locku_begin(ls));
+    CHECK(nfs_lock_state_lock_begin(ls));
     nfs_lock_state_lock_end(ls);
 
     /* Gate open again, then a second LOCKU is refused until the first ends. */
