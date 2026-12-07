@@ -1469,6 +1469,15 @@ struct chimera_smb_lsarpc_pending;
  * sequence-window bitmap is sized to it. */
 #define CHIMERA_SMB_MAX_CREDITS                     8192
 
+/* The most iovecs the buffer an SMB Direct request is reassembled into may
+ * span: one per libevpl buffer it fills, since evpl_iovec_alloc starts a
+ * fresh buffer rather than use the rest of a part-used one.  A request of
+ * SMB_DIRECT_MAX_FRAGMENTED_SIZE (1 MiB) takes one iovec with the daemon's
+ * 8 MiB buffer_size or libevpl's 2 MiB default, and 16 covers a buffer_size
+ * down to 64 KiB.  Defined here (ahead of struct chimera_smb_conn) because
+ * the connection holds the iovecs. */
+#define SMB_DIRECT_REASSEMBLY_MAX_IOV               16
+
 struct chimera_smb_conn {
 #ifdef CHIMERA_HAVE_GSSAPI
     OM_uint32                          gss_major;
@@ -1570,8 +1579,21 @@ struct chimera_smb_conn {
      * thread. */
     uint64_t                           generation;
     int                                rdma_max_send;
-    int                                rdma_niov;
-    int                                rdma_length;
+    /* SMB Direct request reassembly (MS-SMBD 3.1.5.8).  A request larger than
+     * the peer's send size arrives in several data-transfer messages.  Each
+     * one's payload is copied into rdma_reasm_iov while its message is being
+     * handled, so no receive slot outlives its own message, and the request
+     * is dispatched from this buffer once its last fragment lands.
+     * rdma_reasm_niov is how many iovecs the buffer spans, 0 when no
+     * reassembly is in progress; rdma_reasm_total is the request's size as
+     * its first fragment announced it (DataLength + RemainingDataLength); and
+     * rdma_reasm_length is how many bytes have been copied so far.  A request
+     * that arrives in one message is dispatched where it lies and never
+     * touches these. */
+    struct evpl_iovec                  rdma_reasm_iov[SMB_DIRECT_REASSEMBLY_MAX_IOV];
+    int                                rdma_reasm_niov;
+    uint32_t                           rdma_reasm_length;
+    uint32_t                           rdma_reasm_total;
     /* Algorithms selected at NEGOTIATE time from the client's offer; consumed
      * by Phase 2 (preauth/encryption/signing), Phase 4 (RDMA transform), and
      * Phase 5 (RDMA path). Zero means "not selected / not supported". */
@@ -1648,7 +1670,6 @@ struct chimera_smb_conn {
      * its owning thread without disturbing free-list bookkeeping. */
     struct chimera_smb_conn           *active_prev;
     struct chimera_smb_conn           *active_next;
-    struct evpl_iovec                  rdma_iov[256];
     char                               local_addr[128];
     char                               remote_addr[128];
 };
@@ -1657,30 +1678,44 @@ struct chimera_smb_conn {
  * Direct endpoint (chimera-inproc-5445): inproc endpoint names are a single
  * namespace shared by stream and datagram listeners, so SMB Direct cannot
  * reuse the name the SMB stream listener already holds. */
-#define SMB_DIRECT_INPROC_PORT      5445
+#define SMB_DIRECT_INPROC_PORT         5445
 
 /* Where the payload starts in an SMB Direct data-transfer message: the
  * 20-byte header (struct smb_direct_hdr) padded to 8 bytes (MS-SMBD 2.2.3). */
-#define SMB_DIRECT_DATA_OFFSET      24
+#define SMB_DIRECT_DATA_OFFSET         24
+
+/* The MaxFragmentedSize this server advertises: the largest request a peer
+ * may split over several messages, and so the largest buffer one connection
+ * reassembles into.  A message whose DataLength + RemainingDataLength exceeds
+ * it closes the connection (MS-SMBD 3.1.5.8). */
+#define SMB_DIRECT_MAX_FRAGMENTED_SIZE (1024 * 1024)
+
+/* The largest request reassembled on a connection that has no session yet.
+ * Until a SESSION_SETUP succeeds, a peer has cause to send only NEGOTIATE and
+ * SESSION_SETUP, and MS-SMB2 3.3.5.2 has the server terminate the connection
+ * over a request of either that exceeds 68 KiB.  Applying that to the size a
+ * first fragment announces keeps a peer that has not logged on from making
+ * the server set aside a MaxFragmentedSize buffer with one small message. */
+#define SMB_DIRECT_MAX_PRESESSION_SIZE (68 * 1024)
 
 /* The smallest MaxReceiveSize a peer may offer: MS-SMBD requires at least
  * 128.  Enforcing it also keeps rdma_max_send (MaxReceiveSize less
  * SMB_DIRECT_DATA_OFFSET) positive, which chimera_smb_direct_send_reply
  * depends on. */
-#define SMB_DIRECT_MIN_RECEIVE_SIZE 128
+#define SMB_DIRECT_MIN_RECEIVE_SIZE    128
 
 /* The MaxReceiveSize this server advertises, and the most it ever sends in
  * one fragment however large a buffer the peer offers.  The negotiate
  * response's PreferredSendSize is this or the peer's MaxReceiveSize,
  * whichever is smaller. */
-#define SMB_DIRECT_MAX_SEND_SIZE    8192
+#define SMB_DIRECT_MAX_SEND_SIZE       8192
 
 /* The most iovecs one SMB Direct reply fragment is sent with: its header plus
  * up to seven payload segments.  On RDMA each iovec is one SGE of a single
  * send work request, so this must stay within the QP's send-SGE budget: the
  * smaller of libevpl's rdmacm_max_sge (default 31) and the device's own limit
  * (13 on bnxt_re). */
-#define SMB_DIRECT_FRAGMENT_MAX_IOV 8
+#define SMB_DIRECT_FRAGMENT_MAX_IOV    8
 
 /* Does this connection speak SMB Direct (MS-SMBD) framing rather than
  * NetBIOS-framed TCP?  RDMA does; so does the in-process datagram transport,
@@ -2911,6 +2946,22 @@ chimera_smb_create_break_waiter_retire(struct chimera_smb_request *request)
 void chimera_smb_async_interim_drain(
     struct chimera_smb_conn *conn);
 
+/* Abandon the SMB Direct request reassembly in progress on conn, if any:
+ * release its buffer and zero the counters.  Idempotent. */
+static inline void
+chimera_smb_direct_reasm_reset(
+    struct evpl             *evpl,
+    struct chimera_smb_conn *conn)
+{
+    for (int i = 0; i < conn->rdma_reasm_niov; i++) {
+        evpl_iovec_release(evpl, &conn->rdma_reasm_iov[i]);
+    }
+
+    conn->rdma_reasm_niov   = 0;
+    conn->rdma_reasm_length = 0;
+    conn->rdma_reasm_total  = 0;
+} /* chimera_smb_direct_reasm_reset */
+
 static inline void
 chimera_smb_conn_free(
     struct chimera_server_smb_thread *thread,
@@ -3139,6 +3190,10 @@ chimera_smb_conn_free(
 
     // Cleanup GSSAPI context if initialized
     smb_gssapi_cleanup(&conn->gssapi_ctx);
+
+    /* A peer that went away part way through sending a request over SMB
+     * Direct leaves its reassembly buffer behind. */
+    chimera_smb_direct_reasm_reset(thread->evpl, conn);
 
     /* Invalidate compounds still in flight for this connection: any whose VFS
      * work completes after this point sees the generation mismatch in

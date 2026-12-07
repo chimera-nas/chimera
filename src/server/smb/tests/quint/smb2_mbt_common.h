@@ -289,12 +289,13 @@
 /* SMB Direct (MS-SMBD) framing, for a connection opened with
  * smb2_conn_open_direct.  Every data-transfer message starts with a 20-byte
  * header that the server pads to 24, so DataOffset is 24 both ways.  The
- * fragment bound is how many messages one reassembled SMB2 message may span:
- * enough for a 64 KiB READ reply even at the 128-byte MS-SMBD minimum
- * MaxReceiveSize (about 630 fragments of 104 bytes), and a reply that needs
- * more stops the harness rather than overrunning the record.  The port is the
- * IANA smbdirect port, which is also what names the server's in-process SMB
- * Direct endpoint. */
+ * fragment bound is how many messages one reassembled SMB2 message may span
+ * on the receive side: enough for a 64 KiB READ reply even at the 128-byte
+ * MS-SMBD minimum MaxReceiveSize (about 630 fragments of 104 bytes), and a
+ * reply that needs more stops the harness rather than overrunning the
+ * record.  Requests are fragmented on the way out to the size the test sets
+ * (direct_send_size).  The port is the IANA smbdirect port, which is also
+ * what names the server's in-process SMB Direct endpoint. */
 #define SMB2C_DIRECT_HDR                        24
 #define SMB2C_DIRECT_MAX_FRAGS                  1024
 #define SMB2C_DIRECT_PORT                       5445
@@ -785,8 +786,9 @@ struct smb2_conn {
      *
      * A direct connection carries each SMB2 message in one or more MS-SMBD
      * data-transfer messages over a datagram bind instead of behind a NetBIOS
-     * header on a stream.  Requests always go out as one message (the probes
-     * keep them under the server's MaxReceiveSize); replies are reassembled
+     * header on a stream.  Requests are split into messages of at most
+     * direct_send_size bytes (the server's MaxReceiveSize by default), each
+     * carrying DataOffset 24; replies are reassembled
      * into xbuf and handed to the stream path with a synthesized NetBIOS
      * header, so everything above the transport is unchanged for traffic that
      * is a response to a request.  Server-initiated messages (oplock and
@@ -795,34 +797,49 @@ struct smb2_conn {
      * triggers one over SMB Direct stops with a stream desync.  dbuf, unused
      * otherwise because a direct connection refuses encryption and
      * compression, is the scratch each datagram is gathered into. */
-    int                             direct;
-    int                             direct_negotiated;  /* negotiate reply, status 0 */
-    uint32_t                        direct_peer_max_recv; /* server's MaxReceiveSize */
-    uint32_t                        direct_peer_pref_send; /* server's PreferredSendSize */
+    int      direct;
+    int      direct_negotiated;                         /* negotiate reply, status 0 */
+    uint32_t direct_peer_max_recv;                      /* server's MaxReceiveSize */
+    uint32_t direct_peer_pref_send;                     /* server's PreferredSendSize */
     /* The largest message this side accepts: the MaxReceiveSize it offered,
      * cut to the server's PreferredSendSize once negotiated. */
-    uint32_t                        direct_my_max_recv;
+    uint32_t direct_my_max_recv;
     /* Reassembly of the message in flight: bytes so far, the total its first
      * fragment announced, fragments so far, and each one's DataLength. */
-    uint32_t                        direct_rx_len;
-    uint32_t                        direct_rx_total;
-    int                             direct_rx_nfrag;
-    uint32_t                        direct_rx_frag_len[SMB2C_DIRECT_MAX_FRAGS];
+    uint32_t direct_rx_len;
+    uint32_t direct_rx_total;
+    int      direct_rx_nfrag;
+    uint32_t direct_rx_frag_len[SMB2C_DIRECT_MAX_FRAGS];
     /* The fragmentation of the last fully reassembled message: how many
      * fragments, and each one's DataLength.  Copied out of the in-flight
      * record only when a message completes, so a later message's fragments
      * never overwrite it before that message is complete. */
-    int                             direct_nfrag;
-    uint32_t                        direct_frag_len[SMB2C_DIRECT_MAX_FRAGS];
+    int      direct_nfrag;
+    uint32_t direct_frag_len[SMB2C_DIRECT_MAX_FRAGS];
     /* Messages received with no payload (keepalive answers, credit grants):
      * how many, and the header of the last one. */
-    int                             direct_nempty;
-    uint16_t                        direct_empty_credits_granted;
-    uint16_t                        direct_empty_flags;
-    uint32_t                        direct_empty_data_offset;
-    int                             direct_empty_len;
+    int      direct_nempty;
+    uint16_t direct_empty_credits_granted;
+    uint16_t direct_empty_flags;
+    uint32_t direct_empty_data_offset;
+    int      direct_empty_len;
     /* One-shot Flags for the next request's data-transfer header. */
-    uint16_t                        direct_next_flags;
+    uint16_t direct_next_flags;
+    /* The server's MaxFragmentedSize: the most one request may span. */
+    uint32_t direct_peer_max_frag;
+    /* The largest message sent, header included; 0 means the server's
+     * MaxReceiveSize. */
+    uint32_t direct_send_size;
+    /* One-shot: after this many fragments of the next request, and only if
+     * more follow, send a keepalive request, then clear.  0 means none. */
+    int      direct_keepalive_after;
+    /* How the last request went out: fragments, and payload bytes in the
+     * last one. */
+    int      direct_last_tx_nfrag;
+    uint32_t direct_last_tx_last;
+    /* Requests sent so far: in more than one fragment, and whole. */
+    int      direct_tx_nsplit;
+    int      direct_tx_nwhole;
 };
 
 
@@ -1328,6 +1345,7 @@ smb2c_direct_recv(
         status                   = g32(dg, 12);
         c->direct_peer_pref_send = g32(dg, 20);
         c->direct_peer_max_recv  = g32(dg, 24);
+        c->direct_peer_max_frag  = g32(dg, 28);
         if (status == 0 && c->direct_peer_pref_send <= c->direct_my_max_recv) {
             c->direct_negotiated  = 1;
             c->direct_my_max_recv = c->direct_peer_pref_send > 128 ?
@@ -1990,54 +2008,6 @@ smb2c_begin(
     return 4 + SMB2_HDR_SIZE;
 } /* smb2c_begin */
 
-/* Put one framed message on the wire.  `framed` starts with the 4-byte
- * NetBIOS header, which a stream connection sends as is.  A direct connection
- * replaces it with an SMB Direct data-transfer header (MS-SMBD 2.2.3) and
- * sends the message as a single datagram: the probes keep every request under
- * the server's MaxReceiveSize, so request fragmentation is not implemented and
- * a request that would need it stops the harness instead of going out
- * malformed. */
-static void
-smb2c_xmit(
-    struct smb2_conn *c,
-    const uint8_t    *framed,
-    int               len)
-{
-    struct evpl_iovec iov;
-    uint8_t          *dt;
-    uint32_t          n;
-
-    if (!c->direct) {
-        evpl_send(c->env->evpl, c->bind, framed, len);
-        return;
-    }
-
-    n = (uint32_t) (len - 4);
-    if (SMB2C_DIRECT_HDR + n > c->direct_peer_max_recv) {
-        fprintf(stderr, "smb2 harness: a %u-byte request does not fit one SMB "
-                "Direct message (server MaxReceiveSize %u); request "
-                "fragmentation is not implemented in the harness\n",
-                n, c->direct_peer_max_recv);
-        smb2c_exit(1);
-    }
-
-    evpl_iovec_alloc(c->env->evpl, SMB2C_DIRECT_HDR + n, 8, 1, 0, &iov);
-    dt = evpl_iovec_data(&iov);
-    p16(dt, 0, 255);                  /* CreditsRequested */
-    p16(dt, 2, 255);                  /* CreditsGranted */
-    p16(dt, 4, c->direct_next_flags); /* Flags */
-    p16(dt, 6, 0);                    /* Reserved */
-    p32(dt, 8, 0);                    /* RemainingDataLength */
-    p32(dt, 12, SMB2C_DIRECT_HDR);    /* DataOffset */
-    p32(dt, 16, n);                   /* DataLength */
-    p32(dt, 20, 0);                   /* Padding */
-    memcpy(dt + SMB2C_DIRECT_HDR, framed + 4, n);
-    c->direct_next_flags = 0;
-    evpl_iovec_set_length(&iov, SMB2C_DIRECT_HDR + n);
-    evpl_sendv(c->env->evpl, c->bind, &iov, 1, SMB2C_DIRECT_HDR + n,
-               EVPL_SEND_FLAG_TAKE_REF);
-} /* smb2c_xmit */
-
 /* Send an empty data-transfer message (MS-SMBD 3.1.5.4) on a direct
  * connection: the bare 20-byte header with no payload, DataOffset and
  * DataLength 0.  With SMB2C_DIRECT_RESPONSE_REQUESTED in `flags` this is the
@@ -2064,6 +2034,120 @@ smb2_direct_send_empty(
     evpl_iovec_set_length(&iov, 20);
     evpl_sendv(c->env->evpl, c->bind, &iov, 1, 20, EVPL_SEND_FLAG_TAKE_REF);
 } /* smb2_direct_send_empty */
+
+/* Put one framed message on the wire.  `framed` starts with the 4-byte
+ * NetBIOS header, which a stream connection sends as is.  A direct connection
+ * replaces it with SMB Direct data-transfer headers (MS-SMBD 2.2.3) and sends
+ * the message as one datagram per direct_send_size - 24 bytes, each with
+ * DataOffset 24 and RemainingDataLength counting the bytes still to follow.
+ * A message the server could not take stops the harness instead of going out
+ * malformed. */
+static void
+smb2c_xmit(
+    struct smb2_conn *c,
+    const uint8_t    *framed,
+    int               len)
+{
+    struct evpl_iovec iov;
+    uint8_t          *dt;
+    uint32_t          n, size, chunk = 0, sent = 0;
+    int               nfrag = 0;
+
+    if (!c->direct) {
+        evpl_send(c->env->evpl, c->bind, framed, len);
+        return;
+    }
+
+    n    = (uint32_t) (len - 4);
+    size = c->direct_send_size ? c->direct_send_size : c->direct_peer_max_recv;
+    if (size <= SMB2C_DIRECT_HDR || size > c->direct_peer_max_recv) {
+        fprintf(stderr, "smb2 harness: SMB Direct send size %u is not above "
+                "%d or is over the server MaxReceiveSize %u\n",
+                size, SMB2C_DIRECT_HDR, c->direct_peer_max_recv);
+        smb2c_exit(1);
+    }
+    if (n > c->direct_peer_max_frag) {
+        fprintf(stderr, "smb2 harness: a %u-byte request is over the server "
+                "MaxFragmentedSize %u\n", n, c->direct_peer_max_frag);
+        smb2c_exit(1);
+    }
+
+    while (sent < n) {
+        chunk = n - sent;
+        if (chunk > size - SMB2C_DIRECT_HDR) {
+            chunk = size - SMB2C_DIRECT_HDR;
+        }
+        evpl_iovec_alloc(c->env->evpl, SMB2C_DIRECT_HDR + chunk, 8, 1, 0, &iov);
+        dt = evpl_iovec_data(&iov);
+        p16(dt, 0, 255);                  /* CreditsRequested */
+        p16(dt, 2, 255);                  /* CreditsGranted */
+        p16(dt, 4, nfrag == 0 ? c->direct_next_flags : 0); /* Flags */
+        p16(dt, 6, 0);                    /* Reserved */
+        p32(dt, 8, n - sent - chunk);     /* RemainingDataLength */
+        p32(dt, 12, SMB2C_DIRECT_HDR);    /* DataOffset */
+        p32(dt, 16, chunk);               /* DataLength */
+        p32(dt, 20, 0);                   /* Padding */
+        memcpy(dt + SMB2C_DIRECT_HDR, framed + 4 + sent, chunk);
+        evpl_iovec_set_length(&iov, SMB2C_DIRECT_HDR + chunk);
+        evpl_sendv(c->env->evpl, c->bind, &iov, 1, SMB2C_DIRECT_HDR + chunk,
+                   EVPL_SEND_FLAG_TAKE_REF);
+        sent += chunk;
+        nfrag++;
+        if (c->direct_keepalive_after && nfrag == c->direct_keepalive_after &&
+            sent < n) {
+            smb2_direct_send_empty(c, SMB2C_DIRECT_RESPONSE_REQUESTED);
+            c->direct_keepalive_after = 0;
+        }
+    }
+    c->direct_next_flags      = 0;
+    c->direct_keepalive_after = 0;
+    c->direct_last_tx_nfrag   = nfrag;
+    c->direct_last_tx_last    = chunk;
+    if (nfrag > 1) {
+        c->direct_tx_nsplit++;
+    } else {
+        c->direct_tx_nwhole++;
+    }
+} /* smb2c_xmit */
+
+/* A data-transfer message with exactly the header fields given, for the
+ * malformed-message cases.  The payload goes at max(20, data_offset) and the
+ * wire length is that plus payload_len; nothing is checked or corrected. */
+struct smb2_direct_raw {
+    uint16_t credits_requested;
+    uint32_t remaining;
+    uint32_t data_offset;
+    uint32_t data_length;
+};
+
+static inline void
+smb2_direct_send_raw(
+    struct smb2_conn             *c,
+    const struct smb2_direct_raw *m,
+    const void                   *payload,
+    uint32_t                      payload_len)
+{
+    struct evpl_iovec iov;
+    uint8_t          *dt;
+    uint32_t          off   = m->data_offset > 20 ? m->data_offset : 20;
+    uint32_t          total = off + payload_len;
+
+    evpl_iovec_alloc(c->env->evpl, total, 8, 1, 0, &iov);
+    dt = evpl_iovec_data(&iov);
+    memset(dt, 0, total);
+    p16(dt, 0, m->credits_requested);
+    p16(dt, 2, 255);                  /* CreditsGranted */
+    p16(dt, 4, 0);                    /* Flags */
+    p16(dt, 6, 0);                    /* Reserved */
+    p32(dt, 8, m->remaining);
+    p32(dt, 12, m->data_offset);
+    p32(dt, 16, m->data_length);
+    if (payload_len) {
+        memcpy(dt + off, payload, payload_len);
+    }
+    evpl_iovec_set_length(&iov, total);
+    evpl_sendv(c->env->evpl, c->bind, &iov, 1, total, EVPL_SEND_FLAG_TAKE_REF);
+} /* smb2_direct_send_raw */
 
 /* Post a request (non-blocking): frame body_len bytes, send, clear the
  * reply flag.  The MessageId advances so the next request is fresh. */
@@ -4174,7 +4258,7 @@ smb2_query_info(
  * because the string is what every other layer of the server logs. */
 
 #define SMB2_SID_STR_MAX      128   /* S-1-<auth>-<15 sub-authorities>   */
-#define SMB2_SD_MAX_ACES      32
+#define SMB2_SD_MAX_ACES      64
 
 #define SMB2_SEC_OWNER        0x00000001u
 #define SMB2_SEC_GROUP        0x00000002u

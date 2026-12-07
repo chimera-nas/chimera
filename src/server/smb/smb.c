@@ -1620,7 +1620,7 @@ chimera_smb_direct_negotiate(
     reply->max_readwrite_size  = 8 * 1024 * 1024;
     reply->preferred_send_size = max_send;
     reply->max_receive_size    = SMB_DIRECT_MAX_SEND_SIZE;
-    reply->max_fragmented_size = 1 * 1024 * 1024;
+    reply->max_fragmented_size = SMB_DIRECT_MAX_FRAGMENTED_SIZE;
 
     evpl_iovec_set_length(&reply_iov, sizeof(*reply));
 
@@ -2720,6 +2720,94 @@ chimera_smb_server_handle_smb1(
 
 } /* chimera_smb_server_handle_smb1 */
 
+/* The receiver's checks on a data-transfer message (MS-SMBD 3.1.5.8) that
+ * need nothing but the message itself.  Returns NULL when it passes them, or
+ * a short reason for the log; the caller closes the connection on any
+ * failure, as the specification requires.  The caller has made sure the
+ * message holds the whole 20-byte header. */
+static const char *
+chimera_smb_direct_check(
+    const struct smb_direct_hdr *hdr,
+    int                          length)
+{
+    if (hdr->credits_requested == 0) {
+        return "CreditsRequested is 0";
+    }
+
+    if (hdr->data_offset % 8 != 0) {
+        return "DataOffset is not 8-byte aligned";
+    }
+
+    if (hdr->data_length && hdr->data_offset < sizeof(*hdr)) {
+        return "payload overlaps the header";
+    }
+
+    if ((uint64_t) hdr->data_offset + hdr->data_length > (uint64_t) length) {
+        return "DataOffset + DataLength runs past the end of the message";
+    }
+
+    if ((uint64_t) hdr->data_length + hdr->remaining_length >
+        SMB_DIRECT_MAX_FRAGMENTED_SIZE) {
+        return "DataLength + RemainingDataLength exceeds MaxFragmentedSize";
+    }
+
+    return NULL;
+} /* chimera_smb_direct_check */
+
+/* Whether a session was established on this connection, or bound to it: a
+ * SESSION_SETUP succeeded here.  Until then a fragmented request is held to
+ * SMB_DIRECT_MAX_PRESESSION_SIZE. */
+static int
+chimera_smb_direct_has_session(struct chimera_smb_conn *conn)
+{
+    struct chimera_smb_session_handle *session_handle, *tmp;
+
+    HASH_ITER(hh, conn->session_handles, session_handle, tmp)
+    {
+        if (session_handle->is_channel) {
+            return 1;
+        }
+    }
+
+    return 0;
+} /* chimera_smb_direct_has_session */
+
+/* Copy len bytes into the connection's reassembly buffer at byte offset
+ * rdma_reasm_length, across as many of its iovecs as they span, and advance
+ * rdma_reasm_length.  The caller has checked that they fit. */
+static void
+chimera_smb_direct_reasm_copy(
+    struct chimera_smb_conn *conn,
+    const uint8_t           *data,
+    uint32_t                 len)
+{
+    uint32_t skip = conn->rdma_reasm_length;
+    uint32_t iov_len, chunk;
+
+    conn->rdma_reasm_length += len;
+
+    for (int i = 0; i < conn->rdma_reasm_niov && len; i++) {
+        iov_len = evpl_iovec_length(&conn->rdma_reasm_iov[i]);
+
+        if (skip >= iov_len) {
+            skip -= iov_len;
+            continue;
+        }
+
+        chunk = iov_len - skip;
+
+        if (chunk > len) {
+            chunk = len;
+        }
+
+        memcpy((uint8_t *) evpl_iovec_data(&conn->rdma_reasm_iov[i]) + skip, data, chunk);
+
+        data += chunk;
+        len  -= chunk;
+        skip  = 0;
+    }
+} /* chimera_smb_direct_reasm_copy */
+
 static void
 chimera_smb_server_handle_rdma(
     struct evpl                      *evpl,
@@ -2729,9 +2817,14 @@ chimera_smb_server_handle_rdma(
     int                               niov,
     int                               length)
 {
-    struct evpl_iovec_cursor request_cursor;
-    struct smb_direct_hdr   *direct_hdr;
-    struct evpl_iovec       *segment_iov;
+    struct evpl_iovec_cursor     request_cursor;
+    struct evpl_iovec            request_iov[SMB_DIRECT_REASSEMBLY_MAX_IOV];
+    const struct smb_direct_hdr *direct_hdr = NULL;
+    const uint8_t               *data;
+    const char                  *why;
+    char                         progress[64];
+    uint32_t                     total;
+    int                          n;
 
     if (unlikely(!(conn->flags & CHIMERA_SMB_CONN_FLAG_SMB_DIRECT_NEGOTIATED))) {
         /* There will be a one-time smb-direct specific negotiation per connection */
@@ -2741,26 +2834,17 @@ chimera_smb_server_handle_rdma(
 
     chimera_smb_abort_if(niov != 1, "Received SMB2 message over RDMA with multiple iovecs");
 
-    if (unlikely(length < sizeof(*direct_hdr))) {
-        chimera_smb_error("Received SMB2 message over RDMA that is too short for header");
-        evpl_close(evpl, conn->bind);
-        return;
+    if (unlikely(length < (int) sizeof(*direct_hdr))) {
+        why = "message shorter than the 20-byte header";
+        goto fail;
     }
 
-    direct_hdr = (struct smb_direct_hdr *) evpl_iovec_data(&iov[0]);
+    direct_hdr = (const struct smb_direct_hdr *) evpl_iovec_data(&iov[0]);
 
-    if (unlikely(direct_hdr->data_length &&
-                 direct_hdr->data_offset < sizeof(*direct_hdr))) {
-        chimera_smb_error("Received SMB2 message over RDMA that has data offset that is too small");
-        evpl_close(evpl, conn->bind);
-        return;
-    }
+    why = chimera_smb_direct_check(direct_hdr, length);
 
-    if (unlikely(direct_hdr->data_length &&
-                 direct_hdr->data_length < sizeof(struct smb2_header))) {
-        chimera_smb_error("Received SMB2 message over RDMA that has data length that is too small");
-        evpl_close(evpl, conn->bind);
-        return;
+    if (unlikely(why)) {
+        goto fail;
     }
 
     /* The peer wants a prompt answer (MS-SMBD 3.1.5.8): its idle timer sent
@@ -2774,27 +2858,115 @@ chimera_smb_server_handle_rdma(
     }
 
     /* No payload: a keepalive or a bare credit grant, never part of an SMB2
-     * message.  Dispatching it would run an empty compound. */
+     * message.  Dispatching it would run an empty compound.  It may also
+     * arrive between two fragments of a request -- a peer's idle timer does
+     * not wait for a request to finish going out -- so it must leave the
+     * reassembly in progress alone: its RemainingDataLength speaks for no
+     * request, and is not compared against the size the first fragment
+     * announced. */
     if (direct_hdr->data_length == 0) {
         return;
     }
 
-    segment_iov = &conn->rdma_iov[conn->rdma_niov++];
+    data = (const uint8_t *) direct_hdr + direct_hdr->data_offset;
 
-    *segment_iov = iov[0];
+    if (conn->rdma_reasm_niov == 0) {
+        if (direct_hdr->remaining_length == 0) {
+            /* The whole request in one message, which is every request of
+             * at most the peer's send size less 24 bytes (the data-transfer
+             * header and its padding): dispatch it where it lies.
+             * No reference is taken, because the caller holds iov[0] until
+             * this returns and the SMB2 layer takes its own on what it
+             * keeps. */
+            request_iov[0]      = iov[0];
+            request_iov[0].data = (void *) data;
+            evpl_iovec_set_length(&request_iov[0], direct_hdr->data_length);
+            evpl_iovec_cursor_init(&request_cursor, request_iov, 1);
+            chimera_smb_server_handle_smb2(evpl, thread, conn, &request_cursor,
+                                           direct_hdr->data_length, 0);
+            return;
+        }
 
-    segment_iov->data = (char *) segment_iov->data + direct_hdr->data_offset;
-    evpl_iovec_set_length(segment_iov, direct_hdr->data_length);
+        /* The first fragment of several.  The checks above keep the total
+         * within SMB_DIRECT_MAX_FRAGMENTED_SIZE. */
+        total = direct_hdr->data_length + direct_hdr->remaining_length;
 
-    conn->rdma_length += direct_hdr->data_length;
+        if (unlikely(total > SMB_DIRECT_MAX_PRESESSION_SIZE &&
+                     !chimera_smb_direct_has_session(conn))) {
+            why = "request over 68 KiB before a session is established";
+            goto fail;
+        }
 
-    if (direct_hdr->remaining_length == 0) {
-        evpl_iovec_cursor_init(&request_cursor, conn->rdma_iov, conn->rdma_niov);
-        chimera_smb_server_handle_smb2(evpl, thread, conn, &request_cursor, conn->rdma_length, 0);
-        conn->rdma_niov   = 0;
-        conn->rdma_length = 0;
+        n = evpl_iovec_alloc(evpl, total, 8, SMB_DIRECT_REASSEMBLY_MAX_IOV, 0, conn->rdma_reasm_iov);
+
+        if (unlikely(n < 1)) {
+            why = "cannot allocate the reassembly buffer";
+            goto fail;
+        }
+
+        conn->rdma_reasm_niov   = n;
+        conn->rdma_reasm_total  = total;
+        conn->rdma_reasm_length = 0;
+    } else if ((uint64_t) conn->rdma_reasm_length + direct_hdr->data_length +
+               direct_hdr->remaining_length != conn->rdma_reasm_total) {
+        /* A later fragment: the bytes so far, this one's and those it says
+         * are still to come must add up to what the first announced.  This
+         * is also what keeps the copy below inside the buffer. */
+        why = "fragment disagrees with the size its first fragment announced";
+        goto fail;
     }
 
+    chimera_smb_direct_reasm_copy(conn, data, direct_hdr->data_length);
+
+    if (direct_hdr->remaining_length) {
+        return;
+    }
+
+    /* The last fragment.  Detach the buffer from the connection before
+     * dispatching, since the dispatch may close the bind, and release it
+     * afterwards: the SMB2 layer took its own references on what it keeps. */
+    n     = conn->rdma_reasm_niov;
+    total = conn->rdma_reasm_total;
+
+    for (int i = 0; i < n; i++) {
+        evpl_iovec_move(&request_iov[i], &conn->rdma_reasm_iov[i]);
+    }
+
+    conn->rdma_reasm_niov   = 0;
+    conn->rdma_reasm_length = 0;
+    conn->rdma_reasm_total  = 0;
+
+    evpl_iovec_cursor_init(&request_cursor, request_iov, n);
+    chimera_smb_server_handle_smb2(evpl, thread, conn, &request_cursor, total, 0);
+
+    for (int i = 0; i < n; i++) {
+        evpl_iovec_release(evpl, &request_iov[i]);
+    }
+
+    return;
+
+ fail:
+    /* How far a reassembly in progress had got, read before the reset below
+     * clears it: what a fragment that disagrees was measured against. */
+    progress[0] = '\0';
+
+    if (conn->rdma_reasm_niov) {
+        snprintf(progress, sizeof(progress), ", %u of %u bytes reassembled",
+                 conn->rdma_reasm_length, conn->rdma_reasm_total);
+    }
+
+    if (direct_hdr) {
+        chimera_smb_error("SMB Direct: %s (DataOffset %u, DataLength %u, RemainingDataLength %u, "
+                          "%d-byte message%s); closing the connection",
+                          why, direct_hdr->data_offset, direct_hdr->data_length,
+                          direct_hdr->remaining_length, length, progress);
+    } else {
+        chimera_smb_error("SMB Direct: %s (%d-byte message%s); closing the connection",
+                          why, length, progress);
+    }
+
+    chimera_smb_direct_reasm_reset(evpl, conn);
+    evpl_close(evpl, conn->bind);
 } /* chimera_smb_server_handle_rdma */
 
 
@@ -3175,8 +3347,9 @@ chimera_smb_server_accept(
     memset(conn->preauth_hash, 0, sizeof(conn->preauth_hash));
     memset(conn->negotiate_preauth_hash, 0, sizeof(conn->negotiate_preauth_hash));
     conn->session_setup_in_progress = 0;
-    conn->rdma_niov                 = 0;
-    conn->rdma_length               = 0;
+    conn->rdma_reasm_niov           = 0;
+    conn->rdma_reasm_length         = 0;
+    conn->rdma_reasm_total          = 0;
     /* Conns are pooled; clear per-connection negotiate state so the
     * "NEGOTIATE after NEGOTIATE" guard (MS-SMB2 3.3.5.4) does not trip on
     * a dialect inherited from a previously torn-down connection. */
