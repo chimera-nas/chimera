@@ -21,7 +21,8 @@
  *      and creates nothing
  *  10. The access mode round-trips; the legacy "options" key and invalid
  *      access/squash/anonuid/anongid values are rejected with 400 rather
- *      than silently ignored; squash aliases are accepted
+ *      than silently ignored; only none, root and all are valid squash
+ *      values (matched case-insensitively), the old synonyms are rejected
  *  11. A sec restriction round-trips; no/empty restriction omits the field;
  *      malformed sec shapes are rejected with 400
  *  12. Creating past the configured server.protocols.nfs.max_exports cap
@@ -474,10 +475,29 @@ main(
     check_code("Rejected export expbad does not exist (404)",
                "GET", "/api/v1/exports/expbad", NULL, 404, &failures);
 
-    /* Squash aliases parse to the canonical value. */
-    check_code("POST export with squash=root_squash returns 201",
+    /* The old squash synonyms are no longer accepted. */
+    check_body_contains("POST export with squash=root_squash returns 400",
+                        "POST", "/api/v1/exports",
+                        "{\"name\":\"expsq\",\"path\":\"/share\",\"squash\":\"root_squash\"}",
+                        400, "squash must be", 1, &failures);
+
+    check_body_contains("POST export with squash=no_root_squash returns 400",
+                        "POST", "/api/v1/exports",
+                        "{\"name\":\"expsq\",\"path\":\"/share\",\"squash\":\"no_root_squash\"}",
+                        400, "squash must be", 1, &failures);
+
+    check_body_contains("POST export with squash=all_squash returns 400",
+                        "POST", "/api/v1/exports",
+                        "{\"name\":\"expsq\",\"path\":\"/share\",\"squash\":\"all_squash\"}",
+                        400, "squash must be", 1, &failures);
+
+    check_code("Rejected export expsq does not exist (404)",
+               "GET", "/api/v1/exports/expsq", NULL, 404, &failures);
+
+    /* The squash value is matched case-insensitively. */
+    check_code("POST export with squash=ROOT returns 201",
                "POST", "/api/v1/exports",
-               "{\"name\":\"expsq\",\"path\":\"/share\",\"squash\":\"root_squash\",\"anonuid\":1000}",
+               "{\"name\":\"expsq\",\"path\":\"/share\",\"squash\":\"ROOT\",\"anonuid\":1000}",
                201, &failures);
 
     check_body_contains("GET echoes canonical squash=root",
@@ -488,7 +508,7 @@ main(
                         "GET", "/api/v1/exports/expsq", NULL,
                         200, "\"anonuid\":1000,", 1, &failures);
 
-    check_code("DELETE squash alias export returns 204",
+    check_code("DELETE squash=ROOT export returns 204",
                "DELETE", "/api/v1/exports/expsq", NULL, 204, &failures);
 
     /* ===== Test 11: sec restriction round-trip and validation ===== */
