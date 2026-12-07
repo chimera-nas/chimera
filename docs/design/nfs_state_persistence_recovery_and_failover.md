@@ -52,9 +52,10 @@ The code does not check these. They must be enforced by the deployment.
 
 - **One shared KV store, and a unique, pinned `node_id` per node.** The
   `node_id` decides record ownership and the key of each node's epoch record.
-  Set it with `nfs4_node_id`. Without it, the node derives an id by hashing
-  the machine name, which includes the hostname, the machine id and the
-  Chimera version, so an upgrade or a hostname change gives the node a new id.
+  Set it with `server.protocols.nfs.node_id`. Without it, the node derives an
+  id by hashing the machine name, which includes the hostname, the machine id
+  and the Chimera version, so an upgrade or a hostname change gives the node a
+  new id.
   The node then finds neither its legacy `0x01` records nor its own `0x0A`
   records, and its own records look to it like a dead peer's. A node logs a
   message at startup when it persists client recovery under a derived id.
@@ -206,7 +207,7 @@ review of those loader decisions as well as their actual durability semantics.
 
 | Area | Behavior |
 |---|---|
-| FH signing key | A keyring in the KV store (type `0x09`, no `node_id` in the key) that every node loads at startup. The first start stores `kid=1` with an atomic put-if-absent, so exactly one candidate is stored and the others adopt it. The candidate is derived from the node key (`nfs_fh_key` config, else `state_dir/nfs_fh.key`, else a random persisted key), so a shared store needs no configuration, nodes with their own stores agree when they share a configured `nfs_fh_key`, and a recreated store gets the same key back. |
+| FH signing key | A keyring in the KV store (type `0x09`, no `node_id` in the key) that every node loads at startup. The first start stores `kid=1` with an atomic put-if-absent, so exactly one candidate is stored and the others adopt it. The candidate is derived from the node key (`server.protocols.nfs.fh_key` config, else `state_dir/nfs_fh.key`, else a random persisted key), so a shared store needs no configuration, nodes with their own stores agree when they share a configured `server.protocols.nfs.fh_key`, and a recreated store gets the same key back. |
 | FH wire format | V2 `0xC8`–`0xCF`: the tag carries the **kid** (1–8) in its low three bits, then export_id, VFS FH, SipHash-2-4 MAC. It is the same size as the node-key V1 format (`0xC6`, max 75 bytes), so a maximal named-stream handle still fits the 47-byte budget a proxying chimera can re-embed (static assert). New handles are V2; V1 handles are still accepted with the node key. |
 | Key rotation | The ring has one slot per kid. Signing uses the newest ACTIVE kid; verification accepts ACTIVE or RETIRED kids. There is no tooling to add a kid and the ring is loaded only at startup, so only `kid=1` is written. A handle whose kid this node does not hold gets `NFS4ERR_BADHANDLE`. |
 | Recovery record key | `[hdr][0x0A][owner]`, fleet-wide, with `owner_node` and the writer's `boot_id` in the value. |
@@ -214,7 +215,7 @@ review of those loader decisions as well as their actual durability semantics.
 | Record deletion | Only if the stored owner is still the expected node: on forget, at the end of grace, and in the stale purge. The end-of-grace and stale purges also require the same `boot_id`. |
 | Peer liveness | Each node rewrites its epoch record every half lease, and peers read it; see [Grace and timing](#grace-and-timing). While the result is open, the client is held with `NFS4ERR_DELAY` and nothing is rebuilt or persisted. |
 | Rebuilt 4.1 client | Marked RECLAIM_COMPLETE, unless the client's last owner is a **dead or restarted peer**; then the client is asked to reclaim. Not rebuilt if its lease was cancelled, or if a newer record holds its owner: the session record is deleted. |
-| Session record bounds | The slot count and cached-reply cap read back from a session record are clamped to what CREATE_SESSION grants (`nfs4_session_slots`, default 256; 64 KiB), and a reply record whose length overruns its value is refused. |
+| Session record bounds | The slot count and cached-reply cap read back from a session record are clamped to what CREATE_SESSION grants (`server.protocols.nfs.versions.4.session_slots`, default 256; 64 KiB), and a reply record whose length overruns its value is refused. |
 | Unreplayable reply record | An empty or oversized record, or one whose bytes cannot be allocated, keeps only its seqid (COMPLETED), so a retransmit is an uncached retry. A failed resend is also an uncached retry. |
 | Reply records of one slot | Keys hold the seqid little-endian, so the rebuild scan does not meet a slot's records in seqid order. While the scan runs, the newest record wins (wrap-aware) and the one it replaces is deleted. A record whose bytes were refused still pins its seqid against an older one. After the scan, a record only fills a slot that is still waiting to resync. A slot with no record resyncs to the client's seqid. |
 | `eir_sequenceid` | EXCHANGE_ID returns the record's next CREATE_SESSION sequence. |
@@ -362,8 +363,9 @@ watches the dead node's heartbeat.
   `kid=1` from the node key, so a node's own handles survive its restart. The
   keyring does the same with `kv_module=diskfs`.
 - **Per-node stores:** nodes that each have their own KV store (a sqlite file
-  or a local cairn) still need the same `nfs_fh_key` to verify each other's
-  handles, as before. With it they derive the same `kid=1`.
+  or a local cairn) still need the same `server.protocols.nfs.fh_key` to
+  verify each other's handles, as before. With it they derive the same
+  `kid=1`.
 - **Outside failover:** same-node restart and moves away from a live node do
   not ask for reclaim; 4.1 answers `NFS4ERR_BAD_STATEID` for an unknown
   stateid; sessions are rebuilt lazily, per session; NFSv4.0 is not covered

@@ -24,8 +24,8 @@ these are *enabling* changes, not full feature work:
 - **Runtime bucket lifecycle** (`s3_bucket.c`): `CreateBucket` (PUT `/bucket`),
   `DeleteBucket` (DELETE `/bucket`), `ListBuckets` (GET `/`), `HeadBucket`
   (HEAD `/bucket`). New buckets are materialized as directories under a
-  configurable **bucket root** (`server.s3_bucket_root`, default = the first
-  configured mount) and registered in the bucket map at runtime.
+  configurable **bucket root** (`server.protocols.s3.bucket_root`, default =
+  the first configured mount) and registered in the bucket map at runtime.
 - **Bucket-root request routing** (`s3.c`): requests with an empty object key
   are dispatched to the bucket handlers (and a bare `GET /bucket` is treated as
   ListObjects v1).
@@ -48,8 +48,8 @@ these are *enabling* changes, not full feature work:
   `foo`): `chimera_vfs_find` roots walked paths with `/`, and the S3 list
   handler emitted them verbatim. Real clients then address/delete the wrong key.
   Fixed in `s3_list.c`.
-- **`s3_port` config was ignored** (the daemon always bound 5000). Now honored
-  (`server.s3_port`).
+- **The S3 port setting was ignored** (the daemon always bound 5000). Now
+  honored (`server.protocols.s3.port`).
 
 ## Scope
 

@@ -93,19 +93,26 @@ rebuilt against SDK version 2.
 
 ### Configuration keys
 
-The chimera side of both procedures is the `server.smb_auth` object:
+The chimera side of both procedures is in two objects. Winbind is a setting
+of the server as a whole, in `server.smb_auth`:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `winbind_enabled` | bool | `false` | Authenticate through winbindd, and register winbind as a SID/uid resolver for SMB security descriptors. |
 | `winbind_domain` | string | - | Fallback NetBIOS domain advertised in the NTLM CHALLENGE if winbindd cannot be queried for the join identity at startup. |
+
+Kerberos is a setting of the SMB server, in `server.protocols.smb.auth`:
+
+| Key | Type | Default | Description |
+|---|---|---|---|
 | `kerberos_enabled` | bool | `false` | Accept Kerberos through SPNEGO. |
 | `kerberos_keytab` | string | - | Keytab used to accept Kerberos contexts. If unset, the MIT default (or `KRB5_KTNAME`) applies. |
 | `kerberos_realm` | string | - | Realm the host belongs to, recorded at startup. |
 | `kerberos_anonymous_fallback` | bool | `false` | Serve an authenticated Kerberos principal as uid/gid 65534 when `winbind_enabled` is off. Off, a Kerberos logon without winbind is refused with `NT_STATUS_LOGON_FAILURE`. Ignored when `winbind_enabled` is set. |
 
-See [server.smb_auth](configuration#serversmb_auth) in the configuration
-reference for how these sit in the wider config file.
+See [server.smb_auth](configuration#serversmb_auth) and
+[server.protocols.smb.auth](configuration#serverprotocolssmbauth) in the
+configuration reference for how these sit in the wider config file.
 
 ### Requirements
 
@@ -386,13 +393,19 @@ In `/usr/local/etc/chimera.json`:
 ```json
 {
     "server": {
-        "smb_enabled": true,
         "smb_auth": {
             "winbind_enabled": true,
-            "winbind_domain": "EXAMPLE",
-            "kerberos_enabled": true,
-            "kerberos_keytab": "/etc/krb5.keytab",
-            "kerberos_realm": "EXAMPLE.COM"
+            "winbind_domain": "EXAMPLE"
+        },
+        "protocols": {
+            "smb": {
+                "enabled": true,
+                "auth": {
+                    "kerberos_enabled": true,
+                    "kerberos_keytab": "/etc/krb5.keytab",
+                    "kerberos_realm": "EXAMPLE.COM"
+                }
+            }
         }
     },
     "mounts": { "data": { "module": "linux", "path": "/srv/chimera/data" } },
@@ -782,11 +795,15 @@ In `/usr/local/etc/chimera.json`:
 ```json
 {
     "server": {
-        "smb_enabled": true,
         "smb_auth": {
             "winbind_enabled": true,
-            "winbind_domain": "EXAMPLE",
-            "kerberos_enabled": false
+            "winbind_domain": "EXAMPLE"
+        },
+        "protocols": {
+            "smb": {
+                "enabled": true,
+                "auth": { "kerberos_enabled": false }
+            }
         }
     },
     "mounts": { "data": { "module": "linux", "path": "/srv/chimera/data" } },

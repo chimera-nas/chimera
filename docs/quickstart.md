@@ -101,19 +101,27 @@ with RDMA enabled:
 
 ```json
 {
-    "server": {
-        "nfs_enabled": true,
-        "threads": 32,
+    "common": {
         "sync_delegation_threads": 32,
         "async_delegation": false,
         "async_delegation_threads": 8,
         "preallocate_slabs": 8,
-        "preallocate_threads": 4,
+        "preallocate_threads": 4
+    },
+    "server": {
+        "threads": 32,
         "max_open_files": 262144,
-        "external_portmap": 0,
-        "rdma": true,
-        "rdma_hostname": "0.0.0.0",
-        "rdma_port": 20049
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "rdma": true,
+                "rdma_hostname": "0.0.0.0",
+                "rdma_port": 20049,
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     "filesystems": {
         "memfs": { "module": "memfs" }

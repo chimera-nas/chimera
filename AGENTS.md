@@ -159,30 +159,39 @@ Chimera uses JSON configuration files. Example:
 
 ```json
 {
-    "server": {
-        "nfs_enabled": true,
-        "smb_enabled": true,
-        "s3_enabled": true
+    "common": {
+        "sync_delegation": true,
+        "sync_delegation_threads": 16,
+        "async_delegation": false,
+        "async_delegation_threads": 8
     },
-    "shares": {
+    "server": {
+        "threads": 4,
+        "protocols": {
+            "nfs": { "enabled": true, "rdma": false },
+            "smb": { "enabled": true },
+            "s3": { "enabled": true }
+        }
+    },
+    "mounts": {
         "share_name": {
             "module": "linux",
             "path": "/path/to/share"
         }
     },
-    "core_threads": 4,
-    "sync_delegation": true,
-    "sync_delegation_threads": 16,
-    "async_delegation": false,
-    "async_delegation_threads": 8,
-    "enable_rdma": false
+    "shares": {
+        "share_name": {
+            "path": "/share_name"
+        }
+    }
 }
 ```
 
 Protocols are opt-in: each of NFS, SMB, and S3 serves only when its
-`*_enabled` flag is set (all default to false); the `nfs_port` / `smb_port` /
-`s3_port` settings keep the customary defaults and matter only once the
-protocol is enabled.
+`server.protocols.<protocol>.enabled` flag is set (all default to false); each
+protocol's `port` keeps the customary default and matters only once the
+protocol is enabled. Settings of one protocol live in its block under
+`server.protocols`; `docs/configuration.md` documents every key.
 
 ## Development Guidelines
 
