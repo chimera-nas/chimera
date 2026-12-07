@@ -4,8 +4,8 @@
 
 #pragma once
 
-/* The one domain account wbclient_stub.c answers for, shared with the wire
- * probe that logs on as it.  The user and password match the account
+/* The accounts wbclient_stub.c answers for, shared with the wire probe that
+ * logs on as two of them.  WBSTUB_USER and its password match the account
  * scripts/ad_test_wrapper.sh creates, so the probe's winbind profiles run
  * unchanged against either. */
 #define WBSTUB_DOMAIN         "WBSTUB"
@@ -43,6 +43,66 @@ extern unsigned int wbstub_auth_calls;
  * answering between the two calls of one name lookup. */
 #define WBSTUB_HALF_NAME      "halfknown"
 #define WBSTUB_HALF_SID       "S-1-5-21-1-2-3-1600"
+
+/* Deleted after logging on: wbcLookupSid knows no such SID, but the idmap
+ * cache still maps it to and from WBSTUB_GONE_UID and the netsamlogon cache
+ * still answers wbcGetpwuid, as winbind does long after the deletion. */
+#define WBSTUB_GONE_SID       "S-1-5-21-1-2-3-1700"
+#define WBSTUB_GONE_UID       20700u
+#define WBSTUB_GONE_PWNAME    "WBSTUB\\gone1"
+
+/* Deleted without ever logging on: still mapped by the idmap cache, but
+ * neither wbcLookupSid nor wbcGetpwuid answers for it. */
+#define WBSTUB_UNSEEN_SID     "S-1-5-21-1-2-3-1701"
+#define WBSTUB_UNSEEN_UID     20701u
+
+/* A live user, mapped to WBSTUB_PWDOWN_UID, whose wbcGetpwuid fails as if
+ * winbind stopped answering after naming and mapping the SID. */
+#define WBSTUB_PWDOWN_SID     "S-1-5-21-1-2-3-1702"
+#define WBSTUB_PWDOWN_UID     20702u
+#define WBSTUB_PWDOWN_USER    "pwdown1"
+
+/* While non-zero (atomic), wbcPingDc fails for the domain winbind is joined
+ * to, as it does when winbind cannot reach that domain's controller; the
+ * host's own passdb still answers it.  Every other call answers as before: the
+ * stub's lookups already fail the way an unreachable controller makes them
+ * fail. */
+extern int wbstub_dc_down;
+
+/* While non-zero (atomic), wbcSidToUid fails as if winbind had stopped
+ * answering, after a lookup that it still answered. */
+extern int wbstub_sid_to_uid_down;
+
+/* A deleted account winbind still names, as WBC_SID_NAME_DELETED, and the
+ * idmap still maps to and from WBSTUB_TOMB_UID. */
+#define WBSTUB_TOMB_SID       "S-1-5-21-1-2-3-1703"
+#define WBSTUB_TOMB_UID       20703u
+#define WBSTUB_TOMB_USER      "tomb1"
+
+/* A domain WBSTUB_DOMAIN trusts, whose controller winbind cannot reach:
+ * wbcLookupSid, which winbind sends through its own controller, names none
+ * of its SIDs, while the idmap still maps its users.  WBSTUB_TRUST_USER can
+ * log on (its pass-through logon happened before the outage, as far as the
+ * server can tell) and has a passwd entry in the netsamlogon cache;
+ * WBSTUB_TRUST_NOPW_SID has none. */
+#define WBSTUB_TRUST_DOMAIN   "TRUSTED"
+#define WBSTUB_TRUST_USER     "trustuser1"
+#define WBSTUB_TRUST_SID      "S-1-5-21-7-8-9-1100"
+#define WBSTUB_TRUST_UID      20800u
+#define WBSTUB_TRUST_PWNAME   "TRUSTED\\trustuser1"
+#define WBSTUB_TRUST_NOPW_SID "S-1-5-21-7-8-9-1101"
+#define WBSTUB_TRUST_NOPW_UID 20801u
+
+/* The host's own passdb, which winbind names after the host
+ * (WBSTUB_NETBIOS_NAME) on a server that is not a domain controller, with an
+ * account deleted from it that the idmap still maps. */
+#define WBSTUB_LOCAL_SAM_SID  "S-1-5-21-4-5-6"
+#define WBSTUB_LOCALGONE_SID  "S-1-5-21-4-5-6-1000"
+#define WBSTUB_LOCALGONE_UID  20900u
+
+/* While non-zero (atomic), wbcDomainInfo fails for every domain, as when
+ * winbind cannot name its own domain at all. */
+extern int           wbstub_domain_info_down;
 
 /* wbcLookupSid + wbcLookupName calls so far (atomic). */
 extern unsigned int  wbstub_lookup_calls;

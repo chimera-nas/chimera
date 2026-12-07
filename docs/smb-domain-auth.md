@@ -59,10 +59,27 @@ native SID alongside the resolved id: on the owner and group as SID
 companions to the uid/gid, and on each DACL entry's principal.  A SID that
 does not resolve at all is kept verbatim as an opaque principal that grants
 nobody anything -- the same way NTFS keeps an entry for a departed domain
-user -- instead of being dropped from the DACL.  The native backends (memfs,
-cairn, diskfs) persist those SIDs, and a QUERY returns them byte for byte
-without consulting winbind again, so a stored descriptor survives a winbind
-outage and can be read by any other consumer of the on-disk data.
+user -- instead of being dropped from the DACL.  An account winbind can no
+longer name counts as one that does not resolve: once winbind's own lookup
+of a deleted user's SID fails, the SID stops resolving when chimera's
+identity cache entry for it expires, even while winbind's idmap and passwd
+caches still answer for the old uid.  Reading a file that user still owns
+can keep refreshing that entry, as winbind's netsamlogon cache keeps the
+user's passwd entry without expiry.  An owner or group in a descriptor that
+names such an account is not applied, like any other owner or group SID that
+does not resolve.  Because libwbclient reports an unreachable domain
+controller the same way as a missing account, a SID winbind's idmap still
+maps counts as a winbind outage rather than a missing account while winbind
+cannot reach its domain's controller.  Both rules hold for the domain
+winbind is joined to and for the host's own passdb, which winbind answers
+for without a controller.  Winbind looks a trusted domain's SIDs up through
+its own domain controller, so it cannot tell a deleted account there from a
+trusted controller it cannot reach: a trusted domain's SID that winbind's
+idmap still maps keeps resolving to its uid, named by winbind's passwd entry
+or, without one, by the SID itself.  The native backends (memfs, cairn,
+diskfs) persist those SIDs, and a QUERY returns them byte for byte without
+consulting winbind again, so a stored descriptor survives a winbind outage
+and can be read by any other consumer of the on-disk data.
 
 Only when no native SID is known does chimera fall back to the identity
 cache and then to the algorithmic `S-1-5-88-1-<uid>` / `S-1-5-88-2-<gid>`

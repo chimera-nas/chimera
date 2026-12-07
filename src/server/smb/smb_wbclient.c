@@ -380,21 +380,241 @@ wbc_status(
     return st;
 } // wbc_status
 
-/* Fill a chimera_vfs_user (uid/gid/groups/name + real SID) from a resolved user
- * SID.  Returns OK, NOT_FOUND if the SID does not map to a Unix user, or
- * UNAVAILABLE if winbind could not be asked. */
+/* "<domain>\<name>" for an account winbind named, or "<name>" when it gave no
+ * domain.  Returns 0, or -1 if that does not fit in `buf`: a truncated name
+ * would name somebody else. */
+static int
+wbc_account_username(
+    const char *domain,
+    const char *name,
+    char       *buf,
+    size_t      buf_len)
+{
+    int n;
+
+    if (!name || !name[0]) {
+        return -1;
+    }
+    if (domain && domain[0]) {
+        n = snprintf(buf, buf_len, "%s\\%s", domain, name);
+    } else {
+        n = snprintf(buf, buf_len, "%s", name);
+    }
+    return (n < 0 || (size_t) n >= buf_len) ? -1 : 0;
+} // wbc_account_username
+
+/* Non-zero if `type` names a group rather than a user. */
+static int
+wbc_sid_type_is_group(enum wbcSidType type)
+{
+    return type == WBC_SID_NAME_DOM_GRP ||
+           type == WBC_SID_NAME_ALIAS ||
+           type == WBC_SID_NAME_WKN_GRP;
+} // wbc_sid_type_is_group
+
+/* Non-zero if `type` says winbind knows no such account. */
+static int
+wbc_sid_type_is_absent(enum wbcSidType type)
+{
+    return type == WBC_SID_NAME_USE_NONE ||
+           type == WBC_SID_NAME_DELETED ||
+           type == WBC_SID_NAME_INVALID ||
+           type == WBC_SID_NAME_UNKNOWN;
+} // wbc_sid_type_is_absent
+
+/* Non-zero if `sid` is an account of the domain `domain_sid`: the same
+ * authority and sub-authorities, and one more for the account. */
+static int
+wbc_sid_in_domain(
+    const struct wbcDomainSid *sid,
+    const struct wbcDomainSid *domain_sid)
+{
+    int i;
+
+    if (domain_sid->num_auths < 0 || domain_sid->num_auths >= WBC_MAXSUBAUTHS ||
+        sid->num_auths != domain_sid->num_auths + 1 ||
+        sid->sid_rev_num != domain_sid->sid_rev_num ||
+        memcmp(sid->id_auth, domain_sid->id_auth, sizeof(sid->id_auth)) != 0) {
+        return 0;
+    }
+    for (i = 0; i < domain_sid->num_auths; i++) {
+        if (sid->sub_auths[i] != domain_sid->sub_auths[i]) {
+            return 0;
+        }
+    }
+    return 1;
+} // wbc_sid_in_domain
+
+/* Non-zero if `sid` is an account of the domain winbind knows as `name`. */
+static int
+wbc_sid_in_named_domain(
+    const struct wbcDomainSid *sid,
+    const char                *name)
+{
+    struct wbcDomainInfo *dinfo = NULL;
+    int                   in    = 0;
+
+    if (name && name[0] &&
+        wbcDomainInfo(name, &dinfo) == WBC_ERR_SUCCESS && dinfo) {
+        in = wbc_sid_in_domain(sid, &dinfo->sid);
+    }
+    if (dinfo) {
+        wbcFreeMemory(dinfo);
+    }
+    return in;
+} // wbc_sid_in_named_domain
+
+/* Copy to `buf` the name of the domain winbind answers for itself that `sid`
+ * is an account of: the one named by its netbios domain (the domain it is
+ * joined to, or a domain controller's own), or the one named by its netbios
+ * name (the host's own passdb, on a server that is not a domain controller).
+ * Returns 0, or -1 for a trusted domain's SID, and when winbind names
+ * neither. */
+static int
+wbc_sid_own_domain(
+    const struct wbcDomainSid *sid,
+    char                      *buf,
+    size_t                     buf_len)
+{
+    struct wbcInterfaceDetails *details = NULL;
+    const char                 *own     = NULL;
+
+    if (wbcInterfaceDetails(&details) != WBC_ERR_SUCCESS || !details) {
+        return -1;
+    }
+    if (wbc_sid_in_named_domain(sid, details->netbios_domain)) {
+        own = details->netbios_domain;
+    } else if (wbc_sid_in_named_domain(sid, details->netbios_name)) {
+        own = details->netbios_name;
+    }
+    if (own) {
+        wbc_copy_string(buf, buf_len, own);
+    }
+    wbcFreeMemory(details);
+    return own ? 0 : -1;
+} // wbc_sid_own_domain
+
+/* Classify a failed wbcLookupSid of `sid`: NOT_FOUND, UNAVAILABLE, or OK when
+ * the caller is to answer the SID from the uid the idmap maps it to.
+ *
+ * libwbclient reports a domain controller winbind cannot reach exactly as it
+ * reports an account that does not exist (smb_wbclient_status.h), and
+ * winbind's own name cache only covers for the controller while it is warm.
+ * A SID the idmap does not map stays not found without asking further.  For
+ * one it does -- an account that may well have existed -- "not found" is
+ * believed only where winbind can vouch for it: in a domain it answers for
+ * itself, once wbcPingDc says winbind reaches that domain.  The host's own
+ * passdb is internal to winbind and always does; the domain winbind is joined
+ * to does when winbind reaches its controller.  If it does not, the lookup
+ * did not really run and the answer is UNAVAILABLE, which is never cached.
+ * Winbind looks a trusted domain's SIDs up through its own controller, so
+ * nothing it answers tells a deleted account there from a trusted controller
+ * nobody can reach.  Such a SID, like any when winbind names no domain of its
+ * own, is answered from its uid as if the lookup had not failed: a DENY
+ * naming a live user must not turn into one that matches nobody. */
+static enum chimera_vfs_identity_status
+wbc_lookup_sid_status(
+    const struct wbcDomainSid *sid,
+    wbcErr                     lookup_err)
+{
+    enum chimera_vfs_identity_status st    = wbc_status(lookup_err, "wbcLookupSid");
+    struct wbcAuthErrorInfo         *error = NULL;
+    char domain[256];
+    uid_t uid;
+    wbcErr wbc_err;
+
+    if (st != CHIMERA_VFS_IDENTITY_NOT_FOUND) {
+        return st;
+    }
+    /* Not mapped stays not found; winbind gone since the lookup is
+     * UNAVAILABLE. */
+    wbc_err = wbcSidToUid(sid, &uid);
+    if (wbc_err != WBC_ERR_SUCCESS) {
+        return wbc_status(wbc_err, "wbcSidToUid");
+    }
+    if (wbc_sid_own_domain(sid, domain, sizeof(domain)) < 0) {
+        return CHIMERA_VFS_IDENTITY_OK;
+    }
+
+    wbc_err = wbcPingDc(domain, &error);
+    if (error) {
+        wbcFreeMemory(error);
+    }
+    if (wbc_err != WBC_ERR_SUCCESS) {
+        (void) wbc_status(wbc_err, "wbcPingDc");
+        return CHIMERA_VFS_IDENTITY_UNAVAILABLE;
+    }
+    return CHIMERA_VFS_IDENTITY_NOT_FOUND;
+} // wbc_lookup_sid_status
+
+/* Name the user `user_sid` is, for a uid that has no passwd entry: the account
+ * winbind names for the SID right now, or the SID itself when winbind cannot
+ * say whether the account still exists (wbc_lookup_sid_status).  Returns OK
+ * with `buf` filled, NOT_FOUND if winbind names no such user, or
+ * UNAVAILABLE. */
+static enum chimera_vfs_identity_status
+wbc_lookup_username(
+    const struct wbcDomainSid *user_sid,
+    char                      *buf,
+    size_t                     buf_len)
+{
+    wbcErr wbc_err;
+    enum wbcSidType                  sid_type;
+    char *domain = NULL, *name = NULL;
+    enum chimera_vfs_identity_status st;
+
+    wbc_err = wbcLookupSid(user_sid, &domain, &name, &sid_type);
+    if (wbc_err != WBC_ERR_SUCCESS) {
+        st = wbc_lookup_sid_status(user_sid, wbc_err);
+        if (st == CHIMERA_VFS_IDENTITY_OK &&
+            wbc_sid_to_string(user_sid, buf, buf_len) < 0) {
+            st = CHIMERA_VFS_IDENTITY_UNAVAILABLE;
+        }
+        return st;
+    }
+
+    if (wbc_sid_type_is_absent(sid_type) || wbc_sid_type_is_group(sid_type) ||
+        wbc_account_username(domain, name, buf, buf_len) < 0) {
+        st = CHIMERA_VFS_IDENTITY_NOT_FOUND;
+    } else {
+        st = CHIMERA_VFS_IDENTITY_OK;
+    }
+
+    if (domain) {
+        wbcFreeMemory(domain);
+    }
+    if (name) {
+        wbcFreeMemory(name);
+    }
+    return st;
+} // wbc_lookup_username
+
+/* Fill a chimera_vfs_user (uid/gid/groups/name + real SID) for a user SID.
+ * Returns OK; NOT_FOUND if the SID does not map to a Unix user, or has no
+ * passwd entry and winbind names no such user; or UNAVAILABLE if winbind
+ * could not be asked.
+ *
+ * A user answer always carries a name.  The winbind passwd entry gives it,
+ * with the primary gid.  A uid with no passwd entry keeps gid = uid and takes
+ * `known_name` -- the name the caller already holds -- or, without one, the
+ * account winbind names for the SID now: an extra lookup made only on this
+ * path.  When winbind names none, the SID is no user to answer for, whatever
+ * its idmap cache still maps it to, unless winbind cannot say whether the
+ * account still exists (wbc_lookup_sid_status); the SID then names it. */
 static enum chimera_vfs_identity_status
 wbc_fill_user(
     const struct wbcDomainSid *user_sid,
     const char                *sidstr,
+    const char                *known_name,
     struct chimera_vfs_user   *out)
 {
     wbcErr wbc_err;
     uint32_t unix_uid;
-    struct passwd       *pwd         = NULL;
-    struct wbcDomainSid *groups_sids = NULL;
+    struct passwd                   *pwd         = NULL;
+    struct wbcDomainSid             *groups_sids = NULL;
     uint32_t num_groups = 0;
     uint32_t i;
+    enum chimera_vfs_identity_status st;
 
     wbc_err = wbcSidToUid(user_sid, &unix_uid);
     if (wbc_err != WBC_ERR_SUCCESS) {
@@ -411,11 +631,26 @@ wbc_fill_user(
     if (wbc_err == WBC_ERR_SUCCESS && pwd) {
         out->gid = pwd->pw_gid;
         wbc_copy_string(out->username, sizeof(out->username), pwd->pw_name);
-        out->username_len = (int) strlen(out->username);
         wbcFreeMemory(pwd);
+    } else if (wbc_err != WBC_ERR_SUCCESS &&
+               smb_wbclient_err_to_status(wbc_err) ==
+               CHIMERA_VFS_IDENTITY_UNAVAILABLE) {
+        /* Winbind stopped answering: a gid = uid stand-in would be cached as
+         * the user's for the full TTL. */
+        return wbc_status(wbc_err, "wbcGetpwuid");
     } else {
         out->gid = unix_uid;
+        if (known_name) {
+            wbc_copy_string(out->username, sizeof(out->username), known_name);
+        } else {
+            st = wbc_lookup_username(user_sid, out->username,
+                                     sizeof(out->username));
+            if (st != CHIMERA_VFS_IDENTITY_OK) {
+                return st;
+            }
+        }
     }
+    out->username_len = (int) strlen(out->username);
 
     /* Supplementary groups. */
     out->ngids = 0;
@@ -467,25 +702,6 @@ wbc_fill_group(
 
     return CHIMERA_VFS_IDENTITY_OK;
 } // wbc_fill_group
-
-/* Non-zero if `type` names a group rather than a user. */
-static int
-wbc_sid_type_is_group(enum wbcSidType type)
-{
-    return type == WBC_SID_NAME_DOM_GRP ||
-           type == WBC_SID_NAME_ALIAS ||
-           type == WBC_SID_NAME_WKN_GRP;
-} // wbc_sid_type_is_group
-
-/* Non-zero if `type` says winbind knows no such account. */
-static int
-wbc_sid_type_is_absent(enum wbcSidType type)
-{
-    return type == WBC_SID_NAME_USE_NONE ||
-           type == WBC_SID_NAME_DELETED ||
-           type == WBC_SID_NAME_INVALID ||
-           type == WBC_SID_NAME_UNKNOWN;
-} // wbc_sid_type_is_absent
 
 /* Fill `acct` with the account `sid` names: the SID string the caller already
  * holds, plus the domain, name and type winbind reports for it. */
@@ -542,6 +758,8 @@ smb_wbclient_identity_handler(
     char *lookup_domain = NULL, *lookup_name = NULL;
     char acct_domain[CHIMERA_VFS_IDENTITY_ACCOUNT_NAME_MAX];
     char acct_name[CHIMERA_VFS_IDENTITY_ACCOUNT_NAME_MAX];
+    char acct_user[sizeof(out->user.username)];
+    int name_rc;
     enum chimera_vfs_identity_status rc;
 
     (void) private_data;
@@ -557,7 +775,14 @@ smb_wbclient_identity_handler(
             if (wbc_sid_to_string(&sid, sidbuf, sizeof(sidbuf)) < 0) {
                 return CHIMERA_VFS_IDENTITY_UNAVAILABLE;
             }
-            return wbc_fill_user(&sid, sidbuf, &out->user);
+            /* The SID and the passwd entry are trusted here even when
+             * winbind answers them from its caches alone, on purpose: while
+             * winbind still keeps a deleted user's passwd entry (its
+             * netsamlogon cache does not expire), the user's files keep
+             * showing its SID as their owner, as on NTFS.  The record this
+             * caches also answers BY_SID for that SID until it expires; it
+             * maps the SID to a uid nobody holds any more. */
+            return wbc_fill_user(&sid, sidbuf, NULL, &out->user);
 
         case CHIMERA_VFS_IDENTITY_BY_GID:
             wbc_err = wbcGidToSid(id, &sid);
@@ -580,25 +805,46 @@ smb_wbclient_identity_handler(
             }
             /* A SID is ambiguous.  Ask winbind what it names before choosing
              * the fill: a group SID put through the user-shaped fill fails at
-             * wbcSidToUid, which is why domain-group ACEs used to be dropped. */
+             * wbcSidToUid, which is why domain-group ACEs used to be dropped.
+             *
+             * The lookup is also the only one of winbind's answers that
+             * reflects the account database.  For a deleted account
+             * wbcSidToUid keeps answering from the idmap cache (seven days by
+             * default) and wbcGetpwuid from the netsamlogon cache (no
+             * expiry), so a SID winbind cannot name is not resolved from them
+             * where winbind can vouch that the account is gone: it is not
+             * found, and the resolver caches that, rather than re-caching the
+             * old uid and name each time an ACL naming it is read.  Where it
+             * cannot (wbc_lookup_sid_status), the SID is answered from its uid
+             * and, without a passwd entry, named by itself. */
             wbc_err = wbcLookupSid(&sid, &lookup_domain, &lookup_name,
                                    &sid_type);
             if (wbc_err != WBC_ERR_SUCCESS) {
-                /* Unknown to the DC: fall back to the historical user fill,
-                 * which delivers the final verdict. */
-                return wbc_fill_user(&sid, name, &out->user);
+                rc = wbc_lookup_sid_status(&sid, wbc_err);
+                if (rc != CHIMERA_VFS_IDENTITY_OK) {
+                    return rc;
+                }
+                return wbc_fill_user(&sid, name, name, &out->user);
             }
+            name_rc = wbc_account_username(lookup_domain, lookup_name,
+                                           acct_user, sizeof(acct_user));
             if (lookup_domain) {
                 wbcFreeMemory(lookup_domain);
             }
             if (lookup_name) {
                 wbcFreeMemory(lookup_name);
             }
+            if (wbc_sid_type_is_absent(sid_type)) {
+                return CHIMERA_VFS_IDENTITY_NOT_FOUND;
+            }
             if (wbc_sid_type_is_group(sid_type)) {
                 out->is_group = 1;
                 return wbc_fill_group(&sid, name, &out->group);
             }
-            return wbc_fill_user(&sid, name, &out->user);
+            if (name_rc < 0) {
+                return CHIMERA_VFS_IDENTITY_NOT_FOUND;
+            }
+            return wbc_fill_user(&sid, name, acct_user, &out->user);
 
         case CHIMERA_VFS_IDENTITY_BY_NAME:
             if (!name) {
@@ -625,13 +871,9 @@ smb_wbclient_identity_handler(
             if (sid_type != WBC_SID_NAME_USER) {
                 return CHIMERA_VFS_IDENTITY_NOT_FOUND;
             }
-            rc = wbc_fill_user(&sid, sidbuf, &out->user);
-            if (rc == CHIMERA_VFS_IDENTITY_OK && !out->user.username[0]) {
-                wbc_copy_string(out->user.username,
-                                sizeof(out->user.username), name);
-                out->user.username_len = (int) strlen(out->user.username);
-            }
-            return rc;
+            /* Winbind has just resolved the caller's name: it names the user
+             * when there is no passwd entry. */
+            return wbc_fill_user(&sid, sidbuf, name, &out->user);
 
         case CHIMERA_VFS_IDENTITY_SID_TO_ACCOUNT:
             if (!name) {

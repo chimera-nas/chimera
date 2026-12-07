@@ -40,6 +40,15 @@
  *
  * Only winbindd itself being down is reliably UNAVAILABLE.  This is the
  * canonical statement of the limit; docs/vfs-module-sdk.md points here.
+ *
+ * The identity handler's BY_SID and BY_UID paths narrow it where a deleted
+ * account and an unreachable controller would otherwise read the same: when
+ * wbcLookupSid cannot name a SID the idmap still maps to a uid, and the SID
+ * is of the domain winbind is joined to or of the host's own passdb, they
+ * ask wbcPingDc about that domain, and the answer is UNAVAILABLE unless
+ * winbind reaches it (the passdb, internal to winbind, always does).  A
+ * trusted domain's SID, which winbind looks up through its own controller,
+ * cannot be told apart that way: it is answered from its uid instead.
  */
 static inline enum chimera_vfs_identity_status
 smb_wbclient_err_to_status(wbcErr wbc_err)

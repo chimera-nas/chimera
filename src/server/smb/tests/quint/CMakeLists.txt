@@ -234,8 +234,8 @@ if(WBCLIENT_FOUND AND NOT APPLE)
         LABELS "functional;probe;smb_mbt;memfs"
         TIMEOUT 180)
 
-    # The identity handler's account keys against the same stub, without the
-    # SMB server: the handler is called directly.
+    # The identity handler against the same stub, without the SMB server: the
+    # handler is called directly.
     add_executable(wbstub_account_test wbstub_account_test.c wbclient_stub.c)
     target_include_directories(wbstub_account_test PRIVATE
         ${CMAKE_SOURCE_DIR}/src ${WBCLIENT_INCLUDE_DIRS})
