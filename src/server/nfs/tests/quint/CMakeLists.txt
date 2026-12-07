@@ -603,12 +603,22 @@ set_tests_properties(chimera/server/nfs/mbt4/clientid_restart_probe_memfs PROPER
 # fcntl semantics OPEN4_RESULT_LOCKTYPE_POSIX promises), so other lock-owners
 # see the new mode while the parts of the old lock outside the range keep
 # standing.  pynfs LOCKCHGD/LOCKCHGU only check the re-lock's own status.
-# NFSv4 byte-range claims never project to a backend, so memfs is enough.
+# NFSv4 byte-range claims project to the backend (memfs arbitrates them in
+# process), so this probe runs against memfs alone.
 # Needs no corpus.
 add_test(NAME chimera/server/nfs/mbt4/lock_relock_probe_memfs
     COMMAND $<TARGET_FILE:nfs4_lock_relock_probe>)
 set_tests_properties(chimera/server/nfs/mbt4/lock_relock_probe_memfs PROPERTIES
     ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_lock_relock_probe_memfs"
+    LABELS "quint;nfs4_mbt;multiproto;memfs"
+    TIMEOUT 90)
+# NFSv4 LOCK on a backend that refuses every range grant: DENIED, not OK.
+# A revert of the RANGE projection for NFSv4 grants these locks locally and
+# fails this test.
+add_test(NAME chimera/server/nfs/mbt4/lock_backend_refused_memfs
+    COMMAND $<TARGET_FILE:nfs4_lock_relock_probe> deny)
+set_tests_properties(chimera/server/nfs/mbt4/lock_backend_refused_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_lock_backend_refused_memfs"
     LABELS "quint;nfs4_mbt;multiproto;memfs"
     TIMEOUT 90)
 # ---------------------------------------------------------------------------
