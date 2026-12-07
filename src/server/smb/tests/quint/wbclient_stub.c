@@ -9,10 +9,10 @@
  * -fvisibility=hidden, and ENABLE_EXPORTS on the executable (CMakeLists.txt),
  * which puts them in its dynamic symbol table.
  *
- * It defines the calls smb_wbclient.c makes, and knows the one account in
- * wbclient_stub.h.  It answers for that account as a domain controller would:
- * the logon, and its user and primary group SIDs to and from their ids.
- * Every other lookup is not found. */
+ * It defines the calls smb_wbclient.c makes, and knows the accounts in
+ * wbclient_stub.h.  It answers for them as a domain controller would: the
+ * logons, and their user and primary group SIDs to and from their ids.  Every
+ * other lookup is not found. */
 
 #include <ctype.h>
 #include <stdbool.h>
@@ -39,6 +39,31 @@ wbcPing(void)
     return WBC_ERR_SUCCESS;
 } /* wbcPing */
 
+int wbstub_dc_down;
+
+/* Reaching a domain's controller, as winbindd pings one: no name means the
+ * domain winbind is joined to, and the host's own passdb, an internal domain,
+ * answers without a controller.  libwbclient reports a failed ping, a domain
+ * winbind does not know included, as an authentication error; the stub hands
+ * back no error record, which the handler only frees. */
+SYMBOL_EXPORT wbcErr
+wbcPingDc(
+    const char               *domain,
+    struct wbcAuthErrorInfo **error)
+{
+    if (error) {
+        *error = NULL;
+    }
+    if (domain && strcasecmp(domain, WBSTUB_NETBIOS_NAME) == 0) {
+        return WBC_ERR_SUCCESS;
+    }
+    if (domain && domain[0] && strcasecmp(domain, WBSTUB_DOMAIN) != 0) {
+        return WBC_ERR_AUTH_ERROR;
+    }
+    return __atomic_load_n(&wbstub_dc_down, __ATOMIC_ACQUIRE) ?
+           WBC_ERR_AUTH_ERROR : WBC_ERR_SUCCESS;
+} /* wbcPingDc */
+
 unsigned int wbstub_auth_calls;
 
 /* The errors the stub returns, named, so a red transcript says which. */
@@ -58,6 +83,8 @@ wbcErrorString(wbcErr error)
             return "wbclient stub: WBC_ERR_DOMAIN_NOT_FOUND (not the stub's account)";
         case WBC_ERR_AUTH_ERROR:
             return "wbclient stub: WBC_ERR_AUTH_ERROR";
+        case WBC_ERR_WINBIND_NOT_AVAILABLE:
+            return "wbclient stub: WBC_ERR_WINBIND_NOT_AVAILABLE";
         default:
             return "wbclient stub: unexpected error";
     } /* switch */
@@ -96,9 +123,9 @@ SYMBOL_EXPORT wbcErr wbcStringToSid(
     struct wbcDomainSid *sid);
 
 /* What the domain controller does for a network logon (MS-NLMP 3.3.2):
- * recompute NTProofStr = HMAC-MD5(NTOWFv2, ServerChallenge || blob) for the
- * one account the stub knows, and on a match hand back the session base key
- * HMAC-MD5(NTOWFv2, NTProofStr) as the user session key.  Only that: like a
+ * recompute NTProofStr = HMAC-MD5(NTOWFv2, ServerChallenge || blob) for one
+ * of the two accounts that log on, and on a match hand back the session base
+ * key HMAC-MD5(NTOWFv2, NTProofStr) as the user session key.  Only that: like a
  * real DC, winbind never sees the AUTHENTICATE's EncryptedRandomSessionKey, so
  * the KEY_EXCH unwrap stays the server's job.
  *
@@ -118,6 +145,7 @@ wbcAuthenticateUserEx(
     struct wbcAuthUserInfo *u;
     char                   *strings;
     size_t                  ulen, dlen;
+    const char             *user_sid;
 
     __atomic_add_fetch(&wbstub_auth_calls, 1, __ATOMIC_RELAXED);
 
@@ -130,9 +158,16 @@ wbcAuthenticateUserEx(
     *info = NULL;
 
     if (params->level != WBC_AUTH_USER_LEVEL_RESPONSE ||
-        !params->account_name || !params->domain_name ||
-        strcasecmp(params->account_name, WBSTUB_USER) != 0 ||
-        strcasecmp(params->domain_name, WBSTUB_DOMAIN) != 0) {
+        !params->account_name || !params->domain_name) {
+        return stub_auth_error(error, "wbclient stub: no such user");
+    }
+    if (strcasecmp(params->account_name, WBSTUB_USER) == 0 &&
+        strcasecmp(params->domain_name, WBSTUB_DOMAIN) == 0) {
+        user_sid = WBSTUB_USER_SID;
+    } else if (strcasecmp(params->account_name, WBSTUB_TRUST_USER) == 0 &&
+               strcasecmp(params->domain_name, WBSTUB_TRUST_DOMAIN) == 0) {
+        user_sid = WBSTUB_TRUST_SID;
+    } else {
         return stub_auth_error(error, "wbclient stub: no such user");
     }
 
@@ -158,7 +193,9 @@ wbcAuthenticateUserEx(
         return stub_auth_error(error, "wbclient stub: wrong password");
     }
 
-    /* One block: the struct, its two SIDs, then the strings. */
+    /* One block: the struct, its two SIDs, then the strings.  Both accounts
+     * get WBSTUB_GROUP_SID as their primary group, the one group the stub
+     * maps. */
     ulen = strlen(params->account_name) + 1;
     dlen = strlen(params->domain_name) + 1;
     u    = calloc(1, sizeof(*u) + 2 * sizeof(struct wbcSidWithAttr) + ulen + dlen);
@@ -167,7 +204,7 @@ wbcAuthenticateUserEx(
     }
     u->num_sids = 2;
     u->sids     = (struct wbcSidWithAttr *) (u + 1);
-    if (wbcStringToSid(WBSTUB_USER_SID, &u->sids[0].sid) != WBC_ERR_SUCCESS ||
+    if (wbcStringToSid(user_sid, &u->sids[0].sid) != WBC_ERR_SUCCESS ||
         wbcStringToSid(WBSTUB_GROUP_SID, &u->sids[1].sid) != WBC_ERR_SUCCESS) {
         free(u);
         return WBC_ERR_INVALID_SID;
@@ -208,6 +245,54 @@ wbcInterfaceDetails(struct wbcInterfaceDetails **details)
     *details             = d;
     return WBC_ERR_SUCCESS;
 } /* wbcInterfaceDetails */
+
+int wbstub_domain_info_down;
+
+/* The domains winbind knows by name: the one it is joined to
+ * (WBSTUB_DOMAIN) and the host's own passdb (WBSTUB_NETBIOS_NAME).  The
+ * handler only asks about the two names wbcInterfaceDetails gives, so the
+ * trusted domain is left out.  One block, as the caller frees it with
+ * wbcFreeMemory. */
+SYMBOL_EXPORT wbcErr
+wbcDomainInfo(
+    const char            *domain,
+    struct wbcDomainInfo **dinfo)
+{
+    const char           *sid;
+    uint32_t              flags = 0;
+    struct wbcDomainInfo *d;
+    size_t                len;
+
+    if (!domain || !dinfo) {
+        return WBC_ERR_INVALID_PARAM;
+    }
+    *dinfo = NULL;
+    if (__atomic_load_n(&wbstub_domain_info_down, __ATOMIC_ACQUIRE)) {
+        return WBC_ERR_DOMAIN_NOT_FOUND;
+    }
+    if (strcasecmp(domain, WBSTUB_DOMAIN) == 0) {
+        sid   = WBSTUB_DOMAIN_SID;
+        flags = WBC_DOMINFO_DOMAIN_PRIMARY | WBC_DOMINFO_DOMAIN_AD;
+    } else if (strcasecmp(domain, WBSTUB_NETBIOS_NAME) == 0) {
+        sid = WBSTUB_LOCAL_SAM_SID;
+    } else {
+        return WBC_ERR_DOMAIN_NOT_FOUND;
+    }
+
+    len = strlen(domain) + 1;
+    d   = calloc(1, sizeof(*d) + len);
+    if (!d) {
+        return WBC_ERR_NO_MEMORY;
+    }
+    d->short_name = memcpy(d + 1, domain, len);
+    if (wbcStringToSid(sid, &d->sid) != WBC_ERR_SUCCESS) {
+        free(d);
+        return WBC_ERR_INVALID_SID;
+    }
+    d->domain_flags = flags;
+    *dinfo          = d;
+    return WBC_ERR_SUCCESS;
+} /* wbcDomainInfo */
 
 /* S-1-<authority>-<sub>... (MS-DTYP 2.4.2.1); authorities above 2^32 do not
  * occur here. */
@@ -297,15 +382,37 @@ stub_sid_is(
            memcmp(sid, &want, sizeof(want)) == 0;
 } /* stub_sid_is */
 
+int wbstub_sid_to_uid_down;
+
+/* The users the idmap maps: the logon accounts, and the accounts of
+ * wbclient_stub.h that only the idmap still knows or that winbind drops. */
 SYMBOL_EXPORT wbcErr
 wbcSidToUid(
     const struct wbcDomainSid *sid,
     uid_t                     *puid)
 {
-    if (!stub_sid_is(sid, WBSTUB_USER_SID)) {
+    if (__atomic_load_n(&wbstub_sid_to_uid_down, __ATOMIC_ACQUIRE)) {
+        return WBC_ERR_WINBIND_NOT_AVAILABLE;
+    }
+    if (stub_sid_is(sid, WBSTUB_USER_SID)) {
+        *puid = WBSTUB_UID;
+    } else if (stub_sid_is(sid, WBSTUB_GONE_SID)) {
+        *puid = WBSTUB_GONE_UID;
+    } else if (stub_sid_is(sid, WBSTUB_UNSEEN_SID)) {
+        *puid = WBSTUB_UNSEEN_UID;
+    } else if (stub_sid_is(sid, WBSTUB_PWDOWN_SID)) {
+        *puid = WBSTUB_PWDOWN_UID;
+    } else if (stub_sid_is(sid, WBSTUB_TRUST_SID)) {
+        *puid = WBSTUB_TRUST_UID;
+    } else if (stub_sid_is(sid, WBSTUB_TRUST_NOPW_SID)) {
+        *puid = WBSTUB_TRUST_NOPW_UID;
+    } else if (stub_sid_is(sid, WBSTUB_LOCALGONE_SID)) {
+        *puid = WBSTUB_LOCALGONE_UID;
+    } else if (stub_sid_is(sid, WBSTUB_TOMB_SID)) {
+        *puid = WBSTUB_TOMB_UID;
+    } else {
         return WBC_ERR_DOMAIN_NOT_FOUND;
     }
-    *puid = WBSTUB_UID;
     return WBC_ERR_SUCCESS;
 } /* wbcSidToUid */
 
@@ -326,10 +433,26 @@ wbcUidToSid(
     uid_t                uid,
     struct wbcDomainSid *sid)
 {
-    if (uid != WBSTUB_UID) {
-        return WBC_ERR_DOMAIN_NOT_FOUND;
-    }
-    return wbcStringToSid(WBSTUB_USER_SID, sid);
+    switch (uid) {
+        case WBSTUB_UID:
+            return wbcStringToSid(WBSTUB_USER_SID, sid);
+        case WBSTUB_GONE_UID:
+            return wbcStringToSid(WBSTUB_GONE_SID, sid);
+        case WBSTUB_UNSEEN_UID:
+            return wbcStringToSid(WBSTUB_UNSEEN_SID, sid);
+        case WBSTUB_PWDOWN_UID:
+            return wbcStringToSid(WBSTUB_PWDOWN_SID, sid);
+        case WBSTUB_TRUST_UID:
+            return wbcStringToSid(WBSTUB_TRUST_SID, sid);
+        case WBSTUB_TRUST_NOPW_UID:
+            return wbcStringToSid(WBSTUB_TRUST_NOPW_SID, sid);
+        case WBSTUB_LOCALGONE_UID:
+            return wbcStringToSid(WBSTUB_LOCALGONE_SID, sid);
+        case WBSTUB_TOMB_UID:
+            return wbcStringToSid(WBSTUB_TOMB_SID, sid);
+        default:
+            return WBC_ERR_DOMAIN_NOT_FOUND;
+    } /* switch */
 } /* wbcUidToSid */
 
 SYMBOL_EXPORT wbcErr
@@ -481,6 +604,12 @@ wbcLookupSid(
     } else if (stub_sid_is(sid, WBSTUB_GROUP_SID)) {
         dup_name   = strdup(WBSTUB_GROUP_NAME);
         *name_type = WBC_SID_NAME_DOM_GRP;
+    } else if (stub_sid_is(sid, WBSTUB_PWDOWN_SID)) {
+        dup_name   = strdup(WBSTUB_PWDOWN_USER);
+        *name_type = WBC_SID_NAME_USER;
+    } else if (stub_sid_is(sid, WBSTUB_TOMB_SID)) {
+        dup_name   = strdup(WBSTUB_TOMB_USER);
+        *name_type = WBC_SID_NAME_DELETED;
     } else {
         for (rid = WBSTUB_POOL_FIRST_RID; rid <= WBSTUB_POOL_LAST_RID; rid++) {
             snprintf(buf, sizeof(buf), WBSTUB_DOMAIN_SID "-%u", rid);
@@ -507,17 +636,44 @@ wbcLookupSid(
     return WBC_ERR_SUCCESS;
 } /* wbcLookupSid */
 
+/* Only the deleted WBSTUB_GONE account and the trusted WBSTUB_TRUST_USER have
+ * a passwd entry, as winbind's netsamlogon cache keeps one; WBSTUB_USER has
+ * none, so the server has to name it some other way, and WBSTUB_PWDOWN_UID's
+ * fails as if winbind were down.  One block, as the caller frees it with
+ * wbcFreeMemory. */
 SYMBOL_EXPORT wbcErr
 wbcGetpwuid(
     uid_t           uid,
     struct passwd **pwd)
 {
-    (void) uid;
+    const char    *name;
+    size_t         len;
+    struct passwd *p;
+
     if (!pwd) {
         return WBC_ERR_INVALID_PARAM;
     }
     *pwd = NULL;
-    return WBC_ERR_DOMAIN_NOT_FOUND;
+    if (uid == WBSTUB_PWDOWN_UID) {
+        return WBC_ERR_WINBIND_NOT_AVAILABLE;
+    }
+    if (uid == WBSTUB_GONE_UID) {
+        name = WBSTUB_GONE_PWNAME;
+    } else if (uid == WBSTUB_TRUST_UID) {
+        name = WBSTUB_TRUST_PWNAME;
+    } else {
+        return WBC_ERR_DOMAIN_NOT_FOUND;
+    }
+    len = strlen(name) + 1;
+    p   = calloc(1, sizeof(*p) + len);
+    if (!p) {
+        return WBC_ERR_NO_MEMORY;
+    }
+    p->pw_name = memcpy(p + 1, name, len);
+    p->pw_uid  = uid;
+    p->pw_gid  = WBSTUB_GID;
+    *pwd       = p;
+    return WBC_ERR_SUCCESS;
 } /* wbcGetpwuid */
 
 SYMBOL_EXPORT wbcErr

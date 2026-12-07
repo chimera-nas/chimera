@@ -127,7 +127,11 @@
  * no root, netns or DC, so the winbind branch of the server's NTLM validation
  * runs in the quick tier too.  Against the stub, whose SIDs are known, WB15
  * also checks the identity the logon produced: a file the domain user creates
- * is owned by the user's SID, with its primary group's SID as the group.
+ * is owned by the user's SID, with its primary group's SID as the group.  WB16
+ * sets a DACL naming a user the stub deletes -- winbind cannot name the SID,
+ * its idmap cache still maps it -- and reads the same ACE back.  WB17 logs on
+ * as a user of a trusted domain whose controller winbind cannot reach, and a
+ * DENY naming that user must still refuse it.
  */
 
 #include "smb2_mbt_common.h"
@@ -1462,6 +1466,201 @@ run_winbind_identity(const char *domain)
     smb2_env_fs_teardown(&env, "fs0");
     smb2_env_stop(&env);
 } /* run_winbind_identity */
+
+/* A DACL that still names a deleted user, as a client applying an inherited
+ * ACL to existing files sends it.  Winbind can no longer name the SID, though
+ * its idmap cache still maps it to a uid: the server must take the DACL and
+ * keep that ACE as the same SID -- an opaque principal that matches nobody --
+ * not refuse the descriptor or drop the entry. */
+static void
+run_winbind_deleted_ace(const char *domain)
+{
+    struct smb2_env        env;
+    struct smb2_env_opts   opts = { 0 };
+    struct smb2_conn      *c;
+    struct smb2_create_out co;
+    struct smb2_sd         sd;
+    struct smb2_sd_ace     ace[2];
+    uint8_t                built[1024], buf[2048];
+    uint32_t               st, len = 0;
+    unsigned               before;
+    int                    nlen, i, found = 0;
+
+    /* *INDENT-OFF* */
+    const struct smb2_wire_profile w = {
+        .name = "WB16 a DACL naming a deleted domain user round-trips",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC, .winbind_domain = domain
+    };
+    /* *INDENT-ON* */
+
+    printf("# --- %s ---\n", w.name);
+
+    smb2_env_open_wire(&env, &opts, &w);
+    smb2_env_fs_setup(&env, "fs0");
+
+    c = smb2_conn_open(&env);
+
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS, "%s: NEGOTIATE -> 0x%08x", w.name, st);
+
+    st = smb2_session_setup_as(c, WINBIND_USER, WINBIND_PASSWORD);
+    CHECK(st == ST_SUCCESS, "%s: SESSION_SETUP -> 0x%08x", w.name, st);
+
+    st = smb2_tree_connect(c, "\\\\127.0.0.1\\share");
+    CHECK(st == ST_SUCCESS, "%s: TREE_CONNECT -> 0x%08x", w.name, st);
+
+    st = smb2_create(c, "gone_ace.txt", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "%s: CREATE -> 0x%08x", w.name, st);
+
+    if (st == ST_SUCCESS) {
+        memset(ace, 0, sizeof(ace));
+        ace[0].type        = 0; /* ACCESS_ALLOWED */
+        ace[0].access_mask = MBT_FILE_ALL_ACCESS;
+        snprintf(ace[0].sid, sizeof(ace[0].sid), "%s", WBSTUB_USER_SID);
+        ace[1].type        = 0;
+        ace[1].access_mask = 0x00120089u; /* FILE_GENERIC_READ */
+        snprintf(ace[1].sid, sizeof(ace[1].sid), "%s", WBSTUB_GONE_SID);
+
+        nlen = smb2_sd_build(built, sizeof(built), NULL, NULL, ace, 2);
+        CHECK(nlen > 0, "%s: built the DACL (%d bytes)", w.name, nlen);
+
+        before = __atomic_load_n(&wbstub_lookup_calls, __ATOMIC_RELAXED);
+        st     = nlen > 0 ?
+            smb2_set_info_addl(c, SMB2_INFO_SECURITY_T, 0, co.file_id,
+                               SMB2_SEC_DACL, built, (uint32_t) nlen) :
+            ST_INVALID_PARAMETER;
+        CHECK(st == ST_SUCCESS, "%s: SET_INFO dacl -> 0x%08x", w.name, st);
+        CHECK(__atomic_load_n(&wbstub_lookup_calls, __ATOMIC_RELAXED) > before,
+              "%s: the server asked winbind about the DACL's SIDs", w.name);
+
+        st = smb2_query_info(c, SMB2_INFO_SECURITY_T, 0, co.file_id,
+                             SMB2_SEC_DACL, buf, sizeof(buf), &len);
+        CHECK(st == ST_SUCCESS, "%s: QUERY_INFO dacl -> 0x%08x", w.name, st);
+
+        if (st == ST_SUCCESS && smb2_sd_parse(buf, len, &sd) == 0) {
+            CHECK(sd.have_dacl, "%s: the descriptor has a DACL", w.name);
+            for (i = 0; i < sd.nace; i++) {
+                if (strcmp(sd.ace[i].sid, WBSTUB_GONE_SID) == 0 &&
+                    sd.ace[i].type == 0 &&
+                    sd.ace[i].access_mask == 0x00120089u) {
+                    found++;
+                }
+            }
+            CHECK(found == 1, "%s: the ACE for %s comes back once, unchanged "
+                  "(%d found in %d ACEs)", w.name, WBSTUB_GONE_SID, found,
+                  sd.nace);
+        } else if (st == ST_SUCCESS) {
+            CHECK(0, "%s: security descriptor parses (%u bytes)", w.name, len);
+        }
+
+        st = smb2_close(c, co.file_id);
+        CHECK(st == ST_SUCCESS, "%s: CLOSE -> 0x%08x", w.name, st);
+    }
+
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_winbind_deleted_ace */
+
+/* A DENY naming a live user of a trusted domain while winbind cannot name
+ * that user.  Winbind looks a trusted domain's SIDs up through its own
+ * controller, which answers here while the trusted domain's does not (the
+ * stub names none of its SIDs), so the failed lookup says nothing about the
+ * account.  The user denies itself FILE_READ_DATA and allows Everyone
+ * everything: a read open must be refused by the DENY, and a write open shows
+ * the ALLOW still applies. */
+static void
+run_winbind_trusted_deny(const char *domain)
+{
+    struct smb2_env        env;
+    struct smb2_env_opts   opts = { 0 };
+    struct smb2_conn      *c;
+    struct smb2_create_out co;
+    struct smb2_sd_ace     ace[2];
+    uint8_t                built[1024];
+    uint32_t               st;
+    int                    nlen;
+
+    /* *INDENT-OFF* */
+    const struct smb2_wire_profile w = {
+        .name = "WB17 a DENY naming a trusted-domain user holds while its "
+                "controller is out of reach",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC, .winbind_domain = domain
+    };
+    /* *INDENT-ON* */
+
+    printf("# --- %s ---\n", w.name);
+
+    smb2_env_open_wire(&env, &opts, &w);
+    smb2_env_fs_setup(&env, "fs0");
+
+    c = smb2_conn_open(&env);
+
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS, "%s: NEGOTIATE -> 0x%08x", w.name, st);
+
+    st = smb2_session_setup_in(c, WBSTUB_TRUST_DOMAIN, WBSTUB_TRUST_USER,
+                               WBSTUB_PASSWORD);
+    CHECK(st == ST_SUCCESS, "%s: SESSION_SETUP as %s\\%s -> 0x%08x", w.name,
+          WBSTUB_TRUST_DOMAIN, WBSTUB_TRUST_USER, st);
+
+    /* The logon caches the user's SID and uid for ten minutes, and a session
+     * outlives that.  Drop the entry, as its expiry would, so that the
+     * DACL's SID is resolved through winbind. */
+    CHECK(chimera_server_remove_user(env.server, WBSTUB_TRUST_USER) == 0,
+          "%s: dropped the identity the logon cached", w.name);
+
+    st = smb2_tree_connect(c, "\\\\127.0.0.1\\share");
+    CHECK(st == ST_SUCCESS, "%s: TREE_CONNECT -> 0x%08x", w.name, st);
+
+    st = smb2_create(c, "trust_deny.txt", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "%s: CREATE -> 0x%08x", w.name, st);
+
+    if (st == ST_SUCCESS) {
+        memset(ace, 0, sizeof(ace));
+        ace[0].type        = 1; /* ACCESS_DENIED */
+        ace[0].access_mask = MBT_FILE_READ_DATA;
+        snprintf(ace[0].sid, sizeof(ace[0].sid), "%s", WBSTUB_TRUST_SID);
+        ace[1].type        = 0; /* ACCESS_ALLOWED */
+        ace[1].access_mask = MBT_FILE_ALL_ACCESS;
+        snprintf(ace[1].sid, sizeof(ace[1].sid), "S-1-1-0"); /* Everyone */
+
+        nlen = smb2_sd_build(built, sizeof(built), NULL, NULL, ace, 2);
+        CHECK(nlen > 0, "%s: built the DACL (%d bytes)", w.name, nlen);
+
+        st = nlen > 0 ?
+            smb2_set_info_addl(c, SMB2_INFO_SECURITY_T, 0, co.file_id,
+                               SMB2_SEC_DACL, built, (uint32_t) nlen) :
+            ST_INVALID_PARAMETER;
+        CHECK(st == ST_SUCCESS, "%s: SET_INFO dacl -> 0x%08x", w.name, st);
+
+        st = smb2_close(c, co.file_id);
+        CHECK(st == ST_SUCCESS, "%s: CLOSE -> 0x%08x", w.name, st);
+
+        st = smb2_create(c, "trust_deny.txt", MBT_FILE_OPEN, MBT_FILE_READ_DATA,
+                         MBT_FILE_SHARE_RWD, NULL, &co);
+        CHECK(st == ST_ACCESS_DENIED,
+              "%s: the DENY refuses a read open -> 0x%08x", w.name, st);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, co.file_id);
+        }
+
+        st = smb2_create(c, "trust_deny.txt", MBT_FILE_OPEN, MBT_FILE_WRITE_DATA,
+                         MBT_FILE_SHARE_RWD, NULL, &co);
+        CHECK(st == ST_SUCCESS,
+              "%s: the ALLOW still grants a write open -> 0x%08x", w.name, st);
+        if (st == ST_SUCCESS) {
+            st = smb2_close(c, co.file_id);
+            CHECK(st == ST_SUCCESS, "%s: CLOSE -> 0x%08x", w.name, st);
+        }
+    }
+
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_winbind_trusted_deny */
 #endif /* ifdef SMB2W_WBSTUB */
 
 static int
@@ -1517,6 +1716,8 @@ run_winbind(void)
     run_bad_winbind_password(domain);
 #ifdef SMB2W_WBSTUB
     run_winbind_identity(domain);
+    run_winbind_deleted_ace(domain);
+    run_winbind_trusted_deny(domain);
 
     /* Every check above can fail for one reason: the server's libwbclient
      * calls bound to the real library, not the stub.  Name it. */

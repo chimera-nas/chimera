@@ -3151,12 +3151,15 @@ smb2c_arm_protection(
     c->nonce_counter     = 1;
 } /* smb2c_arm_protection */
 
-/* SESSION_SETUP as a NAMED account.  The probes that care about identity (who
- * owns what a CREATE just made) need more than one logon against one server,
- * so the credentials are a parameter rather than the harness-wide pair. */
+/* SESSION_SETUP as a NAMED account of `domain`, or, when `domain` is NULL,
+ * of the profile's winbind domain (SMB2W_DOMAIN without one).  The probes
+ * that care about identity (who owns what a CREATE just made) need more than
+ * one logon against one server, so the credentials are a parameter rather
+ * than the harness-wide pair. */
 static inline uint32_t
-smb2_session_setup_as(
+smb2_session_setup_in(
     struct smb2_conn *c,
+    const char       *domain,
     const char       *user,
     const char       *password)
 {
@@ -3192,8 +3195,10 @@ smb2_session_setup_as(
         uint16_t       slen  = g16(rbody, 6);
         const uint8_t *chal  = c->rbuf + 4 + soff;
 
-        n = smb2w_ntlm_auth_ntlmv2(chal, slen, user, password,
-                                   w->winbind_domain ? w->winbind_domain : SMB2W_DOMAIN,
+        if (!domain) {
+            domain = w->winbind_domain ? w->winbind_domain : SMB2W_DOMAIN;
+        }
+        n = smb2w_ntlm_auth_ntlmv2(chal, slen, user, password, domain,
                                    !w->no_key_exch, blob, c->session_key);
     }
 
@@ -3207,6 +3212,15 @@ smb2_session_setup_as(
         smb2c_arm_protection(c, preauth_at_auth);
     }
     return st;
+} /* smb2_session_setup_in */
+
+static inline uint32_t
+smb2_session_setup_as(
+    struct smb2_conn *c,
+    const char       *user,
+    const char       *password)
+{
+    return smb2_session_setup_in(c, NULL, user, password);
 } /* smb2_session_setup_as */
 
 static inline uint32_t
