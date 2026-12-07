@@ -40,7 +40,8 @@ set_tests_properties(chimera/server/smb/mbt/smoke_probe_memfs PROPERTIES
     TIMEOUT 60)
 
 # SMB Direct (MS-SMBD) framing over the in-process datagram transport: reply
-# fragmentation, which no other quick-tier test reaches without RDMA hardware.
+# fragmentation and request reassembly, which no other quick-tier test reaches
+# without RDMA hardware.
 add_executable(smb2_direct_probe smb2_direct_probe.c)
 target_include_directories(smb2_direct_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(smb2_direct_probe chimera_server chimera_metrics)
@@ -58,6 +59,15 @@ add_test(NAME chimera/server/smb/mbt/direct_probe_memfs_signed311
     COMMAND $<TARGET_FILE:smb2_direct_probe> signed311)
 set_tests_properties(chimera/server/smb/mbt/direct_probe_memfs_signed311 PROPERTIES
     ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_probe_memfs_signed311"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 60)
+
+# The same probe with 256 KiB libevpl buffers, so a request the server
+# reassembles to 1 MiB spans several of them.
+add_test(NAME chimera/server/smb/mbt/direct_probe_memfs_smallbuf
+    COMMAND $<TARGET_FILE:smb2_direct_probe> smallbuf)
+set_tests_properties(chimera/server/smb/mbt/direct_probe_memfs_smallbuf PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_probe_memfs_smallbuf"
     LABELS "functional;probe;smb_mbt;memfs"
     TIMEOUT 60)
 
