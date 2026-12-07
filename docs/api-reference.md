@@ -250,7 +250,7 @@ POST /api/v1/exports
 | `path`      | string | yes      | VFS path    |
 | `export_id` | int    | no       | Explicit stable id (1..65535); auto-assigned when omitted. Clustered servers exporting the same directory must pin the same id so file handles stay valid across failover. |
 | `access`    | string | no       | Access mode, `ro` or `rw` (default `rw`). Replaces the former `options` field, which is now rejected with `400`. |
-| `squash`    | string | no       | Squashing policy: `none`/`no_root_squash`, `root`/`root_squash`, or `all`/`all_squash` (default `none`). |
+| `squash`    | string | no       | Squashing policy: `none`, `root`, or `all`, case-insensitive (default `none`). |
 | `anonuid`   | int    | no       | Anonymous uid squashed callers are mapped to (default `65534`). |
 | `anongid`   | int    | no       | Anonymous gid squashed callers are mapped to (default `65534`). |
 | `sec`       | array  | no       | Allowed RPC security flavors: any of `sys`, `krb5`, `krb5i`, `krb5p`; other flavors are rejected. Omitted or empty permits any flavor. |

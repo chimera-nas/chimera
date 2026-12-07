@@ -1242,8 +1242,8 @@
           },
           "squash": {
             "type": "string",
-            "enum": ["none", "root", "all", "no_root_squash", "root_squash", "all_squash"],
-            "description": "Optional credential squashing policy (default none). The *_squash values are aliases; responses always use the canonical none/root/all."
+            "enum": ["none", "root", "all"],
+            "description": "Optional credential squashing policy (default none). The enum lists the canonical lowercase spellings; the server also accepts them in any letter case. Responses always use the lowercase none/root/all."
           },
           "anonuid": {
             "type": "integer",
