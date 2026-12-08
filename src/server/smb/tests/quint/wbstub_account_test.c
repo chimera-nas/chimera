@@ -5,15 +5,21 @@
 /*
  * Drives smb_wbclient_identity_handler() directly: the two account keys, and
  * the user and group keys for accounts winbind can name, ones it can only
- * still map from its caches after a deletion, ones of a trusted domain it
- * cannot reach, and ones it drops mid-lookup.
+ * still map from its caches after a deletion, users and groups of a trusted
+ * domain it can and cannot reach, ones it drops mid-lookup, SIDs of no
+ * domain it knows, and SIDs of its own domain or the host's passdb while
+ * their controller or LDAP server cannot be reached, with winbind's cache
+ * cold or still answering.
  * wbclient_stub.c, exported from this executable, answers in place of
- * libwbclient, the same interposition smb2_wire_probe_wbstub uses.
+ * libwbclient as libwbclient answers from winbindd, the same interposition
+ * smb2_wire_probe_wbstub uses.
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "common/logging.h"
 #include "server/smb/smb_wbclient.h"
 #include "wbclient_stub.h"
 
@@ -47,12 +53,20 @@ lookup(
     return lookup_id(key, 0, name, out);
 } /* lookup */
 
-/* wbcLookupSid + wbcLookupName calls the stub has answered so far. */
+/* wbcLookupSid + wbcLookupSids + wbcLookupName calls the stub has answered
+ * so far. */
 static unsigned
 lookups(void)
 {
     return __atomic_load_n(&wbstub_lookup_calls, __ATOMIC_RELAXED);
 } /* lookups */
+
+/* wbcPingDc calls the stub has answered so far. */
+static unsigned
+pings(void)
+{
+    return __atomic_load_n(&wbstub_ping_calls, __ATOMIC_RELAXED);
+} /* pings */
 
 static void
 expect_account(
@@ -126,11 +140,51 @@ expect_user(
     }
 } /* expect_user */
 
+/* BY_SID of `sid` must resolve to a group record with this gid. */
+static void
+expect_group(
+    const char *what,
+    const char *sid,
+    uint32_t    gid)
+{
+    struct chimera_vfs_identity_result out;
+    enum chimera_vfs_identity_status   rc;
+
+    rc = lookup(CHIMERA_VFS_IDENTITY_BY_SID, sid, &out);
+    if (rc != CHIMERA_VFS_IDENTITY_OK || !out.is_group || out.group.gid != gid) {
+        fprintf(stderr, "FAIL: %s: rc %d, is_group %d, gid %u\n", what,
+                (int) rc, out.is_group, out.group.gid);
+        failures++;
+    }
+} /* expect_group */
+
 int
 main(void)
 {
     struct chimera_vfs_identity_result out;
     unsigned                           before;
+    char                              *log_buf = NULL;
+    size_t                             log_len = 0;
+    FILE                              *log;
+
+    /* The handler's log, read back at the end. */
+    log = open_memstream(&log_buf, &log_len);
+    if (!log) {
+        perror("open_memstream");
+        return 1;
+    }
+    chimera_log_set_file(log);
+    chimera_log_init();
+
+    /* First, while every outage report still gets through the handler's
+     * rate limit, which all winbind calls share: a lookup of the host's
+     * passdb that fails while ldapsam cannot reach its LDAP server is no
+     * answer about the account, and it is reported. */
+    __atomic_store_n(&wbstub_passdb_down, 1, __ATOMIC_RELEASE);
+    expect_status("by-sid: a passdb lookup that fails is unavailable",
+                  CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_LOCALGONE_SID,
+                  CHIMERA_VFS_IDENTITY_UNAVAILABLE);
+    __atomic_store_n(&wbstub_passdb_down, 0, __ATOMIC_RELEASE);
 
     expect_account("sid to account: user", CHIMERA_VFS_IDENTITY_SID_TO_ACCOUNT,
                    WBSTUB_USER_SID, WBSTUB_USER_SID, "WBSTUB", "testuser1", 1);
@@ -190,6 +244,15 @@ main(void)
     expect_status("by-sid: an unknown sid is not found",
                   CHIMERA_VFS_IDENTITY_BY_SID, 0, "S-1-5-21-1-2-3-4242",
                   CHIMERA_VFS_IDENTITY_NOT_FOUND);
+    /* SIDs winbind files under no domain of its own, which libwbclient's
+     * many-SID lookup refuses outright. */
+    expect_status("by-sid: a sid of a domain winbind does not know is not "
+                  "found",
+                  CHIMERA_VFS_IDENTITY_BY_SID, 0, "S-1-5-21-99-98-97-1000",
+                  CHIMERA_VFS_IDENTITY_NOT_FOUND);
+    expect_status("by-sid: an alias BUILTIN does not have is not found",
+                  CHIMERA_VFS_IDENTITY_BY_SID, 0, "S-1-5-32-999",
+                  CHIMERA_VFS_IDENTITY_NOT_FOUND);
     expect_status("by-sid: winbind down at the lookup is unavailable",
                   CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_DOWN_SID,
                   CHIMERA_VFS_IDENTITY_UNAVAILABLE);
@@ -201,14 +264,21 @@ main(void)
     expect_status("by-sid: a sid winbind names as deleted is not found",
                   CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_TOMB_SID,
                   CHIMERA_VFS_IDENTITY_NOT_FOUND);
-    /* Winbind answers the lookup and then stops answering: the idmap's
-     * failure says nothing about the account. */
-    __atomic_store_n(&wbstub_sid_to_uid_down, 1, __ATOMIC_RELEASE);
-    expect_status("by-sid: winbind down at the idmap after a failed lookup "
-                  "is unavailable",
-                  CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_GONE_SID,
-                  CHIMERA_VFS_IDENTITY_UNAVAILABLE);
-    __atomic_store_n(&wbstub_sid_to_uid_down, 0, __ATOMIC_RELEASE);
+    /* A deleted group of winbind's own domain is gone like a deleted user,
+     * whatever the idmap still maps it to. */
+    expect_status("by-sid: a deleted group of winbind's own domain is not "
+                  "found",
+                  CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_GONEGROUP_SID,
+                  CHIMERA_VFS_IDENTITY_NOT_FOUND);
+    /* Only a lookup that named no account asks whether its domain can be
+     * reached. */
+    before = pings();
+    expect_user("by-sid: a live user is named without a ping",
+                CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_USER_SID, WBSTUB_UID,
+                WBSTUB_UID, WBSTUB_USER_SID, "WBSTUB\\testuser1");
+    expect_group("by-sid: a live group is named without a ping",
+                 WBSTUB_GROUP_SID, WBSTUB_GID);
+    CHECK(pings() == before, "a lookup that names the account makes no ping");
 
     expect_user("by-uid: a live user with no passwd entry is named from "
                 "winbind's lookup",
@@ -231,8 +301,8 @@ main(void)
     CHECK(lookups() == before,
           "by-uid with a passwd entry makes no winbind lookup");
 
-    /* Winbind looks up a trusted domain's SIDs through its own controller,
-     * so a failed lookup there cannot tell a deleted account from a
+    /* Winbind's answer for a trusted domain's SID comes from beyond the
+     * trust, so a failed lookup there cannot tell a deleted account from a
      * controller nobody can reach, and pinging winbind's own controller says
      * nothing about it.  The SID resolves from the uid the idmap maps it to,
      * so a DENY naming a live user keeps applying to that user. */
@@ -251,6 +321,41 @@ main(void)
                 CHIMERA_VFS_IDENTITY_BY_UID, WBSTUB_TRUST_NOPW_UID, NULL,
                 WBSTUB_TRUST_NOPW_UID, WBSTUB_TRUST_NOPW_UID,
                 WBSTUB_TRUST_NOPW_SID, WBSTUB_TRUST_NOPW_SID);
+    /* A trusted domain's group, likewise, from the gid the idmap maps it
+     * to: a DENY naming the group keeps applying to its members.  (Only for
+     * an idmap that records which the SID is; one that maps every SID as
+     * both, such as idmap_rid, answers it as a uid: smb_wbclient_status.h.) */
+    expect_group("by-sid: a trusted-domain group winbind cannot name "
+                 "resolves from its gid",
+                 WBSTUB_TRUST_GROUP_SID, WBSTUB_TRUST_GID);
+    /* Winbind cannot name the SID and then stops answering at the idmap:
+     * that failure says nothing about the account.  (A SID of winbind's own
+     * domain that a lookup answered for never reaches the idmap.) */
+    __atomic_store_n(&wbstub_sid_to_uid_down, 1, __ATOMIC_RELEASE);
+    expect_status("by-sid: a trusted-domain sid winbind cannot name, with "
+                  "winbind down at the idmap, is unavailable",
+                  CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_TRUST_SID,
+                  CHIMERA_VFS_IDENTITY_UNAVAILABLE);
+    __atomic_store_n(&wbstub_sid_to_uid_down, 0, __ATOMIC_RELEASE);
+    /* With the trusted domain's controller reachable, winbind names its
+     * accounts, and what it names them decides between a user and a
+     * group. */
+    __atomic_store_n(&wbstub_trust_up, 1, __ATOMIC_RELEASE);
+    expect_group("by-sid: a trusted-domain group winbind names is a group",
+                 WBSTUB_TRUST_GROUP_SID, WBSTUB_TRUST_GID);
+    expect_user("by-sid: a trusted-domain user with no passwd entry is named "
+                "from winbind's lookup",
+                CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_TRUST_NOPW_SID,
+                WBSTUB_TRUST_NOPW_UID, WBSTUB_TRUST_NOPW_UID,
+                WBSTUB_TRUST_NOPW_SID,
+                WBSTUB_TRUST_DOMAIN "\\" WBSTUB_TRUST_NOPW_USER);
+    expect_user("by-uid: a trusted-domain user with no passwd entry is named "
+                "from winbind's lookup",
+                CHIMERA_VFS_IDENTITY_BY_UID, WBSTUB_TRUST_NOPW_UID, NULL,
+                WBSTUB_TRUST_NOPW_UID, WBSTUB_TRUST_NOPW_UID,
+                WBSTUB_TRUST_NOPW_SID,
+                WBSTUB_TRUST_DOMAIN "\\" WBSTUB_TRUST_NOPW_USER);
+    __atomic_store_n(&wbstub_trust_up, 0, __ATOMIC_RELEASE);
     /* The host's own passdb answers for itself: no controller stands between
      * winbind and it. */
     expect_status("by-sid: a deleted account of the host's own passdb is not "
@@ -258,9 +363,9 @@ main(void)
                   CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_LOCALGONE_SID,
                   CHIMERA_VFS_IDENTITY_NOT_FOUND);
 
-    /* libwbclient reports a domain controller winbind cannot reach exactly
-     * like an account that does not exist.  For a SID the idmap still maps,
-     * that answer stands only while the controller can be reached. */
+    /* While its controller cannot be reached, a lookup of a SID of winbind's
+     * own domain fails, which is no answer about the account: whatever the
+     * SID names, and whether or not the idmap maps it. */
     __atomic_store_n(&wbstub_dc_down, 1, __ATOMIC_RELEASE);
     expect_status("by-sid: a mapped sid winbind cannot name is unavailable "
                   "while its DC is unreachable",
@@ -270,10 +375,18 @@ main(void)
                   "its DC is unreachable",
                   CHIMERA_VFS_IDENTITY_BY_UID, WBSTUB_UNSEEN_UID, NULL,
                   CHIMERA_VFS_IDENTITY_UNAVAILABLE);
-    expect_status("by-sid: an unmapped unknown sid stays not found while the "
-                  "DC is unreachable",
+    expect_status("by-sid: an unmapped sid of winbind's own domain is "
+                  "unavailable while its DC is unreachable",
                   CHIMERA_VFS_IDENTITY_BY_SID, 0, "S-1-5-21-1-2-3-4242",
-                  CHIMERA_VFS_IDENTITY_NOT_FOUND);
+                  CHIMERA_VFS_IDENTITY_UNAVAILABLE);
+    expect_status("by-sid: a group of winbind's own domain is unavailable "
+                  "while its DC is unreachable",
+                  CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_GROUP_SID,
+                  CHIMERA_VFS_IDENTITY_UNAVAILABLE);
+    expect_status("by-sid: a live user the idmap has not mapped is "
+                  "unavailable while its DC is unreachable",
+                  CHIMERA_VFS_IDENTITY_BY_SID, 0, "S-1-5-21-1-2-3-1002",
+                  CHIMERA_VFS_IDENTITY_UNAVAILABLE);
     expect_user("by-sid: a trusted-domain user still resolves from its uid "
                 "while winbind's own DC is unreachable",
                 CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_TRUST_SID,
@@ -286,6 +399,47 @@ main(void)
                   CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_LOCALGONE_SID,
                   CHIMERA_VFS_IDENTITY_NOT_FOUND);
     __atomic_store_n(&wbstub_dc_down, 0, __ATOMIC_RELEASE);
+
+    /* With its controller unreachable, winbind still answers the joined
+     * domain's lookups from its cache, a cached "no such account" included;
+     * only the ping, which it never answers from the cache, fails.  That
+     * answer is no answer about the account either. */
+    __atomic_store_n(&wbstub_dc_offline, 1, __ATOMIC_RELEASE);
+    before = pings();
+    expect_status("by-sid: a sid winbind's cache names no account for is "
+                  "unavailable while its DC is unreachable",
+                  CHIMERA_VFS_IDENTITY_BY_SID, 0, "S-1-5-21-1-2-3-4242",
+                  CHIMERA_VFS_IDENTITY_UNAVAILABLE);
+    CHECK(pings() == before + 1,
+          "a sid winbind names no account for is pinged");
+    expect_status("by-sid: a deleted user winbind's cache names no account "
+                  "for is unavailable while its DC is unreachable",
+                  CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_GONE_SID,
+                  CHIMERA_VFS_IDENTITY_UNAVAILABLE);
+    expect_status("by-uid: a user winbind's cache names no account for is "
+                  "unavailable while its DC is unreachable",
+                  CHIMERA_VFS_IDENTITY_BY_UID, WBSTUB_UNSEEN_UID, NULL,
+                  CHIMERA_VFS_IDENTITY_UNAVAILABLE);
+    /* An account the cache names is a live one, as any lookup's answer. */
+    expect_user("by-sid: a user winbind's cache names resolves while its DC "
+                "is unreachable",
+                CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_USER_SID, WBSTUB_UID,
+                WBSTUB_UID, WBSTUB_USER_SID, "WBSTUB\\testuser1");
+    __atomic_store_n(&wbstub_dc_offline, 0, __ATOMIC_RELEASE);
+
+    /* The host's own passdb: its lookups fail while ldapsam cannot reach its
+     * LDAP server, though the ping, which Samba short-circuits for an
+     * internal domain, still succeeds. */
+    __atomic_store_n(&wbstub_passdb_down, 1, __ATOMIC_RELEASE);
+    expect_status("by-sid: a sid of the host's own passdb is unavailable "
+                  "while its LDAP server is unreachable",
+                  CHIMERA_VFS_IDENTITY_BY_SID, 0, WBSTUB_LOCALGONE_SID,
+                  CHIMERA_VFS_IDENTITY_UNAVAILABLE);
+    expect_status("by-uid: a passdb user is unavailable while its LDAP "
+                  "server is unreachable",
+                  CHIMERA_VFS_IDENTITY_BY_UID, WBSTUB_LOCALGONE_UID, NULL,
+                  CHIMERA_VFS_IDENTITY_UNAVAILABLE);
+    __atomic_store_n(&wbstub_passdb_down, 0, __ATOMIC_RELEASE);
 
     /* A failed lookup is taken as a deletion only for a domain winbind names
      * as its own.  When it can name none, a mapped SID resolves from its uid,
@@ -310,6 +464,11 @@ main(void)
           "by-sid still yields a group record for a group sid");
 
     CHECK(wbstub_lookup_calls > 0, "the stub counted lookups");
+
+    chimera_log_flush();
+    CHECK(log_buf && strstr(log_buf, "winbind: wbcLookupSids failed"),
+          "a failed lookup of winbind's own domain is reported");
+    free(log_buf);
 
     if (failures) {
         fprintf(stderr, "%d failure(s)\n", failures);

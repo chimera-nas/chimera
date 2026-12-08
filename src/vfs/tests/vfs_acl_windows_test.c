@@ -1268,33 +1268,39 @@ test_enrich_create_reply(struct test_ctx *ctx)
 #define UID_DENIED   2000 /* the stored ACL denies this user READ_DATA */
 #define UID_ADMITTED 3000 /* EVERYONE@ admits this one */
 
-/* Open the windows_acl mount's file "gated" read-only as `cred` by one of
+/* Open the windows_acl mount's file `name` read-only as `cred` by one of
  * the three routes vfs_open_acl_test covers; return the status. */
 static enum chimera_vfs_error
 open_gated_by(
     struct test_ctx               *ctx,
     const struct chimera_vfs_cred *cred,
     int                            route,
+    const char                    *name,
     const uint8_t                 *file_fh,
     uint32_t                       file_fh_len)
 {
     struct chimera_vfs_attrs sattr;
     uint8_t vroot_fh[CHIMERA_VFS_FH_SIZE];
     uint32_t vroot_fh_len;
+    char path[64];
+    int path_len;
 
     memset(&sattr, 0, sizeof(sattr));
     ctx->handle = NULL;
 
     switch (route) {
         case 0:
-            chimera_vfs_open_at(ctx->vfs_thread, cred, ctx->wdir, "gated", 5,
-                                CHIMERA_VFS_OPEN_READ_ONLY, &sattr,
-                                CHIMERA_VFS_ATTR_FH, 0, 0, openat_cb, ctx);
+            chimera_vfs_open_at(ctx->vfs_thread, cred, ctx->wdir, name,
+                                strlen(name), CHIMERA_VFS_OPEN_READ_ONLY,
+                                &sattr, CHIMERA_VFS_ATTR_FH, 0, 0, openat_cb,
+                                ctx);
             break;
         case 1:
+            path_len = snprintf(path, sizeof(path), "wacl/%s", name);
+            assert(path_len > 0 && (size_t) path_len < sizeof(path));
             chimera_vfs_get_root_fh(ctx->vfs, vroot_fh, &vroot_fh_len);
             chimera_vfs_open(ctx->vfs_thread, cred, vroot_fh, vroot_fh_len,
-                             "wacl/gated", 10, CHIMERA_VFS_OPEN_READ_ONLY,
+                             path, path_len, CHIMERA_VFS_OPEN_READ_ONLY,
                              &sattr, CHIMERA_VFS_ATTR_FH, open_cb, ctx);
             break;
         default:
@@ -1346,13 +1352,15 @@ test_open_gated_on_enriched_acl(struct test_ctx *ctx)
     for (int route = 0; route < 3; route++) {
         enum chimera_vfs_error st;
 
-        st = open_gated_by(ctx, &denied, route, file_fh, file_fh_len);
+        st = open_gated_by(ctx, &denied, route, "gated", file_fh,
+                           file_fh_len);
         if (st != CHIMERA_VFS_EACCES) {
             fprintf(stderr, "  FAIL: %s as the denied user: expected %d, "
                     "got %d\n", routes[route], CHIMERA_VFS_EACCES, st);
             assert(0);
         }
-        st = open_gated_by(ctx, &admitted, route, file_fh, file_fh_len);
+        st = open_gated_by(ctx, &admitted, route, "gated", file_fh,
+                           file_fh_len);
         if (st != CHIMERA_VFS_OK) {
             fprintf(stderr, "  FAIL: %s as the admitted user: expected 0, "
                     "got %d\n", routes[route], st);
@@ -1362,6 +1370,79 @@ test_open_gated_on_enriched_acl(struct test_ctx *ctx)
 
     TEST_PASS("enrich: a stored SID-only ACL decides a non-root open");
 } /* test_open_gated_on_enriched_acl */
+
+/* Create `name` in the windows_acl mount with DENY <sid> READ_DATA, then
+ * ALLOW EVERYONE@ READ_DATA|WRITE_DATA, and copy out its handle. */
+static void
+create_deny_everyone(
+    struct test_ctx *ctx,
+    const char      *name,
+    const char      *sid,
+    uint8_t         *fh,
+    uint32_t        *fh_len)
+{
+    struct chimera_vfs_open_handle *h   = create_file(ctx, ctx->wdir, name);
+    struct chimera_acl             *acl = acl_buf_init(acl_in_buf, 2);
+
+    memcpy(fh, h->fh, h->fh_len);
+    *fh_len = h->fh_len;
+    ace_set(&acl->aces[0], CHIMERA_ACE_DENIED, CHIMERA_ACE_READ_DATA, 0,
+            make_sid_principal(sid));
+    ace_set(&acl->aces[1], CHIMERA_ACE_ALLOWED,
+            CHIMERA_ACE_READ_DATA | CHIMERA_ACE_WRITE_DATA, 0,
+            make_special_principal(CHIMERA_WHO_EVERYONE));
+    set_acl(ctx, h, acl);
+    chimera_vfs_release(ctx->vfs_thread, h);
+} /* create_deny_everyone */
+
+/* A DENY whose SID cannot be resolved admits a caller only when the account
+ * is gone: a deleted account (NOT_FOUND) is named by no caller, as on
+ * Windows, so the DENY is skipped and EVERYONE@ admits; a SID whose lookup
+ * did not run (UNAVAILABLE) might name this very caller, so the open fails
+ * rather than being admitted. */
+static void
+test_open_gated_deny_unresolved(struct test_ctx *ctx)
+{
+    static const char *const routes[3] = {
+        "open_at by name", "open by path", "open of the handle"
+    };
+    const char              *gone = "S-1-5-21-40-41-42-2100";
+    const char              *down = "S-1-5-21-40-41-42-2101";
+    struct chimera_vfs_cred  user;
+    uint8_t                  gone_fh[CHIMERA_VFS_FH_SIZE];
+    uint8_t                  down_fh[CHIMERA_VFS_FH_SIZE];
+    uint32_t                 gone_fh_len, down_fh_len;
+
+    fixture_sid_add(gone, CHIMERA_VFS_IDENTITY_NOT_FOUND, 0, 0);
+    fixture_sid_add(down, CHIMERA_VFS_IDENTITY_UNAVAILABLE, 0, 0);
+    chimera_vfs_cred_init_unix(&user, UID_ADMITTED, UID_ADMITTED, 0, NULL);
+
+    create_deny_everyone(ctx, "gated_gone", gone, gone_fh, &gone_fh_len);
+    create_deny_everyone(ctx, "gated_down", down, down_fh, &down_fh_len);
+
+    for (int route = 0; route < 3; route++) {
+        enum chimera_vfs_error st;
+
+        st = open_gated_by(ctx, &user, route, "gated_gone", gone_fh,
+                           gone_fh_len);
+        if (st != CHIMERA_VFS_OK) {
+            fprintf(stderr, "  FAIL: %s past a deleted account's DENY: "
+                    "expected 0, got %d\n", routes[route], st);
+            assert(0);
+        }
+        st = open_gated_by(ctx, &user, route, "gated_down", down_fh,
+                           down_fh_len);
+        if (st != CHIMERA_VFS_EIO) {
+            fprintf(stderr, "  FAIL: %s past a DENY whose SID is "
+                    "unavailable: expected %d, got %d\n", routes[route],
+                    CHIMERA_VFS_EIO, st);
+            assert(0);
+        }
+    }
+
+    TEST_PASS("enrich: an unresolved DENY SID admits only when the account "
+              "is gone");
+} /* test_open_gated_deny_unresolved */
 
 /* A GETATTR reply captured on its own, so two can be in flight at once. */
 struct acl_reply {
@@ -2690,6 +2771,7 @@ main(
     test_enrich_algorithmic_no_resolver(&ctx);
     test_enrich_create_reply(&ctx);
     test_open_gated_on_enriched_acl(&ctx);
+    test_open_gated_deny_unresolved(&ctx);
     test_enrich_parked_scratch_reuse(&ctx);
     test_enrich_unavailable_open_closes(&ctx);
     test_enrich_off_without_flag(&ctx);

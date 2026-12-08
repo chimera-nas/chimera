@@ -226,13 +226,21 @@ Behaviour operators and protocol authors can rely on:
   change notification and cache updates are skipped.
 * **Unknown SIDs.**  A SID the authority positively reports as unknown
   stays in the ACL as an opaque principal that matches no caller.
-* **What winbind can report as an outage.**  libwbclient gives an
-  unreachable domain controller or idmap backend the same error code as an
-  identity that does not exist, so while winbindd is running such an outage
-  is not failed closed: reads treat the SID as unknown, and writes store an
-  algorithmic SID for a domain user.  Only winbindd itself being down is
-  reliably an outage.  `src/server/smb/smb_wbclient_status.h` states the
-  limit and its consequences in full.
+* **What winbind can report as an outage.**  For a SID of the domain
+  winbind is joined to, or of the host's own passdb, reads fail closed when
+  the lookup does not run: a controller or LDAP server winbind cannot reach
+  is UNAVAILABLE, never "unknown", so a DENY naming the SID fails the op
+  rather than matching nobody.  That needs Samba 4.7 or later, an ldapsam
+  passdb set to `ldapsam:trusted = yes`, and RID 513 named by the passdb
+  (for ldapsam, a group mapping in the directory).  A SID of any other
+  domain that winbind cannot name, including while that domain's
+  controller is unreachable, is answered from the uid or gid the idmap
+  maps it to, and stays unknown only when the idmap does not map it
+  either; under `idmap_rid` or `idmap_autorid` a trusted group then reads
+  as a user.  An idmap backend winbind cannot reach also reads as
+  unknown.  Writes still store an algorithmic SID for a domain uid or gid
+  whose SID cannot be looked up.  `src/server/smb/smb_wbclient_status.h`
+  states the limit and its consequences in full.
 * **Readdir is cache-only.**  Directory listings never block on the
   resolver; entries whose ACL needs a cold resolution are queued for
   warming and their ACL is withheld (`CHIMERA_VFS_ATTR_ACL_WITHHELD`).
