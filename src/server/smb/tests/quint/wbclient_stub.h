@@ -63,48 +63,82 @@ extern unsigned int wbstub_auth_calls;
 #define WBSTUB_PWDOWN_USER    "pwdown1"
 
 /* While non-zero (atomic), wbcPingDc fails for the domain winbind is joined
- * to, as it does when winbind cannot reach that domain's controller; the
- * host's own passdb still answers it.  Every other call answers as before: the
- * stub's lookups already fail the way an unreachable controller makes them
- * fail. */
-extern int wbstub_dc_down;
+ * to, as it does when winbind cannot reach that domain's controller.  So does
+ * every lookup (wbcLookupSid, wbcLookupSids) naming a WBSTUB_DOMAIN_SID SID,
+ * as with winbind's cache cold.  The host's own passdb still answers both. */
+extern int          wbstub_dc_down;
+
+/* While non-zero (atomic), wbcPingDc fails for the domain winbind is joined
+ * to while its lookups still answer: winbind's cache answers for a domain
+ * whose controller it cannot reach, a cached "no such account" included, but
+ * never its ping. */
+extern int          wbstub_dc_offline;
+
+/* While non-zero (atomic), every lookup of a WBSTUB_LOCAL_SAM_SID SID fails,
+ * as winbind's do when ldapsam cannot reach its LDAP server; wbcPingDc still
+ * answers for the passdb, as Samba's does for an internal domain. */
+extern int          wbstub_passdb_down;
+
+/* wbcPingDc calls so far (atomic). */
+extern unsigned int wbstub_ping_calls;
 
 /* While non-zero (atomic), wbcSidToUid fails as if winbind had stopped
  * answering, after a lookup that it still answered. */
-extern int wbstub_sid_to_uid_down;
+extern int          wbstub_sid_to_uid_down;
 
 /* A deleted account winbind still names, as WBC_SID_NAME_DELETED, and the
  * idmap still maps to and from WBSTUB_TOMB_UID. */
-#define WBSTUB_TOMB_SID       "S-1-5-21-1-2-3-1703"
-#define WBSTUB_TOMB_UID       20703u
-#define WBSTUB_TOMB_USER      "tomb1"
+#define WBSTUB_TOMB_SID        "S-1-5-21-1-2-3-1703"
+#define WBSTUB_TOMB_UID        20703u
+#define WBSTUB_TOMB_USER       "tomb1"
 
-/* A domain WBSTUB_DOMAIN trusts, whose controller winbind cannot reach:
- * wbcLookupSid, which winbind sends through its own controller, names none
- * of its SIDs, while the idmap still maps its users.  WBSTUB_TRUST_USER can
- * log on (its pass-through logon happened before the outage, as far as the
- * server can tell) and has a passwd entry in the netsamlogon cache;
- * WBSTUB_TRUST_NOPW_SID has none. */
-#define WBSTUB_TRUST_DOMAIN   "TRUSTED"
-#define WBSTUB_TRUST_USER     "trustuser1"
-#define WBSTUB_TRUST_SID      "S-1-5-21-7-8-9-1100"
-#define WBSTUB_TRUST_UID      20800u
-#define WBSTUB_TRUST_PWNAME   "TRUSTED\\trustuser1"
-#define WBSTUB_TRUST_NOPW_SID "S-1-5-21-7-8-9-1101"
-#define WBSTUB_TRUST_NOPW_UID 20801u
+/* A domain WBSTUB_DOMAIN trusts, whose controller cannot be reached unless
+ * wbstub_trust_up is set: until then wbcLookupSid names none of its SIDs,
+ * while the idmap, which records whether each is a user or a group, still
+ * maps its users.  WBSTUB_TRUST_USER can log on (its pass-through logon
+ * happened before the outage, as far as the server can tell) and has a
+ * passwd entry in the netsamlogon cache; WBSTUB_TRUST_NOPW_SID, named
+ * WBSTUB_TRUST_NOPW_USER, has none. */
+#define WBSTUB_TRUST_DOMAIN    "TRUSTED"
+#define WBSTUB_TRUST_DOM_SID   "S-1-5-21-7-8-9"
+#define WBSTUB_TRUST_USER      "trustuser1"
+#define WBSTUB_TRUST_SID       "S-1-5-21-7-8-9-1100"
+#define WBSTUB_TRUST_UID       20800u
+#define WBSTUB_TRUST_PWNAME    "TRUSTED\\trustuser1"
+#define WBSTUB_TRUST_NOPW_SID  "S-1-5-21-7-8-9-1101"
+#define WBSTUB_TRUST_NOPW_UID  20801u
+#define WBSTUB_TRUST_NOPW_USER "trustuser2"
+
+/* A group of that trusted domain, named WBSTUB_TRUST_GRP_NAME: the idmap
+ * maps it to WBSTUB_TRUST_GID. */
+#define WBSTUB_TRUST_GROUP_SID "S-1-5-21-7-8-9-1200"
+#define WBSTUB_TRUST_GID       20850u
+#define WBSTUB_TRUST_GRP_NAME  "Contractors"
+
+/* While non-zero (atomic), the trusted domain's controller can be reached:
+ * wbcLookupSid names its accounts. */
+extern int wbstub_trust_up;
+
+/* A group deleted from WBSTUB_DOMAIN that the idmap still maps to
+ * WBSTUB_GONEGROUP_GID; no lookup names it. */
+#define WBSTUB_GONEGROUP_SID   "S-1-5-21-1-2-3-1750"
+#define WBSTUB_GONEGROUP_GID   20750u
 
 /* The host's own passdb, which winbind names after the host
- * (WBSTUB_NETBIOS_NAME) on a server that is not a domain controller, with an
- * account deleted from it that the idmap still maps. */
-#define WBSTUB_LOCAL_SAM_SID  "S-1-5-21-4-5-6"
-#define WBSTUB_LOCALGONE_SID  "S-1-5-21-4-5-6-1000"
-#define WBSTUB_LOCALGONE_UID  20900u
+ * (WBSTUB_NETBIOS_NAME) on a server that is not a domain controller: its
+ * group of RID 513, which a member server's SAM calls "None", and an account
+ * deleted from it that the idmap still maps. */
+#define WBSTUB_LOCAL_SAM_SID   "S-1-5-21-4-5-6"
+#define WBSTUB_LOCAL_NONE_SID  "S-1-5-21-4-5-6-513"
+#define WBSTUB_LOCAL_NONE_NAME "None"
+#define WBSTUB_LOCALGONE_SID   "S-1-5-21-4-5-6-1000"
+#define WBSTUB_LOCALGONE_UID   20900u
 
 /* While non-zero (atomic), wbcDomainInfo fails for every domain, as when
  * winbind cannot name its own domain at all. */
 extern int           wbstub_domain_info_down;
 
-/* wbcLookupSid + wbcLookupName calls so far (atomic). */
+/* wbcLookupSid + wbcLookupSids + wbcLookupName calls so far (atomic). */
 extern unsigned int  wbstub_lookup_calls;
 
 /* wbcLookupName calls so far that named no domain (atomic).  The stub
@@ -120,9 +154,10 @@ extern __thread char wbstub_last_lookup_domain[256];
 extern __thread char wbstub_last_lookup_name[256];
 
 /* WBSTUB_LOOKUP_DELAY_MS in the environment, read on every call, delays each
- * wbcLookupSid / wbcLookupName by that many milliseconds. */
+ * wbcLookupSid / wbcLookupSids / wbcLookupName by that many milliseconds. */
 
-/* While non-zero (atomic), every wbcLookupSid / wbcLookupName waits, after it
- * has been counted, until the test clears it: a lookup that stays in flight
- * for exactly as long as the test needs, with no timing involved. */
-extern int           wbstub_hold;
+/* While non-zero (atomic), every wbcLookupSid / wbcLookupSids / wbcLookupName
+ * waits, after it has been counted, until the test clears it: a lookup that
+ * stays in flight for exactly as long as the test needs, with no timing
+ * involved. */
+extern int wbstub_hold;
