@@ -1265,6 +1265,8 @@ struct chimera_smb_request {
             uint32_t                           recall_child_count;
             uint32_t                           recall_child_cap;
             uint32_t                           recall_child_idx;
+            /* Cookie of the last entry the scan's readdir callback saw; the
+             * scan's next pass resumes after it. */
             uint64_t                           recall_readdir_cookie;
             uint8_t                            recall_deny;
             /* Second enumeration pass: after the contained holders have been

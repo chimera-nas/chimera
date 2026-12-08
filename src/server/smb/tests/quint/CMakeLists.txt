@@ -403,6 +403,42 @@ if(CHIMERA_VFS_IO_URING)
         TIMEOUT 120)
 endif()
 
+# Directory-rename probe: a rename must be refused while any child is open,
+# including a child that sits where one readdir pass of the rename's scan for
+# open children ends and the next begins.  A blocking backend (linux, cairn)
+# stages each pass in a fixed-size bounce buffer, so a directory of a few
+# hundred entries takes several passes; memfs lists in one.  The linux tree
+# lives under $CHIMERA_MBT_SCRATCH as for the open-access probe; cairn exits
+# 77 (skip) where it is not built.
+add_executable(smb2_rename_recall_probe smb2_rename_recall_probe.c)
+target_include_directories(smb2_rename_recall_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(smb2_rename_recall_probe chimera_server chimera_metrics chimera_crypto)
+
+add_test(NAME chimera/server/smb/mbt/rename_recall_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_rename_recall_probe>)
+set_tests_properties(chimera/server/smb/mbt/rename_recall_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_rename_recall_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 120)
+
+if(CHIMERA_LINUX)
+    add_test(NAME chimera/server/smb/mbt/rename_recall_probe_linux
+        COMMAND $<TARGET_FILE:smb2_rename_recall_probe> -b linux)
+    set_tests_properties(chimera/server/smb/mbt/rename_recall_probe_linux PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_rename_recall_probe_linux"
+        LABELS "functional;probe;smb_mbt;linux"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120)
+endif()
+
+add_test(NAME chimera/server/smb/mbt/rename_recall_probe_cairn
+    COMMAND $<TARGET_FILE:smb2_rename_recall_probe> -b cairn)
+set_tests_properties(chimera/server/smb/mbt/rename_recall_probe_cairn PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_rename_recall_probe_cairn"
+    LABELS "functional;probe;smb_mbt;cairn"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120)
+
 # Alternate-data-stream (ADS / named stream) probe: the whole named-stream
 # lifecycle the corpus never enables -- CREATE with the file:stream syntax,
 # independent stream WRITE/READ, FILE_STREAM_INFORMATION enumeration, and
