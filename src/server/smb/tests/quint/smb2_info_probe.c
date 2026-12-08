@@ -1881,6 +1881,49 @@ probe_query_directory(struct smb2_conn *c)
         smb2_close(c, dir.file_id);
     }
 
+    /* SMB2_INDEX_SPECIFIED continues from the handle's position: FileIndex
+     * is ignored, as Windows servers and smbd ignore it (MS-SMB2 3.3.5.18
+     * makes resuming by index optional).  Read one entry, then continue with
+     * the flag set; the helper sends FileIndex 0, which is also what NTFS
+     * reports for every entry.  The continuation must return the rest of the
+     * directory and not the entry already read.  A server that rewinds and
+     * scans for the entry whose FileIndex matches finds none here and ends
+     * the listing with NO_MORE_FILES; on a backend whose readdir pass is
+     * short, that same scan cut large directories off after one pass. */
+    st = smb2_create_opts(c, "qdir", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                          MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &dir);
+    if (st == ST_SUCCESS) {
+        char first[64] = "";
+
+        count = 0;
+        st    = qdir(c, SMB2_FILE_DIRECTORY_INFO_T,
+                     SMB2_RETURN_SINGLE_ENTRY, dir.file_id,
+                     "*", 8192, buf, sizeof(buf), &len);
+        CHECK(st == ST_SUCCESS, "INDEX_SPECIFIED: first entry -> 0x%08x", st);
+        entries = (st == ST_SUCCESS)
+            ? dir_collect(&dir_classes[0], buf, len, names, 64, &count) : -1;
+        if (entries == 1 && count == 1) {
+            snprintf(first, sizeof(first), "%s", names[0]);
+        }
+
+        count = 0;
+        st    = qdir(c, SMB2_FILE_DIRECTORY_INFO_T,
+                     SMB2_INDEX_SPECIFIED, dir.file_id,
+                     "*", 8192, buf, sizeof(buf), &len);
+        CHECK(st == ST_SUCCESS,
+              "INDEX_SPECIFIED continues from the handle's position "
+              "(0x%08x)", st);
+        entries = (st == ST_SUCCESS)
+            ? dir_collect(&dir_classes[0], buf, len, names, 64, &count) : -1;
+        CHECK(base_count > 1 && entries == base_count - 1,
+              "  ... it returns the %d entries after the first (%d)",
+              base_count - 1, entries);
+        CHECK(st == ST_SUCCESS && first[0] != '\0' &&
+              !names_have(names, count, first),
+              "  ... and not the entry already read ('%s')", first);
+        smb2_close(c, dir.file_id);
+    }
+
     /* A pattern that matches one file selects it. */
     st = smb2_create_opts(c, "qdir", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
                           MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &dir);
