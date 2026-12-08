@@ -450,4 +450,19 @@ if(CAIRN_ENABLED)
         LABELS "pynfs;pynfs_cold_restart;cairn;nfs4.1"
         TIMEOUT 240
         ENVIRONMENT "PYTHONUNBUFFERED=1")
+
+    # NFSv4.0 reclaim across a crash (#1919): a CLAIM_PREVIOUS OPEN must not
+    # require OPEN_CONFIRM (RFC 7530 section 9.1.11), its reclaim LOCK must
+    # succeed without one and hold against another client, and a new
+    # open-owner's first OPEN must still be asked to confirm.  Two daemon boots
+    # over one cairn store; driven by a pynfs nfs4.0 client.
+    set(V40_RECLAIM_WRAPPER ${CMAKE_SOURCE_DIR}/scripts/nfs4_v40_reclaim_test_wrapper.sh)
+    set(V40_RECLAIM_CLIENT ${CMAKE_SOURCE_DIR}/src/server/nfs/tests/nfs4_v40_reclaim.py)
+    add_test(NAME chimera/pynfs/cold_restart/v40_reclaim_cairn_nfs4.0
+        COMMAND bash ${V40_RECLAIM_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${V40_RECLAIM_CLIENT})
+    set_tests_properties(chimera/pynfs/cold_restart/v40_reclaim_cairn_nfs4.0 PROPERTIES
+        LABELS "pynfs;pynfs_cold_restart;cairn;nfs4.0"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 180
+        ENVIRONMENT "PYTHONUNBUFFERED=1")
 endif()
