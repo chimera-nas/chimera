@@ -122,20 +122,6 @@ chimera_smb_query_directory_readdir_callback(
 
     namelen_padded += (8 - (namelen_padded & 7)) & 7;
 
-    if (request->query_directory.flags & SMB2_INDEX_SPECIFIED) {
-        if (file_index != request->query_directory.file_index) {
-            /* Not the target entry -- skip it but keep iterating.
-             * Return 0 because any non-zero return value means "stop" to the VFS
-             * readdir layer, which would halt the scan prematurely. */
-            return 0;
-        }
-        /* Found the matching entry.  Clear the flag so subsequent entries
-         * are accepted normally, but skip this entry itself -- it was
-         * already returned in the previous response. */
-        request->query_directory.flags &= ~SMB2_INDEX_SPECIFIED;
-        return 0;
-    }
-
     switch (request->query_directory.info_class) {
         case SMB2_FILE_DIRECTORY_INFORMATION:
             /* NextEntryOffset(4) + FileIndex(4) + 6x time/size(48) +
@@ -433,15 +419,18 @@ chimera_smb_query_directory(struct chimera_smb_request *request)
         request->query_directory.open_file->position = 0;
     }
 
-    /* MS-SMB2 §3.3.5.18: when SMB2_INDEX_SPECIFIED is set, the client
-     * supplies a FileIndex from a previous response and expects the server
-     * to resume from the entry matching that index.  Reset position to the
-     * beginning so the readdir callback can scan for the matching entry;
-     * the callback itself (INDEX_SPECIFIED check) skips entries until the
-     * file_index matches and then clears the flag. */
-    if (request->query_directory.flags & SMB2_INDEX_SPECIFIED) {
-        request->query_directory.open_file->position = 0;
-    }
+    /* SMB2_INDEX_SPECIFIED is treated as a plain continue: FileIndex is
+     * ignored and the enumeration resumes from the open's saved position.
+     * MS-SMB2 3.3.5.18 makes resuming by index optional, Windows servers
+     * ignore both the flag and FileIndex (MS-SMB2 Appendix A), and Samba does
+     * the same.  A client that passes the index of the last entry it was sent
+     * -- the usual case -- gets exactly the entries that follow it.
+     *
+     * Do not rewind and scan for the entry whose FileIndex matches: the scan
+     * sees only what one VFS readdir pass returns, and a pass can be short
+     * (a blocking module's results are staged in a 64 KiB bounce buffer,
+     * about 128 entries), so a resume point beyond the first pass is never
+     * found and the listing ends early. */
 
     /* UINT64_MAX marks a fully-enumerated directory.  SMB2 clients always issue
      * one trailing QUERY_DIRECTORY after the last real entry to receive

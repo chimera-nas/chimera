@@ -2242,6 +2242,7 @@ set(SMBTORTURE_ENABLED_linux
     smb2.dir.file-index
     smb2.dir.find
     smb2.dir.fixed
+    smb2.dir.many
     smb2.dir.sorted
     # smb2.dirlease
     smb2.dirlease.hardlink
@@ -3353,6 +3354,7 @@ set(SMBTORTURE_ENABLED_cairn
     smb2.dir.1kfiles_rename
     smb2.dir.file-index
     smb2.dir.find
+    smb2.dir.many
     smb2.dir.sorted
     # smb2.dirlease
     smb2.dirlease.hardlink
