@@ -1255,7 +1255,7 @@ mbt_env_open_opts(
         chimera_server_config_add_module(config, env->module,
                                          env->ext_path && env->ext_path[0] ?
                                          env->ext_path : NULL,
-                                         env->ext_config);
+                                         env->ext_config ? env->ext_config : "");
     } else if (strcmp(env->module, "diskfs") == 0) {
         char img[300], cfg[512];
         int  fd;
@@ -1585,17 +1585,25 @@ mbt_env_fs_setup_as(
     } else if (env->ext_module) {
         char        mpath[300];
         const char *pct = strstr(env->ext_mount, "%s");
-        int         mrc;
+        int         mrc, n;
 
         /* Substitute the fs name for the first "%s" of the template; a
          * template without one is used verbatim.  The template comes from the
          * environment, so it is never used as a printf format. */
         if (pct) {
-            snprintf(mpath, sizeof(mpath), "%.*s%s%s",
-                     (int) (pct - env->ext_mount), env->ext_mount, fsname,
-                     pct + 2);
+            n = snprintf(mpath, sizeof(mpath), "%.*s%s%s",
+                         (int) (pct - env->ext_mount), env->ext_mount, fsname,
+                         pct + 2);
         } else {
-            snprintf(mpath, sizeof(mpath), "%s", env->ext_mount);
+            n = snprintf(mpath, sizeof(mpath), "%s", env->ext_mount);
+        }
+
+        /* A truncated path would make distinct fs names share one tree. */
+        if (n < 0 || (size_t) n >= sizeof(mpath)) {
+            fprintf(stderr,
+                    "CHIMERA_MBT_EXT_MOUNT expands to more than %zu bytes\n",
+                    sizeof(mpath) - 1);
+            _exit(1);
         }
         mrc = chimera_server_mount(env->server, path + 1, env->module, mpath,
                                    NULL);

@@ -342,7 +342,7 @@ module is configured through the environment:
 |---|---|
 | `CHIMERA_MBT_EXT_NAME` | Module name (required), as for `server.vfs`. |
 | `CHIMERA_MBT_EXT_PATH` | Shared object to load, if it is not in the module directory. |
-| `CHIMERA_MBT_EXT_CONFIG` | Module configuration JSON. |
+| `CHIMERA_MBT_EXT_CONFIG` | Module configuration JSON; unset means the empty string, i.e. the module defaults. |
 | `CHIMERA_MBT_EXT_MOUNT` | Path passed to the module's mount (default `/`).  The first `%s` is replaced by the name of the per-trace filesystem. |
 
 The module has no `mkfs`, so every trace is a fresh mount of that path.  The
