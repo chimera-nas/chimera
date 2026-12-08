@@ -588,6 +588,19 @@ chimera_nfs4_open_install_state(
         }
     }
 
+    /* RFC 7530 §9.1.11: the server MUST NOT require confirmation on a
+     * reclaim-type open.  After a restart every open_owner is new to this
+     * server, so a CLAIM_PREVIOUS that got this far confirms its owner, as
+     * nfsd does.  Asking for OPEN_CONFIRM instead makes the Linux client,
+     * whose reclaim compound has no GETFH, send it with an empty filehandle
+     * and drop the reclaimed state.  (CLAIM_DELEGATE_PREV, the other
+     * reclaim-type claim, is refused with NFS4ERR_NOTSUPP before here.) */
+    if (req->minorversion == 0 && args->claim.claim == CLAIM_PREVIOUS) {
+        evpl_mutex_lock(&owner->lock);
+        owner->confirmed = true;
+        evpl_mutex_unlock(&owner->lock);
+    }
+
     /* RFC 7530 §16.18.5: signal OPEN4_RESULT_CONFIRM for an unconfirmed
      * open_owner on a 4.0 client.  The client must then send OPEN_CONFIRM
      * before issuing any further state-modifying op against this owner. */
