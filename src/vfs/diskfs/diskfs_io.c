@@ -9,6 +9,7 @@
  * COMMIT operation.
  */
 
+#include <inttypes.h>
 #include "common/thread.h"
 #include "diskfs_internal.h"
 
@@ -437,6 +438,11 @@ static void
 diskfs_allocate_alloc_resume(
     struct diskfs_thread *thread,
     void                 *arg);
+
+static void
+diskfs_allocate_run(
+    struct chimera_vfs_request *request,
+    int                         step);
 
 static void
 diskfs_allocate_next(
@@ -3729,19 +3735,98 @@ diskfs_allocate_alloc_resume(
     void                 *arg)
 {
     (void) thread;
-    diskfs_allocate_do_alloc((struct chimera_vfs_request *) arg);
+    diskfs_allocate_run((struct chimera_vfs_request *) arg, DISKFS_ALLOC_STEP_ALLOC);
 } /* diskfs_allocate_alloc_resume */
+
+
+/*
+ * Drive the ALLOCATE walk.  Each step (gap lookup, chunk reservation, extent
+ * record) completes synchronously whenever the b+tree blocks and space map are
+ * cache-resident, so chaining the steps as tail calls recursed once per chunk:
+ * a fallocate of "all free space" on a large pool is ~10^5 chunks and overflowed
+ * the worker stack.  Instead every continuation calls this function with the
+ * step to run next.  Called from inside an active loop it only queues the step
+ * and returns, unwinding the stack; the loop then runs it.  Called from an async
+ * completion (no loop active) it starts a new loop on that fresh stack.
+ *
+ * A step that suspends on I/O queues nothing; the loop then exits and the I/O
+ * completion re-enters here.  The terminal steps complete the request, which
+ * frees plugin_data, so the loop clears alloc_looping first and touches nothing
+ * afterwards.
+ */
+static void
+diskfs_allocate_run(
+    struct chimera_vfs_request *request,
+    int                         step)
+{
+    struct diskfs_request_private *p = request->plugin_data;
+
+    p->alloc_step = step;
+    if (p->alloc_looping) {
+        return;
+    }
+
+    p->alloc_looping = 1;
+    for (;;) {
+        step          = p->alloc_step;
+        p->alloc_step = DISKFS_ALLOC_STEP_NONE;
+
+        switch (step) {
+            case DISKFS_ALLOC_STEP_RESERVE:
+                diskfs_allocate_reserve_step(request);
+                break;
+            case DISKFS_ALLOC_STEP_ALLOC:
+                diskfs_allocate_do_alloc(request);
+                break;
+            case DISKFS_ALLOC_STEP_DONE:
+                p->alloc_looping = 0;
+                diskfs_allocate_finalize(request);
+                return;
+            case DISKFS_ALLOC_STEP_FAIL:
+                p->alloc_looping = 0;
+                diskfs_op_fail(request, p->txn, p->alloc_status);
+                return;
+            default:
+                /* Suspended on I/O; its completion re-enters this function. */
+                p->alloc_looping = 0;
+                return;
+        } /* switch */
+    }
+} /* diskfs_allocate_run */
 
 
 static void
 diskfs_allocate_next(struct chimera_vfs_request *request)
 {
-    struct diskfs_request_private *p = request->plugin_data;
+    struct diskfs_request_private *p      = request->plugin_data;
+    struct diskfs_thread          *thread = p->thread;
+    uint64_t                       log_size;
+
+    /* The whole ALLOCATE is one transaction, and its redo record carries one
+     * 4 KiB image per block attach -- roughly one per new (non-coalesced)
+     * extent.  A record larger than the intent log can never be placed, so its
+     * commit -- and every commit queued behind it -- would wait forever.  Stop
+     * at half the log (headroom for finalize and the record header) and fail
+     * the request instead; the abort rolls back every extent and charge, as
+     * any ENOSPC does.  The request is too large for one transaction, not the
+     * filesystem out of space, but NOSPC is what fallocate can report. */
+    log_size = thread->shared->space_map->intent_log_size;
+    if ((uint64_t) p->txn->nblocks * DISKFS_BLOCK_SIZE > log_size / 2) {
+        chimera_diskfs_error("ALLOCATE of %" PRIu64 " bytes at %" PRIu64
+                             " needs a transaction larger than half the intent"
+                             " log (%u blocks, log %" PRIu64 " bytes): failing"
+                             " with NOSPC; allocate the range in smaller pieces",
+                             request->allocate.length, request->allocate.offset,
+                             p->txn->nblocks, log_size);
+        p->alloc_status = CHIMERA_VFS_ENOSPC;
+        diskfs_allocate_run(request, DISKFS_ALLOC_STEP_FAIL);
+        return;
+    }
 
     if (p->loop_off < p->loop_left) {
-        diskfs_allocate_do_alloc(request);      /* more of this gap */
+        diskfs_allocate_run(request, DISKFS_ALLOC_STEP_ALLOC);    /* more of this gap */
     } else {
-        diskfs_allocate_reserve_step(request);  /* on to the next gap */
+        diskfs_allocate_run(request, DISKFS_ALLOC_STEP_RESERVE);  /* on to the next gap */
     }
 } /* diskfs_allocate_next */
 
@@ -3774,16 +3859,22 @@ diskfs_allocate_do_alloc(struct chimera_vfs_request *request)
          * Halve the cap and retry so a large fallocate spreads across AGs;
          * only a request that can't place even one block is truly ENOSPC. */
         if (chunk > SM_BLOCK_SIZE) {
-            p->alloc_cap = chunk >> 1;
-            diskfs_allocate_do_alloc(request);
+            /* Halve in whole blocks: a sub-block chunk would leave loop_off
+             * unaligned and break the file==device block alignment. */
+            p->alloc_cap = (chunk >> 1) & ~(uint64_t) SM_BLOCK_MASK;
+            if (p->alloc_cap < SM_BLOCK_SIZE) {
+                p->alloc_cap = SM_BLOCK_SIZE;
+            }
+            diskfs_allocate_run(request, DISKFS_ALLOC_STEP_ALLOC);
             return;
         }
-        diskfs_op_fail(request, p->txn, CHIMERA_VFS_ENOSPC);
+        p->alloc_status = CHIMERA_VFS_ENOSPC;
+        diskfs_allocate_run(request, DISKFS_ALLOC_STEP_FAIL);
         return;
     }
 
     /* Success: re-probe a large chunk for the next allocation. */
-    p->alloc_cap = DISKFS_ALLOCATE_MAX_EXTENT;
+    p->alloc_cap = thread->shared->allocate_max_extent;
 
     /* Advance before recording: diskfs_ext_put may complete inline and run
      * diskfs_allocate_next, which reads loop_off.  Record the reserved chunk
@@ -3818,7 +3909,7 @@ diskfs_allocate_holeend_cb(
     if (have && next.file_offset < p->loop_left) {
         p->loop_left = next.file_offset;
     }
-    diskfs_allocate_do_alloc(request);
+    diskfs_allocate_run(request, DISKFS_ALLOC_STEP_ALLOC);
 } /* diskfs_allocate_holeend_cb */
 
 
@@ -3846,7 +3937,7 @@ diskfs_allocate_floor_cb(
          * offset from the space map, breaking the file==device block alignment
          * that diskfs's block I/O relies on. */
         p->loop_off = (e.file_offset + e.length + 4095) & ~4095ULL;
-        diskfs_allocate_reserve_step(request);
+        diskfs_allocate_run(request, DISKFS_ALLOC_STEP_RESERVE);
         return;
     }
 
@@ -3877,7 +3968,7 @@ diskfs_allocate_reserve_step(struct chimera_vfs_request *request)
             inode->size       = new_end;
             inode->space_used = (inode->size + 4095) & ~4095;
         }
-        diskfs_allocate_finalize(request);
+        diskfs_allocate_run(request, DISKFS_ALLOC_STEP_DONE);
         return;
     }
 
@@ -3950,8 +4041,11 @@ diskfs_allocate_inode_cb(
         p->loop_off = request->allocate.offset & ~4095ULL;
         p->loop_pos = (request->allocate.offset + request->allocate.length +
                        4095ULL) & ~4095ULL;
-        p->alloc_cap = DISKFS_ALLOCATE_MAX_EXTENT;
-        diskfs_allocate_reserve_step(request);
+        p->alloc_cap = thread->shared->allocate_max_extent;
+        /* plugin_data is pooled and not memset on reuse. */
+        p->alloc_looping = 0;
+        p->alloc_status  = CHIMERA_VFS_OK;
+        diskfs_allocate_run(request, DISKFS_ALLOC_STEP_RESERVE);
         return;
     }
 

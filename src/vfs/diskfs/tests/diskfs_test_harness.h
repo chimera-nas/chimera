@@ -56,7 +56,8 @@
  * macOS build and the clang static-analysis gate, do not run) satisfied that the
  * config snprintf can never truncate. */
 #define DH_DEV_JSON 200
-#define DH_CFG_MAX  (DH_MAX_DEV * DH_DEV_JSON + 256)
+#define DH_EXT_JSON 160
+#define DH_CFG_MAX  (DH_MAX_DEV * DH_DEV_JSON + 256 + DH_EXT_JSON)
 
 struct dh {
     struct evpl                    *evpl;
@@ -71,6 +72,9 @@ struct dh {
     uint64_t                        intent_log_bytes;
     uint32_t                        block_cache_blocks;
     int                             unsafe_async;
+    /* Extra diskfs config members ("\"key\":value,..."), appended verbatim;
+     * kept across remounts.  Empty for the default config. */
+    char                            extra_cfg[DH_EXT_JSON];
 
     /* per-op completion sync */
     int                             done;
@@ -296,11 +300,13 @@ dh_build_config(
      * diskfs keys mkfs on the key's PRESENCE, not its value. */
     snprintf(out, outlen,
              "{%s\"unsafe_async\":%s,\"intent_log_size\":%lu,"
-             "\"block_cache_blocks\":%u,\"devices\":[%s]}",
+             "\"block_cache_blocks\":%u,%s%s\"devices\":[%s]}",
              initialize ? "\"initialize\":true," : "",
              dh->unsafe_async ? "true" : "false",
              (unsigned long) dh->intent_log_bytes,
              dh->block_cache_blocks,
+             dh->extra_cfg,
+             dh->extra_cfg[0] ? "," : "",
              devs);
 } /* dh_build_config */
 
@@ -339,14 +345,17 @@ dh_open_pool(
 } /* dh_open_pool */
 
 /* Create the device files + evpl + metrics + cred, then bring the pool up
- * fresh (mkfs).  ndev device files are each sized to dev_bytes. */
+ * fresh (mkfs).  ndev device files are each sized to dev_bytes.  extra_cfg
+ * (may be NULL) is appended to the diskfs config as extra JSON members, e.g.
+ * "\"allocate_max_extent\":4096". */
 static inline void
-dh_init(
-    struct dh *dh,
-    int        ndev,
-    uint64_t   dev_bytes,
-    uint64_t   intent_log_bytes,
-    uint32_t   block_cache_blocks)
+dh_init_cfg(
+    struct dh  *dh,
+    int         ndev,
+    uint64_t    dev_bytes,
+    uint64_t    intent_log_bytes,
+    uint32_t    block_cache_blocks,
+    const char *extra_cfg)
 {
     char  tmpl[] = "/tmp/diskfs_mbt_XXXXXX";
     char *d;
@@ -365,6 +374,10 @@ dh_init(
     dh->intent_log_bytes   = intent_log_bytes;
     dh->block_cache_blocks = block_cache_blocks;
     dh->unsafe_async       = 1;
+    if (extra_cfg) {
+        assert(strlen(extra_cfg) < sizeof(dh->extra_cfg));
+        snprintf(dh->extra_cfg, sizeof(dh->extra_cfg), "%s", extra_cfg);
+    }
 
     for (i = 0; i < ndev; i++) {
         char path[300];
@@ -384,6 +397,17 @@ dh_init(
     assert(dh->evpl != NULL);
 
     dh_open_pool(dh, 1);
+} /* dh_init_cfg */
+
+static inline void
+dh_init(
+    struct dh *dh,
+    int        ndev,
+    uint64_t   dev_bytes,
+    uint64_t   intent_log_bytes,
+    uint32_t   block_cache_blocks)
+{
+    dh_init_cfg(dh, ndev, dev_bytes, intent_log_bytes, block_cache_blocks, NULL);
 } /* dh_init */
 
 /* Attach to an EXISTING device tree (a prior dh's dir), mounting it back

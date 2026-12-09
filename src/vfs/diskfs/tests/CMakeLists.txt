@@ -44,6 +44,20 @@ set_tests_properties(chimera/vfs/diskfs/enospc_test PROPERTIES
     LABELS "quint;diskfs_mbt"
     TIMEOUT 300)
 
+# ALLOCATE walk stack-depth regression: one-block chunks turn modest
+# fallocates into thousands of synchronous walk steps (issue #1913).
+add_executable(diskfs_allocate_loop_test diskfs_allocate_loop_test.c)
+target_include_directories(diskfs_allocate_loop_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(diskfs_allocate_loop_test
+    chimera_vfs chimera_vfs_diskfs_objs evpl)
+set_target_properties(diskfs_allocate_loop_test PROPERTIES ENABLE_EXPORTS ON)
+add_test(NAME chimera/vfs/diskfs/allocate_loop_test COMMAND diskfs_allocate_loop_test)
+set_tests_properties(chimera/vfs/diskfs/allocate_loop_test PROPERTIES
+    LABELS "quint;diskfs_mbt"
+    TIMEOUT 300)
+
 # The quint diskfs stress model + replay harness (generated corpus).
 add_subdirectory(quint)
 
