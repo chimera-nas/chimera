@@ -8,6 +8,7 @@
 #include "common/thread_name.h"
 #include "common/thread.h"
 #include "common/compiler.h"
+#include <errno.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #ifdef _WIN32
@@ -1697,6 +1698,40 @@ chimera_vfs_register(
     }
 
 } /* chimera_vfs_register */
+
+SYMBOL_EXPORT int
+chimera_vfs_find_epoch_source(
+    struct chimera_vfs *vfs,
+    int(**epoch_source)(void *, uint64_t *),
+    void **epoch_source_private)
+{
+    struct chimera_vfs_module *found = NULL;
+
+    *epoch_source         = NULL;
+    *epoch_source_private = NULL;
+
+    for (int i = 0; i < CHIMERA_VFS_MAX_MODULES; i++) {
+        struct chimera_vfs_module *module = vfs->modules[i];
+
+        if (!module || !module->get_epoch) {
+            continue;
+        }
+        if (found) {
+            chimera_vfs_error("two loaded VFS modules supply a client ID epoch source "
+                              "(%s and %s); exactly one may", found->name, module->name);
+            return EINVAL;
+        }
+        found = module;
+    }
+
+    if (!found) {
+        return 0;
+    }
+
+    *epoch_source         = found->get_epoch;
+    *epoch_source_private = vfs->module_private[found->fh_magic];
+    return 0;
+} /* chimera_vfs_find_epoch_source */
 
 SYMBOL_EXPORT void
 chimera_vfs_thread_drain(struct chimera_vfs_thread *thread)

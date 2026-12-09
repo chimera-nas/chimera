@@ -327,6 +327,19 @@ chimera_vfs_get_root_fh(
     uint8_t            *fh,
     uint32_t           *fh_len);
 
+/* Find the one loaded VFS module, if any, that declared a client ID epoch
+ * source (struct chimera_vfs_module.get_epoch).  Sets *epoch_source and
+ * *epoch_source_private (both NULL) and returns 0 if no module declared
+ * one.  Returns EINVAL if more than one did: at most one may.  Safe to call
+ * only after every module in the share configuration has registered
+ * (chimera_vfs_register), which the server does before starting any
+ * protocol. */
+SYMBOL_EXPORT int
+    chimera_vfs_find_epoch_source(
+    struct chimera_vfs *vfs,
+    int               (**epoch_source)(void *, uint64_t *),
+    void **epoch_source_private);
+
 SYMBOL_EXPORT struct chimera_vfs_thread *
 chimera_vfs_thread_init(
     struct evpl        *evpl,
