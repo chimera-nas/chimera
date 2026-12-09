@@ -33,9 +33,9 @@ add_test(NAME chimera/server/nfs/clientid_allocator COMMAND test_clientid_alloca
 set_tests_properties(chimera/server/nfs/clientid_allocator PROPERTIES TIMEOUT 30)
 endif()
 add_test(NAME chimera/server/nfs/clientid_decode_cli
-    COMMAND $<TARGET_FILE:chimera-clientid> decode 0x102a300069000064 0x102a000000000005 0x2000000000000001)
+    COMMAND $<TARGET_FILE:chimera-clientid> decode 0x102a300069000064 0x102a000000000005 0x2000000000000001 0x2001000000000101)
 set_tests_properties(chimera/server/nfs/clientid_decode_cli PROPERTIES
-    PASS_REGULAR_EXPRESSION "node 42 instance 3 generation 105 sequence 100.*invalid fields.*Type 2, not decodable")
+    PASS_REGULAR_EXPRESSION "node 42 instance 3 generation 105 sequence 100.*invalid fields.*Type 2, invalid fields.*Type 2: node 1 epoch 1 sequence 1")
 set(CHIMERA_TEST_TIER extended)
 
 # Deterministic OPEN/CLOSE lifetime regression: cheap enough to gate merges,

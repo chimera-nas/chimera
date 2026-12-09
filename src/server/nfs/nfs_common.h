@@ -402,6 +402,14 @@ struct chimera_server_nfs_shared {
     const struct chimera_server_config *config;
     struct chimera_vfs                 *vfs;
 
+    /* Resolved once by nfs_clientid_resolve_config() (NULL unless the
+     * allocator is configured for Type 2, "node + epoch"), and reused when
+     * the allocator is actually created. */
+    int                                 (*clientid_epoch_source)(
+        void *,
+        uint64_t *);
+    void                               *clientid_epoch_source_private;
+
     char                                portmap_hostname[16];
 
     struct PORTMAP_V2                   portmap_v2;
