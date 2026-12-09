@@ -25,8 +25,8 @@
  *   0      reserved, never emitted
  *   1      supervisor grant (proof of concept, not for production; the only
  *          Type minted)
- *   2      reserved for the design's best-effort production Type; not
- *          implemented, and never given to any other scheme
+ *   2      supervisor node + externally supplied monotonic epoch (the
+ *          design's production Type)
  *   3..14  unassigned; assigned by a change to the allocator design doc
  *   15     reserved (possible future extension marker)
  *
@@ -45,6 +45,31 @@
  * node_id in 0x1000..0x13FF and a counter of 2^24 or more it can decode as a
  * valid Type 1 ID; the commit-time collision check (nfs4_session.c) discards
  * a new ID equal to any client in the table.
+ *
+ * Type 2:
+ *
+ *    63..60   59..48      47..8         7..0
+ *   +--------+-----------+-------------+---------+
+ *   |Type 2  | Node 12   | Epoch 40    | Seq 8   |
+ *   +--------+-----------+-------------+---------+
+ *               1..4095    1..2^40-1     1..255
+ *
+ * Epoch is deliberately the same width as the module-supplied clock's own
+ * native tick field, so the ID layer carries no independent wraparound
+ * claim of its own: it wraps exactly when the epoch source's native field
+ * wraps, whatever that turns out to be, rather than asserting a separate
+ * "wide enough" bound that could silently drift from the clock's actual
+ * definition.
+ *
+ * Node, Epoch and Sequence are each supplied by the module that configures
+ * the allocator (a supervisor-assigned node identity and a monotonic epoch
+ * from a module-supplied clock); the allocator itself only holds the
+ * in-process Sequence counter.  A value of 0 in any field is reserved and
+ * never minted: the allocator refuses to start without a nonzero Node, and
+ * never mints while the epoch source reports 0 ("not ready").  Uniqueness
+ * holds because Node separates minting hosts, Epoch separates runs of one
+ * host (the epoch source never repeats or goes backwards within a process
+ * lifetime), and Sequence separates allocations within one (Node, Epoch).
  */
 
 #include <errno.h>
@@ -55,6 +80,7 @@
 #define CLIENTID_TYPE_SHIFT          60
 #define CLIENTID_TYPE_RESERVED       0
 #define CLIENTID_TYPE_SUPERVISOR     1
+#define CLIENTID_TYPE_NODE_EPOCH     2
 
 #define CLIENTID_T1_VERSION_SHIFT    58
 #define CLIENTID_T1_VERSION_MASK     0x3u
@@ -69,6 +95,17 @@
 #define CLIENTID_T1_SEQUENCE_MIN     1u
 #define CLIENTID_T1_SEQUENCE_MAX     0xFFFFFFu
 
+/* Type 2: Node 12 | Epoch 40 | Seq 8.  All three fields are 1-based; 0 in
+ * any field is reserved and never minted. */
+#define CLIENTID_T2_NODE_SHIFT       48
+#define CLIENTID_T2_EPOCH_SHIFT      8
+#define CLIENTID_T2_NODE_MIN         1u
+#define CLIENTID_T2_NODE_MAX         0xFFFu          /* 4095 */
+#define CLIENTID_T2_EPOCH_MIN        1ull
+#define CLIENTID_T2_EPOCH_MAX        0xFFFFFFFFFFull /* 2^40 - 1 */
+#define CLIENTID_T2_SEQUENCE_MIN     1u
+#define CLIENTID_T2_SEQUENCE_MAX     0xFFu           /* 255 */
+
 struct clientid_type1_v0_info {
     uint16_t node_id;     /* 1..1023: original minting host */
     uint8_t  instance;    /* 0..15: original server instance */
@@ -76,11 +113,18 @@ struct clientid_type1_v0_info {
     uint32_t sequence;    /* 24 bits: allocation sequence */
 };
 
+struct clientid_type2_info {
+    uint16_t node;        /* 1..4095: supervisor-assigned node identity */
+    uint64_t epoch;       /* 40 bits: module-supplied monotonic epoch */
+    uint16_t sequence;    /* 1..255: allocation sequence within the epoch */
+};
+
 struct clientid_decoded {
     uint8_t type;
     /* Version is interpreted only by the selected Type's decoder. */
     union {
         struct clientid_type1_v0_info type1_v0;
+        struct clientid_type2_info    type2;
     } payload;
     uint8_t version;      /* Defined for a successfully decoded Type 1 ID. */
 };
@@ -95,6 +139,7 @@ clientid_decode(
     struct clientid_decoded *out)
 {
     struct clientid_type1_v0_info *t1;
+    struct clientid_type2_info    *t2;
 
     if (!out) {
         return EINVAL;
@@ -109,6 +154,20 @@ clientid_decode(
     t1->sequence   = 0;
 
     /* Dispatch on the Type bits only; each Type owns its Version field. */
+    if (out->type == CLIENTID_TYPE_NODE_EPOCH) {
+        t2           = &out->payload.type2;
+        t2->node     = (uint16_t) ((clientid >> CLIENTID_T2_NODE_SHIFT) & CLIENTID_T2_NODE_MAX);
+        t2->epoch    = (clientid >> CLIENTID_T2_EPOCH_SHIFT) & CLIENTID_T2_EPOCH_MAX;
+        t2->sequence = (uint16_t) (clientid & CLIENTID_T2_SEQUENCE_MAX);
+
+        if (t2->node < CLIENTID_T2_NODE_MIN ||
+            t2->epoch < CLIENTID_T2_EPOCH_MIN ||
+            t2->sequence < CLIENTID_T2_SEQUENCE_MIN) {
+            return EINVAL;
+        }
+        return 0;
+    }
+
     if (out->type != CLIENTID_TYPE_SUPERVISOR) {
         return ENOTSUP;
     }
@@ -145,9 +204,18 @@ clientid_format(
         return snprintf(buf, len, "0x%016llx (Type %u, not decodable here)",
                         (unsigned long long) clientid, d.type);
     }
+    if (rc == EINVAL && d.type == CLIENTID_TYPE_NODE_EPOCH) {
+        return snprintf(buf, len, "0x%016llx (Type 2, invalid fields)",
+                        (unsigned long long) clientid);
+    }
     if (rc == EINVAL) {
         return snprintf(buf, len, "0x%016llx (Type 1, invalid fields; possibly a "
                         "pre-allocator ID)", (unsigned long long) clientid);
+    }
+    if (d.type == CLIENTID_TYPE_NODE_EPOCH) {
+        return snprintf(buf, len, "0x%016llx (Type 2: node %u epoch %llu sequence %u)",
+                        (unsigned long long) clientid, d.payload.type2.node,
+                        (unsigned long long) d.payload.type2.epoch, d.payload.type2.sequence);
     }
     return snprintf(buf, len, "0x%016llx (Type 1 Version 0: node %u instance %u "
                     "generation %u sequence %u)", (unsigned long long) clientid,

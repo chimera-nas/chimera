@@ -7,12 +7,15 @@ gives. It is the Phase 1 design: it fixes the layout rule and the public API
 so that later allocators (for example one backed by a shared store) plug in
 without changing either.
 
-**Status.** The only Type implemented is Type 1, the supervisor grant, and it
-is a **proof of concept, not for production use**: its restart and fleet
+**Status.** Two Types are implemented. Type 1, the supervisor grant, is a
+**proof of concept, not for production use**: its restart and fleet
 uniqueness holds only if the supervisor that starts Chimera honours the
-contract below, which Chimera cannot check. The best-effort production Type
-of the design (Type 2) is not implemented yet. Until it is, no Type in this
-tree is a production allocation scheme.
+contract below, which Chimera cannot check. Type 2, node + externally
+supplied monotonic epoch, is the design's **production Type**: the node
+identity comes from the configuration and a loaded VFS module supplies a
+monotonic epoch from its own clock, so uniqueness no longer depends on an
+unverifiable supervisor contract for Generation.  It does depend on the epoch
+source never repeating across restarts; see "Epoch source".
 
 ## Why
 
@@ -38,8 +41,8 @@ remaining 60 bits belong to the Type, which may define its own Version.
 | Type | Scheme | Status |
 |---:|---|---|
 | 0 | — | Reserved, never emitted |
-| 1 | Supervisor grant | Proof of concept, not for production; the only Type minted |
-| 2 | Best-effort local | Reserved for the design's production Type; not implemented. An unmerged prototype minted it, so it is never given to any other scheme |
+| 1 | Supervisor grant | Proof of concept, not for production |
+| 2 | Node + externally supplied epoch | The design's production Type |
 | 3–14 | — | Unassigned; assigned by a change to this document |
 | 15 | — | Reserved (possible future extension marker) |
 
@@ -79,6 +82,78 @@ Generation, never a copy of the metadata server's.
 
 The allocator never advances Generation itself.
 
+### Type 2 (node + epoch)
+
+```text
+ 63..60   59..48      47..8                   7..0
++--------+-----------+----------------------+---------+
+| Type 2 | Node (12) | Epoch (40)           | Seq (8) |
++--------+-----------+----------------------+---------+
+```
+
+Node 1–4095, Epoch 1–(2^40-1), Seq 1–255. Example: node 1, epoch 1, sequence 1
+is `0x2001000000000101`.
+
+Node, Epoch and Sequence are each 1-based; 0 in any field is reserved and
+never minted. Node is the `node_id` of the configuration, assigned by whoever
+starts the server and unique among the servers that share a client ID space.
+Epoch comes from the epoch source, a monotonic clock supplied by a VFS
+module; the allocator itself only holds the in-process Sequence counter.
+Epoch is 40 bits so that it holds, unshifted in meaning, the major tick of a
+64-bit logical clock whose low 24 bits count operations within a tick; the ID
+layer then carries no wraparound claim of its own beyond the source's.
+
+The allocator never mints while the epoch source reports 0 ("not ready"),
+and refuses to start without a nonzero Node. Sequence counts 1..255 within an
+epoch; when it is exhausted the allocator re-reads the epoch source and
+takes a new epoch, Sequence back to 1. The new epoch must be strictly
+greater than the last epoch used in this run: if the epoch source has not
+advanced, the allocator returns `EAGAIN` rather than reuse or roll back an
+epoch.
+
+Uniqueness holds because Node separates minting hosts, Epoch separates runs
+of one host (the epoch source never repeats or goes backwards within a
+process lifetime), and Sequence separates allocations within one
+(Node, Epoch).
+
+#### Epoch source
+
+The NFS server finds the epoch source when the configured Type is 2: the one
+loaded VFS module that sets `get_epoch` (`chimera_vfs_find_epoch_source`),
+and passes it to the allocator as `epoch_source` in
+`struct clientid_allocator_config`.  At startup, if no module supplies one or
+more than one does, the server refuses to start rather than run without
+NFSv4.  The callback is called synchronously and inline, must not block and
+must do no I/O: it is a local read of a value the module already has.
+
+- returns 0 and sets `*epoch` (1..2^40-1): an epoch is available.  It may
+  lag the source's clock, for example after a long idle; it only has to be
+  greater than the last one used.
+- returns `EAGAIN`: not ready yet; the allocator reports this mint as
+  `EAGAIN` (`NFS4ERR_DELAY`) and does not mint an ID with epoch 0.
+- any other return is treated the same as `EAGAIN`: the hook has no way to
+  make the failure permanent.
+
+What the allocator enforces, and what it cannot:
+
+- Each epoch it reads must be greater than the last one it used in this run.
+  Equal is the ordinary case of asking again within one tick and gets
+  `EAGAIN`.  Smaller means the source went backwards: also `EAGAIN`, and an
+  error is logged, once until the source moves forward again.
+- An epoch above 2^40-1 is refused (`ENOSPC`) and an error is logged; it is
+  never truncated into the Node field.
+- It cannot know what epochs earlier runs of the server used.  Uniqueness
+  across restarts therefore rests on the source: the first epoch of a run
+  must be greater than every epoch any earlier run could have used.  A source
+  that follows a clock that can be set back, or that is reseeded below its
+  old value, breaks that without the allocator being able to tell.
+
+With no `epoch_source` configured, the `local` backend instead accepts a
+fixed `epoch` in `kwargs` (test-only): it supplies one fixed epoch for the
+whole run (never re-read), the same shape as Type 1's fixed Generation, and
+Sequence exhaustion is then permanent (`ENOSPC`), because there is nothing to
+roll to. Exactly one of `epoch_source` or kwargs `epoch` must be given.
+
 ### Older-format IDs
 
 IDs minted before the allocator (`node_id << 48 | counter`) can start with any
@@ -116,16 +191,19 @@ When metadata is genuinely wanted, code may call the shared, pure decoder in
 ```c
 struct clientid_type1_v0_info { uint16_t node_id; uint8_t instance;
                                 uint32_t generation; uint32_t sequence; };
+struct clientid_type2_info { uint16_t node; uint64_t epoch; uint16_t sequence; };
 struct clientid_decoded { uint8_t type;
-                          union { struct clientid_type1_v0_info type1_v0; } payload;
+                          union { struct clientid_type1_v0_info type1_v0;
+                                  struct clientid_type2_info    type2; } payload;
                           uint8_t version; };
 int clientid_decode(uint64_t clientid, struct clientid_decoded *out);
 /* 0 = decoded; ENOTSUP = Type 0, an unknown Type, or Type 1 Version 1-3;
- * EINVAL = Node ID 0, Generation 0 or Sequence 0, or a NULL out. */
+ * EINVAL = Node ID/Node 0, Generation/Epoch 0, or Sequence 0, or a NULL out. */
 ```
 
 It dispatches on the Type bits only and is independent of the active
-allocator, so it decodes IDs minted by any Type 1 allocator instance. Permitted
+allocator, so it decodes IDs minted by any Type 1 or Type 2 allocator
+instance. Permitted
 uses: logs, diagnostics, the `chimera-clientid` tool, and observing recovery.
 A successful decode does not authenticate an ID or prove its provenance (an
 older ID can look like Type 1), and a decoded Node ID is where the ID was
@@ -194,6 +272,10 @@ Chimera config:
   but not runnable by this build. A typo must never be ignored.
 - `kwargs` belongs to the backend and Type; `common` to the wrapper.
 - Type 1 kwargs: `version`, `node_id`, `instance`, `generation`.
+- Type 2 kwargs: `node_id` (1..4095) and, with no `epoch_source` configured,
+  a fixed `epoch` (1..2^40-1, test-only; see "Epoch source" above).
+  `node_id` and `epoch` are not interchangeable with Type 1's keys of the
+  same shape: `type` selects which schema a given key belongs to.
 - Secrets are referenced, never inlined, and redacted in the startup log.
 - The configuration is fixed after `create()` and logged once at startup.
 
@@ -395,6 +477,11 @@ the backend and knows nothing about live ownership.
   drains the rest), that restarting with the same Type 1 grant repeats IDs
   while a fresh Generation does not, a backend success carrying ID 0
   reported as `EIO`, the sequence hook's range check, and encoder masking.
+  Type 2 coverage: encode/decode round-trip at the layout extremes, all-zero
+  field rejection, out-of-range kwargs rejection, Sequence roll to a fresh
+  epoch, `EAGAIN` when the epoch source does not advance across a roll, an
+  epoch source that fails, returns 0, goes backwards or returns a value
+  above 2^40-1, and the module lookup (`vfs_epoch_source_test`).
 - `test_nfs_persist` (`test_clientid_registration`): `need_id`, coalescing of
   SETCLIENTID and EXCHANGE_ID, `NFS4ERR_DELAY` for differing requests,
   collision retry and give-up, error mapping, re-classification before the
