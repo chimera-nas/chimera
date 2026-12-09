@@ -206,6 +206,8 @@ chimera_server_config_init(void)
     config->smb_auth.kerberos_realm[0]           = '\0';
     config->nfs_auth.kerberos_enabled            = 0;
     config->nfs_auth.kerberos_keytab[0]          = '\0';
+    config->nfs_auth.kerberos_context_idle_s     = 3600;
+    config->nfs_auth.kerberos_context_max        = 65536;
     config->nfs_auth.num_principal_map           = 0;
 
     config->anonuid = 65534;
@@ -1777,6 +1779,34 @@ chimera_server_config_get_nfs_kerberos_keytab(const struct chimera_server_config
 {
     return config->nfs_auth.kerberos_keytab;
 } /* chimera_server_config_get_nfs_kerberos_keytab */
+
+SYMBOL_EXPORT void
+chimera_server_config_set_nfs_kerberos_context_idle_s(
+    struct chimera_server_config *config,
+    uint32_t                      seconds)
+{
+    config->nfs_auth.kerberos_context_idle_s = seconds;
+} /* chimera_server_config_set_nfs_kerberos_context_idle_s */
+
+SYMBOL_EXPORT uint32_t
+chimera_server_config_get_nfs_kerberos_context_idle_s(const struct chimera_server_config *config)
+{
+    return config->nfs_auth.kerberos_context_idle_s;
+} /* chimera_server_config_get_nfs_kerberos_context_idle_s */
+
+SYMBOL_EXPORT void
+chimera_server_config_set_nfs_kerberos_context_max(
+    struct chimera_server_config *config,
+    uint32_t                      max_contexts)
+{
+    config->nfs_auth.kerberos_context_max = max_contexts;
+} /* chimera_server_config_set_nfs_kerberos_context_max */
+
+SYMBOL_EXPORT uint32_t
+chimera_server_config_get_nfs_kerberos_context_max(const struct chimera_server_config *config)
+{
+    return config->nfs_auth.kerberos_context_max;
+} /* chimera_server_config_get_nfs_kerberos_context_max */
 
 /*
  * Add a principal -> UNIX identity mapping.
