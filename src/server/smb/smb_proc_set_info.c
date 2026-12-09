@@ -609,7 +609,10 @@ chimera_smb_set_info(struct chimera_smb_request *request)
      * size override it below.  Cleared here since the request is pooled. */
     request->set_info.notify_mask = 0;
 
+    /* The early exits below answer without reaching the EA path that
+     * frees set_info.ea_buf. */
     if (unlikely(!request->set_info.open_file)) {
+        chimera_smb_request_release_input(request);
         chimera_smb_complete_request(request, SMB2_STATUS_FILE_CLOSED);
         return;
     }
@@ -621,6 +624,7 @@ chimera_smb_set_info(struct chimera_smb_request *request)
      * FIDs -- reject cleanly with STATUS_INVALID_DEVICE_REQUEST (what a real
      * pipe filesystem returns). */
     if (unlikely(request->set_info.open_file->type == CHIMERA_SMB_OPEN_FILE_TYPE_PIPE)) {
+        chimera_smb_request_release_input(request);
         chimera_smb_open_file_release(request, request->set_info.open_file);
         chimera_smb_complete_request(request, SMB2_STATUS_INVALID_DEVICE_REQUEST);
         return;
@@ -630,6 +634,7 @@ chimera_smb_set_info(struct chimera_smb_request *request)
      * ChannelSequence with FILE_NOT_AVAILABLE. */
     if (chimera_smb_channel_sequence_stale(request->set_info.open_file,
                                            request->channel_sequence, 1)) {
+        chimera_smb_request_release_input(request);
         chimera_smb_open_file_release(request, request->set_info.open_file);
         chimera_smb_complete_request(request, SMB2_STATUS_FILE_NOT_AVAILABLE);
         return;

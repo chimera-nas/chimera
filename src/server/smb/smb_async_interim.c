@@ -233,8 +233,12 @@ chimera_smb_async_interim_drain(struct chimera_smb_conn *conn)
              * compound rather than starting its remaining commands on a dead
              * connection. Share-acquire callbacks are handled separately above;
              * other CREATEs may already have handed off to an async VFS call.
+             * The abandoned commands never run, so give back what their
+             * parses took.
              */
             chimera_smb_create_pending_unregister(request);
+            chimera_smb_compound_release_payloads(request->compound,
+                                                  request->compound->complete_requests);
             chimera_smb_compound_free(thread, request->compound);
         }
     }

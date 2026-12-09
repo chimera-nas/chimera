@@ -630,8 +630,10 @@ chimera_smb_reply_encrypt_session(struct chimera_smb_compound *compound)
                                       req0->tree) ? session : NULL;
 } /* chimera_smb_reply_encrypt_session */
 
-static inline void
-chimera_smb_compound_reply(struct chimera_smb_compound *compound)
+/* Build and send `compound`'s reply, then free the compound.  Returns 1 if
+ * the reply was queued on the connection, 0 if it was dropped. */
+static inline int
+chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
 {
     struct chimera_server_smb_thread *thread = compound->thread;
     struct evpl                      *evpl   = thread->evpl;
@@ -665,7 +667,7 @@ chimera_smb_compound_reply(struct chimera_smb_compound *compound)
      * peer-initiated flags still drop. */
     if (unlikely(chimera_smb_compound_conn_gone(compound))) {
         chimera_smb_compound_free(thread, compound);
-        return;
+        return 0;
     }
 
     smb_dump_compound_reply(compound);
@@ -950,7 +952,7 @@ chimera_smb_compound_reply(struct chimera_smb_compound *compound)
         chimera_smb_error("Failed to sign compound");
         chimera_smb_compound_free(thread, compound);
         evpl_close(evpl, conn->bind);
-        return;
+        return 0;
     }
 
     reply_payload_length = evpl_iovec_cursor_consumed(&reply_cursor);
@@ -959,7 +961,7 @@ chimera_smb_compound_reply(struct chimera_smb_compound *compound)
     if (reply_payload_length == 0) {
         evpl_iovec_release(evpl, &reply_iov[0]);
         chimera_smb_compound_free(thread, compound);
-        return;
+        return 0;
     }
 
     /* SMB 3.1.1 preauth integrity: fold the NEGOTIATE / SESSION_SETUP response
@@ -1086,7 +1088,7 @@ chimera_smb_compound_reply(struct chimera_smb_compound *compound)
 
             evpl_iovecs_release(evpl, reply_iov, reply_niov);
             chimera_smb_compound_free(thread, compound);
-            return;
+            return 1;
         }
         /* rc != 0: compression did not shrink the reply — send plaintext. */
     }
@@ -1109,7 +1111,7 @@ chimera_smb_compound_reply(struct chimera_smb_compound *compound)
             evpl_iovecs_release(evpl, reply_iov, reply_niov);
             evpl_close(evpl, conn->bind);
             chimera_smb_compound_free(thread, compound);
-            return;
+            return 0;
         }
 
         /* Compress-then-encrypt (MS-SMB2 §3.1.4.4): when a READ asked for
@@ -1151,7 +1153,7 @@ chimera_smb_compound_reply(struct chimera_smb_compound *compound)
             evpl_iovecs_release(evpl, reply_iov, reply_niov);
             evpl_close(evpl, conn->bind);
             chimera_smb_compound_free(thread, compound);
-            return;
+            return 0;
         }
 
         enc_total = reply_hdr_len + (int) sizeof(struct smb2_transform_header) +
@@ -1166,7 +1168,7 @@ chimera_smb_compound_reply(struct chimera_smb_compound *compound)
 
         evpl_iovecs_release(evpl, reply_iov, reply_niov);
         chimera_smb_compound_free(thread, compound);
-        return;
+        return 1;
     }
 
     if (chimera_smb_conn_is_direct(conn)) {
@@ -1203,6 +1205,30 @@ chimera_smb_compound_reply(struct chimera_smb_compound *compound)
     chimera_smb_lease_break_flush(thread);
 
     chimera_smb_compound_free(thread, compound);
+    return 1;
+} /* chimera_smb_compound_reply_send */
+
+static inline void
+chimera_smb_compound_reply(struct chimera_smb_compound *compound)
+{
+    struct evpl             *evpl   = compound->thread->evpl;
+    struct chimera_smb_conn *conn   = compound->conn;
+    int                      finish = compound->finish_after_reply;
+
+    /* A compound with an element that failed to parse, on a server with
+     * soft_fail_bad_req off: half-close once its reply is on the connection
+     * (flush what is queued, then close), and not sooner, so the error reply
+     * goes out even when a request ahead of the failed one went asynchronous.
+     * The connection has served no new message since the parse failed
+     * (conn->input_stopped).
+     * conn->finishing tells the reply-drop guard that later replies on this
+     * closing bind are ours to flush, not a peer teardown.  A reply that was
+     * dropped leaves the connection alone: it may serve another client by
+     * now. */
+    if (chimera_smb_compound_reply_send(compound) && finish) {
+        conn->finishing = 1;
+        evpl_finish(evpl, conn->bind);
+    }
 } /* chimera_smb_compound_reply */
 
 void
@@ -1258,9 +1284,33 @@ chimera_smb_complete_request(
     chimera_smb_compound_advance(compound);
 } /* chimera_smb_complete_request */
 
-/* Give back the buffers parsing a request took and its handler would have
- * released, for a request that is answered without being run. */
-static void
+/* Clear the fields that record a request's parse-time buffers, before
+ * anything can mark the request failed: requests are pooled and the
+ * per-command fields are a union, so until its parse sets them they hold
+ * what an earlier request left there.  Called as soon as the header names
+ * the command. */
+static inline void
+chimera_smb_request_clear_input(struct chimera_smb_request *request)
+{
+    switch (request->smb2_hdr.command) {
+        case SMB2_WRITE:
+            request->write.niov = 0;
+            break;
+        case SMB2_IOCTL:
+            request->ioctl.input_niov = 0;
+            break;
+        case SMB2_SESSION_SETUP:
+            request->session_setup.input_niov = 0;
+            break;
+        case SMB2_SET_INFO:
+            request->set_info.ea_buf = NULL;
+            break;
+        default:
+            break;
+    } /* switch */
+} /* chimera_smb_request_clear_input */
+
+void
 chimera_smb_request_release_input(struct chimera_smb_request *request)
 {
     struct evpl *evpl = request->compound->thread->evpl;
@@ -1268,30 +1318,30 @@ chimera_smb_request_release_input(struct chimera_smb_request *request)
     switch (request->smb2_hdr.command) {
         case SMB2_WRITE:
             evpl_iovecs_release(evpl, request->write.iov, request->write.niov);
+            request->write.niov = 0;
             break;
         case SMB2_IOCTL:
-            if (request->ioctl.ctl_code == SMB2_FSCTL_TRANSCEIVE_PIPE) {
-                evpl_iovecs_release(evpl, request->ioctl.input_iov,
-                                    request->ioctl.input_niov);
-            }
+            /* Only a TRANSCEIVE's parse takes its input; for any other
+             * control code input_niov stays 0. */
+            evpl_iovecs_release(evpl, request->ioctl.input_iov,
+                                request->ioctl.input_niov);
+            request->ioctl.input_niov = 0;
             break;
         case SMB2_SESSION_SETUP:
             evpl_iovecs_release(evpl, request->session_setup.input_iov,
                                 request->session_setup.input_niov);
+            request->session_setup.input_niov = 0;
+            break;
+        case SMB2_SET_INFO:
+            free(request->set_info.ea_buf);
+            request->set_info.ea_buf = NULL;
             break;
         default:
             break;
     } /* switch */
 } /* chimera_smb_request_release_input */
 
-/* Release the request payloads that parsing took and that only a command's
- * handler would otherwise release, for every request of `compound` from
- * `first` on.  For a compound torn down before those requests ran.  Requests
- * flagged PARSE_FAILED are skipped.  Most of them were rejected before their
- * parse took a payload; the exception is a WRITE failed by the CreditCharge
- * check after its parse, which is left as its normal error completion leaves
- * it. */
-static void
+void
 chimera_smb_compound_release_payloads(
     struct chimera_smb_compound *compound,
     int                          first)
@@ -1299,15 +1349,20 @@ chimera_smb_compound_release_payloads(
     int i;
 
     for (i = first; i < compound->num_requests; i++) {
-        struct chimera_smb_request *request = compound->requests[i];
-
-        if (request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED) {
-            continue;
-        }
-
-        chimera_smb_request_release_input(request);
+        chimera_smb_request_release_input(compound->requests[i]);
     }
 } /* chimera_smb_compound_release_payloads */
+
+/* Drop a compound none of whose requests has run, releasing what their
+ * parses took: for the parse-time exits that close the connection. */
+static inline void
+chimera_smb_compound_drop_unrun(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_compound      *compound)
+{
+    chimera_smb_compound_release_payloads(compound, 0);
+    chimera_smb_compound_free(thread, compound);
+} /* chimera_smb_compound_drop_unrun */
 
 static inline void
 chimera_smb_compound_advance(struct chimera_smb_compound *compound)
@@ -1341,13 +1396,9 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
      * now, so the request is not run: it would work on them, and a
      * SESSION_SETUP or a LOGOFF would take down a session that is already
      * gone.  It is finished without them instead.  The status is never sent:
-     * chimera_smb_compound_reply drops the reply of such a compound.  A
-     * request the parser rejected took no input: what its fields hold was
-     * left by an earlier request, and is not released again. */
+     * chimera_smb_compound_reply drops the reply of such a compound. */
     if (unlikely(compound->conn->generation != compound->conn_generation)) {
-        if (!(request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED)) {
-            chimera_smb_request_release_input(request);
-        }
+        chimera_smb_request_release_input(request);
         request->session_handle = NULL;
         request->tree           = NULL;
         chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
@@ -1399,6 +1450,7 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
          * STATUS_INVALID_PARAMETER (the chained-request session check in
          * source3/smbd/smb2_server.c), not NETWORK_NAME_DELETED. */
         if (unlikely(!request->session_handle)) {
+            chimera_smb_request_release_input(request);
             chimera_smb_complete_request(request, SMB2_STATUS_INVALID_PARAMETER);
             return;
         }
@@ -1421,6 +1473,7 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
                 compound->requests[compound->complete_requests - 1];
 
             if (chimera_smb_is_error_status(prev->status)) {
+                chimera_smb_request_release_input(request);
                 chimera_smb_complete_request(request, prev->status);
                 return;
             }
@@ -1443,6 +1496,9 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
     /* A request the parser could not set up (e.g. invalid session id) carries a
      * deferred status; complete it here, in order, rather than dispatching. */
     if (unlikely(request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED)) {
+        /* A WRITE the CreditCharge check failed after its parse moved the
+         * data, or a parse that failed after taking its buffer. */
+        chimera_smb_request_release_input(request);
         chimera_smb_complete_request(request, request->status);
         return;
     }
@@ -1495,9 +1551,7 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
                  request->smb2_hdr.command != SMB2_NEGOTIATE &&
                  request->smb2_hdr.command != SMB2_SESSION_SETUP &&
                  request->smb2_hdr.command != SMB2_ECHO)) {
-        if (request->smb2_hdr.command == SMB2_WRITE) {
-            evpl_iovecs_release(compound->thread->evpl, request->write.iov, request->write.niov);
-        }
+        chimera_smb_request_release_input(request);
         chimera_smb_complete_request(request, SMB2_STATUS_ACCESS_DENIED);
         return;
     }
@@ -1517,13 +1571,9 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
                   * bouncing it with NETWORK_NAME_DELETED. */
                  request->smb2_hdr.command != SMB2_CANCEL &&
                  request->smb2_hdr.command != SMB2_ECHO)) {
-        /* A WRITE parsed before this point cloned its payload iovecs; the
-         * write handler that would normally release them is being skipped, so
-         * free them here to avoid leaking the data buffer on the reject path
-         * (e.g. a write against an invalid/foreign TID). */
-        if (request->smb2_hdr.command == SMB2_WRITE) {
-            evpl_iovecs_release(compound->thread->evpl, request->write.iov, request->write.niov);
-        }
+        /* The handler that would release what the parse took (a WRITE's
+         * data, a TRANSCEIVE's input, an EA buffer) is skipped. */
+        chimera_smb_request_release_input(request);
         chimera_smb_complete_request(request, SMB2_STATUS_NETWORK_NAME_DELETED);
         return;
     }
@@ -1542,9 +1592,7 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
     if (unlikely(request->tree && request->tree->share &&
                  request->tree->share->encrypt_data &&
                  !compound->received_encrypted)) {
-        if (request->smb2_hdr.command == SMB2_WRITE) {
-            evpl_iovecs_release(compound->thread->evpl, request->write.iov, request->write.niov);
-        }
+        chimera_smb_request_release_input(request);
         chimera_smb_complete_request(request, SMB2_STATUS_ACCESS_DENIED);
         return;
     }
@@ -1706,51 +1754,6 @@ chimera_smb_direct_negotiate(
     conn->flags |= CHIMERA_SMB_CONN_FLAG_SMB_DIRECT_NEGOTIATED;
 } /* chimera_smb_direct_negotiate */
 
-/* Release the buffers that the parse took for the requests already in the
- * compound: a WRITE's data, a SESSION_SETUP's security blob, a TRANSCEIVE_PIPE
- * IOCTL's input, a SET_INFO's FileFullEaInformation buffer.  Each command's
- * handler releases them when it runs.  The parse-time disconnect for MS-SMB2
- * 3.3.5.7 frees the compound without running any of it.  A request marked
- * PARSE_FAILED is skipped: the parse may have failed it before it set these
- * fields, which then still hold an earlier use's values. */
-static inline void
-chimera_smb_compound_release_parsed(
-    struct chimera_server_smb_thread *thread,
-    struct chimera_smb_compound      *compound)
-{
-    struct chimera_smb_request *request;
-    int                         i;
-
-    for (i = 0; i < compound->num_requests; i++) {
-        request = compound->requests[i];
-
-        if (request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED) {
-            continue;
-        }
-
-        switch (request->smb2_hdr.command) {
-            case SMB2_WRITE:
-                evpl_iovecs_release(thread->evpl, request->write.iov, request->write.niov);
-                break;
-            case SMB2_SESSION_SETUP:
-                evpl_iovecs_release(thread->evpl, request->session_setup.input_iov,
-                                    request->session_setup.input_niov);
-                break;
-            case SMB2_IOCTL:
-                if (request->ioctl.ctl_code == SMB2_FSCTL_TRANSCEIVE_PIPE) {
-                    evpl_iovecs_release(thread->evpl, request->ioctl.input_iov,
-                                        request->ioctl.input_niov);
-                }
-                break;
-            case SMB2_SET_INFO:
-                free(request->set_info.ea_buf);
-                request->set_info.ea_buf = NULL;
-                break;
-            default:
-                break;
-        } /* switch */
-    }
-} /* chimera_smb_compound_release_parsed */
 
 enum chimera_smb_tcon_protection {
     CHIMERA_SMB_TCON_PASS,          /* left to the checks that follow */
@@ -1845,6 +1848,15 @@ chimera_smb_server_handle_smb2(
     struct evpl_iovec_cursor           preauth_cursor = *request_cursor;
     enum chimera_smb_tcon_protection   tcon_protection;
     int                                more_requests, rc, left = length, payload_length;
+    int                                parse_failed = 0;
+
+    /* A request on this connection failed to parse with soft_fail_bad_req
+     * off: it is closing once that compound's reply is out, so nothing it
+     * sends now is served.  Below the transport, so SMB Direct still reads
+     * the credits that let the reply go out. */
+    if (unlikely(conn->input_stopped)) {
+        return;
+    }
 
     compound = chimera_smb_compound_alloc(thread);
 
@@ -1880,7 +1892,7 @@ chimera_smb_server_handle_smb2(
             chimera_smb_error(
                 "Received SMB2 frame too short for a header (%d bytes); "
                 "closing connection", left);
-            chimera_smb_compound_free(thread, compound);
+            chimera_smb_compound_drop_unrun(thread, compound);
             evpl_close(evpl, conn->bind);
             return;
         }
@@ -1892,7 +1904,7 @@ chimera_smb_server_handle_smb2(
             chimera_smb_error(
                 "SMB2 compound exceeds %d chained requests; closing connection",
                 CHIMERA_SMB_COMPOUND_MAX_REQUESTS);
-            chimera_smb_compound_free(thread, compound);
+            chimera_smb_compound_drop_unrun(thread, compound);
             evpl_close(evpl, conn->bind);
             return;
         }
@@ -1910,6 +1922,7 @@ chimera_smb_server_handle_smb2(
         request->compound = compound;
 
         evpl_iovec_cursor_copy(request_cursor, &request->smb2_hdr, sizeof(request->smb2_hdr));
+        chimera_smb_request_clear_input(request);
 
         left -= sizeof(request->smb2_hdr);
 
@@ -1926,7 +1939,7 @@ chimera_smb_server_handle_smb2(
         if (unlikely(memcmp(request->smb2_hdr.protocol_id, SMB2_PROTOCOL_ID, 4) != 0)) {
             chimera_smb_error("Received SMB2 message with invalid protocol header");
             chimera_smb_request_free(thread, request);
-            chimera_smb_compound_free(thread, compound);
+            chimera_smb_compound_drop_unrun(thread, compound);
             evpl_close(evpl, conn->bind);
             return;
         }
@@ -1934,7 +1947,7 @@ chimera_smb_server_handle_smb2(
         if (unlikely(request->smb2_hdr.struct_size != 64)) {
             chimera_smb_error("Received SMB2 message with invalid struct size");
             chimera_smb_request_free(thread, request);
-            chimera_smb_compound_free(thread, compound);
+            chimera_smb_compound_drop_unrun(thread, compound);
             evpl_close(evpl, conn->bind);
             return;
         }
@@ -1975,7 +1988,7 @@ chimera_smb_server_handle_smb2(
                     request->smb2_hdr.message_id, charge,
                     conn->seq_low, conn->seq_high);
                 chimera_smb_request_free(thread, request);
-                chimera_smb_compound_free(thread, compound);
+                chimera_smb_compound_drop_unrun(thread, compound);
                 evpl_close(evpl, conn->bind);
                 return;
             }
@@ -2218,7 +2231,7 @@ chimera_smb_server_handle_smb2(
                 if (unlikely(conn->last_session_handle == NULL)) {
                     chimera_smb_error("Message contains RELATED_OPERATIONS flag but no last session handle exists");
                     chimera_smb_request_free(thread, request);
-                    chimera_smb_compound_free(thread, compound);
+                    chimera_smb_compound_drop_unrun(thread, compound);
                     evpl_close(evpl, conn->bind);
                     return;
                 }
@@ -2273,7 +2286,7 @@ chimera_smb_server_handle_smb2(
 
                 chimera_smb_error("Received SMB2 message with invalid signature");
                 chimera_smb_request_free(thread, request);
-                chimera_smb_compound_free(thread, compound);
+                chimera_smb_compound_drop_unrun(thread, compound);
                 evpl_close(evpl, conn->bind);
                 return;
             }
@@ -2305,9 +2318,8 @@ chimera_smb_server_handle_smb2(
             }
             chimera_smb_error("Unsigned, unencrypted TREE_CONNECT on an authenticated "
                               "3.1.1 session, disconnecting");
-            chimera_smb_compound_release_parsed(thread, compound);
             chimera_smb_request_free(thread, request);
-            chimera_smb_compound_free(thread, compound);
+            chimera_smb_compound_drop_unrun(thread, compound);
             evpl_close(evpl, conn->bind);
             return;
         } else if (!received_encrypted &&
@@ -2483,24 +2495,19 @@ chimera_smb_server_handle_smb2(
         compound->requests[compound->num_requests++] = request;
 
         if (rc) {
+            /* Answered in order, like a chimera_smb_parse_reject: completing
+             * it here, while the compound is still being parsed, would count
+             * it as the compound's first completed request and dispatch the
+             * request after the first one -- for a failed second element,
+             * this same request -- before the requests ahead of it had run.
+             * The elements after it are not parsed. */
             chimera_smb_error("smb_server_handle_msg: failed to parse command %u", request->smb2_hdr.command);
-            if (request->status != SMB2_STATUS_SUCCESS) {
-                chimera_smb_complete_request(request, request->status);
-            } else {
-                chimera_smb_complete_request(request, SMB2_STATUS_INVALID_PARAMETER);
+            if (request->status == SMB2_STATUS_SUCCESS) {
+                request->status = SMB2_STATUS_INVALID_PARAMETER;
             }
-
-            if (thread->shared->config.soft_fail_bad_req == 0) {
-                /* Half-close: flush what is queued (including the error reply
-                 * completed just above, and any compound still parked on async
-                 * VFS work), then close.  Mark it so the reply-drop guard in
-                 * chimera_smb_compound_reply does not mistake this for a peer
-                 * teardown and free those replies unsent. */
-                conn->finishing = 1;
-                evpl_finish(evpl, conn->bind);
-            }
-
-            return;
+            request->flags |= CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED;
+            parse_failed    = 1;
+            break;
         }
 
  next_compound_request:
@@ -2517,6 +2524,7 @@ chimera_smb_server_handle_smb2(
                                         evpl_iovec_cursor_consumed(request_cursor));
             if (unlikely(smb_cursor_seek_to(request_cursor, request->smb2_hdr.next_command) != 0)) {
                 chimera_smb_error("SMB2 compound NextCommand skip out of range; closing connection");
+                chimera_smb_compound_drop_unrun(thread, compound);
                 evpl_close(evpl, conn->bind);
                 return;
             }
@@ -2581,6 +2589,16 @@ chimera_smb_server_handle_smb2(
     thread->active_compounds++;
     compound->conn->in_compound++;
     evpl_mutex_unlock(&thread->lease_break_lock);
+
+    /* An element failed to parse: with soft_fail_bad_req off the connection
+     * is half-closed once this compound's reply is sent (see
+     * chimera_smb_compound_reply), and no later message on it is served
+     * meanwhile (see chimera_smb_server_handle_smb2). */
+    compound->finish_after_reply = parse_failed &&
+        thread->shared->config.soft_fail_bad_req == 0;
+    if (compound->finish_after_reply) {
+        compound->conn->input_stopped = 1;
+    }
 
     chimera_smb_compound_advance(compound);
 

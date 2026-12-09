@@ -139,6 +139,9 @@ chimera_smb_ioctl(struct chimera_smb_request *request)
                  * close the bind. */
                 struct chimera_smb_compound *compound = request->compound;
 
+                /* The requests behind it never run. */
+                chimera_smb_compound_release_payloads(compound,
+                                                      compound->complete_requests);
                 chimera_smb_compound_free(thread, compound);
                 evpl_close(thread->evpl, conn->bind);
                 return;

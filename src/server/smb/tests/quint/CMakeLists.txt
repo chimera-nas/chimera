@@ -555,6 +555,35 @@ foreach(policy defaults on closed)
         TIMEOUT 120)
 endforeach()
 
+# Parse-time buffer release: requests answered or dropped without running
+# their handler release what their parse took, exactly once.  A leak aborts
+# the teardown (evpl allocator) or is a LeakSanitizer report; a double
+# release is an AddressSanitizer report.
+add_executable(smb2_release_probe smb2_release_probe.c)
+target_include_directories(smb2_release_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(smb2_release_probe chimera_server chimera_metrics chimera_crypto)
+
+foreach(policy on closed)
+    add_test(NAME chimera/server/smb/mbt/release_probe_${policy}_memfs
+        COMMAND $<TARGET_FILE:smb2_release_probe> --policy ${policy})
+    set_tests_properties(chimera/server/smb/mbt/release_probe_${policy}_memfs PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_release_probe_${policy}"
+        LABELS "quint;smb_mbt;memfs"
+        TIMEOUT 120)
+endforeach()
+
+# On a passthrough backend a CREATE completes asynchronously: the half-close
+# after a failed parse must wait for the compound's reply.
+if(CHIMERA_LINUX)
+    add_test(NAME chimera/server/smb/mbt/release_probe_linux
+        COMMAND $<TARGET_FILE:smb2_release_probe> --backend linux)
+    set_tests_properties(chimera/server/smb/mbt/release_probe_linux PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_release_probe_linux"
+        LABELS "quint;smb_mbt;linux"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120)
+endif()
+
 # ---------------------------------------------------------------------------
 # Trace replay (ROADMAP-SMB.md Increment 3).  A single smb2_mbt_replay process
 # opens the server + client evpl once per CAPABILITY PROFILE (the corpus spans

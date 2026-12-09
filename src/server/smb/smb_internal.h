@@ -1352,6 +1352,9 @@ struct chimera_smb_compound {
     /* Set when this compound arrived wrapped in a TRANSFORM header; its reply
      * MUST then be encrypted (MS-SMB2 §3.3.4.1.4). */
     int                                received_encrypted;
+    /* Half-close the connection once this compound's reply is sent: an
+     * element failed to parse and soft_fail_bad_req is off. */
+    int                                finish_after_reply;
     uint64_t                           saved_session_id;
     uint64_t                           saved_tree_id;
     struct chimera_smb_file_id         saved_file_id;
@@ -1580,6 +1583,12 @@ struct chimera_smb_conn {
      * dropping while letting our own graceful close flush.  Cleared on reuse in
      * conn_alloc. */
     uint8_t                            finishing;
+    /* A request failed to parse on this connection with soft_fail_bad_req
+     * off: it is to be half-closed once that compound's reply is sent, which
+     * may wait on a request ahead of the failed one (a blocking LOCK, a pipe
+     * READ).  Until then no further SMB2 message on it is served.  Cleared on
+     * reuse in conn_alloc. */
+    uint8_t                            input_stopped;
     /* Count of compounds in flight on THIS connection (guarded by the owning
     * thread's lease_break_lock).  A dir-lease break whose holder connection is
     * mid-compound is a self-break: the same connection's reply must precede the
@@ -2981,6 +2990,7 @@ chimera_smb_conn_alloc(struct chimera_server_smb_thread *thread)
         conn->lease_break_tearing_down = 0;
         conn->disconnecting            = 0;
         conn->finishing                = 0;
+        conn->input_stopped            = 0;
         conn->in_compound              = 0;
     } else {
         conn = calloc(1, sizeof(*conn));
@@ -3572,6 +3582,8 @@ chimera_smb_compound_alloc(struct chimera_server_smb_thread *thread)
     } else {
         compound = calloc(1, sizeof(*compound));
     }
+
+    compound->finish_after_reply = 0;
 
     /* Root span for this SMB2 compound; parent the VFS ops its requests issue
      * (propagation in chimera_vfs_complete keeps the linkage across async ops). */

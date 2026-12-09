@@ -88,6 +88,9 @@ chimera_smb_negotiate(struct chimera_smb_request *request)
     if (conn->dialect != 0 && conn->dialect != 0x02ff) {
         struct chimera_smb_compound *compound = request->compound;
 
+        /* The requests behind it never run. */
+        chimera_smb_compound_release_payloads(compound,
+                                              compound->complete_requests);
         chimera_smb_compound_free(thread, compound);
         evpl_close(thread->evpl, conn->bind);
         return;

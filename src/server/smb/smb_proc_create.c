@@ -2396,7 +2396,10 @@ chimera_smb_create_abandon_share_park(struct chimera_smb_request *request)
     }
     chimera_smb_create_release_parent(request);
     /* Cancellation succeeded, so no VFS callback owns the request anymore.
-     * Reclaim the compound without executing its remaining commands. */
+     * Reclaim the compound without executing its remaining commands, giving
+     * back what their parses took. */
+    chimera_smb_compound_release_payloads(request->compound,
+                                          request->compound->complete_requests);
     chimera_smb_compound_free(thread, request->compound);
 } /* chimera_smb_create_abandon_share_park */
 
