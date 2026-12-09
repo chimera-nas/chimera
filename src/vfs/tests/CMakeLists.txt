@@ -10,6 +10,10 @@ add_executable(vfs_clock_test vfs_clock_test.c)
 target_link_libraries(vfs_clock_test chimera_vfs)
 add_test(chimera/vfs/clock_test vfs_clock_test)
 
+add_executable(vfs_epoch_source_test vfs_epoch_source_test.c)
+target_link_libraries(vfs_epoch_source_test chimera_vfs)
+add_test(chimera/vfs/epoch_source_test vfs_epoch_source_test)
+
 if(CHIMERA_VFS_IO_URING AND CHIMERA_LIMITS_TESTING)
     add_executable(vfs_io_uring_sizing_test vfs_io_uring_sizing_test.c)
     target_link_libraries(vfs_io_uring_sizing_test

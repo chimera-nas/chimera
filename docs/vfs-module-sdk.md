@@ -224,6 +224,14 @@ call.  It is valid only until the request completes, and a module must not
 keep it.  Registration refuses a module
 built against any other SDK version, so all modules must be rebuilt.
 
+Version 9 adds the optional `chimera_vfs_module.get_epoch`, through which a
+module supplies the epoch of the NFSv4 Type 2 client ID allocator (see
+`docs/design/nfs4_clientid_allocator.md`).  The hook is synchronous and does
+no I/O, its epoch must never repeat or go backwards across restarts of the
+server, and at most one loaded module may provide it.  A module that does
+not supply an epoch leaves it NULL.  The module struct layout changes, so
+modules built against earlier SDK versions must be rebuilt.
+
 ## Windows-identity ACLs (`CHIMERA_VFS_CAP_ACL_WINDOWS`)
 
 A module that stores ACLs natively (`CHIMERA_VFS_CAP_ACL_NATIVE`) may also
