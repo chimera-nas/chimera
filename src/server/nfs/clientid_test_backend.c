@@ -71,12 +71,15 @@ clientid_test_local_kwargs(const json_t *kwargs)
 
 static int
 clientid_test_supported(
-    uint8_t       type,
-    const json_t *kwargs)
+    uint8_t                  type,
+    const json_t            *kwargs,
+    clientid_epoch_source_fn epoch_source)
 {
     json_t    *local, *jd;
     json_int_t d;
     int        rc;
+
+    (void) epoch_source; /* this backend only implements Type 1 */
 
     jd = json_object_get(kwargs, "delay_us");
     if (jd) {
@@ -101,7 +104,7 @@ clientid_test_supported(
     if (!local) {
         return ENOMEM;
     }
-    rc = clientid_local_supported(type, local);
+    rc = clientid_local_supported(type, local, NULL);
     json_decref(local);
     return rc;
 } /* clientid_test_supported */
@@ -141,13 +144,18 @@ clientid_test_worker(void *arg)
 
 static int
 clientid_test_create(
-    uint8_t       type,
-    const json_t *kwargs,
-    void        **state)
+    uint8_t                  type,
+    const json_t            *kwargs,
+    clientid_epoch_source_fn epoch_source,
+    void                    *epoch_source_private,
+    void                   **state)
 {
     struct clientid_test *t;
     json_t               *local;
     int                   rc;
+
+    (void) epoch_source;         /* this backend only implements Type 1 */
+    (void) epoch_source_private;
 
     t = calloc(1, sizeof(*t));
     if (!t) {
@@ -158,7 +166,7 @@ clientid_test_create(
         free(t);
         return ENOMEM;
     }
-    rc = clientid_local_create(type, local, &t->local);
+    rc = clientid_local_create(type, local, NULL, NULL, &t->local);
     json_decref(local);
     if (rc) {
         free(t);

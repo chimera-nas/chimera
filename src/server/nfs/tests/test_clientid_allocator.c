@@ -69,6 +69,63 @@ create(const char *text)
     return a;
 } /* create */
 
+/* A controllable Type 2 epoch source for tests: *epoch_out is EAGAIN while 0,
+ * else whatever the test last set. */
+struct test_epoch_state {
+    uint64_t next_epoch;
+};
+
+static int
+test_epoch_source(
+    void     *private_data,
+    uint64_t *epoch)
+{
+    struct test_epoch_state *st = private_data;
+
+    if (st->next_epoch == 0) {
+        return EAGAIN;
+    }
+    *epoch = st->next_epoch;
+    return 0;
+} /* test_epoch_source */
+
+static int
+supported_ex(
+    const char              *text,
+    clientid_epoch_source_fn epoch_source,
+    void                    *epoch_source_private)
+{
+    json_t                          *j   = cfg_parse(text);
+    struct clientid_allocator_config cfg = {
+        .json                 = j,
+        .epoch_source         = epoch_source,
+        .epoch_source_private = epoch_source_private,
+    };
+    int                              rc = clientid_allocator_supported(&cfg);
+
+    json_decref(j);
+    return rc;
+} /* supported_ex */
+
+static struct clientid_allocator *
+create_ex(
+    const char              *text,
+    clientid_epoch_source_fn epoch_source,
+    void                    *epoch_source_private)
+{
+    json_t                          *j   = cfg_parse(text);
+    struct clientid_allocator_config cfg = {
+        .json                 = j,
+        .epoch_source         = epoch_source,
+        .epoch_source_private = epoch_source_private,
+    };
+    struct clientid_allocator       *a = NULL;
+
+    CHECK(clientid_allocator_create(&cfg, &a) == 0);
+    json_decref(j);
+    return a;
+} /* create_ex */
+
 /* ------------------------------------------------------------------ */
 
 static void
@@ -102,9 +159,9 @@ test_layout(void)
           d.payload.type1_v0.generation == 9 && d.payload.type1_v0.sequence == 5);
 
     /* Reserved Type 0, unknown Types, and Type 1 Versions 1..3: ENOTSUP,
-     * never a fallback to Type 1 / V0. */
+     * never a fallback to Type 1 / V0.  Type 2 is implemented (test_layout
+     * below), so it is no longer in this ENOTSUP group. */
     CHECK(clientid_decode(0x0000000000000001ULL, &d) == ENOTSUP && d.type == 0);
-    CHECK(clientid_decode(0x2000000000000001ULL, &d) == ENOTSUP && d.type == 2);
     CHECK(clientid_decode(0xF000000000000001ULL, &d) == ENOTSUP);
     CHECK(clientid_decode(0x1400000001000001ULL, &d) == ENOTSUP);   /* Ver 1 */
     CHECK(clientid_decode(0x1800000001000001ULL, &d) == ENOTSUP);   /* Ver 2 */
@@ -126,6 +183,48 @@ test_layout(void)
 } /* test_layout */
 
 static void
+test_layout_type2(void)
+{
+    struct clientid_decoded d;
+    char                    buf[192];
+
+    /* Golden vector: node 1, epoch 1, sequence 1. */
+    CHECK(clientid_type2_encode(1, 1, 1) == 0x2001000000000101ULL);
+    CHECK(clientid_decode(0x2001000000000101ULL, &d) == 0);
+    CHECK(d.type == CLIENTID_TYPE_NODE_EPOCH);
+    CHECK(d.payload.type2.node == 1 && d.payload.type2.epoch == 1 &&
+          d.payload.type2.sequence == 1);
+
+    /* Extremes round-trip. */
+    CHECK(clientid_decode(clientid_type2_encode(4095, 0xFFFFFFFFFFull, 255), &d) == 0);
+    CHECK(d.payload.type2.node == 4095 && d.payload.type2.epoch == 0xFFFFFFFFFFull &&
+          d.payload.type2.sequence == 255);
+
+    /* Out-of-range inputs are masked to their field, like Type 1. */
+    CHECK(clientid_type2_encode(4095 | 0x1000u, 1, 1) == clientid_type2_encode(4095, 1, 1));
+    CHECK(clientid_type2_encode(1, 1, 255 | 0x100u) == clientid_type2_encode(1, 1, 255));
+
+    /* A value minted by a different Type 2 allocator instance decodes to its
+     * own minting fields. */
+    CHECK(clientid_decode(clientid_type2_encode(7, 90, 5), &d) == 0);
+    CHECK(d.payload.type2.node == 7 && d.payload.type2.epoch == 90 &&
+          d.payload.type2.sequence == 5);
+
+    /* Node 0, Epoch 0 or Sequence 0: EINVAL (the design never mints any of
+     * these; see clientid_format.h). */
+    CHECK(clientid_decode(clientid_type2_encode(0, 1, 1), &d) == EINVAL);
+    CHECK(clientid_decode(clientid_type2_encode(1, 0, 1), &d) == EINVAL);
+    CHECK(clientid_decode(clientid_type2_encode(1, 1, 0), &d) == EINVAL);
+    /* All three zero at once is still just EINVAL, not some other status. */
+    CHECK(clientid_decode(clientid_type2_encode(0, 0, 0), &d) == EINVAL);
+
+    clientid_format(clientid_type2_encode(7, 90, 5), buf, sizeof(buf));
+    CHECK(strstr(buf, "node 7") != NULL && strstr(buf, "epoch 90") != NULL &&
+          strstr(buf, "sequence 5") != NULL);
+} /* test_layout_type2 */
+
+
+static void
 test_config(void)
 {
     /* Valid. */
@@ -135,9 +234,26 @@ test_config(void)
                     "{\"version\":0,\"node_id\":42,\"instance\":0,\"generation\":7},"
                     "\"common\":{\"max_pending\":8,"
                     "\"defer_retry_limit\":0,\"defer_retry_backoff_ms\":0}}") == 0);
-    /* Type 2 is reserved and not implemented. */
+    /* Type 2 ("node + epoch"), with no epoch_source set (the normal path
+     * goes through supported_ex()/create_ex() below, which can supply
+     * one): valid with a fixed kwargs "epoch" (test-only), rejected
+     * without either. */
     CHECK(supported("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":"
-                    "{\"version\":0}}") == ENOTSUP);
+                    "{\"node_id\":1,\"epoch\":1}}") == 0);
+    CHECK(supported("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":"
+                    "{\"node_id\":1}}") == EINVAL);
+    /* Node 0 and > 4095, Epoch 0 and > 2^40-1: EINVAL. */
+    CHECK(supported("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":"
+                    "{\"node_id\":0,\"epoch\":1}}") == EINVAL);
+    CHECK(supported("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":"
+                    "{\"node_id\":4096,\"epoch\":1}}") == EINVAL);
+    CHECK(supported("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":"
+                    "{\"node_id\":1,\"epoch\":0}}") == EINVAL);
+    CHECK(supported("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":"
+                    "{\"node_id\":1,\"epoch\":1099511627776}}") == EINVAL);  /* 2^40 */
+    /* Unknown kwargs key rejected. */
+    CHECK(supported("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":"
+                    "{\"node_id\":1,\"epoch\":1,\"version\":0}}") == EINVAL);
 
     /* Generation 0 is reserved. */
     CHECK(supported("{\"schema\":1,\"backend\":\"local\",\"type\":1,\"kwargs\":"
@@ -192,6 +308,27 @@ test_config(void)
     CHECK(!clientid_allocator_status_is_transient(EINVAL));
 } /* test_config */
 
+static void
+test_config_type2_epoch_source(void)
+{
+    struct test_epoch_state st = { .next_epoch = 1 };
+
+    /* epoch_source is only meaningful for Type 2: rejected for Type 1 even
+     * though the kwargs are otherwise valid. */
+    CHECK(supported_ex("{\"schema\":1,\"backend\":\"local\",\"type\":1,\"kwargs\":"
+                       "{\"version\":0,\"node_id\":1,\"instance\":0,\"generation\":1}}",
+                       test_epoch_source, &st) == EINVAL);
+
+    /* Type 2 with an epoch_source and no kwargs "epoch": valid. */
+    CHECK(supported_ex("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":"
+                       "{\"node_id\":1}}", test_epoch_source, &st) == 0);
+
+    /* Both an epoch_source and a fixed kwargs "epoch": rejected, not a
+     * silent precedence rule. */
+    CHECK(supported_ex("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":"
+                       "{\"node_id\":1,\"epoch\":1}}", test_epoch_source, &st) == EINVAL);
+} /* test_config_type2_epoch_source */
+
 /* ------------------------------------------------------------------ */
 
 struct result {
@@ -237,6 +374,258 @@ spin_until(
         evpl_continue(evpl);
     }
 } /* spin_until */
+
+/* Type 2 ("node + epoch") allocator behaviour through the public async API,
+ * the same way test_type1_deferred_and_exhaustion exercises Type 1: EAGAIN
+ * while the epoch source is not ready, Sequence advancing without
+ * re-reading it, a roll re-reading it, EAGAIN on a non-increasing epoch,
+ * recovery once the epoch source advances, exhaustion with a fixed
+ * (no-epoch_source) epoch, and uniqueness across many allocations. */
+static void
+test_type2(struct evpl *evpl)
+{
+    struct clientid_allocator *a;
+    struct test_epoch_state    st   = { .next_epoch = 0 }; /* not ready yet */
+    struct result              r[8] = { 0 };
+    struct clientid_decoded    d;
+    int                        n = 0;
+
+    a = create_ex("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":{\"node_id\":5}}",
+                  test_epoch_source, &st);
+
+    /* Epoch source not ready (0): EAGAIN, never an ID with epoch 0. */
+    CHECK(clientid_allocator_allocate_async(a, evpl, record, &r[n]) == 0);
+    spin_until(evpl, &r[n], 1);
+    CHECK(r[n].status == EAGAIN && r[n].id == 0);
+    CHECK(clientid_allocator_status_is_transient(r[n].status));
+    n++;
+
+    /* Becomes ready: next mint reads it, Sequence starts at 1. */
+    st.next_epoch = 100;
+    CHECK(clientid_allocator_allocate_async(a, evpl, record, &r[n]) == 0);
+    spin_until(evpl, &r[n], 1);
+    CHECK(r[n].status == 0);
+    CHECK(clientid_decode(r[n].id, &d) == 0);
+    CHECK(d.payload.type2.node == 5 && d.payload.type2.epoch == 100 &&
+          d.payload.type2.sequence == 1);
+    n++;
+
+    /* Sequence advances without touching the epoch source again: changing
+     * it now (to a value the allocator never reads) must not affect the
+     * next ID. */
+    st.next_epoch = 999;
+    CHECK(clientid_allocator_allocate_async(a, evpl, record, &r[n]) == 0);
+    spin_until(evpl, &r[n], 1);
+    CHECK(r[n].status == 0);
+    CHECK(clientid_decode(r[n].id, &d) == 0);
+    CHECK(d.payload.type2.epoch == 100 && d.payload.type2.sequence == 2);
+    n++;
+    st.next_epoch = 100;   /* restore before the roll below reads it */
+
+    /* Drive Sequence to its last value (CLIENTID_T2_SEQUENCE_MAX), then roll:
+     * the roll reads the epoch source again, and a non-increasing epoch
+     * there is EAGAIN, never a fallback to the stale epoch. */
+    CHECK(clientid_allocator_local_set_next_sequence(a, CLIENTID_T2_SEQUENCE_MAX) == 0);
+    CHECK(clientid_allocator_allocate_async(a, evpl, record, &r[n]) == 0);
+    spin_until(evpl, &r[n], 1);
+    CHECK(r[n].status == 0);
+    CHECK(clientid_decode(r[n].id, &d) == 0);
+    CHECK(d.payload.type2.epoch == 100 && d.payload.type2.sequence == CLIENTID_T2_SEQUENCE_MAX);
+    n++;
+
+    /* st.next_epoch is 100, equal to the epoch the allocator already used:
+     * not strictly greater, so the roll must get EAGAIN, not reuse it. */
+    CHECK(clientid_allocator_allocate_async(a, evpl, record, &r[n]) == 0);
+    spin_until(evpl, &r[n], 1);
+    CHECK(r[n].status == EAGAIN && r[n].id == 0);
+    n++;
+    /* Retrying still gets EAGAIN: it is not a one-shot failure. */
+    CHECK(clientid_allocator_allocate_async(a, evpl, record, &r[n]) == 0);
+    spin_until(evpl, &r[n], 1);
+    CHECK(r[n].status == EAGAIN && r[n].id == 0);
+    n++;
+
+    /* Roll succeeds once the epoch source actually advances; Sequence
+     * restarts at 1. */
+    st.next_epoch = 1000;
+    CHECK(clientid_allocator_allocate_async(a, evpl, record, &r[n]) == 0);
+    spin_until(evpl, &r[n], 1);
+    CHECK(r[n].status == 0);
+    CHECK(clientid_decode(r[n].id, &d) == 0);
+    CHECK(d.payload.type2.epoch == 1000 && d.payload.type2.sequence == 1);
+    n++;
+
+    CHECK(n <= (int) (sizeof(r) / sizeof(r[0])));
+    clientid_allocator_destroy(a);
+
+    /* Fixed test epoch (no epoch_source): usable once; Sequence exhaustion
+     * is then permanent, like Type 1's never-advanced Generation. */
+    a = create("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":"
+               "{\"node_id\":1,\"epoch\":42}}");
+    {
+        struct result r2[3] = { 0 };
+
+        /* First mint establishes the fixed epoch (42); only now does
+         * jumping Sequence to its last value make sense. */
+        CHECK(clientid_allocator_allocate_async(a, evpl, record, &r2[0]) == 0);
+        spin_until(evpl, &r2[0], 1);
+        CHECK(r2[0].status == 0);
+        CHECK(clientid_decode(r2[0].id, &d) == 0 && d.payload.type2.epoch == 42 &&
+              d.payload.type2.sequence == 1);
+
+        CHECK(clientid_allocator_local_set_next_sequence(a, CLIENTID_T2_SEQUENCE_MAX) == 0);
+        CHECK(clientid_allocator_allocate_async(a, evpl, record, &r2[1]) == 0);
+        spin_until(evpl, &r2[1], 1);
+        CHECK(r2[1].status == 0);
+        CHECK(clientid_decode(r2[1].id, &d) == 0 && d.payload.type2.epoch == 42 &&
+              d.payload.type2.sequence == CLIENTID_T2_SEQUENCE_MAX);
+
+        CHECK(clientid_allocator_allocate_async(a, evpl, record, &r2[2]) == 0);
+        spin_until(evpl, &r2[2], 1);
+        CHECK(r2[2].status == ENOSPC && r2[2].id == 0);   /* nothing to roll to */
+        CHECK(!clientid_allocator_status_is_transient(r2[2].status));
+    }
+    clientid_allocator_destroy(a);
+
+    /* Many allocations within and across epochs are all unique. */
+    st.next_epoch = 1;
+    a             = create_ex("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":{\"node_id\":9}}",
+                              test_epoch_source, &st);
+    {
+        enum { N = 4096 };   /* several full Sequence windows */
+        uint64_t      ids[N];
+        struct result rr = { 0 };
+
+        for (int i = 0; i < N; i++) {
+            rr.calls = 0;
+            CHECK(clientid_allocator_allocate_async(a, evpl, record, &rr) == 0);
+            spin_until(evpl, &rr, 1);
+            if (rr.status == EAGAIN) {
+                /* Roll needed: this test's epoch source always advances. */
+                st.next_epoch++;
+                rr.calls = 0;
+                CHECK(clientid_allocator_allocate_async(a, evpl, record, &rr) == 0);
+                spin_until(evpl, &rr, 1);
+            }
+            CHECK(rr.status == 0);
+            ids[i] = rr.id;
+        }
+        for (int i = 0; i < N; i++) {
+            for (int j = i + 1; j < N; j++) {
+                CHECK(ids[i] != ids[j]);
+            }
+        }
+    }
+    clientid_allocator_destroy(a);
+} /* test_type2 */
+
+
+/* A Type 2 epoch source that can fail with any status or hand back any
+ * value, for the cases the well-behaved test_epoch_source cannot produce. */
+struct faulty_epoch_state {
+    int      rc;
+    uint64_t epoch;
+};
+
+static int
+faulty_epoch_source(
+    void     *private_data,
+    uint64_t *epoch)
+{
+    struct faulty_epoch_state *st = private_data;
+
+    *epoch = st->epoch;
+    return st->rc;
+} /* faulty_epoch_source */
+
+static void
+mint_one(
+    struct clientid_allocator *a,
+    struct evpl               *evpl,
+    struct result             *r)
+{
+    r->calls  = 0;
+    r->status = -1;
+    r->id     = 0;
+    CHECK(clientid_allocator_allocate_async(a, evpl, record, r) == 0);
+    spin_until(evpl, r, 1);
+} /* mint_one */
+
+/* Type 2 with an epoch source that misbehaves: it fails with something other
+ * than EAGAIN, it goes backwards, it reports a value that does not fit the
+ * 40-bit field.  In every case no ID is minted from a bad epoch, and the
+ * allocator recovers on its own once the source is sane again. */
+static void
+test_type2_source_faults(struct evpl *evpl)
+{
+    struct faulty_epoch_state  st = { .rc = EIO, .epoch = 0 };
+    struct clientid_allocator *a;
+    struct clientid_decoded    d;
+    struct result              r = { 0 };
+
+    a = create_ex("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":{\"node_id\":3}}",
+                  faulty_epoch_source, &st);
+
+    /* Any failure status from the source is transient, like EAGAIN. */
+    mint_one(a, evpl, &r);
+    CHECK(r.status == EAGAIN && r.id == 0);
+    st.rc = ENOMEM;
+    mint_one(a, evpl, &r);
+    CHECK(r.status == EAGAIN && r.id == 0);
+
+    /* Success with epoch 0 is still "not ready". */
+    st.rc    = 0;
+    st.epoch = 0;
+    mint_one(a, evpl, &r);
+    CHECK(r.status == EAGAIN && r.id == 0);
+
+    /* An epoch that does not fit 40 bits is never truncated into an ID
+    * (the encoder would alias it onto an unrelated, smaller epoch). */
+    st.epoch = CLIENTID_T2_EPOCH_MAX + 1;
+    mint_one(a, evpl, &r);
+    CHECK(r.status == ENOSPC && r.id == 0);
+    st.epoch = ~0ULL;
+    mint_one(a, evpl, &r);
+    CHECK(r.status == ENOSPC && r.id == 0);
+
+    /* The largest valid epoch is accepted. */
+    st.epoch = CLIENTID_T2_EPOCH_MAX;
+    mint_one(a, evpl, &r);
+    CHECK(r.status == 0);
+    CHECK(clientid_decode(r.id, &d) == 0 && d.payload.type2.epoch == CLIENTID_T2_EPOCH_MAX &&
+          d.payload.type2.sequence == 1);
+    clientid_allocator_destroy(a);
+
+    /* Going backwards across a roll: EAGAIN each time, never an ID from the
+    * older epoch, and a normal mint resumes when it passes the last one. */
+    st.epoch = 500;
+    a        = create_ex("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":{\"node_id\":3}}",
+                         faulty_epoch_source, &st);
+    mint_one(a, evpl, &r);
+    CHECK(r.status == 0);
+    CHECK(clientid_decode(r.id, &d) == 0 && d.payload.type2.epoch == 500);
+
+    CHECK(clientid_allocator_local_set_next_sequence(a, CLIENTID_T2_SEQUENCE_MAX) == 0);
+    mint_one(a, evpl, &r);                      /* last Sequence of epoch 500 */
+    CHECK(r.status == 0);
+    CHECK(clientid_decode(r.id, &d) == 0 && d.payload.type2.epoch == 500 &&
+          d.payload.type2.sequence == CLIENTID_T2_SEQUENCE_MAX);
+
+    st.epoch = 400;                             /* strictly backwards */
+    mint_one(a, evpl, &r);
+    CHECK(r.status == EAGAIN && r.id == 0);
+    mint_one(a, evpl, &r);
+    CHECK(r.status == EAGAIN && r.id == 0);
+    st.epoch = 500;                             /* level with the last: still no */
+    mint_one(a, evpl, &r);
+    CHECK(r.status == EAGAIN && r.id == 0);
+    st.epoch = 501;                             /* ahead of it: recovered */
+    mint_one(a, evpl, &r);
+    CHECK(r.status == 0);
+    CHECK(clientid_decode(r.id, &d) == 0 && d.payload.type2.epoch == 501 &&
+          d.payload.type2.sequence == 1);
+    clientid_allocator_destroy(a);
+} /* test_type2_source_faults */
 
 static void
 test_type1_deferred_and_exhaustion(struct evpl *evpl)
@@ -757,10 +1146,14 @@ main(void)
     struct evpl *evpl;
 
     test_layout();
+    test_layout_type2();
     test_config();
+    test_config_type2_epoch_source();
 
     evpl = evpl_create(NULL);
     test_type1_deferred_and_exhaustion(evpl);
+    test_type2(evpl);
+    test_type2_source_faults(evpl);
     test_max_pending(evpl);
     test_many_one_deferral(evpl);
     test_reused_grant_repeats_ids(evpl);

@@ -287,7 +287,7 @@ that come with it.
 | `delegations` | bool | `false` | Hand out NFSv4 read/write delegations. |
 | `session_slots` | int | `256` | Max in-flight compounds per NFSv4.1 session. |
 | `drc` | bool | `false` | Persist the NFSv4.1 session reply cache: each cached reply is written through to `kv_module` and the server advertises `CREATE_SESSION4_FLAG_PERSIST`, so a client's retransmit of a non-idempotent op replays its cached reply across a server restart. Client recovery records are persisted either way. |
-| `clientid_allocator` | object | - | NFSv4 client ID allocator, for tests or a supervisor that rewrites the file on every start. NFSv4 needs a client ID grant; see [NFSv4 client ID grant](#nfsv4-client-id-grant). A value that is not an object, or one longer than 4095 bytes as text, stops the daemon at startup. |
+| `clientid_allocator` | object | - | NFSv4 client ID allocator: a Type 1 grant, for tests or a supervisor that rewrites the file on every start, or a Type 2 grant whose epoch comes from a VFS module. NFSv4 needs a client ID grant; see [NFSv4 client ID grant](#nfsv4-client-id-grant). A value that is not an object, or one longer than 4095 bytes as text, stops the daemon at startup. |
 | `pnfs` | object | - | pNFS metadata-server settings; see [below](#serverprotocolsnfsversions4pnfs). |
 
 #### `server.protocols.nfs.versions.4.pnfs`
@@ -335,11 +335,18 @@ as an object (`{"schema": 1, "backend": "local", "type": 1, "kwargs":
 Generation is fixed, so use it only for tests or with a supervisor that
 rewrites the file on every start.
 
+A Type 2 grant (`{"schema": 1, "backend": "local", "type": 2, "kwargs":
+{"node_id": N}}`, N in 1..4095) has no Generation and needs no supervisor. The
+epoch of every client ID comes from the one loaded VFS module that supplies it
+(`get_epoch`, see `docs/vfs-module-sdk.md`), so a restart mints into a newer
+epoch as long as that module's clock keeps moving forward across restarts.
+
 | Situation | Result |
 |---|---|
 | Neither the variables nor the object | Chimera starts without NFSv4: clients fall back to NFSv3, the log says "NFSv4 is NOT offered" and the metric `chimera_nfs4_offered` is `0`. |
 | Both the variables and the object | Startup fails. |
 | A partial or invalid grant (a missing or non-decimal variable, an unknown key, Node ID 0) | Startup fails, with the reason logged. |
+| A Type 2 object and no loaded VFS module supplies an epoch, or more than one does | Startup fails, with the reason logged. |
 
 **Upgrading:** a server upgraded from a release without this requirement
 starts serving NFSv3 only until a grant is supplied. This first grant (Type 1)

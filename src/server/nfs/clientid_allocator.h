@@ -77,8 +77,36 @@
 struct evpl;
 struct clientid_allocator;
 
+/*
+ * Supplies the monotonic epoch a Type 2 ("node + epoch") allocator mints
+ * into each client ID (clientid_format.h).  The allocator calls it
+ * synchronously and inline: once when it first needs an epoch, and again
+ * every time its Sequence counter rolls over.  It must not block and must
+ * do no I/O (no RPC, no disk, no lock that a slow peer could hold): it is a
+ * local read of a value the caller already has.
+ *
+ *   - returns 0 and sets *epoch (1..2^40-1): a fresh epoch is available.
+ *   - returns EAGAIN: not ready yet (nothing has been read that lets the
+ *     caller supply a value); the allocator reports this mint as EAGAIN
+ *     (NFS4ERR_DELAY) and does not mint an ID with epoch 0.
+ *   - any other return is treated the same as EAGAIN: the hook has no way
+ *     to make the failure permanent.
+ *
+ * The allocator never calls it twice concurrently (it holds its own lock
+ * across the call), so the hook does not need to be reentrant-safe against
+ * itself, only safe to call from whichever thread mints.
+ */
+typedef int (*clientid_epoch_source_fn)(
+    void     *private_data,
+    uint64_t *epoch);
+
 struct clientid_allocator_config {
-    const json_t *json;   /* the resolved configuration object */
+    const json_t            *json;    /* the resolved configuration object */
+    /* Required when "type" is 2 (CLIENTID_TYPE_NODE_EPOCH) and must be NULL
+     * otherwise; clientid_allocator_supported()/create() reject the
+     * mismatch as EINVAL.  Ignored by every other Type. */
+    clientid_epoch_source_fn epoch_source;
+    void                    *epoch_source_private;
 };
 
 typedef void (*clientid_alloc_cb)(

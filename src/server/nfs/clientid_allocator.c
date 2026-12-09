@@ -321,7 +321,16 @@ clientid_resolve(
         return rc;
     }
 
-    return r->ops->supported(r->type, r->kwargs);
+    /* epoch_source is only ever meaningful to a Type 2 scheme; reject it
+     * here for every other Type so no backend has to.  Whether Type 2 can
+     * do without one (a fixed kwargs epoch, for tests) is the backend's own
+     * call, made in supported()/create() below. */
+    if (r->type != CLIENTID_TYPE_NODE_EPOCH && config->epoch_source) {
+        chimera_nfs_error("clientid allocator: epoch_source is only used by type 2");
+        return EINVAL;
+    }
+
+    return r->ops->supported(r->type, r->kwargs, config->epoch_source);
 } /* clientid_resolve */
 
 SYMBOL_EXPORT int
@@ -392,7 +401,7 @@ clientid_allocator_create(
     a->retry_backoff_ms = (unsigned) r.retry_backoff_ms;
     evpl_mutex_init(&a->lock, NULL);
 
-    rc = r.ops->create(r.type, r.kwargs, &a->state);
+    rc = r.ops->create(r.type, r.kwargs, config->epoch_source, config->epoch_source_private, &a->state);
     if (rc) {
         evpl_mutex_destroy(&a->lock);
         free(a);
