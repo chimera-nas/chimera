@@ -232,6 +232,15 @@ enum diskfs_sid_action {
     DISKFS_SID_ACTION_REPLACE,
 };
 
+/* ALLOCATE walk steps, run by diskfs_allocate_run (see alloc_step). */
+enum diskfs_alloc_step {
+    DISKFS_ALLOC_STEP_NONE = 0,  /* nothing queued: the walk is suspended on I/O */
+    DISKFS_ALLOC_STEP_RESERVE,   /* find the next gap at or after loop_off */
+    DISKFS_ALLOC_STEP_ALLOC,     /* reserve + record one chunk of the gap [loop_off, loop_left) */
+    DISKFS_ALLOC_STEP_DONE,      /* walk complete: finalize + commit (terminal) */
+    DISKFS_ALLOC_STEP_FAIL,      /* abort the txn with alloc_status (terminal) */
+};
+
 struct diskfs_request_private {
     int                         opcode;
     int                         status;
@@ -341,6 +350,16 @@ struct diskfs_request_private {
     uint64_t                    loop_pos;
     int                         loop_have;
     uint64_t                    alloc_cap;   /* ALLOCATE: adaptive per-chunk cap */
+    /* ALLOCATE walk loop (diskfs_allocate_run).  Every step of the walk can
+     * complete synchronously when the b+tree and space map are cache-resident,
+     * so the steps are driven by one loop instead of tail calls, which would
+     * recurse once per chunk and overflow the stack on a large fallocate.
+     * alloc_looping marks an active loop; alloc_step is the next step it
+     * runs (DISKFS_ALLOC_STEP_*); alloc_status is the error a FAIL step
+     * reports. */
+    int                         alloc_looping;
+    int                         alloc_step;
+    int                         alloc_status;
 
     /* DEALLOCATE edge-zeroing (diskfs_dealloc_edge_*): the punch's two sub-block
      * remainders -- [hole_start, SM_ALIGN_UP(hole_start)) and
@@ -1778,6 +1797,7 @@ struct diskfs_shared {
     uint64_t                    mtime_defer_us;    /* coalesce non-FILE_SYNC in-place mtime updates: flush each dirty inode at most once per this many us (0 = disabled, log every write); default 1s */
     int                         mounted;           /* 1 = remounted existing FS (enables inode read-back) */
     uint64_t                    intent_log_size;   /* config knob (0 -> default at parse); persisted in the superblock */
+    uint64_t                    allocate_max_extent; /* config knob: ALLOCATE per-chunk cap (default DISKFS_ALLOCATE_MAX_EXTENT; tests shrink it to force many chunks) */
     uint32_t                    block_cache_blocks; /* total resident block-buffer cap (0 = default) */
     uint32_t                    inode_cache_inodes; /* total resident inode cap (0 = default) */
     int                         block_layout;      /* config opt-in: advertise pNFS block layouts */
@@ -2501,7 +2521,6 @@ struct diskfs_mtime_flush {
  * larger gap is filled by several contiguous extents (coalesced on insert).
  */
 #define DISKFS_ALLOCATE_MAX_EXTENT (256ULL << 20)
-
 
 /* ------------------------------------------------------------------ */
 /* pNFS block layout (CHIMERA_VFS_OP_GET_LAYOUT, RFC 5663)             */

@@ -1189,6 +1189,22 @@ diskfs_init(
             ~(uint64_t) SM_BLOCK_MASK;
     }
 
+    /* ALLOCATE per-chunk cap (bytes).  Not a tuning knob for production: the
+     * default is right for real devices.  Tests set it small so a modest
+     * fallocate is split into thousands of chunks, which is how the walk's
+     * per-chunk loop and its stack depth are exercised without a multi-TB
+     * device. */
+    {
+        json_t *ame = json_object_get(cfg, "allocate_max_extent");
+
+        shared->allocate_max_extent = ame ? (uint64_t) json_integer_value(ame) :
+            DISKFS_ALLOCATE_MAX_EXTENT;
+        shared->allocate_max_extent &= ~(uint64_t) SM_BLOCK_MASK;
+        if (shared->allocate_max_extent < SM_BLOCK_SIZE) {
+            shared->allocate_max_extent = SM_BLOCK_SIZE;
+        }
+    }
+
     chimera_diskfs_abort_if(shared->block_layout && shared->scsi_layout,
                             "block_layout and scsi_layout are mutually exclusive");
 
