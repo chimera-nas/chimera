@@ -45,6 +45,8 @@ struct chimera_server_config_principal_map_entry {
 struct chimera_server_config_nfs_auth {
     int                                              kerberos_enabled; /* enable RPCSEC_GSS (sec=krb5) on the NFS server */
     char                                             kerberos_keytab[256]; /* keytab path; empty => KRB5_KTNAME default */
+    uint32_t                                         kerberos_context_idle_s; /* reap a Kerberos context unused this long */
+    uint32_t                                         kerberos_context_max; /* cap on live Kerberos contexts */
     /* Consulted before nsswitch; empty means nsswitch alone, as before. */
     struct chimera_server_config_principal_map_entry principal_map[CHIMERA_NFS_MAX_PRINCIPAL_MAP];
     int                                              num_principal_map;

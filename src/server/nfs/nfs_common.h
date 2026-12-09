@@ -17,6 +17,7 @@
 #include "vfs/vfs.h"
 #include "vfs/sdk/vfs_cred.h"
 #include "nfs_gss.h"
+#include "nfs_gss_metrics.h"
 #include "nfs_mount_xdr.h"
 #include "nfs3_xdr.h"
 #include "nfs4_xdr.h"
@@ -538,6 +539,10 @@ struct chimera_server_nfs_shared {
     struct prometheus_metrics          *metrics;
     struct nfs4_replay_metrics          replay_metrics;
     struct nfs4_table_metrics           table_metrics;
+    /* Kerberos context table series; set up only with Kerberos enabled, and
+     * refreshed once a second from one thread's timer (gss_stats_claimed). */
+    struct nfs_gss_metrics              gss_metrics;
+    _Atomic int                         gss_stats_claimed;
     struct nfs4_layout_metrics          layout_metrics;
     struct nfs4_clientid_metrics        clientid_metrics;
     /* Refreshes clientid_metrics from an allocator stats snapshot; set by
@@ -567,6 +572,8 @@ struct chimera_server_nfs_thread {
     struct chimera_vfs               *vfs;
     struct evpl                      *evpl;
     struct nfs_lease_sweeper         *lease_sweeper;
+    struct evpl_timer                 gss_stats_timer;
+    int                               gss_stats_timer_armed;
     struct evpl_rpc2_thread          *nfs_server_thread;
     struct evpl_rpc2_thread          *mount_server_thread;
     struct evpl_rpc2_thread          *portmap_server_thread;

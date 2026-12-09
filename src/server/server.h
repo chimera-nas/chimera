@@ -1285,6 +1285,29 @@ chimera_server_config_get_nfs_kerberos_keytab(
     const struct chimera_server_config *config);
 
 /*
+ * Bounds on the server's table of established Kerberos contexts.  A context
+ * is reaped when its ticket expires or after `idle_s` seconds without a
+ * request; `max` caps the table (default 3600 s and 65536 contexts).
+ */
+SYMBOL_EXPORT void
+chimera_server_config_set_nfs_kerberos_context_idle_s(
+    struct chimera_server_config *config,
+    uint32_t                      seconds);
+
+SYMBOL_EXPORT uint32_t
+chimera_server_config_get_nfs_kerberos_context_idle_s(
+    const struct chimera_server_config *config);
+
+SYMBOL_EXPORT void
+chimera_server_config_set_nfs_kerberos_context_max(
+    struct chimera_server_config *config,
+    uint32_t                      max_contexts);
+
+SYMBOL_EXPORT uint32_t
+chimera_server_config_get_nfs_kerberos_context_max(
+    const struct chimera_server_config *config);
+
+/*
  * The static principal map: an authenticated Kerberos principal and the UNIX
  * identity it stands for.  Consulted before nsswitch, which stays the
  * fallback.  See the struct comment in server.c for why an explicit map

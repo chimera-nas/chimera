@@ -462,6 +462,13 @@ nfs_server_init(
             chimera_nfs_gss_init(chimera_server_config_get_nfs_kerberos_keytab(config)) != 0,
             "Unable to initialize the requested Kerberos provider");
         chimera_nfs_gss_set_principal_map(config);
+
+        /* Reaping bounds for the process-wide context table.  The eviction
+         * floor is left at libevpl's default. */
+        evpl_rpc2_gss_set_limits(&(struct evpl_rpc2_gss_limits) {
+            .idle_s       = chimera_server_config_get_nfs_kerberos_context_idle_s(config),
+            .max_contexts = chimera_server_config_get_nfs_kerberos_context_max(config),
+        });
         chimera_nfs_info("RPCSEC_GSS: Kerberos authentication enabled");
     }
 
@@ -592,6 +599,10 @@ nfs_server_init(
             tm->by_state[i] = prometheus_gauge_series_create_instance(
                 tm->by_state_series[i]);
         }
+    }
+
+    if (shared->gss_enabled) {
+        nfs_gss_metrics_init(metrics, &shared->gss_metrics);
     }
 
     nfs4_layout_metrics_init(shared);
@@ -1150,6 +1161,10 @@ nfs_server_destroy(void *data)
 
     nfs_clientid_metrics_destroy(shared);
 
+    if (shared->gss_enabled) {
+        nfs_gss_metrics_destroy(shared->metrics, &shared->gss_metrics);
+    }
+
     {
         struct nfs4_table_metrics *tm = &shared->table_metrics;
 
@@ -1388,6 +1403,19 @@ chimera_nfs_server_notify(
     } /* switch */
 } /* chimera_nfs_server_notify */
 
+/* Mirror libevpl's Kerberos context table statistics into the metrics. */
+static void
+chimera_nfs_gss_stats_timer(
+    struct evpl       *evpl,
+    struct evpl_timer *timer)
+{
+    struct chimera_server_nfs_thread *thread = container_of(
+        timer, struct chimera_server_nfs_thread, gss_stats_timer);
+
+    (void) evpl;
+    nfs_gss_metrics_refresh(&thread->shared->gss_metrics);
+} /* chimera_nfs_gss_stats_timer */
+
 static void *
 nfs_server_thread_init(
     struct evpl               *evpl,
@@ -1411,6 +1439,14 @@ nfs_server_thread_init(
     if (chimera_server_config_get_nfs_kerberos_enabled(shared->config)) {
         evpl_rpc2_set_gss_provider(thread->rpc2_thread,
                                    &chimera_nfs_gss_provider, shared);
+
+        /* One thread, the first to get here, mirrors libevpl's context table
+         * statistics into the metrics once a second. */
+        if (!atomic_exchange(&shared->gss_stats_claimed, 1)) {
+            evpl_add_timer(evpl, &thread->gss_stats_timer,
+                           chimera_nfs_gss_stats_timer, 1000000);
+            thread->gss_stats_timer_armed = 1;
+        }
     }
 
     if (shared->mount_server) {
@@ -1453,6 +1489,11 @@ nfs_server_thread_destroy(void *data)
 {
     struct chimera_server_nfs_thread *thread = data;
     struct nfs_request               *req;
+
+    if (thread->gss_stats_timer_armed) {
+        evpl_remove_timer(thread->evpl, &thread->gss_stats_timer);
+        thread->gss_stats_timer_armed = 0;
+    }
 
     if (thread->lease_sweeper) {
         nfs_lease_sweeper_destroy(thread->lease_sweeper);
