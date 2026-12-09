@@ -14,6 +14,22 @@ chimera_smb_complete_request(
     struct chimera_smb_request *request,
     unsigned int                status);
 
+/* Give back the buffers parsing `request` took and only its handler would
+ * release (a WRITE's data, a SESSION_SETUP's security blob, a TRANSCEIVE
+ * IOCTL's input, a SET_INFO FileFullEaInformation buffer), for a request that
+ * is answered or dropped without its handler running.  Idempotent: the fields
+ * are cleared, so a second call releases nothing. */
+void
+chimera_smb_request_release_input(
+    struct chimera_smb_request *request);
+
+/* chimera_smb_request_release_input for every request of `compound` from
+ * index `first` on: for a compound dropped before those requests ran. */
+void
+chimera_smb_compound_release_payloads(
+    struct chimera_smb_compound *compound,
+    int                          first);
+
 /* Drop a deferred CREATE's registration on tree->pending_creates (see
  * smb_proc_create.c).  Idempotent; safe on a request that was never registered. */
 void
