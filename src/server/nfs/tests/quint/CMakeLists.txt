@@ -447,6 +447,27 @@ foreach(slcheck close rebind destroy replay badsession bind race admitted dump r
         TIMEOUT 90)
 endforeach()
 
+# When a session slot is final as a client sees it: sequence id n+1 sent the
+# instant the reply to n arrives, retransmits, and a retry of a slot whose WRITE
+# is parked or whose connection closed (see nfs4_publish_order_probe.c).  Needs no
+# corpus.
+add_executable(nfs4_publish_order_probe nfs4_publish_order_probe.c)
+target_include_directories(nfs4_publish_order_probe PRIVATE
+    ${CMAKE_BINARY_DIR}/src/nfs_common)
+target_link_libraries(nfs4_publish_order_probe
+    chimera_server chimera_nfs_common chimera_metrics jansson)
+mbt_add_krb5(nfs4_publish_order_probe)
+
+foreach(pocheck seq_loop retransmit close_retry retry_in_progress)
+    add_test(NAME chimera/server/nfs/mbt4/publish_order_probe_${pocheck}_memfs
+        COMMAND $<TARGET_FILE:nfs4_publish_order_probe> --check ${pocheck})
+    set_tests_properties(chimera/server/nfs/mbt4/publish_order_probe_${pocheck}_memfs PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_publish_order_probe_${pocheck}_memfs"
+        LABELS "functional;probe;nfs4_mbt;memfs"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 90)
+endforeach()
+
 # Delegation policy probe: pins the deterministic grant/recall behavior the
 # delegation-enabled instances encode (see nfs4_deleg_probe.c).  Needs no corpus.
 add_test(NAME chimera/server/nfs/mbt4/deleg_probe_memfs
