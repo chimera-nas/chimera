@@ -41,15 +41,38 @@ struct nfs4_client_principal;
  * record neither installs nor is deleted).
  */
 
-/* Write-through one cached reply (fire-and-forget; copies the bytes). */
+/* Completion of a reply-record write: `error` is 0 (CHIMERA_VFS_OK) once the
+ * record is stored, otherwise the VFS error (or a negative value when the write
+ * was refused or dropped before it was issued).  Runs on the calling thread, at
+ * most once, and possibly BEFORE nfs4_drc_persist_reply returns (an inline
+ * allocation failure, a backend that completes inside its dispatch, the test
+ * hooks' put_fail), so the caller must be ready for that. */
+typedef void (*nfs4_drc_persist_done_t)(
+    int   error,
+    void *private_data);
+
+/* How long a reply held for its record write waits before it is sent anyway
+ * (nfs4_replay_hold_reply).  Compile-time on purpose: no configuration key. */
+#define NFS4_DRC_PERSIST_DEADLINE_MS 5000
+
+/* Write-through one cached reply (copies the bytes).  `done` may be NULL for
+ * fire-and-forget; otherwise it is called exactly once, as described above. */
 void
 nfs4_drc_persist_reply(
-    struct chimera_vfs_thread *vfs_thread,
-    struct nfs4_session       *session,
-    uint32_t                   slotid,
-    uint32_t                   seqid,
-    const void                *buf,
-    uint32_t                   len);
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *session,
+    uint32_t                          slotid,
+    uint32_t                          seqid,
+    const void                       *buf,
+    uint32_t                          len,
+    nfs4_drc_persist_done_t           done,
+    void                             *private_data);
+
+/* Server shutdown: drop every reply-record put still waiting on the test
+ * hooks' delay, unissued (nfs4_drc_test_hooks.h). */
+void
+nfs4_drc_test_hooks_thread_destroy(
+    struct chimera_server_nfs_thread *thread);
 
 /* Delete one persisted reply (fire-and-forget). */
 void
