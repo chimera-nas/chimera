@@ -1040,6 +1040,24 @@ chimera_smb_query_info(struct chimera_smb_request *request)
                     request->query_info.output_length = 4 + request->query_info.open_file->full_path_len * 2;
                     request->query_info.min_length    = 4;
                     break;
+                case SMB2_FILE_ALTERNATE_NAME_INFO:
+                    /* FileAlternateNameInformation (MS-FSCC 2.4.5): a
+                     * FILE_NAME_INFORMATION holding the file's 8.3 name.  We
+                     * keep no 8.3 names, and QUERY_DIRECTORY reports an empty
+                     * ShortName, so answer an empty name to agree with it:
+                     * FileNameLength 0 and nothing after it.  MS-FSA
+                     * 2.1.5.12.4 would fail a link with no short name with
+                     * STATUS_OBJECT_NAME_NOT_FOUND, but Samba always answers a
+                     * name and smbtorture (smb2.getinfo.complex,
+                     * smb2.getinfo.getinfo_access) accepts only success for
+                     * the level.  The minimum buffer is that
+                     * section's BlockAlign(FieldOffset(FileName) + 2, 4) = 8,
+                     * more than the answer itself
+                     * (smb2.getinfo.qfile_buffercheck).  No backend attrs, and
+                     * no FILE_READ_ATTRIBUTES gate above. */
+                    request->query_info.output_length = 4;
+                    request->query_info.min_length    = 8;
+                    break;
                 case SMB2_FILE_FULL_EA_INFO:
                     /* Output length depends on the enumerated EA set, so this
                      * class drives its own async list+get flow. */
@@ -1242,6 +1260,10 @@ chimera_smb_query_info_reply(
                     evpl_iovec_cursor_skip(reply_cursor, of->full_path_len * 2);
                     break;
                 }
+                case SMB2_FILE_ALTERNATE_NAME_INFO:
+                    /* FileNameLength 0: no 8.3 name (see chimera_smb_query_info). */
+                    evpl_iovec_cursor_append_uint32(reply_cursor, 0);
+                    break;
                 case SMB2_FILE_ALL_INFO:
                     chimera_smb_append_all_info(&request->compound->thread->iconv_ctx,
                                                 reply_cursor, request->query_info.open_file, &request->query_info.

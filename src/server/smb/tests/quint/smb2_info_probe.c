@@ -50,6 +50,7 @@ struct info_case {
 #define ST_NO_MORE_EAS           0x80000012u
 #define ST_NONEXISTENT_EA_ENTRY  0xC0000051u
 #define ST_NO_EAS_ON_FILE        0xC0000052u
+#define ST_INFO_LENGTH_MISMATCH  0xC0000004u
 #define SL_RESTART_SCAN_T        0x00000001u
 #define SL_RETURN_SINGLE_ENTRY_T 0x00000002u
 #define SL_INDEX_SPECIFIED_T     0x00000004u
@@ -67,6 +68,7 @@ static const struct info_case file_classes[] = {
     { "FileCompressionInformation",   SMB2_FILE_COMPRESSION_INFO_T,  16 },
     { "FileNetworkOpenInformation",   SMB2_FILE_NETWORK_OPEN_T,      56 },
     { "FileAttributeTagInformation",  SMB2_FILE_ATTRIBUTE_TAG_T,      8 },
+    { "FileAlternateNameInformation", SMB2_FILE_ALTERNATE_NAME_T,     4 },
     { "FileAllInformation",           SMB2_FILE_ALL_INFO_T,           0 },
     { "FileNormalizedNameInformation", SMB2_FILE_NORMALIZED_NAME_T,   0 },
     { "FileFullEaInformation",        SMB2_FILE_FULL_EA_INFO_T,       0 },
@@ -2062,6 +2064,172 @@ probe_query_directory(struct smb2_conn *c)
     }
 } /* probe_query_directory */
 
+/* ---- FileAlternateNameInformation --------------------------------------- */
+
+#define ALT_DIR  "altname"
+/* Not an 8.3 name: a server that generated short names would have one for it. */
+#define ALT_FILE "a-long-file-name.txt"
+
+/* Query FileAlternateNameInformation with the given OutputBufferLength.  A
+ * success must be the empty name: FileNameLength 0 and nothing after it.  The
+ * buffer starts out all ones, so a FileNameLength the server never wrote
+ * cannot read as 0. */
+static void
+check_alt_name(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16],
+    uint32_t          out_buf_len,
+    uint32_t          want,
+    const char       *what)
+{
+    uint8_t  out[64];
+    uint32_t st, len = 0;
+
+    memset(out, 0xFF, sizeof(out));
+    st = smb2_query_info_len(c, SMB2_INFO_FILE_T, SMB2_FILE_ALTERNATE_NAME_T,
+                             file_id, 0, out_buf_len, out, sizeof(out), &len);
+    if (want == ST_SUCCESS) {
+        CHECK(st == ST_SUCCESS && len == 4 && g32(out, 0) == 0,
+              "%s answers an empty name (0x%08x, %u bytes, FileNameLength %u)",
+              what, st, len, g32(out, 0));
+    } else {
+        CHECK(st == want, "%s -> 0x%08x (want 0x%08x)", what, st, want);
+    }
+} /* check_alt_name */
+
+/* The entry for ALT_FILE in a listing of ALT_DIR must carry no short name:
+ * ShortNameLength (one byte at offset 68) is 0 and the 24-byte ShortName at
+ * offset 70 is all zero.  Both classes that have the field lay it out there. */
+static void
+check_no_short_name(
+    struct smb2_conn *c,
+    uint8_t           info_class,
+    const char       *class_name)
+{
+    struct smb2_create_out d;
+    uint8_t                buf[512];
+    uint32_t               st, len = 0;
+    unsigned int           i, nonzero = 0;
+
+    st = smb2_create_opts(c, ALT_DIR, MBT_FILE_OPEN, MBT_FILE_READ_ACCESS,
+                          MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &d);
+    CHECK(st == ST_SUCCESS, "%s: open " ALT_DIR " -> 0x%08x", class_name, st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+
+    st = qdir(c, info_class, SMB2_RESTART_SCANS, d.file_id, ALT_FILE,
+              sizeof(buf), buf, sizeof(buf), &len);
+    for (i = 70; i < 94; i++) {
+        nonzero += buf[i] != 0;
+    }
+    /* FileNameLength at offset 60 says the entry is ALT_FILE and not some
+     * other one the server chose to return. */
+    CHECK(st == ST_SUCCESS && len >= 94 &&
+          g32(buf, 60) == 2 * (sizeof(ALT_FILE) - 1) &&
+          buf[68] == 0 && nonzero == 0,
+          "%s lists the file with no short name, as the alternate name says "
+          "(0x%08x, %u bytes, FileNameLength %u, ShortNameLength %u, "
+          "%u ShortName bytes set)",
+          class_name, st, len, g32(buf, 60), buf[68], nonzero);
+
+    smb2_close(c, d.file_id);
+} /* check_no_short_name */
+
+/* The server keeps no 8.3 names.  FileAlternateNameInformation says so with an
+ * empty name, on every file and directory handle, and a directory listing of
+ * the same file agrees with an empty ShortName. */
+static void
+probe_alternate_name(struct smb2_conn *c)
+{
+    struct smb2_create_out co;
+    uint32_t               st;
+
+    printf("# --- FileAlternateNameInformation ---\n");
+
+    st = smb2_create_opts(c, ALT_DIR, MBT_FILE_OPEN_IF, MBT_FILE_ALL_ACCESS,
+                          MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &co);
+    CHECK(st == ST_SUCCESS, "setup: CREATE " ALT_DIR " -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    smb2_close(c, co.file_id);
+
+    st = smb2_create(c, ALT_DIR "\\" ALT_FILE, MBT_FILE_OVERWRITE_IF,
+                     MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "setup: CREATE " ALT_FILE " -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+
+    check_alt_name(c, co.file_id, 65536, ST_SUCCESS, "a file");
+
+    /* The whole answer is 4 bytes, but the class's minimum buffer is 8 --
+     * MS-FSA 2.1.5.12.4: BlockAlign(FieldOffset(FileName) + 2, 4) -- so a
+     * buffer that would hold the answer is still too small below that.
+     * Samba's smb2.getinfo.qfile_buffercheck requires exactly this. */
+    check_alt_name(c, co.file_id, 0, ST_INFO_LENGTH_MISMATCH,
+                   "a 0-byte buffer");
+    check_alt_name(c, co.file_id, 4, ST_INFO_LENGTH_MISMATCH,
+                   "a 4-byte buffer");
+    check_alt_name(c, co.file_id, 7, ST_INFO_LENGTH_MISMATCH,
+                   "a 7-byte buffer");
+    check_alt_name(c, co.file_id, 8, ST_SUCCESS, "an 8-byte buffer");
+    smb2_close(c, co.file_id);
+
+    /* The class is not one of those MS-SMB2 3.3.5.20.1 gates on
+     * FILE_READ_ATTRIBUTES: a handle with SYNCHRONIZE alone may ask. */
+    st = smb2_create(c, ALT_DIR "\\" ALT_FILE, MBT_FILE_OPEN, MBT_SYNCHRONIZE,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "open " ALT_FILE " with SYNCHRONIZE only -> 0x%08x",
+          st);
+    if (st == ST_SUCCESS) {
+        uint8_t  basic[64];
+        uint32_t len = 0;
+
+        check_alt_name(c, co.file_id, 65536, ST_SUCCESS,
+                       "a SYNCHRONIZE-only handle");
+        /* The control: the same handle is refused a gated class, so the
+         * answer above is not owed to the handle being more than it seems. */
+        st = smb2_query_info(c, SMB2_INFO_FILE_T, SMB2_FILE_BASIC_INFO_T,
+                             co.file_id, 0, basic, sizeof(basic), &len);
+        CHECK(st == ST_ACCESS_DENIED,
+              "  ... while FileBasicInformation on it is ACCESS_DENIED "
+              "(0x%08x)", st);
+        smb2_close(c, co.file_id);
+    }
+
+    st = smb2_create(c, ALT_DIR "\\" ALT_FILE ":strm", MBT_FILE_OVERWRITE_IF,
+                     MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "CREATE " ALT_FILE ":strm -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        check_alt_name(c, co.file_id, 65536, ST_SUCCESS,
+                       "a named-stream handle");
+        smb2_close(c, co.file_id);
+    }
+
+    st = smb2_create_opts(c, ALT_DIR, MBT_FILE_OPEN, MBT_FILE_READ_ACCESS,
+                          MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &co);
+    CHECK(st == ST_SUCCESS, "open " ALT_DIR " -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        check_alt_name(c, co.file_id, 65536, ST_SUCCESS, "a directory");
+        smb2_close(c, co.file_id);
+    }
+
+    st = smb2_create_opts(c, "", MBT_FILE_OPEN, MBT_FILE_READ_ACCESS,
+                          MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &co);
+    CHECK(st == ST_SUCCESS, "open the share root -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        check_alt_name(c, co.file_id, 65536, ST_SUCCESS, "the share root");
+        smb2_close(c, co.file_id);
+    }
+
+    check_no_short_name(c, SMB2_FILE_BOTH_DIR_INFO_T,
+                        "FileBothDirectoryInformation");
+    check_no_short_name(c, SMB2_FILE_ID_BOTH_DIR_INFO_T,
+                        "FileIdBothDirectoryInformation");
+} /* probe_alternate_name */
+
 /* ---- refusals ----------------------------------------------------------- */
 
 /* FileAttributes of a file just created with FileAttributes = NORMAL. */
@@ -2799,6 +2967,7 @@ main(
     probe_security(c);
     probe_security_sids(c);
     probe_query_directory(c);
+    probe_alternate_name(c);
     probe_refusals(c);
     probe_create_attributes_not_inherited(c);
     probe_not_content_indexed(c);
