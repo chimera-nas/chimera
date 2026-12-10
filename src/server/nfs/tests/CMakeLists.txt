@@ -555,6 +555,18 @@ if(CHIMERA_NETNS_TESTING AND EXISTS "/opt/pynfs/nfs4.1/nfs4client.py")
         ENVIRONMENT "PYTHONUNBUFFERED=1;PNFS_TEST_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/nfs4_pnfs_layout_stateid_io.py")
 endif()
 
+# LD_PRELOAD shim that arms the persistent reply cache test hooks in a real
+# daemon from CHIMERA_TEST_DRC_PUT_DELAY_MS / CHIMERA_TEST_DRC_PUT_FAIL.
+# Linux only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(nfs4_drc_hooks_preload SHARED nfs4_drc_hooks_preload.c)
+    target_include_directories(nfs4_drc_hooks_preload PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/src/server/nfs
+        ${NFS_COMMON_INCLUDE_DIR})
+    target_link_libraries(nfs4_drc_hooks_preload chimera_nfs)
+endif()
+
 # Tag every test registered above with the 'nfs' label so these NFS server unit
 # tests can be run independently via `ctest -L nfs`.
 get_property(_nfs_tests DIRECTORY PROPERTY TESTS)

@@ -315,6 +315,8 @@ struct mbt_result {
  * three; the NFS3 defaults need none). */
 struct mbt_env_opts {
     int             nfs4_delegations; /* delegations are off by default */
+    int             nfs4_drc;         /* server.nfs4_drc (persistent NFSv4.1 reply
+                                       * cache): off by default */
     int             smb_named_streams; /* NFSv4 OPENATTR / named attributes: off by
                                         * default (the shared knob gates OPENATTR) */
     int             disable_caches; /* VFS attr+name caches: exact attr
@@ -1202,6 +1204,9 @@ mbt_env_open_opts(
     if (opts) {
         if (opts->nfs4_delegations) {
             chimera_server_config_set_nfs4_delegations(config, 1);
+        }
+        if (opts->nfs4_drc) {
+            chimera_server_config_set_nfs4_drc(config, 1);
         }
         if (opts->smb_named_streams) {
             chimera_server_config_set_smb_named_streams(config, 1);
