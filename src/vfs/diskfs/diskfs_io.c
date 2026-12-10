@@ -11,6 +11,7 @@
 
 #include <inttypes.h>
 #include "common/thread.h"
+#include "common/ratelimit.h"
 #include "diskfs_internal.h"
 
 /* Forward declarations (definitions below, in call-graph order) */
@@ -3751,8 +3752,14 @@ diskfs_allocate_alloc_resume(
  *
  * A step that suspends on I/O queues nothing; the loop then exits and the I/O
  * completion re-enters here.  The terminal steps complete the request, which
- * frees plugin_data, so the loop clears alloc_looping first and touches nothing
- * afterwards.
+ * recycles it and its plugin_data onto the thread's free list, so the loop
+ * clears alloc_looping first and touches nothing afterwards.
+ *
+ * Invariant: no callee of a RESERVE or ALLOC step completes the request
+ * itself; every success, failure and retry is queued here as the next step.
+ * The NONE arm relies on it, since it writes p->alloc_looping after the step
+ * returned.  A step that returns without queuing a step or parking on I/O
+ * would hang the request silently, so an unknown step aborts.
  */
 static void
 diskfs_allocate_run(
@@ -3786,38 +3793,67 @@ diskfs_allocate_run(
                 p->alloc_looping = 0;
                 diskfs_op_fail(request, p->txn, p->alloc_status);
                 return;
-            default:
+            case DISKFS_ALLOC_STEP_NONE:
                 /* Suspended on I/O; its completion re-enters this function. */
                 p->alloc_looping = 0;
                 return;
+            default:
+                chimera_diskfs_abort("ALLOCATE walk: unknown step %d", step);
         } /* switch */
     }
 } /* diskfs_allocate_run */
 
 
+/* ALLOCATE transaction bound: entries (block attaches + space-map deltas) of
+ * headroom kept for the next chunk and for finalize, so a request that passes
+ * the check still fits when it commits.  One chunk adds a delta plus a few
+ * attaches per b+tree level it descends. */
+#define DISKFS_ALLOCATE_TXN_SLACK 64
+
 static void
 diskfs_allocate_next(struct chimera_vfs_request *request)
 {
-    struct diskfs_request_private *p      = request->plugin_data;
-    struct diskfs_thread          *thread = p->thread;
-    uint64_t                       log_size;
+    static struct chimera_ratelimit rl;
+    struct diskfs_request_private  *p      = request->plugin_data;
+    struct diskfs_thread           *thread = p->thread;
+    struct diskfs_shared           *shared = thread->shared;
+    uint64_t                        log_size, hdr_len, reclen, suppressed;
+    uint32_t                        nblocks, ndeltas;
 
-    /* The whole ALLOCATE is one transaction, and its redo record carries one
-     * 4 KiB image per block attach -- roughly one per new (non-coalesced)
-     * extent.  A record larger than the intent log can never be placed, so its
-     * commit -- and every commit queued behind it -- would wait forever.  Stop
-     * at half the log (headroom for finalize and the record header) and fail
-     * the request instead; the abort rolls back every extent and charge, as
-     * any ENOSPC does.  The request is too large for one transaction, not the
-     * filesystem out of space, but NOSPC is what fallocate can report. */
-    log_size = thread->shared->space_map->intent_log_size;
-    if ((uint64_t) p->txn->nblocks * DISKFS_BLOCK_SIZE > log_size / 2) {
-        chimera_diskfs_error("ALLOCATE of %" PRIu64 " bytes at %" PRIu64
-                             " needs a transaction larger than half the intent"
-                             " log (%u blocks, log %" PRIu64 " bytes): failing"
-                             " with NOSPC; allocate the range in smaller pieces",
-                             request->allocate.length, request->allocate.offset,
-                             p->txn->nblocks, log_size);
+    /* The whole ALLOCATE is one transaction, written at commit as one redo
+     * record (diskfs_il_write_redo): a header region of 32 bytes per block
+     * attach and per space-map delta, materialized in a single evpl buffer,
+     * then a 4 KiB image per block attach.  Attaches track b+tree depth per
+     * insert, not distinct blocks, so nearly all of them repeat the same few
+     * hundred leaves and interior nodes.  A record whose header does not fit
+     * in one buffer aborts the commit, and one larger than the intent log can
+     * never be placed, so its commit and every commit queued behind it wait
+     * forever.  Stop before either -- the header at the buffer size, the
+     * record at half the log -- and fail the request instead; the abort rolls
+     * back every extent and charge, as any ENOSPC does.  The request is too
+     * large for one transaction, not the filesystem out of space, but NOSPC
+     * is what fallocate can report. */
+    nblocks  = p->txn->nblocks + DISKFS_ALLOCATE_TXN_SLACK;
+    ndeltas  = p->txn->n_space_deltas + DISKFS_ALLOCATE_TXN_SLACK;
+    hdr_len  = diskfs_il_hdr_len(nblocks, ndeltas);
+    reclen   = hdr_len + (uint64_t) nblocks * DISKFS_BLOCK_SIZE;
+    log_size = shared->space_map->intent_log_size;
+
+    if (hdr_len > shared->il_hdr_max || reclen > log_size / 2) {
+        if (chimera_ratelimit_allow(&rl, 60ULL * 1000000000ULL, &suppressed)) {
+            chimera_diskfs_error("ALLOCATE of %" PRIu64 " bytes at %" PRIu64
+                                 " on inode %" PRIu64 " failed with NOSPC: its"
+                                 " transaction outgrew the redo record limit"
+                                 " (%u block attaches, %u space deltas; header"
+                                 " %" PRIu64 " of %" PRIu64 " bytes, record"
+                                 " %" PRIu64 " of half the %" PRIu64 "-byte"
+                                 " intent log).  A larger intent_log_size raises"
+                                 " the limit.  (%" PRIu64 " more suppressed)",
+                                 request->allocate.length, request->allocate.offset,
+                                 p->inode_stash[0]->inum, p->txn->nblocks,
+                                 p->txn->n_space_deltas, hdr_len, shared->il_hdr_max,
+                                 reclen, log_size, suppressed);
+        }
         p->alloc_status = CHIMERA_VFS_ENOSPC;
         diskfs_allocate_run(request, DISKFS_ALLOC_STEP_FAIL);
         return;

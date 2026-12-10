@@ -731,6 +731,17 @@ diskfs_block_cache_prealloc(
         return;
     }
 
+    /* A redo record's header region is materialized in one evpl buffer, so
+     * its size caps the entries one transaction may carry; ALLOCATE bounds
+     * its transaction by it. */
+    {
+        struct evpl_iovec probe;
+
+        evpl_iovec_alloc_global(evpl, &probe);
+        shared->il_hdr_max = probe.length;
+        evpl_iovec_release(evpl, &probe);
+    }
+
     for (i = 0; i < (int) cache->num_shards; i++) {
         struct diskfs_block_shard *shard = &cache->shards[i];
         uint32_t                   total = shard->nblocks + cache->buffer_extra_per_shard;
