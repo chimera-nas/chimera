@@ -32,11 +32,33 @@
 #include "smb_samr.h"
 #include "smb_wkssvc.h"
 
-/* Final step of a successful create: apply any SMB2_CREATE_EA_BUFFER ("ExtA")
- * EAs to the new/opened object, then release the open and reply.  When no ExtA
- * context was supplied (ea_buf_len == 0) this is exactly the prior behaviour
- * (release + SUCCESS), so it is safe to route every immediate create-success
- * completion through it. */
+/* Whether this CREATE stores its SMB2_CREATE_EA_BUFFER ("ExtA") EAs.  They
+ * are meant for the file the CREATE makes; on an open of a file that already
+ * exists the server ignores them (MS-SMB2 3.3.5.9.1), or anyone who can open
+ * a file could add EAs to it and delete the ones it has.  An overwrite or
+ * supersede of the file's unnamed stream replaces the file (MS-FSA 2.1.5.1.2)
+ * and has already been required to hold FILE_WRITE_EA
+ * (chimera_smb_create_overwrite_access), so it stores them too.  The EAs
+ * belong to the file: a stream CREATE stores them only when it also made the
+ * base file (r_file_created), not when it added a stream to an existing one. */
+static inline bool
+chimera_smb_create_applies_eas(const struct chimera_smb_request *request)
+{
+    if (request->create.has_stream) {
+        return request->create.r_file_created;
+    }
+    if (request->create.r_created) {
+        return true;
+    }
+    return chimera_smb_disposition_overwrites(request->create.create_disposition);
+} /* chimera_smb_create_applies_eas */
+
+/* Final step of a successful create: store the ExtA EAs when
+ * chimera_smb_create_applies_eas says so, then release the open and reply.
+ * Without EAs to store this is just release + SUCCESS.  The mkdir, stream and
+ * regular open paths end here.  A share-root or pipe open, a durable reconnect,
+ * a create-GUID replay and a CREATE parked on a lease break reply on their own
+ * paths and store no EAs. */
 static void
 chimera_smb_create_ea_done(
     uint32_t status,
@@ -53,7 +75,8 @@ chimera_smb_create_finish_with_eas(
     struct chimera_smb_request   *request,
     struct chimera_smb_open_file *open_file)
 {
-    if (request->create.ea_buf_len == 0) {
+    if (request->create.ea_buf_len == 0 ||
+        !chimera_smb_create_applies_eas(request)) {
         chimera_smb_open_file_release(request, open_file);
         chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
         return;
@@ -6896,9 +6919,10 @@ parse_ctx_exta(
     uint32_t                    data_len,
     struct chimera_smb_request *request)
 {
-    /* SMB2_CREATE_EA_BUFFER: a FILE_FULL_EA_INFORMATION list to apply to the
-     * created/opened object.  Copied out of the context blob so it survives to
-     * the async EA-apply at create completion; truncated to the fixed ea_buf. */
+    /* SMB2_CREATE_EA_BUFFER: a FILE_FULL_EA_INFORMATION list for the file the
+     * CREATE makes or overwrites (chimera_smb_create_applies_eas).  Copied out
+     * of the context blob so it survives to the async EA-apply at create
+     * completion; truncated to the fixed ea_buf. */
     if (data_len > sizeof(request->create.ea_buf)) {
         data_len = sizeof(request->create.ea_buf);
     }
