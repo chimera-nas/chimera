@@ -710,8 +710,9 @@ struct chimera_smb_request {
             uint8_t                            acl_storage[sizeof(struct chimera_acl) +
                                                            64 * sizeof(struct chimera_ace)];
             /* SMB2_CREATE_EA_BUFFER ("ExtA") create context: the client's
-             * FILE_FULL_EA_INFORMATION buffer, copied in parse and applied to the
-             * new/opened object via chimera_smb_ea_apply at create completion.
+             * FILE_FULL_EA_INFORMATION buffer, copied in parse and applied at
+             * create completion to a file the CREATE made or overwrote
+             * (chimera_smb_create_applies_eas in smb_proc_create.c).
              * ea_buf_len == 0 means no ExtA context.  The whole create-context
              * blob is capped at 1024 bytes (see chimera_smb_parse_create), so a
              * fixed buffer holds any ExtA payload without a heap allocation. */

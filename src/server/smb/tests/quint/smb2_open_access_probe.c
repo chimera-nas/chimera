@@ -1945,6 +1945,302 @@ oa_passthrough_setup(
     chimera_server_create_share(env->server, "share", "share", 0);
 } /* oa_passthrough_setup */
 
+/* ---- a CREATE's EA buffer on an open of an existing file -----------------
+ *
+ * An SMB2_CREATE_EA_BUFFER ("ExtA") context carries EAs for the file the
+ * CREATE makes; on an open of a file that already exists the server ignores
+ * it (MS-SMB2 3.3.5.9.1).  An overwrite or supersede of the file's unnamed
+ * stream replaces the file and must hold FILE_WRITE_EA (MS-FSA 2.1.5.1.2), so
+ * it stores them.  A server that stores them on every open lets a user who
+ * may only read a file add EAs to it and delete the ones it has. */
+
+#define OA_ST_NO_EAS_ON_FILE 0xC0000052u
+
+/* CREATE `name` with an ExtA context holding one FILE_FULL_EA_INFORMATION
+ * entry (MS-FSCC 2.4.15): { NextEntryOffset 0, Flags 0, EaNameLength,
+ * EaValueLength, name, NUL, value }.  An empty `ea_value` deletes the EA. */
+static uint32_t
+oa_open_exta(
+    struct smb2_conn       *c,
+    const char             *name,
+    uint32_t                disp,
+    uint32_t                access,
+    uint32_t                create_options,
+    const char             *ea_name,
+    const char             *ea_value,
+    struct smb2_create_out *o)
+{
+    static const uint8_t exta_tag[4] = { 'E', 'x', 't', 'A' };
+    struct smb2_cctx     ctx;
+    uint8_t              ea[64];
+    size_t               name_len  = strlen(ea_name);
+    size_t               value_len = strlen(ea_value);
+
+    if (8 + name_len + 1 + value_len > sizeof(ea)) {
+        CHECK(0, "%s: EA %s fits the probe's ExtA buffer", name, ea_name);
+        o->status = ST_ACCESS_DENIED;
+        return o->status;
+    }
+    memset(ea, 0, sizeof(ea));
+    ea[5] = (uint8_t) name_len;                /* EaNameLength */
+    p16(ea, 6, (uint16_t) value_len);          /* EaValueLength */
+    memcpy(ea + 8, ea_name, name_len);
+    memcpy(ea + 8 + name_len + 1, ea_value, value_len);
+
+    ctx.name     = exta_tag;
+    ctx.name_len = 4;
+    ctx.data     = ea;
+    ctx.data_len = (int) (8 + name_len + 1 + value_len);
+    smb2c_send(c, smb2c_build_create_full(c, name, disp, access,
+                                          MBT_FILE_SHARE_RWD, create_options, 0,
+                                          NULL, &ctx, 1));
+    smb2c_wait(c);
+    smb2c_parse_create(c, o);
+    return o->status;
+} /* oa_open_exta */
+
+/* Whether `file` holds the EA `ea_name`: 1 yes, 0 no, -1 cannot tell.  On a
+ * passthrough backend read the host file's xattr (`dir` is the shared host
+ * directory, see oa_ea_present); on memfs query FileFullEaInformation over
+ * SMB.  The names this probe uses are upper case, so they compare exactly. */
+static int
+oa_has_ea(
+    struct smb2_conn *c,
+    const char       *file,
+    const char       *dir,
+    const char       *ea_name)
+{
+    struct smb2_create_out o;
+    uint8_t                buf[1024];
+    uint32_t               st, len = 0, off = 0;
+    size_t                 name_len = strlen(ea_name);
+
+    if (dir && dir[0]) {
+#ifdef __linux__
+        char path[600];
+        char xname[64];
+
+        snprintf(path, sizeof(path), "%s/%s", dir, file);
+        snprintf(xname, sizeof(xname), "user.%s", ea_name);
+        if (getxattr(path, xname, NULL, 0) >= 0) {
+            return 1;
+        }
+        return errno == ENODATA ? 0 : -1;
+#else  /* ifdef __linux__ */
+        return -1;
+#endif /* ifdef __linux__ */
+    }
+
+    st = oa_open(c, file, MBT_FILE_OPEN, OA_FILE_READ_EA, 0, 0, NULL, &o);
+    if (st != ST_SUCCESS) {
+        return -1;
+    }
+    st = smb2_query_info(c, SMB2_INFO_FILE_T, SMB2_FILE_FULL_EA_INFO_T,
+                         o.file_id, 0, buf, sizeof(buf), &len);
+    smb2_close(c, o.file_id);
+    if (st == OA_ST_NO_EAS_ON_FILE) {
+        return 0;
+    }
+    if (st != ST_SUCCESS) {
+        return -1;
+    }
+    for (;;) {
+        uint32_t next;
+        uint32_t nlen;
+
+        if (off + 8 > len) {
+            return -1;
+        }
+        next = g32(buf, off);
+        nlen = buf[off + 5];
+        if (off + 8 + nlen > len) {
+            return -1;
+        }
+        if (nlen == name_len && memcmp(buf + off + 8, ea_name, name_len) == 0) {
+            return 1;
+        }
+        if (next == 0) {
+            return 0;
+        }
+        off += next;
+    }
+} /* oa_has_ea */
+
+static void
+probe_exta_existing_open(
+    struct smb2_env  *env,
+    struct smb2_conn *c,
+    const char       *dir)
+{
+    struct smb2_conn      *other;
+    struct smb2_create_out o, oe;
+    struct smb2_sd_ace     ace[1];
+    uint8_t                sd[256];
+    uint32_t               st;
+    int                    len;
+
+    printf("# exta_existing_open\n");
+
+    /* This connection's own file, on every backend. */
+    st = oa_open_exta(c, "xa1", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                      MBT_FILE_NON_DIRECTORY_FILE, "NEWF", "1", &o);
+    CHECK(st == ST_SUCCESS && o.action == MBT_FILE_ACT_CREATED,
+          "CREATE xa1 with EA NEWF -> 0x%08x, action %u", st, o.action);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    smb2_close(c, o.file_id);
+    CHECK(oa_has_ea(c, "xa1", dir, "NEWF") == 1,
+          "  the CREATE that makes xa1 stores NEWF");
+
+    st = oa_open_exta(c, "xa1", MBT_FILE_OPEN, MBT_FILE_READ_DATA,
+                      MBT_FILE_NON_DIRECTORY_FILE, "OPENED", "1", &o);
+    CHECK(st == ST_SUCCESS, "OPEN xa1 with EA OPENED -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    CHECK(oa_has_ea(c, "xa1", dir, "OPENED") == 0,
+          "  FILE_OPEN ignores the EA buffer (no OPENED)");
+
+    st = oa_open_exta(c, "xa1", MBT_FILE_OPEN_IF, MBT_FILE_READ_DATA,
+                      MBT_FILE_NON_DIRECTORY_FILE, "OPENIF", "1", &o);
+    CHECK(st == ST_SUCCESS && o.action == MBT_FILE_ACT_OPENED,
+          "OPEN_IF existing xa1 with EA OPENIF -> 0x%08x, action %u", st,
+          o.action);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    CHECK(oa_has_ea(c, "xa1", dir, "OPENIF") == 0,
+          "  FILE_OPEN_IF of an existing file ignores it (no OPENIF)");
+
+    st = oa_open_exta(c, "xa1", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                      MBT_FILE_NON_DIRECTORY_FILE, "OVERW", "1", &o);
+    CHECK(st == ST_SUCCESS && o.action == MBT_FILE_ACT_OVERWRITTEN,
+          "OVERWRITE_IF xa1 with EA OVERW -> 0x%08x, action %u", st, o.action);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    CHECK(oa_has_ea(c, "xa1", dir, "OVERW") == 1,
+          "  an overwrite stores OVERW");
+
+    /* Directories, streams and a second user's file: memfs (named streams,
+     * descriptors set over SMB). */
+    if (dir && dir[0]) {
+        printf("# skip exta_existing_open part B: memfs only\n");
+        return;
+    }
+
+    st = oa_open_exta(c, "xd1", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                      MBT_FILE_DIRECTORY_FILE, "NEWD", "1", &o);
+    CHECK(st == ST_SUCCESS, "CREATE directory xd1 with EA NEWD -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    CHECK(oa_has_ea(c, "xd1", NULL, "NEWD") == 1,
+          "  the CREATE that makes xd1 stores NEWD");
+    st = oa_open_exta(c, "xd1", MBT_FILE_OPEN_IF, MBT_FILE_READ_DATA,
+                      MBT_FILE_DIRECTORY_FILE, "OPEND", "1", &o);
+    CHECK(st == ST_SUCCESS, "OPEN_IF existing directory xd1 with EA OPEND "
+          "-> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    CHECK(oa_has_ea(c, "xd1", NULL, "OPEND") == 0,
+          "  an OPEN_IF of an existing directory ignores it (no OPEND)");
+
+    /* A stream CREATE that also makes the base file makes a new file. */
+    st = oa_open_exta(c, "xs1:s", MBT_FILE_CREATE, MBT_MAXIMUM_ALLOWED, 0,
+                      "NEWB", "1", &o);
+    CHECK(st == ST_SUCCESS && o.action == MBT_FILE_ACT_CREATED,
+          "CREATE xs1:s, xs1 new, with EA NEWB -> 0x%08x, action %u", st,
+          o.action);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    CHECK(oa_has_ea(c, "xs1", NULL, "NEWB") == 1,
+          "  the stream CREATE that makes xs1 stores NEWB on xs1");
+
+    /* A second user's file e1, which Everyone may only read, holding KEEP and
+     * a stream e1:s.  Built while its owner can still write it: the stream
+     * first, then the descriptor through the creating handle. */
+    other = oa_other_conn(env);
+    if (!other) {
+        return;
+    }
+    st = oa_open_exta(other, "e1", MBT_FILE_CREATE, MBT_MAXIMUM_ALLOWED,
+                      MBT_FILE_NON_DIRECTORY_FILE, "KEEP", "1", &oe);
+    CHECK(st == ST_SUCCESS, "setup: %s CREATEs e1 with EA KEEP -> 0x%08x",
+          OA_OTHER_USER, st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    st = oa_open(other, "e1:s", MBT_FILE_CREATE, MBT_MAXIMUM_ALLOWED, 0, 0,
+                 NULL, &o);
+    CHECK(st == ST_SUCCESS, "setup: %s CREATEs stream e1:s -> 0x%08x",
+          OA_OTHER_USER, st);
+    if (st == ST_SUCCESS) {
+        smb2_close(other, o.file_id);
+    }
+    memset(ace, 0, sizeof(ace));
+    ace[0].type        = 0;             /* ACCESS_ALLOWED */
+    ace[0].access_mask = 0x00120089u;   /* FILE_GENERIC_READ */
+    snprintf(ace[0].sid, sizeof(ace[0].sid), "S-1-1-0");
+    len = smb2_sd_build(sd, sizeof(sd), NULL, NULL, ace, 1);
+    st  = smb2_set_info_addl(other, SMB2_INFO_SECURITY_T, 0, oe.file_id,
+                             OA_DACL_SECURITY_INFO, sd, (uint32_t) len);
+    CHECK(st == ST_SUCCESS, "setup: SET e1's DACL to Everyone read only "
+          "-> 0x%08x", st);
+    smb2_close(other, oe.file_id);
+    CHECK(oa_has_ea(c, "e1", NULL, "KEEP") == 1, "setup: e1 holds KEEP");
+
+    /* This connection's user does not own e1. */
+    st = oa_open_exta(c, "e1:s", MBT_FILE_OPEN, MBT_FILE_READ_DATA, 0,
+                      "EVIL", "x", &o);
+    CHECK(st == ST_SUCCESS, "OPEN e1:s READ_DATA with EA EVIL -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open_exta(c, "e1:s", MBT_FILE_OPEN, MBT_FILE_READ_DATA, 0,
+                      "KEEP", "", &o);
+    CHECK(st == ST_SUCCESS, "OPEN e1:s READ_DATA with EA KEEP deleted "
+          "-> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open_exta(c, "e1", MBT_FILE_OPEN, MBT_FILE_READ_DATA,
+                      MBT_FILE_NON_DIRECTORY_FILE, "PLAIN", "y", &o);
+    CHECK(st == ST_SUCCESS, "OPEN e1 READ_DATA with EA PLAIN -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    /* Whether a reader may add a stream is a separate question; either way
+     * the stream is not a new file and the file's EAs stay as they are. */
+    st = oa_open_exta(c, "e1:t", MBT_FILE_CREATE, MBT_FILE_READ_DATA, 0,
+                      "NEWS", "z", &o);
+    printf("# CREATE new stream e1:t with EA NEWS -> 0x%08x\n", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open_exta(c, "e1", MBT_FILE_OVERWRITE_IF, MBT_FILE_READ_DATA,
+                      MBT_FILE_NON_DIRECTORY_FILE, "OVER", "w", &o);
+    CHECK(st == ST_ACCESS_DENIED, "OVERWRITE_IF e1 with EA OVER -> "
+          "ACCESS_DENIED (0x%08x)", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+
+    CHECK(oa_has_ea(c, "e1", NULL, "KEEP") == 1,
+          "  e1 still holds KEEP (a reader cannot delete it)");
+    CHECK(oa_has_ea(c, "e1", NULL, "EVIL") == 0,
+          "  no EVIL (a reader cannot add one through a stream open)");
+    CHECK(oa_has_ea(c, "e1", NULL, "PLAIN") == 0,
+          "  no PLAIN (a reader cannot add one through a plain open)");
+    CHECK(oa_has_ea(c, "e1", NULL, "NEWS") == 0,
+          "  no NEWS (a new stream is not a new file)");
+    CHECK(oa_has_ea(c, "e1", NULL, "OVER") == 0,
+          "  no OVER (the overwrite was refused)");
+} /* probe_exta_existing_open */
+
 int
 main(
     int   argc,
@@ -2011,6 +2307,7 @@ main(
     probe_ro_file_set_eof(c);
     probe_max_allowed_no_read(c, pt_dir);
     probe_share_mode_on_grant(c);
+    probe_exta_existing_open(&env, c, pt_dir);
 
     smb2_env_stop(&env);
 
