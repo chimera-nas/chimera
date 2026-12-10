@@ -2157,6 +2157,68 @@ chimera_smb_teardown_doc_unlink(
     struct chimera_server_smb_thread  *thread,
     const struct chimera_vfs_doc_info *doc_info);
 
+/* A delete owed on a file whose last SMB open has just gone away: the record
+ * the open that armed delete-on-close posted on the file state
+ * (chimera_vfs_state_delete_post) and a reference on that state.  The file
+ * stays delete-pending until whoever holds this has removed the name. */
+struct chimera_smb_owed_delete {
+    struct chimera_vfs_delete_record *record;     /* NULL: nothing is owed */
+    struct chimera_vfs_file_state    *file_state;
+};
+
+SYMBOL_EXPORT void
+chimera_smb_open_file_drain_locks_owed(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_open_file     *open_file,
+    struct chimera_smb_owed_delete   *owed);
+
+/* Remove the name an owed delete names (defined in smb_proc_close.c): open
+ * the parent, remove the name, and -- whatever came of it -- end the file's
+ * delete-pending state, drop the file-state reference and free the record.
+ * Takes *owed over and clears it.  With a request, that request is completed
+ * with STATUS_SUCCESS once the removal has run (a CLOSE answers only when the
+ * file is gone); with NULL the removal is fire-and-forget. */
+void
+chimera_smb_owed_delete_unlink(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_owed_delete   *owed,
+    struct chimera_smb_request       *request);
+
+/* Release open_file->handle honoring delete-on-close (defined in
+ * smb_proc_close.c).  open_file->handle is NULL afterwards.
+ *
+ * Returns true when the caller must remove the name now, through its own
+ * unlink sequence: *doc_info then holds the open's own parent handle and name,
+ * the credential that armed the delete, and the detached backend close.
+ *
+ * That is also the answer for a POSIX-semantics delete, whoever else holds
+ * the file.
+ *
+ * Returns false when this caller owes nothing: the handle was not armed; or
+ * it was but the open has no parent recorded; or another SMB open still holds
+ * the file, in which case the delete has been posted on the file state for
+ * the last of them to perform.  In the last two cases the detached backend
+ * handle has already been closed. */
+bool
+chimera_smb_open_file_release_doc(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_open_file     *open_file,
+    struct chimera_vfs_doc_info      *doc_info);
+
+/* Tear down an open that leaves without a CLOSE -- a dropped connection, a
+ * LOGOFF or TREE_DISCONNECT, a reaped durable handle: drain its claims and
+ * locks, then release its handle as chimera_smb_open_file_release_doc does.
+ * A delete some earlier open left on the file, which the drain took because
+ * this was the file's last SMB open, is carried out here -- unless this open
+ * armed the delete of the same name itself, in which case only the caller's
+ * own removal runs.  Returns what chimera_smb_open_file_release_doc returns,
+ * false when the open has no handle. */
+bool
+chimera_smb_open_file_drain_release_doc(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_open_file     *open_file,
+    struct chimera_vfs_doc_info      *doc_info);
+
 /* Is (uid_a, anon_a) the same owner as (uid_b, anon_b)?  The "same user?"
  * decisions that compare uids -- durable reconnect and replay,
  * PreviousSessionId, the NTLM channel bind -- go through here: uid alone
@@ -3477,23 +3539,23 @@ chimera_smb_tree_free(
                 if (open_file->durable_flags || open_file->resilient) {
                     chimera_smb_durable_forget(shared, open_file->file_id.pid);
                 }
-                chimera_smb_open_file_drain_locks(thread, open_file);
-                if (open_file->handle) {
+                {
                     /* Abrupt teardown (disconnect / LOGOFF / TREE_DISCONNECT)
                      * of an open this teardown is genuinely DISCARDING: route
                      * the VFS handle release through the delete-on-close-aware
-                     * path so a DOC-armed file is actually unlinked on the last
-                     * reference, exactly as a clean multi-handle CLOSE does
-                     * (smb2.lease.initial_delete_*).  A preserved/parked durable
-                     * handle never reaches here — it was parked via `continue`
-                     * above with its VFS handle kept intact — so its file is
-                     * never deleted on disconnect.  release_doc behaves like an
-                     * ordinary release (returns 0) when no DOC is armed. */
+                     * path, exactly as a clean CLOSE does
+                     * (smb2.lease.initial_delete_*).  If this open armed the
+                     * delete and no other SMB open holds the file, the file is
+                     * unlinked now; if another does, the delete is left for
+                     * the last of them.  A preserved/parked durable handle
+                     * never reaches here -- it was parked via `continue` above
+                     * with its VFS handle kept intact -- so its file is never
+                     * deleted on disconnect. */
                     struct chimera_vfs_doc_info doc_info;
 
-                    if (chimera_vfs_release_doc(thread->vfs_thread,
-                                                open_file->handle,
-                                                &doc_info)) {
+                    if (chimera_smb_open_file_drain_release_doc(thread,
+                                                                open_file,
+                                                                &doc_info)) {
                         chimera_smb_teardown_doc_unlink(thread, &doc_info);
                     }
                 }
@@ -3878,10 +3940,15 @@ chimera_smb_setattr_rights(
     return granted_access & maximal_access & SMB2_FILE_WRITE_ATTRIBUTES;
 } /* chimera_smb_setattr_rights */
 
+/* As chimera_smb_open_file_release, but when this drops the last reference
+ * and the open was its file's last SMB open with a delete owed, the delete is
+ * reported in *owed and left to the caller (a CLOSE removes the file before it
+ * answers).  owed->record is NULL when there is none. */
 static inline void
-chimera_smb_open_file_release(
-    struct chimera_smb_request   *request,
-    struct chimera_smb_open_file *open_file)
+chimera_smb_open_file_release_owed(
+    struct chimera_smb_request     *request,
+    struct chimera_smb_open_file   *open_file,
+    struct chimera_smb_owed_delete *owed)
 {
     /* Lock the bucket of the tree the open is actually hashed into, not
      * request->tree: a lease-break ack may resolve an open living under a
@@ -3893,6 +3960,9 @@ chimera_smb_open_file_release(
     bool                          released_cache = false;
 
     chimera_smb_abort_if(!tree, "tree is NULL");
+
+    owed->record     = NULL;
+    owed->file_state = NULL;
 
     open_file_bucket = open_file->file_id.vid & CHIMERA_SMB_OPEN_FILE_BUCKET_MASK;
 
@@ -3910,7 +3980,8 @@ chimera_smb_open_file_release(
                                        open_file->file_id.pid);
         }
         released_cache = open_file->grant != NULL;
-        chimera_smb_open_file_drain_locks(request->compound->thread, open_file);
+        chimera_smb_open_file_drain_locks_owed(request->compound->thread,
+                                               open_file, owed);
         if (open_file->handle) {
             chimera_vfs_release(request->compound->thread->vfs_thread, open_file->handle);
         }
@@ -3926,6 +3997,22 @@ chimera_smb_open_file_release(
     if (released_cache) {
         chimera_smb_create_resume_parked_broadcast(request->compound->thread);
     }
+} // chimera_smb_open_file_release_owed
+
+static inline void
+chimera_smb_open_file_release(
+    struct chimera_smb_request   *request,
+    struct chimera_smb_open_file *open_file)
+{
+    struct chimera_smb_owed_delete owed;
+
+    chimera_smb_open_file_release_owed(request, open_file, &owed);
+    if (owed.record) {
+        /* The open's last reference went with a request other than its CLOSE
+         * (or its CLOSE had the removal to wait for already): nothing waits
+         * on this removal. */
+        chimera_smb_owed_delete_unlink(request->compound->thread, &owed, NULL);
+    }
 } // chimera_smb_open_file_release
 
 /*
@@ -3938,9 +4025,10 @@ chimera_smb_open_file_release_nr(
     struct chimera_smb_tree          *tree,
     struct chimera_smb_open_file     *open_file)
 {
-    struct chimera_smb_open_file *open_file_to_free = NULL;
-    int                           open_file_bucket;
-    bool                          released_cache = false;
+    struct chimera_smb_open_file  *open_file_to_free = NULL;
+    struct chimera_smb_owed_delete owed              = { 0 };
+    int                            open_file_bucket;
+    bool                           released_cache = false;
 
     open_file_bucket = open_file->file_id.vid & CHIMERA_SMB_OPEN_FILE_BUCKET_MASK;
 
@@ -3955,7 +4043,7 @@ chimera_smb_open_file_release_nr(
             chimera_smb_durable_forget(thread->shared, open_file->file_id.pid);
         }
         released_cache = open_file->grant != NULL;
-        chimera_smb_open_file_drain_locks(thread, open_file);
+        chimera_smb_open_file_drain_locks_owed(thread, open_file, &owed);
         if (open_file->handle) {
             chimera_vfs_release(thread->vfs_thread, open_file->handle);
         }
@@ -3967,6 +4055,9 @@ chimera_smb_open_file_release_nr(
 
     if (open_file_to_free) {
         chimera_smb_open_file_free(thread, open_file_to_free);
+    }
+    if (owed.record) {
+        chimera_smb_owed_delete_unlink(thread, &owed, NULL);
     }
     if (released_cache) {
         chimera_smb_create_resume_parked_broadcast(thread);

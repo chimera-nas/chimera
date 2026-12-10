@@ -2183,7 +2183,11 @@ chimera_smb_client_mkdir_at(
                     chimera_smb_mkdir_create_reply);
 } /* chimera_smb_client_mkdir_at */
 
-/* ---- remove_at (full path, delete-on-close) ---------------------------- */
+/* ---- remove_at (full path, POSIX-semantics delete) ---------------------- */
+
+/* FILE_DISPOSITION_INFORMATION_EX flags (MS-FSCC 2.4.12). */
+#define SMB_DISPOSITION_DELETE          0x00000001
+#define SMB_DISPOSITION_POSIX_SEMANTICS 0x00000002
 
 static void
 chimera_smb_remove_close_reply(
@@ -2194,16 +2198,96 @@ chimera_smb_remove_close_reply(
     int                             body_len,
     void                           *arg)
 {
-    struct chimera_vfs_request *request = arg;
+    struct chimera_vfs_request  *request = arg;
+    struct chimera_smb_op_state *state   = request->plugin_data;
 
     (void) conn;
     (void) hdr;
     (void) body;
     (void) body_len;
 
+    /* A refused disposition is the verdict; the CLOSE was only cleanup. */
+    if (state->remove_status != SMB2_STATUS_SUCCESS) {
+        status = state->remove_status;
+    }
+
     request->status = chimera_smb_status_to_errno(status);
     request->complete(request);
 } /* chimera_smb_remove_close_reply */
+
+static void
+chimera_smb_remove_send_disposition(
+    struct chimera_smb_client_conn *conn,
+    struct chimera_vfs_request     *request);
+
+static void
+chimera_smb_remove_disposition_reply(
+    struct chimera_smb_client_conn *conn,
+    uint32_t                        status,
+    const struct smb2_header       *hdr,
+    struct evpl_iovec_cursor       *body,
+    int                             body_len,
+    void                           *arg)
+{
+    struct chimera_vfs_request  *request = arg;
+    struct chimera_smb_op_state *state   = request->plugin_data;
+
+    (void) hdr;
+    (void) body;
+    (void) body_len;
+
+    if (state->remove_posix &&
+        (status == SMB2_STATUS_INVALID_INFO_CLASS ||
+         status == SMB2_STATUS_INVALID_LEVEL ||
+         status == SMB2_STATUS_NOT_SUPPORTED ||
+         status == SMB2_STATUS_INVALID_PARAMETER)) {
+        /* The server has no FileDispositionInformationEx: settle for the
+         * ordinary delete, which waits for the file's last open. */
+        state->remove_posix = 0;
+        chimera_smb_remove_send_disposition(conn, request);
+        return;
+    }
+
+    state->remove_status = status;
+    smb_send_close(conn, request, &state->file_id, chimera_smb_remove_close_reply);
+} /* chimera_smb_remove_disposition_reply */
+
+/* SET_INFO the delete disposition on the handle remove_at opened:
+ * FileDispositionInformationEx with POSIX semantics, or plain
+ * FileDispositionInformation once the server has refused that class. */
+static void
+chimera_smb_remove_send_disposition(
+    struct chimera_smb_client_conn *conn,
+    struct chimera_vfs_request     *request)
+{
+    struct chimera_smb_op_state *state = request->plugin_data;
+    struct evpl_iovec            iov;
+    struct evpl_iovec_cursor     cursor;
+    struct smb2_header          *hdr;
+
+    chimera_smb_client_pdu_begin(conn, SMB2_SET_INFO, &iov, &cursor, &hdr);
+
+    evpl_iovec_cursor_append_uint16(&cursor, SMB2_SET_INFO_REQUEST_SIZE);
+    evpl_iovec_cursor_append_uint8(&cursor, SMB2_INFO_FILE);
+    evpl_iovec_cursor_append_uint8(&cursor, state->remove_posix ?
+                                   SMB2_FILE_DISPOSITION_INFO_EX :
+                                   SMB2_FILE_DISPOSITION_INFO);
+    evpl_iovec_cursor_append_uint32(&cursor, state->remove_posix ? 4 : 1); /* BufferLength */
+    evpl_iovec_cursor_append_uint16(&cursor, sizeof(struct smb2_header) + 32); /* BufferOffset */
+    evpl_iovec_cursor_append_uint16(&cursor, 0);            /* Reserved */
+    evpl_iovec_cursor_append_uint32(&cursor, 0);            /* AdditionalInformation */
+    evpl_iovec_cursor_append_uint64(&cursor, state->file_id.pid);
+    evpl_iovec_cursor_append_uint64(&cursor, state->file_id.vid);
+    if (state->remove_posix) {
+        evpl_iovec_cursor_append_uint32(&cursor, SMB_DISPOSITION_DELETE |
+                                        SMB_DISPOSITION_POSIX_SEMANTICS);
+    } else {
+        evpl_iovec_cursor_append_uint8(&cursor, 1);         /* DeletePending */
+    }
+
+    chimera_smb_client_pdu_finish(conn, &iov, &cursor, request,
+                                  chimera_smb_remove_disposition_reply, request);
+} /* chimera_smb_remove_send_disposition */
 
 static void
 chimera_smb_remove_create_reply(
@@ -2228,10 +2312,11 @@ chimera_smb_remove_create_reply(
     }
 
     smb_parse_create_reply(body, &r);
-    state->file_id = r.file_id;
+    state->file_id       = r.file_id;
+    state->remove_posix  = 1;
+    state->remove_status = SMB2_STATUS_SUCCESS;
 
-    /* FILE_DELETE_ON_CLOSE was set on the open, so CLOSE removes the file. */
-    smb_send_close(conn, request, &state->file_id, chimera_smb_remove_close_reply);
+    chimera_smb_remove_send_disposition(conn, request);
 } /* chimera_smb_remove_create_reply */
 
 void
@@ -2250,8 +2335,13 @@ chimera_smb_client_remove_at(
 
     /* POSIX unlink/rmdir removes the named entry itself; a final-component
      * symlink must be deleted as the link, never followed (which would ELOOP or
-     * hit the target).  FILE_OPEN_REPARSE_POINT opens the link node so
-     * DELETE_ON_CLOSE removes it.
+     * hit the target).  FILE_OPEN_REPARSE_POINT opens the link node so the
+     * delete set on that handle removes it.
+     *
+     * The delete is set with POSIX semantics, not with FILE_DELETE_ON_CLOSE:
+     * unlink(2) takes the name away at once even while the file is open
+     * elsewhere, and an ordinary SMB delete keeps the name, delete-pending,
+     * until the file's last open closes.
      *
      * Project the caller's rmdir-vs-unlink assertion onto the CREATE options so
      * the peer enforces it (#959): without one, an SMB server deletes whatever
@@ -2260,7 +2350,7 @@ chimera_smb_client_remove_at(
      * 3.3.12, 3.3.13).  The peer answers STATUS_NOT_A_DIRECTORY /
      * STATUS_FILE_IS_A_DIRECTORY, which the status map turns into ENOTDIR /
      * EISDIR. */
-    uint32_t options = SMB2_FILE_DELETE_ON_CLOSE | SMB2_FILE_OPEN_REPARSE_POINT;
+    uint32_t options = SMB2_FILE_OPEN_REPARSE_POINT;
 
     if (request->remove_at.flags & CHIMERA_VFS_REMOVE_ISDIR) {
         options |= SMB2_FILE_DIRECTORY_FILE;

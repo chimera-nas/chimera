@@ -868,9 +868,18 @@ chimera_smb_set_info(struct chimera_smb_request *request)
                     break;
                 case SMB2_FILE_DISPOSITION_INFO:
                 case SMB2_FILE_DISPOSITION_INFO_EX:
+                    request->set_info.open_file->flags &=
+                        ~CHIMERA_SMB_OPEN_FILE_FLAG_POSIX_DELETE;
                     if (request->set_info.attrs.smb_disposition) {
                         request->set_info.open_file->flags |=
                             CHIMERA_SMB_OPEN_FILE_FLAG_DELETE_ON_CLOSE;
+                        /* A POSIX-semantics delete takes the name away when
+                         * this open closes, not when the file's last open
+                         * does (chimera_smb_open_file_release_doc). */
+                        if (request->set_info.attrs.smb_disposition_posix) {
+                            request->set_info.open_file->flags |=
+                                CHIMERA_SMB_OPEN_FILE_FLAG_POSIX_DELETE;
+                        }
                         /* A named-stream delete-on-close removes only the stream
                          * (via chimera_vfs_remove_stream in the close handler),
                          * never the base file -- so do NOT arm the VFS doc

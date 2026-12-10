@@ -308,6 +308,12 @@ struct chimera_smb_op_state {
      * Length 0 means no link was followed and the requested path stands. */
     int                               followed_pathlen;
     char                              followed_path[CHIMERA_SMB_PATH_MAX + 1];
+
+    /* remove_at: whether the POSIX-semantics delete is still being tried, and
+     * the status of the disposition SET_INFO, which outranks that of the
+     * CLOSE that follows it. */
+    int                               remove_posix;
+    uint32_t                          remove_status;
 };
 
 /* The continuation invoked when the reply for a specific message_id arrives.

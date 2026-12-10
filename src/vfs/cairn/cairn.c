@@ -3859,6 +3859,29 @@ cairn_remove_at(
 
     inode = child_ih.inode;
 
+    /* Inode-scoped removal (request->remove_at.match_child_fh): only unlink the
+     * name while it still names the caller's file.  Another file may have
+     * taken the name since the caller last resolved it; it is left alone and
+     * the request reports success, as memfs does. */
+    if (request->remove_at.match_child_fh &&
+        request->remove_at.child_fh && request->remove_at.child_fh_len > 0) {
+        uint64_t want_inum;
+        uint32_t want_gen;
+
+        cairn_fh_to_inum(&want_inum, &want_gen, request->remove_at.child_fh,
+                         request->remove_at.child_fh_len);
+
+        if (want_inum != inode->inum || want_gen != inode->gen) {
+            cairn_inode_handle_release(&parent_ih);
+            cairn_inode_handle_release(&child_ih);
+            cairn_dirent_handle_release(&dh);
+            request->remove_at.r_unmatched = 1;
+            request->status                = CHIMERA_VFS_OK;
+            request->complete(request);
+            return;
+        }
+    }
+
     /* Enforce the caller's type assertion (RMDIR/ISDIR vs REMOVE/ISNOTDIR);
      * neither flag removes whichever kind is present.  Capture the type
      * before releasing the handles below -- the release invalidates `inode`. */

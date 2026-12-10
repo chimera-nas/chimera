@@ -221,15 +221,16 @@ chimera_smb_durable_doc_open_parent_cb(
     ctx->parent_handle = oh;
     chimera_vfs_remove_at_match_fh(ctx->vfs_thread, &ctx->doc_info.cred, oh,
                                    ctx->doc_info.name, ctx->doc_info.name_len,
-                                   ctx->file_fh, ctx->file_fh_len, 0, 0,
+                                   ctx->file_fh, ctx->file_fh_len, 0, 0, 0,
                                    NULL, /* parent_lease_skip */
                                    chimera_smb_durable_doc_remove_cb, ctx);
 } /* chimera_smb_durable_doc_open_parent_cb */
 
 /*
- * Release a parked durable open's VFS handle honoring delete-on-close: if the
- * handle was delete-pending (a DELETE_ON_CLOSE durable handle whose last close
- * is this teardown), the file is unlinked asynchronously (no request needed).
+ * Drain a parked durable open's claims and locks and release its VFS handle
+ * honoring delete-on-close: if the handle was delete-pending (a
+ * DELETE_ON_CLOSE durable handle whose last close is this teardown), the file
+ * is unlinked asynchronously (no request needed).
  * Requires a live event-loop pump, so it must NOT be used on the shutdown drain.
  */
 static void
@@ -241,21 +242,19 @@ chimera_smb_durable_release_handle(
     struct chimera_vfs_doc_info     doc_info;
     uint8_t                         file_fh[CHIMERA_VFS_FH_SIZE];
     int                             file_fh_len;
-    int                             need_doc;
-
-    if (!open_file->handle) {
-        return;
-    }
 
     /* Capture the target file's FH before release_doc clears the handle, so the
      * async unlink below is inode-scoped (see struct chimera_smb_durable_doc). */
-    file_fh_len = open_file->handle->fh_len;
-    memcpy(file_fh, open_file->handle->fh, file_fh_len);
+    file_fh_len = 0;
+    if (open_file->handle) {
+        file_fh_len = open_file->handle->fh_len;
+        memcpy(file_fh, open_file->handle->fh, file_fh_len);
+    }
 
-    need_doc          = chimera_vfs_release_doc(thread->vfs_thread, open_file->handle, &doc_info);
-    open_file->handle = NULL;
-
-    if (!need_doc || doc_info.parent_fh_len == 0) {
+    /* Nothing to remove here when the handle was not armed, or when another
+     * SMB open still holds the file: the delete is then left for the last of
+     * them. */
+    if (!chimera_smb_open_file_drain_release_doc(thread, open_file, &doc_info)) {
         return;
     }
 
@@ -306,7 +305,6 @@ chimera_smb_durable_purge_parked(
         return false;
     }
 
-    chimera_smb_open_file_drain_locks(thread, open_file);
     chimera_smb_durable_release_handle(thread, open_file);
     chimera_smb_open_file_free(thread, open_file);
     return true;
@@ -788,7 +786,6 @@ chimera_smb_durable_sweep(struct chimera_server_smb_thread *thread)
         chimera_smb_debug("durable: reaping expired handle pid=%lx '%.*s'",
                           open_file->file_id.pid, open_file->name_len, open_file->name);
 
-        chimera_smb_open_file_drain_locks(thread, open_file);
         /* Grace-timer reap honors delete-on-close (a DELETE_ON_CLOSE durable
          * handle whose last close is this expiry unlinks the file). */
         chimera_smb_durable_release_handle(thread, open_file);

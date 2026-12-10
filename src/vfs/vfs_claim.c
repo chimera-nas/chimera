@@ -78,6 +78,7 @@ chimera_vfs_state_destroy(struct chimera_vfs_state *state)
             while (file) {
                 next = file->bucket_next;
                 evpl_mutex_destroy(&file->lock);
+                free(file->delete_record);
                 free(file);
                 file = next;
             }
@@ -264,6 +265,9 @@ chimera_vfs_state_put(
     evpl_mutex_unlock(&shard->lock);
 
     evpl_mutex_destroy(&file->lock);
+    /* A delete nobody took: its last SMB open left by a release that could
+     * not report it, or a stream holder outlived every SMB open. */
+    free(file->delete_record);
     free(file);
 } /* chimera_vfs_state_put */
 
@@ -320,12 +324,127 @@ chimera_vfs_state_set_delete_pending(struct chimera_vfs_file_state *file)
 SYMBOL_EXPORT void
 chimera_vfs_state_clear_delete_pending(struct chimera_vfs_file_state *file)
 {
+    struct chimera_vfs_delete_record *record;
+
     if (file) {
         evpl_mutex_lock(&file->lock);
         file->delete_pending = 0;
+        /* The disposition was cleared, or the removal has run: either way
+         * no delete is owed any more. */
+        record              = file->delete_record;
+        file->delete_record = NULL;
         evpl_mutex_unlock(&file->lock);
+        free(record);
     }
 } /* chimera_vfs_state_clear_delete_pending */
+
+/* Does anything other than `self` keep a delete-on-close file in place?  An
+ * SMB open does, attribute-only ones included, and so does a stream holder.
+ * An NFSv4 OPEN or a share probe does not: nothing would ever perform the
+ * removal on its release.  Called with file->lock held. */
+static bool
+chimera_vfs_state_delete_held_locked(
+    struct chimera_vfs_file_state  *file,
+    const struct chimera_vfs_claim *self)
+{
+    struct chimera_vfs_claim *cur;
+
+    if (file->stream_holders > 0) {
+        return true;
+    }
+    for (cur = file->claims[CHIMERA_CLAIM_CLASS_ACCESS]; cur; cur = cur->next) {
+        if (cur == self) {
+            continue;
+        }
+        if (cur->construct == CHIMERA_CONSTRUCT_SMB_OPEN ||
+            cur->construct == CHIMERA_CONSTRUCT_SMB_OPEN_INERT) {
+            return true;
+        }
+    }
+    return false;
+} /* chimera_vfs_state_delete_held_locked */
+
+SYMBOL_EXPORT bool
+chimera_vfs_state_delete_post(
+    struct chimera_vfs_file_state  *file,
+    const struct chimera_vfs_claim *self,
+    const struct chimera_vfs_cred  *cred,
+    const uint8_t                  *parent_fh,
+    uint16_t                        parent_fh_len,
+    const char                     *name,
+    uint16_t                        name_len)
+{
+    struct chimera_vfs_delete_record *record, *stale;
+    bool                              held;
+
+    if (!file) {
+        return false;
+    }
+
+    chimera_vfs_abort_if(parent_fh_len > CHIMERA_VFS_FH_SIZE ||
+                         name_len > CHIMERA_VFS_NAME_MAX,
+                         "delete record does not fit its parent handle or name");
+
+    record                = calloc(1, sizeof(*record));
+    record->cred          = *cred;
+    record->parent_fh_len = parent_fh_len;
+    record->name_len      = name_len;
+    memcpy(record->parent_fh, parent_fh, parent_fh_len);
+    memcpy(record->name, name, name_len);
+
+    evpl_mutex_lock(&file->lock);
+    stale = file->delete_record;
+    held  = chimera_vfs_state_delete_held_locked(file, self);
+    if (held) {
+        file->delete_record  = record;
+        file->delete_pending = 1;
+        record               = NULL;
+    } else {
+        file->delete_record = NULL;
+    }
+    evpl_mutex_unlock(&file->lock);
+
+    free(stale);
+    free(record);
+    return held;
+} /* chimera_vfs_state_delete_post */
+
+SYMBOL_EXPORT void
+chimera_vfs_state_delete_repath(
+    struct chimera_vfs_file_state *file,
+    const uint8_t                 *old_parent_fh,
+    uint16_t                       old_parent_fh_len,
+    const char                    *old_name,
+    uint16_t                       old_name_len,
+    const uint8_t                 *parent_fh,
+    uint16_t                       parent_fh_len,
+    const char                    *name,
+    uint16_t                       name_len)
+{
+    struct chimera_vfs_delete_record *record;
+
+    if (!file) {
+        return;
+    }
+
+    chimera_vfs_abort_if(parent_fh_len > CHIMERA_VFS_FH_SIZE ||
+                         name_len > CHIMERA_VFS_NAME_MAX,
+                         "delete record does not fit its parent handle or name");
+
+    evpl_mutex_lock(&file->lock);
+    record = file->delete_record;
+    if (record &&
+        record->parent_fh_len == old_parent_fh_len &&
+        record->name_len == old_name_len &&
+        memcmp(record->parent_fh, old_parent_fh, old_parent_fh_len) == 0 &&
+        memcmp(record->name, old_name, old_name_len) == 0) {
+        record->parent_fh_len = parent_fh_len;
+        record->name_len      = name_len;
+        memcpy(record->parent_fh, parent_fh, parent_fh_len);
+        memcpy(record->name, name, name_len);
+    }
+    evpl_mutex_unlock(&file->lock);
+} /* chimera_vfs_state_delete_repath */
 
 SYMBOL_EXPORT bool
 chimera_vfs_state_is_delete_pending(struct chimera_vfs_file_state *file)
@@ -1876,12 +1995,13 @@ chimera_vfs_claim_grant_release_locked(struct chimera_vfs_claim_grant *grant)
 
 static bool
 chimera_vfs_claim_release_common(
-    struct chimera_vfs_state        *state,
-    struct chimera_vfs_file_state   *file,
-    struct chimera_vfs_claim        *claim,
-    struct chimera_vfs_claim_grant  *grant,
-    bool                             pump,
-    struct chimera_vfs_release_wait *wait)
+    struct chimera_vfs_state          *state,
+    struct chimera_vfs_file_state     *file,
+    struct chimera_vfs_claim          *claim,
+    struct chimera_vfs_claim_grant    *grant,
+    bool                               pump,
+    struct chimera_vfs_release_wait   *wait,
+    struct chimera_vfs_delete_record **r_delete)
 {
     uint64_t token;
     bool     last   = false;
@@ -1893,6 +2013,18 @@ chimera_vfs_claim_release_common(
     evpl_mutex_lock(&file->lock);
     if (claim->file == file) {
         chimera_vfs_claim_unlink_locked(file, claim);
+    }
+    if (r_delete) {
+        /* An SMB open is leaving.  If it was the last thing holding a file
+         * with a delete owed, the removal is this caller's: decided in the
+         * same critical section as the unlink, so of two opens leaving at
+         * once exactly one gets the record. */
+        *r_delete = NULL;
+        if (file->delete_record &&
+            !chimera_vfs_state_delete_held_locked(file, NULL)) {
+            *r_delete           = file->delete_record;
+            file->delete_record = NULL;
+        }
     }
     if (grant) {
         last = chimera_vfs_claim_grant_release_locked(grant);
@@ -1927,8 +2059,23 @@ chimera_vfs_claim_release_open(
     struct chimera_vfs_claim_grant *grant)
 {
     (void) chimera_vfs_claim_release_common(state, file, claim, grant, true,
-                                            NULL);
+                                            NULL, NULL);
 } /* chimera_vfs_claim_release_open */
+
+SYMBOL_EXPORT struct chimera_vfs_delete_record *
+chimera_vfs_claim_release_smb_open(
+    struct chimera_vfs_state       *state,
+    struct chimera_vfs_file_state  *file,
+    struct chimera_vfs_claim       *claim,
+    struct chimera_vfs_claim_grant *grant,
+    bool                            pump)
+{
+    struct chimera_vfs_delete_record *record = NULL;
+
+    (void) chimera_vfs_claim_release_common(state, file, claim, grant, pump,
+                                            NULL, &record);
+    return record;
+} /* chimera_vfs_claim_release_smb_open */
 
 SYMBOL_EXPORT void
 chimera_vfs_claim_release(
@@ -1937,7 +2084,7 @@ chimera_vfs_claim_release(
     struct chimera_vfs_claim      *claim)
 {
     (void) chimera_vfs_claim_release_common(state, file, claim, NULL, true,
-                                            NULL);
+                                            NULL, NULL);
 } /* chimera_vfs_claim_release */
 
 SYMBOL_EXPORT bool
@@ -1948,7 +2095,7 @@ chimera_vfs_claim_release_ranged_wait(
     struct chimera_vfs_release_wait *wait)
 {
     return chimera_vfs_claim_release_common(state, file, claim, NULL, true,
-                                            wait);
+                                            wait, NULL);
 } /* chimera_vfs_claim_release_ranged_wait */
 
 SYMBOL_EXPORT void
@@ -1958,7 +2105,7 @@ chimera_vfs_claim_release_nopump(
     struct chimera_vfs_claim      *claim)
 {
     (void) chimera_vfs_claim_release_common(state, file, claim, NULL, false,
-                                            NULL);
+                                            NULL, NULL);
 } /* chimera_vfs_claim_release_nopump */
 
 SYMBOL_EXPORT void

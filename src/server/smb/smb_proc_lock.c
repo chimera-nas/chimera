@@ -140,14 +140,24 @@ struct chimera_smb_lock_entry {
  * claim is still unlinked -- the open is freed right after, and the VFS
  * close thread walks the claim lists during its own shutdown pass -- but
  * no waiter is woken, since none has a connection left to answer. */
+/* Every SMB open claim this open holds is released here, so this is also
+ * where a file's last SMB open goes away: if a delete is owed on the file
+ * (its delete-on-close open left earlier, chimera_smb_open_file_release_doc),
+ * the release hands the record back and *owed reports it, with the file-state
+ * reference that went with the claim.  The caller removes the name. */
 static void
 chimera_smb_open_file_drain_claims(
     struct chimera_server_smb_thread *thread,
     struct chimera_smb_open_file     *open_file,
-    bool                              pump)
+    bool                              pump,
+    struct chimera_smb_owed_delete   *owed)
 {
-    struct chimera_smb_lock_entry *entry, *tmp;
-    struct chimera_vfs_state      *vfs_state = thread->vfs_thread->vfs->vfs_state;
+    struct chimera_smb_lock_entry    *entry, *tmp;
+    struct chimera_vfs_state         *vfs_state = thread->vfs_thread->vfs->vfs_state;
+    struct chimera_vfs_delete_record *record;
+
+    owed->record     = NULL;
+    owed->file_state = NULL;
 
     /* A pending CREATE can resume as soon as the share reservation is removed.
      * Drop the cache grant in the same critical section, so that CREATE cannot
@@ -156,25 +166,36 @@ chimera_smb_open_file_drain_claims(
     if (open_file->grant) {
         chimera_smb_grant_remove_member(open_file->grant, open_file);
     }
+    record = NULL;
     if (!pump) {
         if (open_file->share_lease_inserted) {
-            chimera_vfs_claim_release_nopump(vfs_state, open_file->share_file_state,
-                                             &open_file->share_lease);
+            record = chimera_vfs_claim_release_smb_open(vfs_state,
+                                                        open_file->share_file_state,
+                                                        &open_file->share_lease,
+                                                        NULL, false /*pump*/);
             open_file->share_lease_inserted = false;
         }
         if (open_file->grant) {
             chimera_vfs_claim_grant_release(vfs_state, open_file->grant, false /*pump*/);
         }
     } else if (open_file->share_lease_inserted) {
-        chimera_vfs_claim_release_open(vfs_state, open_file->share_file_state,
-                                       &open_file->share_lease, open_file->grant);
+        record = chimera_vfs_claim_release_smb_open(vfs_state,
+                                                    open_file->share_file_state,
+                                                    &open_file->share_lease,
+                                                    open_file->grant, true /*pump*/);
         open_file->share_lease_inserted = false;
     } else if (open_file->grant) {
         chimera_vfs_claim_grant_release(vfs_state, open_file->grant, true /*pump*/);
     }
     open_file->grant                  = NULL;
     open_file->caching_lease_inserted = false;
-    if (open_file->share_file_state) {
+    if (record) {
+        /* The reference travels with the record: the file stays delete-pending
+         * until the removal has run. */
+        owed->record                = record;
+        owed->file_state            = open_file->share_file_state;
+        open_file->share_file_state = NULL;
+    } else if (open_file->share_file_state) {
         chimera_vfs_state_put(vfs_state, open_file->share_file_state);
         open_file->share_file_state = NULL;
     }
@@ -182,15 +203,22 @@ chimera_smb_open_file_drain_claims(
     /* A named stream's file-level DELETE reservation on the base file's state
      * (smb2.streams.delete). */
     if (open_file->base_share_lease_inserted) {
-        if (pump) {
-            chimera_vfs_claim_release(vfs_state, open_file->base_share_file_state,
-                                      &open_file->base_share_lease);
-        } else {
-            chimera_vfs_claim_release_nopump(vfs_state, open_file->base_share_file_state,
-                                             &open_file->base_share_lease);
-        }
+        /* The stream holder goes first: it would otherwise still count as a
+         * holder of the base file when the reservation's release looks for
+         * one, and the base file's deferred removal would never run. */
         chimera_vfs_state_stream_holder_dec(open_file->base_share_file_state);
+        record = chimera_vfs_claim_release_smb_open(vfs_state,
+                                                    open_file->base_share_file_state,
+                                                    &open_file->base_share_lease,
+                                                    NULL, pump);
         open_file->base_share_lease_inserted = false;
+        if (record) {
+            chimera_smb_abort_if(owed->record,
+                                 "one open released the last claim on two files with a delete owed");
+            owed->record                     = record;
+            owed->file_state                 = open_file->base_share_file_state;
+            open_file->base_share_file_state = NULL;
+        }
     }
     if (open_file->base_share_file_state) {
         chimera_vfs_state_put(vfs_state, open_file->base_share_file_state);
@@ -232,11 +260,25 @@ chimera_smb_open_file_drain_claims(
 } /* chimera_smb_open_file_drain_claims */
 
 SYMBOL_EXPORT void
+chimera_smb_open_file_drain_locks_owed(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_open_file     *open_file,
+    struct chimera_smb_owed_delete   *owed)
+{
+    chimera_smb_open_file_drain_claims(thread, open_file, true, owed);
+} /* chimera_smb_open_file_drain_locks_owed */
+
+SYMBOL_EXPORT void
 chimera_smb_open_file_drain_locks(
     struct chimera_server_smb_thread *thread,
     struct chimera_smb_open_file     *open_file)
 {
-    chimera_smb_open_file_drain_claims(thread, open_file, true);
+    struct chimera_smb_owed_delete owed;
+
+    chimera_smb_open_file_drain_claims(thread, open_file, true, &owed);
+    if (owed.record) {
+        chimera_smb_owed_delete_unlink(thread, &owed, NULL);
+    }
 } /* chimera_smb_open_file_drain_locks */
 
 SYMBOL_EXPORT void
@@ -244,7 +286,16 @@ chimera_smb_open_file_drain_locks_nopump(
     struct chimera_server_smb_thread *thread,
     struct chimera_smb_open_file     *open_file)
 {
-    chimera_smb_open_file_drain_claims(thread, open_file, false);
+    struct chimera_smb_owed_delete owed;
+
+    chimera_smb_open_file_drain_claims(thread, open_file, false, &owed);
+    if (owed.record) {
+        /* Shutdown: no event loop is left to run a removal on, so the delete
+         * is dropped and the file stays. */
+        free(owed.record);
+        chimera_vfs_state_put(thread->vfs_thread->vfs->vfs_state,
+                              owed.file_state);
+    }
 } /* chimera_smb_open_file_drain_locks_nopump */
 
 int

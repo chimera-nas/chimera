@@ -1309,7 +1309,7 @@ chimera_linux_remove_at(
     struct chimera_vfs_request *request,
     void                       *private_data)
 {
-    int   fd, rc;
+    int   fd, rc, child_rc;
     char *scratch = (char *) request->plugin_data;
 
     TERM_STR(fullname, request->remove_at.name, request->remove_at.namelen, scratch);
@@ -1320,11 +1320,15 @@ chimera_linux_remove_at(
      * dispatch in vfs_proc_remove_at needs va_mode to distinguish
      * file vs directory removals.  The fstatat happens BEFORE
      * unlinkat below, so the path is still resolvable. */
-    chimera_linux_map_child_attrs(CHIMERA_VFS_FH_MAGIC_LINUX,
-                                  request,
-                                  &request->remove_at.r_removed_attr,
-                                  fd,
-                                  fullname);
+    child_rc = chimera_linux_map_child_attrs(CHIMERA_VFS_FH_MAGIC_LINUX,
+                                             request,
+                                             &request->remove_at.r_removed_attr,
+                                             fd,
+                                             fullname);
+
+    if (chimera_linux_remove_at_unmatched(request, child_rc)) {
+        return;
+    }
 
     rc = chimera_setup_credential(request->cred, NULL);
     if (rc != 0) {

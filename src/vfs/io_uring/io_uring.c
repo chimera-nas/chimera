@@ -2251,7 +2251,7 @@ chimera_io_uring_remove_at(
     void                       *private_data)
 {
     struct chimera_io_uring_thread *thread = private_data;
-    int                             fd, rc;
+    int                             fd, rc, child_rc;
     char                           *scratch = (char *) request->plugin_data;
 
     --thread->inflight;
@@ -2263,11 +2263,15 @@ chimera_io_uring_remove_at(
     /* Get the file handle before removing, so VFS can invalidate attribute cache */
     request->remove_at.r_removed_attr.va_req_mask = CHIMERA_VFS_ATTR_FH;
 
-    chimera_linux_map_child_attrs(CHIMERA_VFS_FH_MAGIC_IO_URING,
-                                  request,
-                                  &request->remove_at.r_removed_attr,
-                                  fd,
-                                  fullname);
+    child_rc = chimera_linux_map_child_attrs(CHIMERA_VFS_FH_MAGIC_IO_URING,
+                                             request,
+                                             &request->remove_at.r_removed_attr,
+                                             fd,
+                                             fullname);
+
+    if (chimera_linux_remove_at_unmatched(request, child_rc)) {
+        return;
+    }
 
     rc = chimera_setup_credential(request->cred, NULL);
     if (rc != 0) {

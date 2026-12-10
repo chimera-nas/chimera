@@ -25,8 +25,12 @@ static void chimera_smb_set_info_rename_check_dest_callback(
     struct chimera_vfs_attrs *dir_attr,
     void                     *private_data);
 
-/* The new path a rename gives every open of the file. */
+/* The link a rename moves (old_*) and where it moves it to. */
 struct chimera_smb_rename_path {
+    uint32_t old_parent_fh_len;
+    uint8_t  old_parent_fh[CHIMERA_VFS_FH_SIZE];
+    uint32_t old_name_len;
+    char     old_name[SMB_FILENAME_MAX];
     uint32_t parent_fh_len;
     uint8_t  parent_fh[CHIMERA_VFS_FH_SIZE];
     uint32_t name_len;
@@ -48,13 +52,26 @@ chimera_smb_rename_repath(
 } /* chimera_smb_rename_repath */
 
 /* Runs under the file state's lock (chimera_vfs_claim_foreach_smb_open), so it
- * writes fields and nothing else. */
+ * writes fields and nothing else.  Only an open made through the link that was
+ * renamed follows it: one made through another hard link of the file still
+ * names a link that is there. */
 static void
 chimera_smb_rename_repath_cb(
     void *smb_open_file,
     void *private_data)
 {
-    chimera_smb_rename_repath(smb_open_file, private_data);
+    struct chimera_smb_open_file         *open_file = smb_open_file;
+    const struct chimera_smb_rename_path *p         = private_data;
+
+    if (open_file->parent_fh_len != p->old_parent_fh_len ||
+        open_file->name_len != p->old_name_len ||
+        memcmp(open_file->parent_fh, p->old_parent_fh,
+               p->old_parent_fh_len) != 0 ||
+        memcmp(open_file->name, p->old_name, p->old_name_len) != 0) {
+        return;
+    }
+
+    chimera_smb_rename_repath(open_file, p);
 } /* chimera_smb_rename_repath_cb */
 
 static void
@@ -81,15 +98,23 @@ chimera_smb_set_info_rename_callback(
          * plainly there); if another file later takes the old name, that
          * sibling's delete-on-close unlinks IT.
          *
-         * So update every open of this file, not just this one.  The claim
-         * layer is where that set lives -- each SMB open registers an ACCESS
-         * claim on the file and points it back at itself -- and it spans
-         * sessions and trees, which the SMB layer's own per-tree open-file
-         * hashes cannot. */
+         * So update every open of this file made through the renamed link,
+         * not just this one.  The claim layer is where that set lives -- each
+         * SMB open registers an ACCESS claim on the file and points it back at
+         * itself -- and it spans sessions and trees, which the SMB layer's own
+         * per-tree open-file hashes cannot.  An open made through another
+         * hard link keeps its path: that link is still there, and a delete
+         * armed through it is to remove it, not the renamed one. */
         struct chimera_vfs_open_handle *new_parent = rename_info->new_parent_handle
                                                      ? rename_info->new_parent_handle
                                                      : request->set_info.parent_handle;
         struct chimera_smb_rename_path  newpath;
+
+        newpath.old_parent_fh_len = open_file->parent_fh_len;
+        memcpy(newpath.old_parent_fh, open_file->parent_fh,
+               open_file->parent_fh_len);
+        newpath.old_name_len = open_file->name_len;
+        memcpy(newpath.old_name, open_file->name, open_file->name_len);
 
         newpath.parent_fh_len = open_file->parent_fh_len;
         memcpy(newpath.parent_fh, open_file->parent_fh,
@@ -112,6 +137,17 @@ chimera_smb_set_info_rename_callback(
         chimera_vfs_claim_foreach_smb_open(open_file->share_file_state,
                                            chimera_smb_rename_repath_cb,
                                            &newpath);
+
+        /* And the delete an open that has already gone left to be performed
+         * at the file's last close, if it was armed through this link. */
+        chimera_vfs_state_delete_repath(open_file->share_file_state,
+                                        newpath.old_parent_fh,
+                                        newpath.old_parent_fh_len,
+                                        newpath.old_name,
+                                        newpath.old_name_len,
+                                        newpath.parent_fh,
+                                        newpath.parent_fh_len,
+                                        newpath.name, newpath.name_len);
 
         /* Sharing reservations are VFS claims keyed by the file handle, so
          * they survive a rename without re-keying. Do not touch the legacy
@@ -739,6 +775,24 @@ chimera_smb_set_info_rename_check_dest_callback(
              * replace an empty directory, so the POSIX rename mode keeps
              * that. */
             status = SMB2_STATUS_ACCESS_DENIED;
+        } else if (attr->va_set_mask & CHIMERA_VFS_ATTR_FH) {
+            /* A destination that is delete-pending -- marked for deletion
+             * while an open still holds it -- is not replaced either
+             * (MS-FSA 2.1.5.15.12: TargetLink.IsDeleted). */
+            struct chimera_vfs_state      *vfs_state =
+                request->compound->thread->vfs_thread->vfs->vfs_state;
+            struct chimera_vfs_file_state *fs =
+                chimera_vfs_state_get(vfs_state, attr->va_fh, attr->va_fh_len,
+                                      chimera_vfs_hash(attr->va_fh,
+                                                       attr->va_fh_len),
+                                      false);
+
+            if (fs) {
+                if (chimera_vfs_state_is_delete_pending(fs)) {
+                    status = SMB2_STATUS_DELETE_PENDING;
+                }
+                chimera_vfs_state_put(vfs_state, fs);
+            }
         }
 
         if (status != SMB2_STATUS_SUCCESS) {

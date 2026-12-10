@@ -47,6 +47,8 @@ struct chimera_vfs_request;
 #define CHIMERA_VFS_STATE_NUM_SHARDS    1024
 #define CHIMERA_VFS_STATE_INITIAL_SLOTS 16
 
+struct chimera_vfs_delete_record;
+
 struct chimera_vfs_file_state {
     uint8_t                             fh[CHIMERA_VFS_FH_SIZE];
     uint8_t                             fh_len;
@@ -115,6 +117,8 @@ struct chimera_vfs_file_state {
      * verbatim: honest protocol bookkeeping, not arbitration. */
     uint8_t                             delete_pending;
     uint32_t                            stream_holders;
+    /* A delete owed on this file, or NULL (chimera_vfs_state_delete_post). */
+    struct chimera_vfs_delete_record   *delete_record;
 
     uint32_t                            refcount;
     struct chimera_vfs_file_state      *bucket_next;
@@ -476,6 +480,23 @@ chimera_vfs_claim_release_open(
     struct chimera_vfs_file_state  *file,
     struct chimera_vfs_claim       *claim,
     struct chimera_vfs_claim_grant *grant);
+
+/* Release an SMB open's share claim, as chimera_vfs_claim_release_open does
+ * (grant may be NULL; pump = false leaves waiters asleep, for shutdown).
+ *
+ * If this leaves the file without a holder and a delete is owed on it
+ * (chimera_vfs_state_delete_post), the record is detached under the same lock
+ * hold as the claim and returned.  The caller then owns it: it removes the
+ * name, calls chimera_vfs_state_clear_delete_pending whatever the outcome, and
+ * frees the record.  The file stays delete-pending until then.  Returns NULL
+ * when nothing is owed by this caller. */
+SYMBOL_EXPORT struct chimera_vfs_delete_record *
+chimera_vfs_claim_release_smb_open(
+    struct chimera_vfs_state       *state,
+    struct chimera_vfs_file_state  *file,
+    struct chimera_vfs_claim       *claim,
+    struct chimera_vfs_claim_grant *grant,
+    bool                            pump);
 
 /* Shrink an inserted ACCESS claim's masks in place (truncating-open W drop,
  * OPEN_DOWNGRADE).  Never conflicts; pumps waiters. */
@@ -1037,6 +1058,55 @@ chimera_vfs_state_clear_delete_pending(
 SYMBOL_EXPORT bool
 chimera_vfs_state_is_delete_pending(
     struct chimera_vfs_file_state *file);
+
+/* A delete owed on a file.  The SMB open that armed delete-on-close posts one
+ * when it goes away while another SMB open still holds the file; the release
+ * of the file's last SMB open takes it and removes the name.  name is not
+ * NUL-terminated. */
+struct chimera_vfs_delete_record {
+    struct chimera_vfs_cred cred;
+    uint16_t                parent_fh_len;
+    uint16_t                name_len;
+    uint8_t                 parent_fh[CHIMERA_VFS_FH_SIZE];
+    char                    name[CHIMERA_VFS_NAME_MAX];
+};
+
+/* The open that armed delete-on-close is going away.  `self` is its own share
+ * claim if that is still linked, else NULL.  A holder is an SMB open claim
+ * (data or attribute-only) or a stream holder; an NFSv4 OPEN is not one.
+ *
+ * A record already posted is freed first.  With no holder other than `self`,
+ * returns false: nothing is stored, delete-pending is left as it is, and the
+ * caller removes the name itself.  Otherwise a copy of the arguments is
+ * stored, the file becomes delete-pending, and true is returned: the removal
+ * now belongs to whoever releases the last SMB open claim
+ * (chimera_vfs_claim_release_smb_open).  A NULL file returns false. */
+SYMBOL_EXPORT bool
+chimera_vfs_state_delete_post(
+    struct chimera_vfs_file_state  *file,
+    const struct chimera_vfs_claim *self,
+    const struct chimera_vfs_cred  *cred,
+    const uint8_t                  *parent_fh,
+    uint16_t                        parent_fh_len,
+    const char                     *name,
+    uint16_t                        name_len);
+
+/* The link (old_parent_fh, old_name) of the file was renamed to (parent_fh,
+ * name).  A posted record that names that link now names the new one.  A
+ * record on another link of the file is left as it is: a delete is armed on
+ * the link it was opened through (MS-FSA Open.Link), and renaming one hard
+ * link does not move it.  Does nothing when no record is posted. */
+SYMBOL_EXPORT void
+chimera_vfs_state_delete_repath(
+    struct chimera_vfs_file_state *file,
+    const uint8_t                 *old_parent_fh,
+    uint16_t                       old_parent_fh_len,
+    const char                    *old_name,
+    uint16_t                       old_name_len,
+    const uint8_t                 *parent_fh,
+    uint16_t                       parent_fh_len,
+    const char                    *name,
+    uint16_t                       name_len);
 
 SYMBOL_EXPORT void
 chimera_vfs_state_stream_holder_inc(
