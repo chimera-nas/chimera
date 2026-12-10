@@ -271,17 +271,21 @@ hp_tick_cb(
     ((struct hp_tick *) timer)->ticks++;
 } /* hp_tick_cb */
 
-/* Pump the client's event loop for `ms` milliseconds. */
+/* Pump the client's event loop for `ms` milliseconds of wall time.  The timer
+ * only wakes the loop; the elapsed time is read from the clock, because a
+ * platform whose timers are coarser than a millisecond fires fewer ticks than
+ * the time that passed. */
 static void
 hp_pump(
     struct mbt_env *env,
     int             ms)
 {
     struct hp_tick t;
+    uint64_t       start = now_ms();
 
     t.ticks = 0;
     evpl_add_timer(env->evpl, &t.timer, hp_tick_cb, 1000);
-    while (t.ticks < ms) {
+    while (now_ms() - start < (uint64_t) ms) {
         evpl_continue(env->evpl);
     }
     evpl_remove_timer(env->evpl, &t.timer);
