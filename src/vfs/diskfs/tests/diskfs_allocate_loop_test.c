@@ -38,9 +38,9 @@
  *      buffer, which aborted the commit thread
  */
 #include <inttypes.h>
-#include <pthread.h>
 #include <time.h>
 #include "diskfs_test_harness.h"
+#include "common/thread.h"
 
 #define BLOCK      4096ULL
 #define MIB        (1024ULL * 1024)
@@ -603,18 +603,18 @@ main(
     int    argc,
     char **argv)
 {
-    pthread_attr_t attr;
-    pthread_t      tid;
+    evpl_native_thread_attr_t attr;
+    evpl_native_thread_t      tid;
 
     (void) argc;
     (void) argv;
     setvbuf(stdout, NULL, _IONBF, 0);
 
-    assert(pthread_attr_init(&attr) == 0);
-    assert(pthread_attr_setstacksize(&attr, TEST_STACK) == 0);
-    assert(pthread_create(&tid, &attr, run_tests, NULL) == 0);
-    assert(pthread_join(tid, NULL) == 0);
-    pthread_attr_destroy(&attr);
+    assert(evpl_native_thread_attr_init(&attr) == 0);
+    assert(evpl_native_thread_attr_setstacksize(&attr, TEST_STACK) == 0);
+    assert(evpl_native_thread_create(&tid, &attr, run_tests, NULL) == 0);
+    assert(evpl_native_thread_join(tid, NULL) == 0);
+    evpl_native_thread_attr_destroy(&attr);
     puts("PASS");
     return 0;
 } /* main */
