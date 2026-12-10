@@ -319,12 +319,53 @@ chimera_nfs4_compound_process(
             return;
         }
 
-        rc = shared->nfs_v4.send_reply_NFSPROC4_COMPOUND(
-            thread->evpl,
-            NULL,
-            &req->res_compound,
-            req->encoding);
-        chimera_nfs_abort_if(rc, "Failed to send RPC2 reply");
+        if (nfs4_replay_hold_begin(req, marshall_length_COMPOUND4res(
+                                       &req->res_compound))) {
+            /* A cachethis reply on a persistent session: encode it here, as the
+             * generated send-reply does, so it can be stored in the slot and
+             * kept until its record is written. */
+            struct evpl_iovec *msg_iov;
+            struct evpl_iovec  iov;
+            uint32_t           reserve = req->encoding->program->reserve;
+            int                msg_niov = 260, niov, len;
+
+            msg_iov = xdr_dbuf_alloc_space(sizeof(*msg_iov) * 260,
+                                           req->encoding->dbuf);
+            chimera_nfs_abort_if(!msg_iov, "Failed to send RPC2 reply");
+            niov = evpl_iovec_reserve(thread->evpl, 128 * 1024, 8, 1, &iov);
+            chimera_nfs_abort_if(niov != 1, "Failed to send RPC2 reply");
+            /* No write chunk: the stored bytes carry the whole reply inline,
+             * which is what a replay sends. */
+            len = marshall_COMPOUND4res(&req->res_compound, &iov, msg_iov,
+                                        &msg_niov, NULL, reserve);
+            chimera_nfs_abort_if(len < 0, "Failed to send RPC2 reply");
+            xdr_iovec_set_len(&iov, len + reserve);
+            evpl_iovec_commit(thread->evpl, 0, &iov, 1);
+            evpl_iovec_release(thread->evpl, &iov);
+
+            if (nfs4_replay_hold_reply(req, msg_iov, msg_niov, len)) {
+                /* Kept: the reply goes out, and the request is freed, when the
+                 * record write completes or its deadline passes. */
+                return;
+            }
+
+            /* Not held after all (the session stopped being ACTIVE, an
+             * allocation failed, or the session-wide byte cap was crossed by
+             * another thread since nfs4_replay_hold_begin measured it): send
+             * the encoded message now.  The write chunk is empty here because
+             * the reply was encoded inline above (the stored form must carry
+             * the whole reply); a reply that was over the caps when measured
+             * never reaches this path, it takes the generated send below. */
+            evpl_rpc2_send_reply_dispatch(thread->evpl, req->encoding, NULL,
+                                          msg_iov, msg_niov, len);
+        } else {
+            rc = shared->nfs_v4.send_reply_NFSPROC4_COMPOUND(
+                thread->evpl,
+                NULL,
+                &req->res_compound,
+                req->encoding);
+            chimera_nfs_abort_if(rc, "Failed to send RPC2 reply");
+        }
 
         /* Advance the SEQUENCE replay slot to CACHED/COMPLETED.  Must
          * run *after* send_reply because the reply-capture callback
