@@ -173,6 +173,11 @@ target_include_directories(test_replay_slot PRIVATE
     ${NFS_COMMON_INCLUDE_DIR})
 target_link_libraries(test_replay_slot chimera_vfs chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
 add_dependencies(test_replay_slot chimera_nfs_common)
+# Built from the NFS server's own sources rather than linked against it, so
+# the server's exported data (the persistent reply cache's test hooks) is
+# defined here, and must be declared as the library declares it: dllexport, not
+# dllimport.
+target_compile_definitions(test_replay_slot PRIVATE CHIMERA_NFS_BUILD)
 # Quick tier: it holds the only direct checks for the may_cache gate and the
 # admission back-out, so the merge gate must run it.
 set(CHIMERA_TEST_TIER quick)
@@ -206,6 +211,8 @@ target_link_libraries(test_session_lifetime_trace
     chimera_vfs chimera_common evpl evpl_rpc2 jansson
     ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
 add_dependencies(test_session_lifetime_trace chimera_nfs_common)
+# Same as test_replay_slot: it defines the server's exported test hooks.
+target_compile_definitions(test_session_lifetime_trace PRIVATE CHIMERA_NFS_BUILD)
 
 # Cross-reboot persistence: record (de)serialization + cold-start session/slot
 # reconstruction.  Compiles the production source straight in (the persist /
