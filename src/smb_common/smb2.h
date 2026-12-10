@@ -1157,7 +1157,7 @@ typedef uint8_t smb2_guid[SMB2_GUID_SIZE];
 #define SMB2_FILE_ALTERNATE_NAME_INFO               0x15
 #define SMB2_FILE_STREAM_INFO                       0x16
 #define SMB2_FILE_PIPE_INFO                         0x17
-#define SMB2_FILE_COMPRESSION_INFO                  0x0C
+#define SMB2_FILE_COMPRESSION_INFO                  0x1C
 #define SMB2_FILE_NETWORK_OPEN_INFO                 0x22
 #define SMB2_FILE_ATTRIBUTE_TAG_INFO                0x23
 #define SMB2_FILE_NORMALIZED_NAME_INFO              0x30

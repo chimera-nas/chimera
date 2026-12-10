@@ -157,7 +157,7 @@ QueryFileInformationTestCaseS12,green,
 QueryFileInformationTestCaseS14,green,
 QueryFileInformationTestCaseS16,green,
 QueryFileInformationTestCaseS18,skip,unimplemented: info-class/op
-QueryFileInformationTestCaseS2,skip,unimplemented: info-class/op
+QueryFileInformationTestCaseS2,green,
 QueryFileInformationTestCaseS20,skip,unimplemented: info-class/op
 QueryFileInformationTestCaseS22,skip,unimplemented: info-class/op
 QueryFileInformationTestCaseS24,skip,unimplemented: info-class/op
@@ -170,7 +170,7 @@ QueryFileInformationTestCaseS36,green,
 QueryFileInformationTestCaseS38,green,
 QueryFileInformationTestCaseS4,green,
 QueryFileInformationTestCaseS40,green,
-QueryFileInformationTestCaseS42,xfail,fidelity: expected SizeofFILE_COMPRESSION_INFORMATION got NotSet
+QueryFileInformationTestCaseS42,green,
 QueryFileInformationTestCaseS44,green,
 QueryFileInformationTestCaseS46,green,
 QueryFileInformationTestCaseS48,green,

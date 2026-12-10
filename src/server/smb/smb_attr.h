@@ -73,7 +73,7 @@
 
 #define SMB_ATTR_MASK_EA            (SMB_ATTR_EA_SIZE)
 
-#define SMB_ATTR_MASK_COMPRESSION   (SMB_ATTR_SIZE | SMB_ATTR_COMPRESSION)
+#define SMB_ATTR_MASK_COMPRESSION   (SMB_ATTR_ALLOC_SIZE | SMB_ATTR_COMPRESSION)
 
 #define SMB_ATTR_MASK_ATTRIBUTE_TAG (SMB_ATTR_ATTRIBUTES | SMB_ATTR_REPARSE_TAG)
 
@@ -368,10 +368,13 @@ chimera_smb_marshal_compression_attrs(
     const struct chimera_vfs_attrs *attr,
     struct chimera_smb_attrs       *smb_attr)
 {
-    /* File size for the compression info (0 for a directory, as above). */
-    smb_attr->smb_size = ((attr->va_mode & S_IFMT) == S_IFDIR) ?
-        0 : attr->va_size;
-    smb_attr->smb_attr_mask |= SMB_ATTR_SIZE;
+    /* CompressedFileSize is the space the stream holds on disk, no more than
+     * its AllocationSize (MS-FSA 2.1.5.12.8).  Nothing is compressed, so it is
+     * the AllocationSize itself: 0 for a directory, as above, and below
+     * EndOfFile for a sparse file with holes. */
+    smb_attr->smb_alloc_size = ((attr->va_mode & S_IFMT) == S_IFDIR) ?
+        0 : chimera_smb_alloc_size(attr);
+    smb_attr->smb_attr_mask |= SMB_ATTR_ALLOC_SIZE;
 
     /* Compression (not tracked in VFS) */
     smb_attr->smb_compression_format    = 0; /* COMPRESSION_FORMAT_NONE */
@@ -797,7 +800,7 @@ chimera_smb_append_compression_info(
                          (unsigned long long) attrs->smb_attr_mask,
                          (unsigned long long) SMB_ATTR_MASK_COMPRESSION);
 
-    evpl_iovec_cursor_append_uint64(cursor, attrs->smb_size);
+    evpl_iovec_cursor_append_uint64(cursor, attrs->smb_alloc_size); /* CompressedFileSize */
     evpl_iovec_cursor_append_uint16(cursor, attrs->smb_compression_format);
     evpl_iovec_cursor_append_uint8(cursor, 0); /* CompressionUnitShift */
     evpl_iovec_cursor_append_uint8(cursor, 0); /* ChunkShift */

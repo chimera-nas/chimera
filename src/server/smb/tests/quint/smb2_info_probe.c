@@ -720,6 +720,75 @@ probe_agreement(struct smb2_conn *c)
     smb2_close(c, co.file_id);
 } /* probe_agreement */
 
+/* ---- FileCompressionInformation.CompressedFileSize ----------------------- */
+
+/* CompressedFileSize is the space the stream holds on disk, a multiple of the
+ * cluster size and no more than its AllocationSize (MS-FSA 2.1.5.12.8) -- not
+ * its EndOfFile.  A volume without compression holds every byte it allocated,
+ * so the value is FileStandardInformation's AllocationSize; on a sparse file
+ * with no data written that is less than EndOfFile. */
+static void
+check_compressed_size(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16],
+    const char       *what)
+{
+    uint8_t  stdinfo[64], comp[64];
+    uint64_t alloc, eof, csize;
+
+    if (!query_ok(c, SMB2_INFO_FILE_T, SMB2_FILE_STANDARD_INFO_T, file_id,
+                  stdinfo, sizeof(stdinfo), "StandardInformation") ||
+        !query_ok(c, SMB2_INFO_FILE_T, SMB2_FILE_COMPRESSION_INFO_T, file_id,
+                  comp, sizeof(comp), "CompressionInformation")) {
+        return;
+    }
+    alloc = g64(stdinfo, 0);
+    eof   = g64(stdinfo, 8);
+    csize = g64(comp, 0);
+    CHECK(csize == alloc,
+          "%s: CompressedFileSize is the AllocationSize (%llu, AllocationSize "
+          "%llu, EndOfFile %llu)", what, (unsigned long long) csize,
+          (unsigned long long) alloc, (unsigned long long) eof);
+} /* check_compressed_size */
+
+static void
+probe_compressed_size(struct smb2_conn *c)
+{
+    struct smb2_create_out co;
+    uint8_t                payload[300], eof[8];
+    uint32_t               st, count = 0;
+
+    printf("# --- FileCompressionInformation sizes ---\n");
+
+    memset(payload, 0x5A, sizeof(payload));
+    st = smb2_create(c, "csize.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "setup: CREATE csize.bin -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        st = smb2_write(c, co.file_id, 0, payload, sizeof(payload), &count);
+        CHECK(st == ST_SUCCESS && count == sizeof(payload),
+              "setup: WRITE %zu bytes -> 0x%08x", sizeof(payload), st);
+        check_compressed_size(c, co.file_id, "a 300-byte file");
+        smb2_close(c, co.file_id);
+    }
+
+    /* A sparse file extended to 1 MiB with nothing written. */
+    st = smb2_create(c, "csize-sparse.bin", MBT_FILE_OVERWRITE_IF,
+                     MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "setup: CREATE csize-sparse.bin -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        st = smb2_ioctl(c, SMB2_FSCTL_SET_SPARSE, co.file_id, NULL, 0);
+        CHECK(st == ST_SUCCESS, "setup: FSCTL_SET_SPARSE -> 0x%08x", st);
+        memset(eof, 0, sizeof(eof));
+        p64(eof, 0, 1024 * 1024);
+        st = smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_ENDOFFILE_INFO_T,
+                           co.file_id, eof, sizeof(eof));
+        CHECK(st == ST_SUCCESS, "setup: SET EndOfFile 1 MiB -> 0x%08x", st);
+        check_compressed_size(c, co.file_id, "a sparse 1 MiB file");
+        smb2_close(c, co.file_id);
+    }
+} /* probe_compressed_size */
+
 /* ---- SET_INFO round trips ----------------------------------------------- */
 
 /* ---- NTFS file semantics IFSTest checks ---------------------------------
@@ -2905,6 +2974,15 @@ probe_refusals(struct smb2_conn *c)
     CHECK(st != ST_SUCCESS,
           "QUERY an unimplemented FILE class is refused (0x%08x)", st);
 
+    /* Class 12 is FileNamesInformation, a QUERY_DIRECTORY class.  It is not
+     * FileCompressionInformation (28), and a QUERY_INFO for it has no
+     * answer. */
+    st = smb2_query_info(c, SMB2_INFO_FILE_T, SMB2_FILE_NAMES_INFO_T,
+                         co.file_id, 0, buf, sizeof(buf), &len);
+    CHECK(st != ST_SUCCESS,
+          "QUERY_INFO FileNamesInformation (class 12) is refused (0x%08x)",
+          st);
+
     /* InfoType QUOTA is not implemented. */
     st = smb2_query_info(c, SMB2_INFO_QUOTA_T, 0, co.file_id, 0,
                          buf, sizeof(buf), &len);
@@ -2958,6 +3036,7 @@ main(
     }
 
     probe_agreement(c);
+    probe_compressed_size(c);
     probe_set_info(c);
     probe_ntfs_semantics(c);
     probe_rename_dst_parent_share(c);

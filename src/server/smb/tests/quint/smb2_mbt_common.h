@@ -4093,7 +4093,7 @@ smb2_lock(
 #define SMB2_FILE_EA_INFO_T           0x07
 #define SMB2_FILE_ACCESS_INFO_T       0x08
 #define SMB2_FILE_LINK_INFO_T         0x0B
-#define SMB2_FILE_COMPRESSION_INFO_T  0x0C
+#define SMB2_FILE_COMPRESSION_INFO_T  0x1C
 #define SMB2_FILE_POSITION_INFO_T     0x0E
 #define SMB2_FILE_FULL_EA_INFO_T      0x0F
 #define SMB2_FILE_MODE_INFO_T         0x10
