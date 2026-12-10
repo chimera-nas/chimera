@@ -1713,6 +1713,7 @@ set(SMBTORTURE_ENABLED_memfs
     # smb2.getinfo
     smb2.getinfo.complex
     smb2.getinfo.fsinfo
+    smb2.getinfo.getinfo_access
     smb2.getinfo.granted
     smb2.getinfo.qfile_buffercheck
     smb2.getinfo.qfs_buffercheck
@@ -3454,6 +3455,7 @@ set(SMBTORTURE_ENABLED_cairn
     # smb2.getinfo
     smb2.getinfo.complex
     smb2.getinfo.fsinfo
+    smb2.getinfo.getinfo_access
     smb2.getinfo.granted
     smb2.getinfo.qfile_buffercheck
     smb2.getinfo.qfs_buffercheck
@@ -4084,6 +4086,7 @@ set(SMBTORTURE_ENABLED_diskfs_io_uring
     # smb2.getinfo
     smb2.getinfo.complex
     smb2.getinfo.fsinfo
+    smb2.getinfo.getinfo_access
     smb2.getinfo.granted
     smb2.getinfo.qfile_buffercheck
     smb2.getinfo.qfs_buffercheck
@@ -4712,6 +4715,7 @@ set(SMBTORTURE_ENABLED_diskfs_aio
     # smb2.getinfo
     smb2.getinfo.complex
     smb2.getinfo.fsinfo
+    smb2.getinfo.getinfo_access
     smb2.getinfo.granted
     smb2.getinfo.qfile_buffercheck
     smb2.getinfo.qfs_buffercheck

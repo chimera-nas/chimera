@@ -194,6 +194,7 @@
 #define MBT_FILE_OVERWRITE                      0x00000004u
 #define MBT_FILE_OVERWRITE_IF                   0x00000005u
 #define MBT_FILE_ALL_ACCESS                     0x001F01FFu
+#define MBT_FILE_READ_EA                        0x00000008u
 #define MBT_FILE_READ_ATTRIBUTES                0x00000080u     /* attribute-only access */
 #define MBT_FILE_WRITE_ATTRIBUTES               0x00000100u
 #define MBT_FILE_LIST_DIRECTORY                 0x00000001u     /* == FILE_READ_DATA */
