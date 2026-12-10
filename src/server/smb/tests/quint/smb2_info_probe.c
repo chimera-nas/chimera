@@ -588,6 +588,60 @@ probe_ea(struct smb2_conn *c)
     smb2_close(c, co.file_id);
 } /* probe_ea */
 
+/* FileFullEaInformation needs FILE_READ_EA on the handle (MS-SMB2
+ * 3.3.5.20.1); FILE_READ_ATTRIBUTES does not stand in for it.  Samba's
+ * smb2.getinfo.getinfo_access asks with exactly these two handles. */
+static void
+probe_ea_access(struct smb2_conn *c)
+{
+    struct smb2_create_out co;
+    uint8_t                in[128], out[512];
+    uint32_t               st, len = 0;
+    int                    n;
+
+    printf("# --- extended attributes: access ---\n");
+
+    st = smb2_create(c, "ea-access.bin", MBT_FILE_OVERWRITE_IF,
+                     MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "setup: CREATE ea-access.bin -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    memset(in, 0, sizeof(in));
+    n  = ea_put(in, 0, "USER.ONE", "value", 1);
+    st = smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_FULL_EA_INFO_T,
+                       co.file_id, in, (uint32_t) n);
+    CHECK(st == ST_SUCCESS, "setup: SET one EA -> 0x%08x", st);
+    smb2_close(c, co.file_id);
+
+    st = smb2_create(c, "ea-access.bin", MBT_FILE_OPEN,
+                     MBT_FILE_READ_ATTRIBUTES | MBT_SYNCHRONIZE,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "open with READ_ATTRIBUTES only -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        st = smb2_query_info(c, SMB2_INFO_FILE_T, SMB2_FILE_FULL_EA_INFO_T,
+                             co.file_id, 0, out, sizeof(out), &len);
+        CHECK(st == ST_ACCESS_DENIED,
+              "FullEaInformation without FILE_READ_EA is ACCESS_DENIED "
+              "(0x%08x)", st);
+        smb2_close(c, co.file_id);
+    }
+
+    st = smb2_create(c, "ea-access.bin", MBT_FILE_OPEN,
+                     MBT_FILE_READ_EA | MBT_SYNCHRONIZE,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "open with READ_EA only -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        len = 0;
+        st  = smb2_query_info(c, SMB2_INFO_FILE_T, SMB2_FILE_FULL_EA_INFO_T,
+                              co.file_id, 0, out, sizeof(out), &len);
+        CHECK(st == ST_SUCCESS && len > 0,
+              "FullEaInformation with FILE_READ_EA alone lists the EA "
+              "(0x%08x, %u bytes)", st, len);
+        smb2_close(c, co.file_id);
+    }
+} /* probe_ea_access */
+
 /* ---- cross-class agreement ---------------------------------------------
  *
  * The same facts are reachable through several classes.  A marshaller that
@@ -3041,6 +3095,7 @@ main(
     probe_ntfs_semantics(c);
     probe_rename_dst_parent_share(c);
     probe_ea(c);
+    probe_ea_access(c);
     probe_streams(c);
     probe_link(c);
     probe_security(c);

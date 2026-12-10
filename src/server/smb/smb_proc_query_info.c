@@ -958,6 +958,16 @@ chimera_smb_query_info(struct chimera_smb_request *request)
                         status = SMB2_STATUS_ACCESS_DENIED;
                     }
                     break;
+                case SMB2_FILE_FULL_EA_INFO:
+                    /* The EA list itself needs FILE_READ_EA (MS-SMB2
+                     * 3.3.5.20.1); FILE_READ_ATTRIBUTES does not stand in for
+                     * it (smb2.getinfo.getinfo_access).  FileEaInformation,
+                     * the size alone, stays ungated. */
+                    if (!(request->query_info.open_file->granted_access &
+                          SMB2_FILE_READ_EA)) {
+                        status = SMB2_STATUS_ACCESS_DENIED;
+                    }
+                    break;
                 default:
                     break;
             } /* switch */
