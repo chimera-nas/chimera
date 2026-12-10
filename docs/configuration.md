@@ -1030,7 +1030,7 @@ The `config` object takes a `devices` array plus filesystem-level knobs.
 | `initialize` | flag | `false` | `mkfs` (format) the filesystem at mount. **Erases data.** |
 | `noatime` | bool | `false` | Disable atime updates. |
 | `mtime_defer_ms` | int (ms) | `1000` | Coalescing window for deferred mtime updates (`0` writes mtime on every write). |
-| `intent_log_size` | int (bytes) | `1073741824` (1 GiB) | Size of the device-0 intent (redo) log; a larger log lets more redo records pipeline before the ring laps. Persisted in the superblock at format time (a remount uses the formatted value). Must fit device 0's first allocation group alongside the superblock and per-AG log; floored at 4 MiB. The block cache default scales with this. |
+| `intent_log_size` | int (bytes) | `1073741824` (1 GiB) | Size of the device-0 intent (redo) log; a larger log lets more redo records pipeline before the ring laps. Persisted in the superblock at format time (a remount uses the formatted value). Must fit device 0's first allocation group alongside the superblock and per-AG log; floored at 4 MiB. The block cache default scales with this. A single ALLOCATE (fallocate) is one transaction, so the log also caps how large a range one ALLOCATE can reserve: past half the log (or past what one redo header can describe) it fails with NOSPC. |
 | `block_cache_blocks` | int | `0` (2x the intent-log block count) | Resident block-buffer cap (`0` = default; floored at 1.5x the intent-log block count). |
 | `inode_cache_inodes` | int | `262144` | Resident inode cap (`0` = default). |
 | `block_layout` | bool | `false` | Source RFC 5663 pNFS **block** layouts (mutually exclusive with `scsi_layout`). |
@@ -1064,3 +1064,4 @@ completeness; leave them at their defaults unless you understand the trade-off.
 |---|---|---|---|---|
 | `server` | `rest_debug_fsops` | bool | `false` | Enable `/api/v1/debug/fsop`, an unauthenticated endpoint that performs server-side filesystem mutations (used to drive delegation-recall tests). **Never enable on a production or network-reachable server.** |
 | `diskfs` `config` | `unsafe_async` | bool | `false` | Issue block writes without FUA/sync, trading crash-consistency for throughput. A power loss or crash can corrupt the filesystem. Intended for benchmarking only. |
+| `diskfs` `config` | `allocate_max_extent` | int (bytes) | `268435456` (256 MiB) | Largest chunk one ALLOCATE reserves at a time, rounded down to whole 4 KiB blocks; a non-integer or non-positive value is rejected and the default kept. Tests set it to one block so a modest fallocate takes thousands of chunks. Leave it at the default. |

@@ -1197,8 +1197,18 @@ diskfs_init(
     {
         json_t *ame = json_object_get(cfg, "allocate_max_extent");
 
-        shared->allocate_max_extent = ame ? (uint64_t) json_integer_value(ame) :
-            DISKFS_ALLOCATE_MAX_EXTENT;
+        shared->allocate_max_extent = DISKFS_ALLOCATE_MAX_EXTENT;
+        if (ame) {
+            /* json_integer_value() reads a string or a real as 0, which would
+             * silently split every fallocate into single blocks. */
+            if (json_is_integer(ame) && json_integer_value(ame) > 0) {
+                shared->allocate_max_extent = (uint64_t) json_integer_value(ame);
+            } else {
+                chimera_diskfs_error("allocate_max_extent must be a positive"
+                                     " integer (bytes); using the default %llu",
+                                     (unsigned long long) DISKFS_ALLOCATE_MAX_EXTENT);
+            }
+        }
         shared->allocate_max_extent &= ~(uint64_t) SM_BLOCK_MASK;
         if (shared->allocate_max_extent < SM_BLOCK_SIZE) {
             shared->allocate_max_extent = SM_BLOCK_SIZE;

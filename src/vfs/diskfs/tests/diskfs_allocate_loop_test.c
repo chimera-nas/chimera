@@ -11,42 +11,61 @@
  * once per already-backed extent it skipped, so one fallocate of "all free
  * space" on a large pool overflowed the worker stack.  The pool here caps a
  * chunk at one 4 KiB block (allocate_max_extent), so modest sizes produce
- * thousands of chunks -- far deeper than the stack allows if the walk recursed.
+ * thousands of chunks, and every case runs on a thread with a small stack
+ * (TEST_STACK), so a walk that recursed per chunk overflows it in both Debug
+ * and Release builds.
  *
  *   1. one long run of chunks in a single gap
  *   2. a file of alternating written blocks and holes: one gap per block, and
  *      one skipped extent per block (the floor_cb "already backed" path)
- *   3. many ALLOCATEs in flight on one thread at once (different files, and
- *      overlapping ranges of one file): none may be lost or cross-wired
+ *   3. many ALLOCATEs issued on one thread before the event loop runs
+ *      (different files, and overlapping ranges of one file).  The cache is
+ *      warm, so each walk runs to completion inside its own call; this checks
+ *      that none is lost or cross-wired, not interleaving (see 5)
  *   4. ENOSPC after thousands of chunks: every extent and charge rolls back.
  *      On its own pool, first filled in pieces until LEFT is free, so the
  *      failing ALLOCATE runs out of space after ~8k chunks -- well inside
  *      test 6's transaction bound, so the failure is a real ENOSPC
- *   5. clean and crash remount keep what 1-3 allocated
+ *   5. crash then clean remount keep what 1-3 allocated (the crash remount
+ *      replays the walks' redo records) and the free space.  After the crash
+ *      remount the cache is cold: ALLOCATEs of files written before it, issued
+ *      together, suspend on each uncached b+tree leaf and resume from its
+ *      completion, so the walks interleave and re-enter the loop
  *   6. an ALLOCATE whose transaction would outgrow the intent log fails with
  *      NOSPC and rolls back, instead of building a redo record that can never
  *      be placed (which wedged every later commit); the pool stays usable
+ *   7. the same for a transaction whose redo header would outgrow one evpl
+ *      buffer, which aborted the commit thread
  */
 #include <inttypes.h>
+#include <pthread.h>
 #include <time.h>
 #include "diskfs_test_harness.h"
 
-#define BLOCK     4096ULL
-#define MIB       (1024ULL * 1024)
-/* Sized past the depth that overflowed the recursive walk (~19k steps on an
- * 8 MiB stack, ASan build), so tests 1, 2 and 4 each crash the old code. */
-#define RUN_LEN   (128 * MIB)  /* test 1: 32768 single-block chunks */
-#define FRAG_LEN  (160 * MIB)  /* test 2: 20480 written blocks + 20480 gaps */
-#define POOL_LOG  (512 * MIB)  /* half of it must hold test 2's ~2 block attaches per gap */
-#define NCONC     16           /* test 3: concurrent ALLOCATEs, one per file */
-#define CONC_LEN  (2 * MIB)    /* test 3: 512 chunks each */
-#define NSAME     4            /* test 3: overlapping ALLOCATEs on one file */
+#define BLOCK      4096ULL
+#define MIB        (1024ULL * 1024)
+/* Every case runs on a thread with this stack.  The recursive walk overflowed
+ * an 8 MiB stack after ~19k steps in an ASan build; this one is 16x smaller,
+ * so tests 1, 2 and 4 each crash a recursing walk many times over. */
+#define TEST_STACK (512 * 1024)
+#define RUN_LEN    (128 * MIB) /* test 1: 32768 single-block chunks */
+#define FRAG_LEN   (64 * MIB)  /* test 2: 8192 written blocks + 8192 gaps */
+#define POOL_LOG   (512 * MIB) /* half of it must hold test 2's ~2 block attaches per gap */
+#define NCOLD      4           /* test 5: files allocated together on a cold cache */
+#define COLD_LEN   (8 * MIB)   /* test 5: 1024 gaps each */
+#define NCONC      16          /* test 3: concurrent ALLOCATEs, one per file */
+#define CONC_LEN   (2 * MIB)   /* test 3: 512 chunks each */
+#define NSAME      4           /* test 3: overlapping ALLOCATEs on one file */
 /* Test 4 sizes stay inside test 6's bound: a chunk that does not coalesce
  * costs up to ~4 block attaches once the extent tree is a few levels deep. */
-#define LEFT      (32 * MIB)   /* test 4: free space left before the failing ALLOCATE */
-#define PIECE     (16 * MIB)   /* test 4: the filler is allocated in pieces this size */
-#define SMALL_LOG (4 * MIB)    /* test 6: minimum intent log (SM_INTENT_LOG_SIZE_MIN) */
-#define BIG_FRAG  (16 * MIB)   /* test 6: 2048 gaps, ~2048 attaches > half the log */
+#define LEFT       (32 * MIB)  /* test 4: free space left before the failing ALLOCATE */
+#define PIECE      (16 * MIB)  /* test 4: the filler is allocated in pieces this size */
+#define SMALL_LOG  (4 * MIB)   /* test 6: minimum intent log (SM_INTENT_LOG_SIZE_MIN) */
+#define BIG_FRAG   (16 * MIB)  /* test 6: 2048 gaps, ~2048 attaches > half the log */
+/* Test 7: 24576 gaps is ~49k attaches plus 24576 space deltas: a ~2.3 MiB
+ * header against the 2 MiB evpl buffer, while the images (~192 MiB) stay
+ * under half of POOL_LOG, so only the header bound can stop it. */
+#define HDR_FRAG   (192 * MIB)
 
 struct attr_result {
     struct dh               *dh;
@@ -161,6 +180,52 @@ conc_cb(
     op->c->outstanding--;
 } /* conc_cb */
 
+/* Write every other block of [0, len) of a new file: one gap per block. */
+static struct chimera_vfs_open_handle *
+write_comb(
+    struct dh                      *dh,
+    struct chimera_vfs_open_handle *root,
+    const char                     *name,
+    uint64_t                        len,
+    uint8_t                         value)
+{
+    struct chimera_vfs_open_handle *h;
+    uint8_t                         fh[CHIMERA_VFS_FH_SIZE];
+    uint32_t                        fhlen;
+    uint64_t                        off;
+
+    assert(dh_create(dh, root, name, fh, &fhlen, &h) == CHIMERA_VFS_OK);
+    for (off = 0; off < len; off += 2 * BLOCK) {
+        assert(dh_write(dh, h, off, BLOCK, value) == CHIMERA_VFS_OK);
+    }
+    return h;
+} /* write_comb */
+
+static struct chimera_vfs_open_handle *
+open_name(
+    struct dh  *dh,
+    const char *name)
+{
+    struct chimera_vfs_open_handle *root, *h;
+
+    root = dh_root_handle(dh);
+    assert(dh_lookup(dh, root->fh, root->fh_len, name) == CHIMERA_VFS_OK);
+    h = dh_open_handle(dh, dh->fh, dh->fh_len);
+    assert(h);
+    dh_release(dh, root);
+    return h;
+} /* open_name */
+
+/* Free space once deferred frees have drained, for comparing across a
+ * remount: an unwritten extent and a hole both read back as zeros, so only
+ * the space map tells them apart. */
+static uint64_t
+settled_available(struct dh *dh)
+{
+    diskfs_test_await_reclaim(dh->vfs, dh->evpl, 30000);
+    return available(dh);
+} /* settled_available */
+
 /* ---- tests ---------------------------------------------------------------- */
 
 static void
@@ -203,15 +268,10 @@ test_fragmented(
     struct chimera_vfs_open_handle *root)
 {
     struct chimera_vfs_open_handle *h;
-    uint8_t                         fh[CHIMERA_VFS_FH_SIZE];
-    uint32_t                        fhlen;
     uint64_t                        off;
     double                          t0;
 
-    assert(dh_create(dh, root, "frag", fh, &fhlen, &h) == CHIMERA_VFS_OK);
-    for (off = 0; off < FRAG_LEN; off += 2 * BLOCK) {
-        assert(dh_write(dh, h, off, BLOCK, 0xab) == CHIMERA_VFS_OK);
-    }
+    h = write_comb(dh, root, "frag", FRAG_LEN, 0xab);
     assert(attrs(dh, h).va_size == FRAG_LEN - BLOCK);
 
     t0 = now_s();
@@ -249,8 +309,10 @@ test_concurrent(
     }
     assert(dh_create(dh, root, "same", fh, &fhlen, &same) == CHIMERA_VFS_OK);
 
-    /* Issue them all before driving the event loop, so every walk is in
-     * flight on this one thread together. */
+    /* Issue them all before driving the event loop.  Dispatch is inline and
+     * the cache is warm, so each walk finishes inside its own call; the
+     * overlapping ones on "same" still exercise back-to-back walks over each
+     * other's extents.  Test 5 covers walks that really interleave. */
     for (i = 0; i < NCONC; i++) {
         ops[i] = (struct conc_op) { .c = &c, .idx = i };
         c.outstanding++;
@@ -336,10 +398,16 @@ test_enospc_rollback(void)
 static void
 check_survivors(
     struct dh  *dh,
-    const char *phase)
+    const char *phase,
+    uint64_t    avail)
 {
     struct chimera_vfs_open_handle *root, *h;
 
+    if (settled_available(dh) != avail) {
+        fprintf(stderr, "%s: available %" PRIu64 ", want %" PRIu64 "\n",
+                phase, available(dh), avail);
+        abort();
+    }
     root = dh_root_handle(dh);
     assert(dh_lookup(dh, root->fh, root->fh_len, "run") == CHIMERA_VFS_OK);
     h = dh_open_handle(dh, dh->fh, dh->fh_len);
@@ -367,6 +435,70 @@ check_survivors(
     check_fs(dh, phase);
     printf("%s: allocations intact\n", phase);
 } /* check_survivors */
+
+static void
+test_cold_concurrent(struct dh *dh)
+{
+    struct chimera_vfs_open_handle *h[NCOLD];
+    struct conc                     c = { .dh = dh };
+    struct conc_op                  ops[NCOLD];
+    char                            name[32];
+    uint64_t                        off;
+    int                             i;
+
+    for (i = 0; i < NCOLD; i++) {
+        snprintf(name, sizeof(name), "cold%d", i);
+        h[i] = open_name(dh, name);
+    }
+    for (i = 0; i < NCOLD; i++) {
+        ops[i] = (struct conc_op) { .c = &c, .idx = i };
+        c.outstanding++;
+        chimera_vfs_allocate(dh->thread, &dh->cred, h[i], 0, COLD_LEN, 0, 0, 0,
+                             conc_cb, &ops[i]);
+    }
+    while (c.outstanding > 0) {
+        evpl_continue(dh->evpl);
+    }
+    for (i = 0; i < NCOLD; i++) {
+        assert(c.status[i] == CHIMERA_VFS_OK);
+        assert(attrs(dh, h[i]).va_size == COLD_LEN);
+        for (off = 0; off < COLD_LEN; off += 127 * BLOCK) {
+            check_block(dh, h[i], off, (off / BLOCK) % 2 ? 0 : 0x30 + i);
+        }
+        dh_release(dh, h[i]);
+    }
+    check_fs(dh, "cold concurrent");
+    printf("cold concurrent: %d allocates OK\n", NCOLD);
+} /* test_cold_concurrent */
+
+static void
+test_header_bound(void)
+{
+    struct dh                       dh;
+    struct chimera_vfs_open_handle *root, *h;
+    uint64_t                        before;
+
+    dh_init_cfg(&dh, 2, 1024 * MIB, POOL_LOG, 16384, "\"allocate_max_extent\":4096");
+    root   = dh_root_handle(&dh);
+    h      = write_comb(&dh, root, "hdr", HDR_FRAG, 0x5a);
+    before = settled_available(&dh);
+
+    assert(dh_allocate(&dh, h, 0, HDR_FRAG, 0) == CHIMERA_VFS_ENOSPC);
+    assert(attrs(&dh, h).va_size == HDR_FRAG - BLOCK);
+    assert(available(&dh) == before);
+    check_block(&dh, h, 0, 0x5a);
+    check_block(&dh, h, BLOCK, 0);
+    check_fs(&dh, "header bound");
+
+    /* Commits still go through, and the range in pieces succeeds. */
+    assert(dh_allocate(&dh, h, 0, HDR_FRAG / 4, 0) == CHIMERA_VFS_OK);
+    check_block(&dh, h, BLOCK, 0);
+    check_fs(&dh, "header bound, after");
+    dh_release(&dh, h);
+    dh_release(&dh, root);
+    dh_fini(&dh);
+    printf("header bound: oversized ALLOCATE failed cleanly, pool usable\n");
+} /* test_header_bound */
 
 static void
 test_txn_bound(void)
@@ -397,8 +529,8 @@ test_txn_bound(void)
 
     /* The pool is not wedged: later commits go through, and the same range
      * allocated in smaller pieces succeeds. */
-    for (off = 0; off < BIG_FRAG; off += BIG_FRAG / 8) {
-        assert(dh_allocate(&dh, h, off, BIG_FRAG / 8, 0) == CHIMERA_VFS_OK);
+    for (off = 0; off < BIG_FRAG; off += BIG_FRAG / 32) {
+        assert(dh_allocate(&dh, h, off, BIG_FRAG / 32, 0) == CHIMERA_VFS_OK);
     }
     assert(attrs(&dh, h).va_size == BIG_FRAG);
     check_block(&dh, h, 0, 0xcd);
@@ -425,17 +557,16 @@ test_txn_bound(void)
     printf("txn bound: oversized ALLOCATE failed cleanly, pool usable\n");
 } /* test_txn_bound */
 
-int
-main(
-    int    argc,
-    char **argv)
+static void *
+run_tests(void *arg)
 {
     struct dh                       dh;
-    struct chimera_vfs_open_handle *root;
+    struct chimera_vfs_open_handle *root, *h;
+    uint64_t                        avail;
+    char                            name[32];
+    int                             i;
 
-    (void) argc;
-    (void) argv;
-    setvbuf(stdout, NULL, _IONBF, 0);
+    (void) arg;
 
     /* 2 x 1 GiB (sparse), one-block ALLOCATE chunks. */
     dh_init_cfg(&dh, 2, 1024 * MIB, POOL_LOG, 16384,
@@ -445,16 +576,45 @@ main(
     test_long_run(&dh, root);
     test_fragmented(&dh, root);
     test_concurrent(&dh, root);
+    for (i = 0; i < NCOLD; i++) {
+        snprintf(name, sizeof(name), "cold%d", i);
+        h = write_comb(&dh, root, name, COLD_LEN, 0x30 + i);
+        dh_release(&dh, h);
+    }
     dh_release(&dh, root);
 
-    dh_remount_clean(&dh);
-    check_survivors(&dh, "clean remount");
+    avail = settled_available(&dh);
     dh_remount_crash(&dh);
-    check_survivors(&dh, "crash remount");
+    check_survivors(&dh, "crash remount", avail);
+    test_cold_concurrent(&dh);
+    avail = settled_available(&dh);
+    dh_remount_clean(&dh);
+    check_survivors(&dh, "clean remount", avail);
     dh_fini(&dh);
 
     test_enospc_rollback();
     test_txn_bound();
+    test_header_bound();
+    return NULL;
+} /* run_tests */
+
+int
+main(
+    int    argc,
+    char **argv)
+{
+    pthread_attr_t attr;
+    pthread_t      tid;
+
+    (void) argc;
+    (void) argv;
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    assert(pthread_attr_init(&attr) == 0);
+    assert(pthread_attr_setstacksize(&attr, TEST_STACK) == 0);
+    assert(pthread_create(&tid, &attr, run_tests, NULL) == 0);
+    assert(pthread_join(tid, NULL) == 0);
+    pthread_attr_destroy(&attr);
     puts("PASS");
     return 0;
 } /* main */

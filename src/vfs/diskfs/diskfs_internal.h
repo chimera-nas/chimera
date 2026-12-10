@@ -1797,6 +1797,7 @@ struct diskfs_shared {
     uint64_t                    mtime_defer_us;    /* coalesce non-FILE_SYNC in-place mtime updates: flush each dirty inode at most once per this many us (0 = disabled, log every write); default 1s */
     int                         mounted;           /* 1 = remounted existing FS (enables inode read-back) */
     uint64_t                    intent_log_size;   /* config knob (0 -> default at parse); persisted in the superblock */
+    uint64_t                    il_hdr_max;        /* bytes in one evpl buffer: a redo record's header region must fit in it (diskfs_il_write_redo) */
     uint64_t                    allocate_max_extent; /* config knob: ALLOCATE per-chunk cap (default DISKFS_ALLOCATE_MAX_EXTENT; tests shrink it to force many chunks) */
     uint32_t                    block_cache_blocks; /* total resident block-buffer cap (0 = default) */
     uint32_t                    inode_cache_inodes; /* total resident inode cap (0 = default) */
