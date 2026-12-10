@@ -191,10 +191,6 @@ smb2.ioctl.copy-chunk streams
 #                                    index-stream path at all, so that
 #                                    attribution was wrong.  Re-confirm the
 #                                    leak site from a fresh log when fixing.
-#   smb2.getinfo.complex          -- RAW_FILEINFO_COMPRESSION_INFORMATION returns
-#                                    NT_STATUS_NOT_IMPLEMENTED (getinfo.c:115):
-#                                    the server answers FileCompressionInformation
-#                                    under class 0x0C, and the class is 28 (0x1C).
 #   smb2.getinfo.normalized       -- the normalized-name query does not preserve
 #                                    case ("torture_dir1n" for "torture_dIr1N").
 #   smb2.compound.compound-padding
