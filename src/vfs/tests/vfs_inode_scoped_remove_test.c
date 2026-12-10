@@ -7,16 +7,27 @@
  * take effect while the name STILL resolves to the caller-supplied child FH.
  * This guards an asynchronous delete-on-close against a file that was removed
  * and re-created with the SAME name by another opener in the meantime -- the
- * replacement must NOT be destroyed.  Drives memfs directly.
+ * replacement must NOT be destroyed.
+ *
+ *     vfs_inode_scoped_remove_test [memfs|linux|io_uring|cairn|diskfs_io_uring]
+ *
+ * On the passthrough backends (linux, io_uring) the name is also replaced on
+ * the host, behind the VFS and its caches, as a local process would: the
+ * backend must check the name it is about to unlink, not what the VFS last
+ * saw.  Exits 77 (ctest SKIP) when a passthrough backend cannot serve the
+ * scratch directory (name_to_handle_at fails on overlayfs).
  */
 
+#include "common/test_host.h"
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef _WIN32
 #include "common/platform.h"
 #else  /* ifdef _WIN32 */
 #include <unistd.h>
+#include <sys/stat.h>
 #endif /* ifdef _WIN32 */
+#include <fcntl.h>
 #include <string.h>
 #undef NDEBUG
 #include <assert.h>
@@ -204,11 +215,155 @@ do_remove_match(
     uint32_t                        child_fh_len)
 {
     chimera_vfs_remove_at_match_fh(ctx->vfs_thread, cred, dir, name, strlen(name),
-                                   child_fh, child_fh_len, 0, 0, NULL,
+                                   child_fh, child_fh_len, 0, 0, 0, NULL,
                                    remove_cb, ctx);
     wait_done(ctx);
     return ctx->status;
 } /* do_remove_match */
+
+#define SKIP_RC        77
+#define DEV_SIZE_BYTES (1024ULL * 1024ULL * 1024ULL) /* 1 GiB, sparse */
+
+/* Per-backend wiring, as vfs_zerorange_test does it: module configs and the
+ * mount module/path.  module_cfgs[] always ends with the memkv KV backend. */
+struct backend_spec {
+    int         ncfg;
+    const char *mount_module;
+    char        mount_path[PATH_MAX];
+    /* CAP_MKFS backends need a named filesystem created before the mount
+     * (and removed after the umount); mount_path is then the fs name. */
+    int         needs_mkfs;
+    int         passthrough;
+};
+
+static void
+backend_configure(
+    const char                    *backend,
+    const char                    *session_dir,
+    struct chimera_vfs_module_cfg *cfgs,
+    struct backend_spec           *spec)
+{
+    char dev_path[PATH_MAX + 32];
+    int  len;
+
+    memset(spec, 0, sizeof(*spec));
+
+    if (strcmp(backend, "memfs") == 0) {
+        strncpy(cfgs[0].module_name, "memfs", sizeof(cfgs[0].module_name) - 1);
+        spec->mount_module = "memfs";
+        spec->needs_mkfs   = 1;
+        snprintf(spec->mount_path, sizeof(spec->mount_path), "fs0");
+    } else if (strcmp(backend, "linux") == 0 ||
+               strcmp(backend, "io_uring") == 0) {
+        strncpy(cfgs[0].module_name, backend, sizeof(cfgs[0].module_name) - 1);
+        spec->mount_module = (strcmp(backend, "linux") == 0) ? "linux" : "io_uring";
+        spec->passthrough  = 1;
+        snprintf(spec->mount_path, sizeof(spec->mount_path), "%s", session_dir);
+    } else if (strcmp(backend, "cairn") == 0) {
+        strncpy(cfgs[0].module_name, "cairn", sizeof(cfgs[0].module_name) - 1);
+        len = snprintf(cfgs[0].config_data, sizeof(cfgs[0].config_data),
+                       "{\"initialize\":true,\"path\":\"%s\"}", session_dir);
+        if (len < 0 || (size_t) len >= sizeof(cfgs[0].config_data)) {
+            fprintf(stderr, "cairn config does not fit: %s\n", session_dir);
+            exit(2);
+        }
+        spec->mount_module = "cairn";
+        spec->needs_mkfs   = 1;
+        snprintf(spec->mount_path, sizeof(spec->mount_path), "fs0");
+    } else if (strcmp(backend, "diskfs_io_uring") == 0) {
+        int fd, rc;
+
+        snprintf(dev_path, sizeof(dev_path), "%s/device-0.img", session_dir);
+        fd = open(dev_path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+        assert(fd >= 0);
+        rc = ftruncate(fd, (off_t) DEV_SIZE_BYTES);
+        assert(rc == 0);
+        close(fd);
+
+        /* A small (64 MiB) intent log: the default does not fit the first
+         * allocation group of this 1 GiB scratch device. */
+        len = snprintf(cfgs[0].config_data, sizeof(cfgs[0].config_data),
+                       "{\"initialize\":true,\"unsafe_async\":true,"
+                       "\"intent_log_size\":67108864,"
+                       "\"devices\":[{\"type\":\"io_uring\",\"size\":1,\"path\":\"%s\"}]}",
+                       dev_path);
+        if (len < 0 || (size_t) len >= sizeof(cfgs[0].config_data)) {
+            fprintf(stderr, "diskfs config does not fit: %s\n", dev_path);
+            exit(2);
+        }
+        strncpy(cfgs[0].module_name, "diskfs", sizeof(cfgs[0].module_name) - 1);
+        spec->mount_module = "diskfs";
+        spec->needs_mkfs   = 1;
+        snprintf(spec->mount_path, sizeof(spec->mount_path), "fs0");
+    } else {
+        fprintf(stderr, "unknown backend: %s\n", backend);
+        exit(2);
+    }
+
+    strncpy(cfgs[1].module_name, "memkv", sizeof(cfgs[1].module_name) - 1);
+    spec->ncfg = 2;
+} /* backend_configure */
+
+#ifndef _WIN32
+/* The inode a host path names, or 0 when it names nothing. */
+static ino_t
+host_ino(
+    const char *dir,
+    const char *name)
+{
+    char        path[PATH_MAX + 64];
+    struct stat st;
+
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    return stat(path, &st) == 0 ? st.st_ino : 0;
+} /* host_ino */
+
+/* The name is replaced on the host, behind the VFS: a remove scoped to the
+ * file it named before must leave the replacement alone, even though the
+ * VFS still caches the name as the old file. */
+static void
+test_host_replace(
+    struct test_ctx                *ctx,
+    const struct chimera_vfs_cred  *cred,
+    struct chimera_vfs_open_handle *root_handle,
+    const char                     *session_dir)
+{
+    struct chimera_vfs_open_handle *hb, *hc;
+    uint8_t                         fhb[CHIMERA_VFS_FH_SIZE];
+    uint32_t                        fhb_len;
+    char                            from[PATH_MAX + 64], to[PATH_MAX + 64];
+    ino_t                           repl_ino;
+
+    hb      = create_file(ctx, cred, root_handle, "bar");
+    fhb_len = ctx->fh_len;
+    memcpy(fhb, ctx->fh, fhb_len);
+    hc = create_file(ctx, cred, root_handle, "baz");
+
+    /* Cache "bar" as the file it names now. */
+    assert(do_lookup(ctx, cred, root_handle, "bar") == CHIMERA_VFS_OK);
+    assert(ctx->fh_len == fhb_len && memcmp(ctx->fh, fhb, fhb_len) == 0);
+
+    repl_ino = host_ino(session_dir, "baz");
+    assert(repl_ino != 0);
+    snprintf(from, sizeof(from), "%s/baz", session_dir);
+    snprintf(to, sizeof(to), "%s/bar", session_dir);
+    assert(rename(from, to) == 0);
+    assert(host_ino(session_dir, "bar") == repl_ino);
+
+    assert(do_remove_match(ctx, cred, root_handle, "bar", fhb, fhb_len) ==
+           CHIMERA_VFS_OK);
+    if (host_ino(session_dir, "bar") != repl_ino) {
+        fprintf(stderr, "  FAIL: the file that replaced \"bar\" on the host "
+                "was removed\n");
+        abort();
+    }
+    TEST_PASS("match_fh leaves a name replaced on the host intact");
+
+    chimera_vfs_release(ctx->vfs_thread, hb);
+    chimera_vfs_release(ctx->vfs_thread, hc);
+    assert(unlink(to) == 0);
+} /* test_host_replace */
+#endif /* ifndef _WIN32 */
 
 int
 main(
@@ -217,8 +372,13 @@ main(
 {
     struct test_ctx                 ctx = { 0 };
     struct chimera_vfs_module_cfg   module_cfgs[2];
+    struct backend_spec             spec;
     struct prometheus_metrics      *metrics;
     struct chimera_vfs_cred         cred;
+    const char                     *backend = argc > 1 ? argv[1] : "memfs";
+    const char                     *scratch;
+    char                           *scratch_path = NULL;
+    char                            session_dir[PATH_MAX];
     uint8_t                         root_fh[CHIMERA_VFS_FH_SIZE];
     uint32_t                        root_fh_len;
     uint8_t                         fh1[CHIMERA_VFS_FH_SIZE], fh2[CHIMERA_VFS_FH_SIZE];
@@ -228,30 +388,51 @@ main(
     chimera_log_init();
     chimera_vfs_cred_init_unix(&cred, 0, 0, 0, NULL);
 
+    /* The passthrough backends serve a host directory, which must be on a
+     * filesystem name_to_handle_at works on: the build tree, or the scratch
+     * directory the test harness names. */
+    scratch = getenv("CHIMERA_MBT_SCRATCH");
+    if (!scratch || !*scratch) {
+        scratch = scratch_path = chimera_test_absolute_path(".");
+        assert(scratch != NULL);
+    }
+    snprintf(session_dir, sizeof(session_dir), "%s/vfs_isr_XXXXXX", scratch);
+    free(scratch_path);
+    assert(mkdtemp(session_dir) != NULL);
+
     metrics = prometheus_metrics_create(NULL, NULL, 0);
     assert(metrics != NULL);
 
     memset(module_cfgs, 0, sizeof(module_cfgs));
-    strncpy(module_cfgs[0].module_name, "memfs", sizeof(module_cfgs[0].module_name) - 1);
-    strncpy(module_cfgs[1].module_name, "memkv", sizeof(module_cfgs[1].module_name) - 1);
+    backend_configure(backend, session_dir, module_cfgs, &spec);
 
     ctx.evpl = evpl_create(NULL);
     assert(ctx.evpl != NULL);
 
-    ctx.vfs = chimera_vfs_init(0, 0, module_cfgs, 2, "memkv", 60, 1, 1, 0, metrics);
+    ctx.vfs = chimera_vfs_init(0, 0, module_cfgs, spec.ncfg, "memkv", 60, 1, 1, 0,
+                               metrics);
     assert(ctx.vfs != NULL);
 
     ctx.vfs_thread = chimera_vfs_thread_init(ctx.evpl, ctx.vfs);
     assert(ctx.vfs_thread != NULL);
 
-    chimera_vfs_mkfs(ctx.vfs_thread, NULL, "memfs", "fs0", NULL,
-                     mount_cb, &ctx);
-    wait_done(&ctx);
-    assert(ctx.status == CHIMERA_VFS_OK);
+    if (spec.needs_mkfs) {
+        chimera_vfs_mkfs(ctx.vfs_thread, NULL, spec.mount_module, "fs0", NULL,
+                         mount_cb, &ctx);
+        wait_done(&ctx);
+        assert(ctx.status == CHIMERA_VFS_OK);
+    }
 
-    chimera_vfs_mount(ctx.vfs_thread, NULL, "/test", "memfs", "fs0", NULL,
-                      mount_cb, &ctx);
+    chimera_vfs_mount(ctx.vfs_thread, NULL, "/test", spec.mount_module,
+                      spec.mount_path, NULL, mount_cb, &ctx);
     wait_done(&ctx);
+    if (ctx.status == CHIMERA_VFS_ENOTSUP && spec.passthrough) {
+        fprintf(stderr, "SKIP: %s cannot serve %s (ENOTSUP)\n", backend,
+                session_dir);
+        chimera_test_remove_tree(session_dir);
+        /* _exit: skip the leak checker, this is a skip not a failure. */
+        _exit(SKIP_RC);
+    }
     assert(ctx.status == CHIMERA_VFS_OK);
 
     chimera_vfs_get_root_fh(ctx.vfs_thread->vfs, root_fh, &root_fh_len);
@@ -265,7 +446,10 @@ main(
 
     root_handle = open_fh(&ctx, &cred, root_fh, root_fh_len);
 
-    /* Create "foo" -> inode #1, capture its FH, then unlink the name. */
+    fprintf(stderr, "backend %s\n", backend);
+
+    /* Create "foo" -> inode #1, capture its FH, then unlink the name.  The
+     * open handle keeps inode #1 alive, so its number is not reused. */
     h1      = create_file(&ctx, &cred, root_handle, "foo");
     fh1_len = ctx.fh_len;
     memcpy(fh1, ctx.fh, fh1_len);
@@ -282,7 +466,11 @@ main(
      * name now resolves to inode #2, which must survive. */
     assert(do_remove_match(&ctx, &cred, root_handle, "foo", fh1, fh1_len) ==
            CHIMERA_VFS_OK);
-    assert(do_lookup(&ctx, &cred, root_handle, "foo") == CHIMERA_VFS_OK);
+    if (do_lookup(&ctx, &cred, root_handle, "foo") != CHIMERA_VFS_OK) {
+        fprintf(stderr, "  FAIL: match_fh against a stale FH removed the "
+                "recreated file\n");
+        abort();
+    }
     assert(ctx.fh_len == fh2_len && memcmp(ctx.fh, fh2, fh2_len) == 0);
     TEST_PASS("match_fh against a stale FH leaves the recreated file intact");
 
@@ -291,6 +479,12 @@ main(
            CHIMERA_VFS_OK);
     assert(do_lookup(&ctx, &cred, root_handle, "foo") == CHIMERA_VFS_ENOENT);
     TEST_PASS("match_fh against the current FH unlinks the file");
+
+#ifndef _WIN32
+    if (spec.passthrough) {
+        test_host_replace(&ctx, &cred, root_handle, session_dir);
+    }
+#endif /* ifndef _WIN32 */
 
     /* Release the open handles (both inodes are now unlinked) and tear the
      * module down so the allocator does not flag leaked references. */
@@ -302,24 +496,29 @@ main(
     wait_done(&ctx);
     assert(ctx.status == CHIMERA_VFS_OK);
 
-    /* umount does not return until every handle on the mount has been
-     * closed and released, so the removal below succeeds immediately.  The
-     * retry is kept as a backstop only. */
-    for (int i = 0; i < 50; i++) {
-        chimera_vfs_rmfs(ctx.vfs_thread, NULL, "memfs", "fs0", mount_cb, &ctx);
-        wait_done(&ctx);
-        if (ctx.status != CHIMERA_VFS_EBUSY) {
-            break;
+    if (spec.needs_mkfs) {
+        /* umount does not return until every handle on the mount has been
+         * closed and released, so the removal below succeeds immediately.
+         * The retry is kept as a backstop only. */
+        for (int i = 0; i < 50; i++) {
+            chimera_vfs_rmfs(ctx.vfs_thread, NULL, spec.mount_module, "fs0",
+                             mount_cb, &ctx);
+            wait_done(&ctx);
+            if (ctx.status != CHIMERA_VFS_EBUSY) {
+                break;
+            }
+            usleep(100000);
         }
-        usleep(100000);
+        assert(ctx.status == CHIMERA_VFS_OK);
     }
-    assert(ctx.status == CHIMERA_VFS_OK);
 
     chimera_vfs_thread_destroy(ctx.vfs_thread);
     chimera_vfs_destroy(ctx.vfs);
     evpl_destroy(ctx.evpl);
     prometheus_metrics_destroy(metrics);
 
-    fprintf(stderr, "vfs_inode_scoped_remove_test: ALL PASS\n");
+    chimera_test_remove_tree(session_dir);
+
+    fprintf(stderr, "vfs_inode_scoped_remove_test: ALL PASS (%s)\n", backend);
     return 0;
 } /* main */

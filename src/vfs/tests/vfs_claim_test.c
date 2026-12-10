@@ -2155,6 +2155,368 @@ test_revoked_holder_raced_breaking(void)
 
 
 /* Main ---------------------------------------------------------------- */
+/* ----------------------------------------------------------------------
+ * A delete owed on a file (the SMB delete-on-close deferral).
+ *
+ * The open that armed delete-on-close posts a record when it goes away
+ * while another SMB open holds the file; the release of the last SMB open
+ * claim takes it.  dp_smb() / dp_rel() are one SMB open arriving and
+ * leaving.
+ * ---------------------------------------------------------------------- */
+
+static void
+dp_smb(
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim,
+    uint8_t                        used,
+    uint64_t                       id)
+{
+    struct chimera_claim_owner        owner;
+    struct chimera_vfs_claim_conflict conflict;
+
+    init_owner(&owner, CHIMERA_CLAIM_PROTO_SMB2, id, id);
+    chimera_vfs_claim_init_smb_open(claim, used, 0, &owner);
+    if (chimera_vfs_claim_try_acquire(state, file, claim, &conflict) !=
+        CHIMERA_CLAIM_GRANTED) {
+        fprintf(stderr, "dp_smb: share claim refused\n");
+        abort();
+    }
+} /* dp_smb */
+
+static struct chimera_vfs_delete_record *
+dp_rel(
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim)
+{
+    return chimera_vfs_claim_release_smb_open(state, file, claim, NULL, true);
+} /* dp_rel */
+
+static bool
+dp_post(
+    struct chimera_vfs_file_state  *file,
+    const struct chimera_vfs_claim *self,
+    const char                     *name)
+{
+    struct chimera_vfs_cred cred;
+    uint8_t                 parent_fh[1] = { 0xAA };
+
+    memset(&cred, 0, sizeof(cred));
+    return chimera_vfs_state_delete_post(file, self, &cred, parent_fh,
+                                         sizeof(parent_fh), name,
+                                         (uint16_t) strlen(name));
+} /* dp_post */
+
+static bool
+dp_record_is(
+    const struct chimera_vfs_delete_record *rec,
+    uint8_t                                 parent_tag,
+    const char                             *name)
+{
+    return rec && rec->parent_fh_len == 1 && rec->parent_fh[0] == parent_tag &&
+           rec->name_len == strlen(name) &&
+           memcmp(rec->name, name, rec->name_len) == 0;
+} /* dp_record_is */
+
+static void
+test_delete_post_sole(void)
+{
+    struct chimera_vfs_state      *state;
+    struct chimera_vfs_file_state *file;
+    struct chimera_vfs_claim       a;
+
+    fprintf(stderr, "\ntest_delete_post_sole\n");
+
+    state = chimera_vfs_state_init();
+    file  = get_file(state, 1);
+    dp_smb(state, file, &a, CHIMERA_CLAIM_R, 1);
+
+    CHECK(!dp_post(file, &a, "n1"), "the only open posts nothing");
+    CHECK(!chimera_vfs_state_is_delete_pending(file),
+          "a sole post leaves delete-pending alone");
+    CHECK(dp_rel(state, file, &a) == NULL, "its release takes nothing");
+
+    chimera_vfs_state_put(state, file);
+    chimera_vfs_state_destroy(state);
+} /* test_delete_post_sole */
+
+static void
+test_delete_take_at_last(void)
+{
+    struct chimera_vfs_state         *state;
+    struct chimera_vfs_file_state    *file;
+    struct chimera_vfs_claim          a, b;
+    struct chimera_vfs_delete_record *rec;
+
+    fprintf(stderr, "\ntest_delete_take_at_last\n");
+
+    state = chimera_vfs_state_init();
+    file  = get_file(state, 1);
+    dp_smb(state, file, &a, CHIMERA_CLAIM_R, 1);
+    dp_smb(state, file, &b, CHIMERA_CLAIM_D, 2);
+
+    CHECK(dp_post(file, &b, "n1"), "armed open posts while another holds");
+    CHECK(chimera_vfs_state_is_delete_pending(file),
+          "posting marks the file delete-pending");
+    CHECK(dp_rel(state, file, &b) == NULL,
+          "the armed open's release leaves the record: another open holds");
+    CHECK(chimera_vfs_state_is_delete_pending(file),
+          "still delete-pending with the armed open gone");
+
+    rec = dp_rel(state, file, &a);
+    CHECK(dp_record_is(rec, 0xAA, "n1"),
+          "the last open's release takes the record as posted");
+    CHECK(chimera_vfs_state_is_delete_pending(file),
+          "delete-pending holds until the unlinker clears it");
+    chimera_vfs_state_clear_delete_pending(file);
+    CHECK(!chimera_vfs_state_is_delete_pending(file),
+          "the unlinker clears delete-pending");
+    free(rec);
+
+    chimera_vfs_state_put(state, file);
+    chimera_vfs_state_destroy(state);
+} /* test_delete_take_at_last */
+
+static void
+test_delete_post_after_peer_left(void)
+{
+    struct chimera_vfs_state      *state;
+    struct chimera_vfs_file_state *file;
+    struct chimera_vfs_claim       a, b;
+
+    fprintf(stderr, "\ntest_delete_post_after_peer_left\n");
+
+    state = chimera_vfs_state_init();
+    file  = get_file(state, 1);
+    dp_smb(state, file, &a, CHIMERA_CLAIM_R, 1);
+    dp_smb(state, file, &b, CHIMERA_CLAIM_D, 2);
+
+    CHECK(dp_rel(state, file, &a) == NULL, "peer leaves first: nothing posted");
+    CHECK(!dp_post(file, &b, "n1"),
+          "the armed open is now the only one: it removes the name itself");
+    CHECK(dp_rel(state, file, &b) == NULL, "and its release takes nothing");
+
+    chimera_vfs_state_put(state, file);
+    chimera_vfs_state_destroy(state);
+} /* test_delete_post_after_peer_left */
+
+static void
+test_delete_inert_holds(void)
+{
+    struct chimera_vfs_state         *state;
+    struct chimera_vfs_file_state    *file;
+    struct chimera_vfs_claim          a, b;
+    struct chimera_vfs_delete_record *rec;
+
+    fprintf(stderr, "\ntest_delete_inert_holds\n");
+
+    state = chimera_vfs_state_init();
+    file  = get_file(state, 1);
+    dp_smb(state, file, &a, 0, 1);      /* attribute-only: inert claim */
+    dp_smb(state, file, &b, CHIMERA_CLAIM_D, 2);
+
+    CHECK(dp_post(file, &b, "n1"), "an attribute-only open holds the file");
+    CHECK(dp_rel(state, file, &b) == NULL, "armed release leaves the record");
+    rec = dp_rel(state, file, &a);
+    CHECK(rec != NULL, "the attribute-only open's release takes it");
+    free(rec);
+
+    chimera_vfs_state_put(state, file);
+    chimera_vfs_state_destroy(state);
+} /* test_delete_inert_holds */
+
+static void
+test_delete_nfs4_open_does_not_hold(void)
+{
+    struct chimera_vfs_state         *state;
+    struct chimera_vfs_file_state    *file, *file2;
+    struct chimera_vfs_claim          a, b, n, a2, n2;
+    struct chimera_claim_owner        owner;
+    struct chimera_vfs_claim_conflict conflict;
+    struct chimera_vfs_delete_record *rec;
+
+    fprintf(stderr, "\ntest_delete_nfs4_open_does_not_hold\n");
+
+    state = chimera_vfs_state_init();
+    file  = get_file(state, 1);
+    dp_smb(state, file, &a, CHIMERA_CLAIM_R, 1);
+    dp_smb(state, file, &b, CHIMERA_CLAIM_D, 2);
+    init_owner(&owner, CHIMERA_CLAIM_PROTO_NFSV4, 9, 9);
+    chimera_vfs_claim_init_nfs4_open(&n, CHIMERA_CLAIM_R, 0, &owner);
+    CHECK(chimera_vfs_claim_try_acquire(state, file, &n, &conflict) ==
+          CHIMERA_CLAIM_GRANTED, "NFSv4 OPEN coexists");
+
+    CHECK(dp_post(file, &b, "n1"), "posted: an SMB open holds");
+    CHECK(dp_rel(state, file, &b) == NULL, "armed release leaves the record");
+    rec = dp_rel(state, file, &a);
+    CHECK(rec != NULL,
+          "the last SMB open takes the record with an NFSv4 OPEN left");
+    free(rec);
+    chimera_vfs_claim_release(state, file, &n);
+    chimera_vfs_state_put(state, file);
+
+    file2 = get_file(state, 2);
+    dp_smb(state, file2, &a2, CHIMERA_CLAIM_D, 1);
+    chimera_vfs_claim_init_nfs4_open(&n2, CHIMERA_CLAIM_R, 0, &owner);
+    CHECK(chimera_vfs_claim_try_acquire(state, file2, &n2, &conflict) ==
+          CHIMERA_CLAIM_GRANTED, "NFSv4 OPEN coexists on the second file");
+    CHECK(!dp_post(file2, &a2, "n2"),
+          "an NFSv4 OPEN alone does not defer the delete");
+    CHECK(dp_rel(state, file2, &a2) == NULL, "nothing to take");
+    chimera_vfs_claim_release(state, file2, &n2);
+    chimera_vfs_state_put(state, file2);
+
+    chimera_vfs_state_destroy(state);
+} /* test_delete_nfs4_open_does_not_hold */
+
+static void
+test_delete_stream_holder_blocks(void)
+{
+    struct chimera_vfs_state      *state;
+    struct chimera_vfs_file_state *file;
+    struct chimera_vfs_claim       a;
+
+    fprintf(stderr, "\ntest_delete_stream_holder_blocks\n");
+
+    state = chimera_vfs_state_init();
+    file  = get_file(state, 1);
+    dp_smb(state, file, &a, CHIMERA_CLAIM_D, 1);
+    chimera_vfs_state_stream_holder_inc(file);
+
+    CHECK(dp_post(file, &a, "n1"), "a stream holder defers the delete");
+    CHECK(dp_rel(state, file, &a) == NULL,
+          "the last SMB open cannot take while a stream holder remains");
+    chimera_vfs_state_stream_holder_dec(file);
+
+    /* Nothing takes the record here; the state frees it. */
+    chimera_vfs_state_put(state, file);
+    chimera_vfs_state_destroy(state);
+} /* test_delete_stream_holder_blocks */
+
+static void
+test_delete_disposition_clear_drops(void)
+{
+    struct chimera_vfs_state      *state;
+    struct chimera_vfs_file_state *file;
+    struct chimera_vfs_claim       a, b;
+
+    fprintf(stderr, "\ntest_delete_disposition_clear_drops\n");
+
+    state = chimera_vfs_state_init();
+    file  = get_file(state, 1);
+    dp_smb(state, file, &a, CHIMERA_CLAIM_D, 1);
+    dp_smb(state, file, &b, CHIMERA_CLAIM_D, 2);
+
+    CHECK(dp_post(file, &b, "n1"), "posted");
+    CHECK(dp_rel(state, file, &b) == NULL, "armed release leaves the record");
+    chimera_vfs_state_clear_delete_pending(file);
+    CHECK(!chimera_vfs_state_is_delete_pending(file),
+          "clearing the disposition ends delete-pending");
+    CHECK(dp_rel(state, file, &a) == NULL,
+          "and drops the record: the last open takes nothing");
+
+    chimera_vfs_state_put(state, file);
+    chimera_vfs_state_destroy(state);
+} /* test_delete_disposition_clear_drops */
+
+static void
+test_delete_post_sole_discards(void)
+{
+    struct chimera_vfs_state      *state;
+    struct chimera_vfs_file_state *file;
+    struct chimera_vfs_claim       a, b;
+
+    fprintf(stderr, "\ntest_delete_post_sole_discards\n");
+
+    state = chimera_vfs_state_init();
+    file  = get_file(state, 1);
+    dp_smb(state, file, &a, CHIMERA_CLAIM_D, 1);
+    dp_smb(state, file, &b, CHIMERA_CLAIM_D, 2);
+
+    CHECK(dp_post(file, &b, "old"), "first armed open posts");
+    CHECK(dp_rel(state, file, &b) == NULL, "and leaves");
+    CHECK(!dp_post(file, &a, "new"),
+          "the survivor, armed in turn, removes the name itself");
+    CHECK(dp_rel(state, file, &a) == NULL,
+          "the earlier record is gone: no second removal");
+
+    chimera_vfs_state_put(state, file);
+    chimera_vfs_state_destroy(state);
+} /* test_delete_post_sole_discards */
+
+static void
+test_delete_repath(void)
+{
+    struct chimera_vfs_state         *state;
+    struct chimera_vfs_file_state    *file;
+    struct chimera_vfs_claim          a, b;
+    struct chimera_vfs_delete_record *rec;
+    uint8_t                           old_parent[1] = { 0xAA };
+    uint8_t                           new_parent[1] = { 0xBB };
+
+    fprintf(stderr, "\ntest_delete_repath\n");
+
+    state = chimera_vfs_state_init();
+    file  = get_file(state, 1);
+    dp_smb(state, file, &a, CHIMERA_CLAIM_D, 1);
+    dp_smb(state, file, &b, CHIMERA_CLAIM_D, 2);
+
+    /* No record yet: a rename has nothing to update. */
+    chimera_vfs_state_delete_repath(file, old_parent, sizeof(old_parent),
+                                    "old", 3, new_parent, sizeof(new_parent),
+                                    "early", 5);
+
+    CHECK(dp_post(file, &b, "old"), "posted under the old name");
+    CHECK(dp_rel(state, file, &b) == NULL, "armed release leaves the record");
+
+    /* Another link of the file is renamed: the delete stays on its own. */
+    chimera_vfs_state_delete_repath(file, old_parent, sizeof(old_parent),
+                                    "link2", 5, new_parent, sizeof(new_parent),
+                                    "moved", 5);
+    chimera_vfs_state_delete_repath(file, new_parent, sizeof(new_parent),
+                                    "old", 3, new_parent, sizeof(new_parent),
+                                    "moved", 5);
+    CHECK(dp_record_is(file->delete_record, 0xAA, "old"),
+          "a rename of another link leaves the record on its own link");
+
+    chimera_vfs_state_delete_repath(file, old_parent, sizeof(old_parent),
+                                    "old", 3, new_parent, sizeof(new_parent),
+                                    "renamed", 7);
+    rec = dp_rel(state, file, &a);
+    CHECK(dp_record_is(rec, 0xBB, "renamed"),
+          "the record follows a rename of the file");
+    free(rec);
+
+    chimera_vfs_state_put(state, file);
+    chimera_vfs_state_destroy(state);
+} /* test_delete_repath */
+
+static void
+test_delete_plain_release_keeps(void)
+{
+    struct chimera_vfs_state      *state;
+    struct chimera_vfs_file_state *file;
+    struct chimera_vfs_claim       a, b;
+
+    fprintf(stderr, "\ntest_delete_plain_release_keeps\n");
+
+    state = chimera_vfs_state_init();
+    file  = get_file(state, 1);
+    dp_smb(state, file, &a, CHIMERA_CLAIM_R, 1);
+    dp_smb(state, file, &b, CHIMERA_CLAIM_D, 2);
+
+    CHECK(dp_post(file, &b, "n1"), "posted");
+    CHECK(dp_rel(state, file, &b) == NULL, "armed release leaves the record");
+    chimera_vfs_claim_release(state, file, &a);
+    CHECK(chimera_vfs_state_is_delete_pending(file),
+          "a release that cannot report a record does not take it");
+
+    /* The state frees the record nothing took. */
+    chimera_vfs_state_put(state, file);
+    chimera_vfs_state_destroy(state);
+} /* test_delete_plain_release_keeps */
+
 int
 main(
     int    argc,
@@ -2199,6 +2561,16 @@ main(
     test_write_trigger_legacy_self_break();
     test_midbreak_deepen_one_epoch();
     test_fuse_grant_sync_semantics();
+    test_delete_post_sole();
+    test_delete_take_at_last();
+    test_delete_post_after_peer_left();
+    test_delete_inert_holds();
+    test_delete_nfs4_open_does_not_hold();
+    test_delete_stream_holder_blocks();
+    test_delete_disposition_clear_drops();
+    test_delete_post_sole_discards();
+    test_delete_repath();
+    test_delete_plain_release_keeps();
 
     fprintf(stderr, "\n========================================\n");
     fprintf(stderr, "Results: %d passed, %d failed\n", passed, failed);

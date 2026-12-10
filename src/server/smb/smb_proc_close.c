@@ -108,6 +108,11 @@ chimera_smb_close_doc_remove_callback(
     chimera_vfs_close_ref_dispatch(vfs_thread, &request->close.doc_info.close_ref,
                                    NULL, NULL);
 
+    /* The removal has run.  If it failed the file is still there, and it is
+     * not to stay delete-pending with no open left to delete it. */
+    chimera_vfs_state_clear_delete_pending(
+        request->close.open_file->share_file_state);
+
     chimera_smb_open_file_release(request, request->close.open_file);
 
     chimera_smb_complete_request(request, chimera_smb_close_doc_status(error_code));
@@ -132,6 +137,9 @@ chimera_smb_close_doc_open_parent_callback(
         chimera_vfs_close_ref_dispatch(vfs_thread, &request->close.doc_info.close_ref,
                                        NULL, NULL);
 
+        chimera_vfs_state_clear_delete_pending(
+            request->close.open_file->share_file_state);
+
         chimera_smb_open_file_release(request, request->close.open_file);
         chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
         return;
@@ -154,15 +162,18 @@ chimera_smb_close_doc_open_parent_callback(
         unlink_skip = request->close.open_file->parent_lease_key;
     }
 
-    chimera_vfs_remove_at(
+    /* Only while the name still names this file: it stayed in the namespace
+    * while the delete was armed, and another file may have taken the name
+    * meanwhile (a hard link replacing it, a client of another protocol). */
+    chimera_vfs_remove_at_match_fh(
         vfs_thread,
         &request->close.doc_info.cred,
         oh,
         request->close.doc_info.name,
         request->close.doc_info.name_len,
-        NULL,
-        0,
-        0,
+        request->close.doc_info.close_ref.fh,
+        request->close.doc_info.close_ref.fh_len,
+        CHIMERA_VFS_REMOVE_NO_RECALL,
         0,
         0,
         unlink_skip,
@@ -247,19 +258,20 @@ chimera_smb_teardown_doc_open_parent_callback(
 
     /* No lease self-exemption here: teardown is dropping every handle this
      * connection/session/tree owned, so all directory leases break.  The child
-     * FH is intentionally not supplied (no cross-client file-lease recall): the
-     * delete-on-close lease-recall semantics are owned by the parallel
+     * FH only scopes the removal to this file (the name may have been taken
+     * over meanwhile); it recalls nothing (no cross-client file-lease recall):
+     * the delete-on-close lease-recall semantics are owned by the parallel
      * smb-lease-crossclient-rh work, and the clean-CLOSE DOC path likewise does
      * not recall here. */
-    chimera_vfs_remove_at(
+    chimera_vfs_remove_at_match_fh(
         ctx->vfs_thread,
         &ctx->doc_info.cred,
         oh,
         ctx->doc_info.name,
         ctx->doc_info.name_len,
-        NULL,
-        0,
-        0,
+        ctx->doc_info.close_ref.fh,
+        ctx->doc_info.close_ref.fh_len,
+        CHIMERA_VFS_REMOVE_NO_RECALL,
         0,
         0,
         NULL,
@@ -297,6 +309,337 @@ chimera_smb_teardown_doc_unlink(
         ctx);
 } /* chimera_smb_teardown_doc_unlink */
 
+/*
+ * Removal of a file whose delete was deferred.
+ *
+ * The open that armed delete-on-close went away while another SMB open still
+ * held the file, so it posted the delete on the file state
+ * (chimera_smb_open_file_release_doc) instead of removing the name.  The
+ * release of the file's last SMB open took the record back, and this removes
+ * the name it carries -- with the credential that armed the delete, since
+ * the open performing the removal may belong to someone else.
+ *
+ * The name is removed only while it still names the file the delete was armed
+ * on.  The file stayed in the namespace while its delete was pending, so the
+ * name may have been given to another file meanwhile -- a hard link replacing
+ * it, or a client of another protocol, which knows nothing of delete-pending
+ * -- and that file is not this delete's to remove.
+ *
+ * No lease key is spared: the open that set delete-on-close is gone, so every
+ * directory lease breaks, as on teardown.
+ */
+struct chimera_smb_owed_delete_ctx {
+    struct chimera_server_smb_thread *thread;
+    struct chimera_smb_owed_delete    owed;
+    struct chimera_vfs_open_handle   *parent_handle;
+    struct chimera_smb_request       *request;
+};
+
+static void
+chimera_smb_owed_delete_finish(struct chimera_smb_owed_delete_ctx *ctx)
+{
+    struct chimera_vfs_thread  *vfs_thread = ctx->thread->vfs_thread;
+    struct chimera_smb_request *request    = ctx->request;
+
+    /* Removed or not, the delete has been tried and no SMB open is left to
+     * try it again: the file must not stay delete-pending. */
+    chimera_vfs_state_clear_delete_pending(ctx->owed.file_state);
+    chimera_vfs_state_put(vfs_thread->vfs->vfs_state, ctx->owed.file_state);
+    free(ctx->owed.record);
+    free(ctx);
+
+    if (request) {
+        chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+    }
+} /* chimera_smb_owed_delete_finish */
+
+static void
+chimera_smb_owed_delete_remove_callback(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *pre_attr,
+    struct chimera_vfs_attrs *post_attr,
+    void                     *private_data)
+{
+    struct chimera_smb_owed_delete_ctx *ctx = private_data;
+
+    (void) pre_attr;
+    (void) post_attr;
+
+    if (error_code) {
+        chimera_smb_debug("deferred delete-on-close: remove_at failed for "
+                          "'%.*s' (error %d)",
+                          ctx->owed.record->name_len,
+                          ctx->owed.record->name,
+                          error_code);
+    }
+
+    chimera_vfs_release(ctx->thread->vfs_thread, ctx->parent_handle);
+    chimera_smb_owed_delete_finish(ctx);
+} /* chimera_smb_owed_delete_remove_callback */
+
+static void
+chimera_smb_owed_delete_lookup_callback(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *attr,
+    struct chimera_vfs_attrs *dir_attr,
+    void                     *private_data)
+{
+    struct chimera_smb_owed_delete_ctx  *ctx  = private_data;
+    const struct chimera_vfs_file_state *file = ctx->owed.file_state;
+
+    (void) dir_attr;
+
+    if (error_code != CHIMERA_VFS_OK ||
+        !(attr->va_set_mask & CHIMERA_VFS_ATTR_FH) ||
+        attr->va_fh_len != file->fh_len ||
+        memcmp(attr->va_fh, file->fh, file->fh_len) != 0) {
+        chimera_smb_debug("deferred delete-on-close: '%.*s' no longer names "
+                          "the file (error %d), left alone",
+                          ctx->owed.record->name_len,
+                          ctx->owed.record->name,
+                          error_code);
+        chimera_vfs_release(ctx->thread->vfs_thread, ctx->parent_handle);
+        chimera_smb_owed_delete_finish(ctx);
+        return;
+    }
+
+    /* Inode-scoped where the backend can do it, which also closes the window
+     * between the lookup above and the removal. */
+    chimera_vfs_remove_at_match_fh(
+        ctx->thread->vfs_thread,
+        &ctx->owed.record->cred,
+        ctx->parent_handle,
+        ctx->owed.record->name,
+        ctx->owed.record->name_len,
+        file->fh,
+        file->fh_len,
+        0,
+        0,
+        0,
+        NULL,
+        chimera_smb_owed_delete_remove_callback,
+        ctx);
+} /* chimera_smb_owed_delete_lookup_callback */
+
+static void
+chimera_smb_owed_delete_open_parent_callback(
+    enum chimera_vfs_error          error_code,
+    struct chimera_vfs_open_handle *oh,
+    void                           *private_data)
+{
+    struct chimera_smb_owed_delete_ctx *ctx = private_data;
+
+    if (error_code != CHIMERA_VFS_OK) {
+        chimera_smb_debug("deferred delete-on-close: failed to open parent dir "
+                          "for '%.*s' (error %d)",
+                          ctx->owed.record->name_len,
+                          ctx->owed.record->name,
+                          error_code);
+        chimera_smb_owed_delete_finish(ctx);
+        return;
+    }
+
+    ctx->parent_handle = oh;
+
+    chimera_vfs_lookup_at(
+        ctx->thread->vfs_thread,
+        &ctx->owed.record->cred,
+        oh,
+        ctx->owed.record->name,
+        ctx->owed.record->name_len,
+        CHIMERA_VFS_ATTR_FH,
+        0,
+        chimera_smb_owed_delete_lookup_callback,
+        ctx);
+} /* chimera_smb_owed_delete_open_parent_callback */
+
+void
+chimera_smb_owed_delete_unlink(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_owed_delete   *owed,
+    struct chimera_smb_request       *request)
+{
+    struct chimera_smb_owed_delete_ctx *ctx;
+
+    ctx                = calloc(1, sizeof(*ctx));
+    ctx->thread        = thread;
+    ctx->owed          = *owed;
+    ctx->parent_handle = NULL;
+    ctx->request       = request;
+
+    owed->record     = NULL;
+    owed->file_state = NULL;
+
+    chimera_vfs_open_fh(
+        thread->vfs_thread,
+        &ctx->owed.record->cred,
+        ctx->owed.record->parent_fh,
+        ctx->owed.record->parent_fh_len,
+        CHIMERA_VFS_OPEN_INFERRED | CHIMERA_VFS_OPEN_PATH,
+        chimera_smb_owed_delete_open_parent_callback,
+        ctx);
+} /* chimera_smb_owed_delete_unlink */
+
+bool
+chimera_smb_open_file_release_doc(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_open_file     *open_file,
+    struct chimera_vfs_doc_info      *doc_info)
+{
+    struct chimera_vfs_thread      *vfs_thread = thread->vfs_thread;
+    struct chimera_vfs_state       *vfs_state  = vfs_thread->vfs->vfs_state;
+    struct chimera_vfs_file_state  *file_state;
+    const struct chimera_vfs_claim *self   = NULL;
+    bool                            looked = false;
+    bool                            posted;
+    uint8_t                         fh[CHIMERA_VFS_FH_SIZE];
+    uint32_t                        fh_len;
+    uint64_t                        fh_hash;
+
+    /* release_doc consumes the handle; keep what finds the file's state. */
+    fh_len  = open_file->handle->fh_len;
+    fh_hash = open_file->handle->fh_hash;
+    memcpy(fh, open_file->handle->fh, fh_len);
+
+    if (!chimera_vfs_release_doc(vfs_thread, open_file->handle, doc_info)) {
+        open_file->handle = NULL;
+        return false;
+    }
+    open_file->handle = NULL;
+
+    /* The name to remove is the one this open knows the file by.  A rename
+     * through another open keeps every open's path current but re-arms only
+     * its own handle, so the path the handle was armed with can be stale. */
+    if (open_file->parent_fh_len > 0) {
+        doc_info->parent_fh_len = open_file->parent_fh_len;
+        memcpy(doc_info->parent_fh, open_file->parent_fh,
+               open_file->parent_fh_len);
+        doc_info->name_len = open_file->name_len;
+        memcpy(doc_info->name, open_file->name, open_file->name_len);
+    }
+
+    if (doc_info->parent_fh_len == 0) {
+        /* Armed, but with no parent to remove the name from. */
+        chimera_vfs_close_ref_dispatch(vfs_thread, &doc_info->close_ref,
+                                       NULL, NULL);
+        return false;
+    }
+
+    /* Before its claims are drained the open still holds its file state, and
+     * its own share claim must not count as a holder.  After the drain the
+     * state is looked up, and is there only if something else keeps it. */
+    file_state = open_file->share_file_state;
+    if (file_state) {
+        if (open_file->share_lease_inserted) {
+            self = &open_file->share_lease;
+        }
+    } else {
+        file_state = chimera_vfs_state_get(vfs_state, fh, fh_len, fh_hash, false);
+        looked     = true;
+    }
+
+    if (open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_POSIX_DELETE) {
+        /* A POSIX-semantics delete: the name goes now, with this open, and
+         * the other opens keep the unlinked file.  It is no longer a file a
+         * name can reach, so it is no longer delete-pending either. */
+        if (file_state) {
+            chimera_vfs_state_clear_delete_pending(file_state);
+            if (looked) {
+                chimera_vfs_state_put(vfs_state, file_state);
+            }
+        }
+        return true;
+    }
+
+    posted = chimera_vfs_state_delete_post(file_state, self, &doc_info->cred,
+                                           doc_info->parent_fh,
+                                           doc_info->parent_fh_len,
+                                           doc_info->name, doc_info->name_len);
+
+    if (looked && file_state) {
+        chimera_vfs_state_put(vfs_state, file_state);
+    }
+
+    if (posted) {
+        /* Another SMB open holds the file: it stays, delete-pending, and the
+         * last of them to go removes it.  Only the backend handle release_doc
+         * detached is closed here. */
+        chimera_vfs_close_ref_dispatch(vfs_thread, &doc_info->close_ref,
+                                       NULL, NULL);
+
+        /* A directory that has just become delete-pending completes the
+         * CHANGE_NOTIFYs watching it with DELETE_PENDING now, as setting the
+         * disposition on it does, rather than when the last open closes
+         * (smb2.notify.rmdir2, rmdir4). */
+        if (open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_DIRECTORY) {
+            chimera_vfs_notify_emit_delete(thread->shared->vfs->vfs_notify,
+                                           fh, fh_len);
+        }
+        return false;
+    }
+
+    return true;
+} /* chimera_smb_open_file_release_doc */
+
+bool
+chimera_smb_open_file_drain_release_doc(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_open_file     *open_file,
+    struct chimera_vfs_doc_info      *doc_info)
+{
+    struct chimera_vfs_thread     *vfs_thread = thread->vfs_thread;
+    struct chimera_smb_owed_delete owed       = { 0 };
+    bool                           own        = false;
+
+    chimera_smb_open_file_drain_locks_owed(thread, open_file, &owed);
+
+    if (open_file->handle) {
+        own = chimera_smb_open_file_release_doc(thread, open_file, doc_info);
+    }
+
+    if (!owed.record) {
+        return own;
+    }
+
+    if (own &&
+        owed.record->parent_fh_len == doc_info->parent_fh_len &&
+        owed.record->name_len == doc_info->name_len &&
+        memcmp(owed.record->parent_fh, doc_info->parent_fh,
+               doc_info->parent_fh_len) == 0 &&
+        memcmp(owed.record->name, doc_info->name, doc_info->name_len) == 0) {
+        /* This open was the file's last and armed the delete itself, so its
+         * own removal runs.  The delete an earlier open left names the same
+         * entry: removing it twice could take a file created under that name
+         * after the first removal. */
+        chimera_vfs_state_clear_delete_pending(owed.file_state);
+        chimera_vfs_state_put(vfs_thread->vfs->vfs_state, owed.file_state);
+        free(owed.record);
+        return own;
+    }
+
+    chimera_smb_owed_delete_unlink(thread, &owed, NULL);
+    return own;
+} /* chimera_smb_open_file_drain_release_doc */
+
+/* End a CLOSE whose own handle left nothing to remove: drop the open, and if
+ * that was the last SMB open of a file with a delete owed, remove the file
+ * before answering, so the client that closed the last handle finds the name
+ * gone. */
+static void
+chimera_smb_close_release_open(struct chimera_smb_request *request)
+{
+    struct chimera_smb_owed_delete owed;
+
+    chimera_smb_open_file_release_owed(request, request->close.open_file, &owed);
+
+    if (owed.record) {
+        chimera_smb_owed_delete_unlink(request->compound->thread, &owed, request);
+        return;
+    }
+
+    chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+} /* chimera_smb_close_release_open */
+
 /* Completion of a stream delete-on-close remove_stream. */
 static void
 chimera_smb_close_stream_remove_callback(
@@ -325,8 +668,7 @@ chimera_smb_close_stream_remove_callback(
     }
 
     chimera_vfs_release(vfs_thread, request->close.parent_handle);
-    chimera_smb_open_file_release(request, request->close.open_file);
-    chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+    chimera_smb_close_release_open(request);
 } /* chimera_smb_close_stream_remove_callback */
 
 /* The base file is open; remove the named stream that was flagged
@@ -342,8 +684,7 @@ chimera_smb_close_stream_open_callback(
     struct chimera_smb_open_file *open_file  = request->close.open_file;
 
     if (error_code != CHIMERA_VFS_OK) {
-        chimera_smb_open_file_release(request, open_file);
-        chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+        chimera_smb_close_release_open(request);
         return;
     }
 
@@ -359,86 +700,28 @@ chimera_smb_close_stream_open_callback(
         request);
 } /* chimera_smb_close_stream_open_callback */
 
-/* Completion of the deferred base-file removal performed when the last named
- * stream keeping a delete-pending base alive is closed (smb2.streams.delete). */
-static void
-chimera_smb_close_stream_base_remove_callback(
-    enum chimera_vfs_error    error_code,
-    struct chimera_vfs_attrs *pre_attr,
-    struct chimera_vfs_attrs *post_attr,
-    void                     *private_data)
-{
-    struct chimera_smb_request *request    = private_data;
-    struct chimera_vfs_thread  *vfs_thread = request->compound->thread->vfs_thread;
-
-    (void) pre_attr;
-    (void) post_attr;
-
-    if (error_code) {
-        chimera_smb_debug("stream delete-pending: base remove_at failed (error %d)",
-                          error_code);
-    }
-
-    chimera_vfs_release(vfs_thread, request->close.parent_handle);
-    request->close.parent_handle = NULL;
-    chimera_smb_open_file_release(request, request->close.open_file);
-    chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
-} /* chimera_smb_close_stream_base_remove_callback */
-
-/* The base file's parent directory is open; remove the (delete-pending) base
- * file now that its last named-stream holder has closed. */
-static void
-chimera_smb_close_stream_base_parent_callback(
-    enum chimera_vfs_error          error_code,
-    struct chimera_vfs_open_handle *oh,
-    void                           *private_data)
-{
-    struct chimera_smb_request   *request    = private_data;
-    struct chimera_vfs_thread    *vfs_thread = request->compound->thread->vfs_thread;
-    struct chimera_smb_open_file *open_file  = request->close.open_file;
-
-    if (error_code != CHIMERA_VFS_OK) {
-        chimera_smb_open_file_release(request, open_file);
-        chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
-        return;
-    }
-
-    request->close.parent_handle = oh;
-
-    chimera_vfs_remove_at(
-        vfs_thread,
-        &request->session_handle->session->cred,
-        oh,
-        open_file->name,
-        open_file->name_len,
-        NULL,
-        0,
-        0,
-        0,
-        0,
-        NULL,
-        chimera_smb_close_stream_base_remove_callback,
-        request);
-} /* chimera_smb_close_stream_base_parent_callback */
-
 /*
- * Release the VFS handle and check for delete-on-close.
+ * Release the VFS handle and act on delete-on-close.
  *
- * If this was the last reference and DOC was set on the VFS handle,
- * perform the unlink synchronously before completing the close request.
- * Otherwise just release and complete.
+ * A file marked for deletion goes when its last SMB open does (MS-FSA,
+ * "Server Requests Closing an Open").  If this open armed the delete and no
+ * other SMB open holds the file, the name is removed here, before the CLOSE
+ * is answered.  If another one does, the delete is posted on the file's
+ * shared state and the file stays, delete-pending.  And if this open armed
+ * nothing but is the last one of a file with a delete posted, releasing it
+ * hands that delete back and it is performed here, again before the answer.
  */
 static void
 chimera_smb_close_release(struct chimera_smb_request *request)
 {
-    struct chimera_smb_open_file *open_file  = request->close.open_file;
-    struct chimera_vfs_thread    *vfs_thread = request->compound->thread->vfs_thread;
-    int                           need_doc;
-    int                           stream_delete;
+    struct chimera_smb_open_file     *open_file  = request->close.open_file;
+    struct chimera_server_smb_thread *thread     = request->compound->thread;
+    struct chimera_vfs_thread        *vfs_thread = thread->vfs_thread;
+    bool                              need_doc;
+    int                               stream_delete;
 
     if (!open_file->handle) {
-        chimera_smb_open_file_release(request, open_file);
-        chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+        chimera_smb_close_release_open(request);
         return;
     }
 
@@ -449,12 +732,9 @@ chimera_smb_close_release(struct chimera_smb_request *request)
         (open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_DELETE_ON_CLOSE) &&
         open_file->base_fh_len > 0;
 
-    need_doc = chimera_vfs_release_doc(vfs_thread,
-                                       open_file->handle,
-                                       &request->close.doc_info);
-
-    /* Detach VFS handle — it has been released (or consumed by DOC) */
-    open_file->handle = NULL;
+    /* The VFS handle is released (or consumed by delete-on-close) here. */
+    need_doc = chimera_smb_open_file_release_doc(thread, open_file,
+                                                 &request->close.doc_info);
 
     if (stream_delete) {
         /* The stream handle is released above; open the base file and remove
@@ -471,44 +751,7 @@ chimera_smb_close_release(struct chimera_smb_request *request)
         return;
     }
 
-    /* Last close of a named stream that kept a delete-pending base file alive:
-     * perform the deferred base removal now (smb2.streams.delete).  Excludes
-     * this open's own base reservation when checking for other holders, so the
-     * removal fires only on the final stream close. */
-    if ((open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_STREAM) &&
-        open_file->base_share_file_state &&
-        chimera_vfs_state_is_delete_pending(open_file->base_share_file_state) &&
-        !chimera_vfs_state_has_other_share_holder(open_file->base_share_file_state,
-                                                  &open_file->base_share_lease) &&
-        open_file->parent_fh_len > 0) {
-        chimera_vfs_open_fh(
-            vfs_thread,
-            &request->session_handle->session->cred,
-            open_file->parent_fh,
-            open_file->parent_fh_len,
-            CHIMERA_VFS_OPEN_INFERRED | CHIMERA_VFS_OPEN_PATH,
-            chimera_smb_close_stream_base_parent_callback,
-            request);
-        return;
-    }
-
-    /* Delete-on-close on a base file that a named stream still holds open: defer
-     * the unlink and mark the file delete-pending, so name opens of the base or
-     * its streams are answered STATUS_DELETE_PENDING while the stream keeps the
-     * file alive (smb2.streams.delete).  The stream's last close performs the
-     * deferred removal above.  Only the backend handle detached by release_doc
-     * is closed here. */
-    if (need_doc && open_file->share_file_state &&
-        chimera_vfs_state_stream_holders(open_file->share_file_state) > 0) {
-        chimera_vfs_state_set_delete_pending(open_file->share_file_state);
-        chimera_vfs_close_ref_dispatch(vfs_thread, &request->close.doc_info.close_ref,
-                                       NULL, NULL);
-        chimera_smb_open_file_release(request, open_file);
-        chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
-        return;
-    }
-
-    if (need_doc && request->close.doc_info.parent_fh_len > 0) {
+    if (need_doc) {
         chimera_vfs_open_fh(
             vfs_thread,
             &request->close.doc_info.cred,
@@ -517,15 +760,14 @@ chimera_smb_close_release(struct chimera_smb_request *request)
             CHIMERA_VFS_OPEN_INFERRED | CHIMERA_VFS_OPEN_PATH,
             chimera_smb_close_doc_open_parent_callback,
             request);
-    } else {
-        if (need_doc) {
-            /* DOC set but no parent fh — close backend handle directly */
-            chimera_vfs_close_ref_dispatch(vfs_thread, &request->close.doc_info.close_ref,
-                                           NULL, NULL);
-        }
-        chimera_smb_open_file_release(request, open_file);
-        chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+        return;
     }
+
+    /* Nothing of this open's own to remove.  A named stream closing here may
+     * be what kept a delete-pending base file alive, and any open may be the
+     * last one of a file whose delete was deferred (smb2.streams.delete,
+     * smb2.dir.modify). */
+    chimera_smb_close_release_open(request);
 } /* chimera_smb_close_release */
 
 static void

@@ -5280,6 +5280,16 @@ set(SMBTORTURE_DISABLED_SUBTESTS
     # conformant client -- see breaking2.)
     smb2.lease.breaking3
     smb2.lease.v2_breaking3
+    # The lease breaks this test is about all arrive as it expects; what fails
+    # is its cleanup.  smbtorture 4.23 closes the handle its second connection
+    # opened through the FIRST connection's tree (answered FILE_CLOSED, which
+    # it does not check), so that open is still there when smb2_deltree marks
+    # the file for deletion.  A file marked for deletion stays, delete-pending,
+    # until its last open closes (MS-FSA), so the directory is not empty and
+    # the deltree fails.  It passed only while chimera removed such a file at
+    # once.  Samba's master closes the handle on the right tree; enable this
+    # again with an smbtorture that carries that fix.
+    smb2.dirlease.overwrite
 )
 
 # Group the (backend-agnostic) subtest catalog by parent suite -- the first two

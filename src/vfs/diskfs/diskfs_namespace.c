@@ -1347,6 +1347,26 @@ diskfs_remove_at_lookup_cb(
         return;
     }
 
+    /* Inode-scoped removal (request->remove_at.match_child_fh): only unlink the
+     * name while it still names the caller's file.  Another file may have
+     * taken the name since the caller last resolved it; it is left alone and
+     * the request reports success, as memfs does.  Nothing was changed, so
+     * the transaction is dropped. */
+    if (request->remove_at.match_child_fh &&
+        request->remove_at.child_fh && request->remove_at.child_fh_len > 0) {
+        uint64_t want_inum;
+        uint32_t want_gen;
+
+        diskfs_fh_to_inum(&want_inum, &want_gen, request->remove_at.child_fh,
+                          request->remove_at.child_fh_len);
+
+        if (want_inum != rec->inum || want_gen != rec->gen) {
+            request->remove_at.r_unmatched = 1;
+            diskfs_op_fail(request, p->txn, CHIMERA_VFS_OK);
+            return;
+        }
+    }
+
     diskfs_inode_get_inum_async(thread, p->txn, p->fs, rec->inum, rec->gen,
                                 diskfs_remove_at_child_cb, request);
 } /* diskfs_remove_at_lookup_cb */

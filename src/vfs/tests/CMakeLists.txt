@@ -136,6 +136,27 @@ set(CHIMERA_TEST_TIER "${_clone_saved_tier}")
 add_executable(vfs_inode_scoped_remove_test vfs_inode_scoped_remove_test.c)
 target_link_libraries(vfs_inode_scoped_remove_test chimera_vfs evpl)
 add_test(chimera/vfs/inode_scoped_remove_test vfs_inode_scoped_remove_test)
+# Every backend that keeps a name in its own namespace, or reads one off the
+# host, must honor the inode scope itself.  The passthrough backends exit 77
+# when they cannot serve the scratch directory (overlayfs).
+if(CHIMERA_LINUX)
+    add_test(NAME chimera/vfs/inode_scoped_remove_linux
+             COMMAND vfs_inode_scoped_remove_test linux)
+    set_tests_properties(chimera/vfs/inode_scoped_remove_linux PROPERTIES
+                         SKIP_RETURN_CODE 77)
+    if(CHIMERA_VFS_IO_URING)
+        add_test(NAME chimera/vfs/inode_scoped_remove_io_uring
+                 COMMAND vfs_inode_scoped_remove_test io_uring)
+        set_tests_properties(chimera/vfs/inode_scoped_remove_io_uring PROPERTIES
+                             SKIP_RETURN_CODE 77)
+        add_test(NAME chimera/vfs/inode_scoped_remove_diskfs_io_uring
+                 COMMAND vfs_inode_scoped_remove_test diskfs_io_uring)
+    endif()
+endif()
+if(CAIRN_ENABLED)
+    add_test(NAME chimera/vfs/inode_scoped_remove_cairn
+             COMMAND vfs_inode_scoped_remove_test cairn)
+endif()
 
 add_executable(vfs_idmap_test vfs_idmap_test.c)
 target_link_libraries(vfs_idmap_test chimera_vfs)

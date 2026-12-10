@@ -107,6 +107,11 @@ struct chimera_smb_file_id {
 /* Opened with FILE_OPEN_FOR_BACKUP_INTENT: the open may set and delete object
  * IDs (MS-FSA Open.HasRestoreAccess). */
 #define CHIMERA_SMB_OPEN_FILE_BACKUP_INTENT        0x00008000
+/* The delete this open set has POSIX semantics (FileDispositionInformationEx
+ * with FILE_DISPOSITION_POSIX_SEMANTICS, MS-FSCC 2.4.12): the name is removed
+ * when THIS open closes, whatever else holds the file, where an ordinary
+ * delete waits for the file's last open. */
+#define CHIMERA_SMB_OPEN_FILE_FLAG_POSIX_DELETE    0x00010000
 
 /* Bits identifying which CREATE contexts a client supplied on the open. Mirrored
  * from request->create.ctx_present_mask into the open file so later phases

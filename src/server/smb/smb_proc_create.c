@@ -1911,8 +1911,10 @@ chimera_smb_create_after_share(
         }
     }
 
-    /* Propagate delete-on-close to the VFS handle so the file is
-     * removed when the last reference (opencnt) drops to zero.
+    /* Propagate delete-on-close to the VFS handle, so that releasing this
+     * open's handle reports the delete.  The file is removed then if no other
+     * SMB open holds it, and at the last of them to close otherwise
+     * (chimera_smb_open_file_release_doc).
      *
      * For a named stream this marks nothing: parent_fh/name are the BASE
      * file's, and chimera_vfs_set_delete_on_close declines a stream handle.
@@ -2262,8 +2264,20 @@ chimera_smb_create_truncate_cb(
          * state before share_lease_inserted is set in finish_share_grant.
          * Unlink it before the open is freed, or the claim list keeps a
          * pointer into the freed open (and the reservation never lifts). */
-        chimera_vfs_claim_release(vfs_state, file_state, &open_file->share_lease);
-        chimera_vfs_state_put(vfs_state, file_state);
+        struct chimera_smb_owed_delete owed;
+
+        /* This open may have become the file's last SMB open while the
+         * truncate was in flight, with a delete owed on the file: releasing
+         * its claim then hands the delete back, as any close does. */
+        owed.record = chimera_vfs_claim_release_smb_open(vfs_state, file_state,
+                                                         &open_file->share_lease,
+                                                         NULL, true);
+        owed.file_state = file_state;
+        if (owed.record) {
+            chimera_smb_owed_delete_unlink(thread, &owed, NULL);
+        } else {
+            chimera_vfs_state_put(vfs_state, file_state);
+        }
         if (open_file->handle) {
             chimera_vfs_release(vfs_thread, open_file->handle);
             open_file->handle = NULL;
@@ -3509,9 +3523,10 @@ chimera_smb_create_open_at_callback(
         return;
     }
 
-    /* The resolved file is delete-pending: its deletion was deferred because a
-     * named stream still holds it open, so a name open of the base file or any
-     * of its streams is answered STATUS_DELETE_PENDING (smb2.streams.delete).
+    /* The resolved file is delete-pending: it is marked for deletion and an
+     * open -- of the file or of one of its named streams -- still holds it, so
+     * a name open of the base file or any of its streams is answered
+     * STATUS_DELETE_PENDING (smb2.streams.delete, smb2.dir.modify).
      * A fresh create (r_created) cannot be delete-pending.  state_get with
      * create=false is a cheap miss for any file that has no live state. */
     if (!(oh->r_created)) {

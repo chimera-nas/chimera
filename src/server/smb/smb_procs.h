@@ -480,8 +480,16 @@ SYMBOL_EXPORT void chimera_smb_open_file_drain_locks(
     struct chimera_server_smb_thread *thread,
     struct chimera_smb_open_file     *open_file);
 
+/* The same, but a delete owed on a file whose last SMB open this was is
+ * reported in *owed (record == NULL when there is none) and left to the
+ * caller, where chimera_smb_open_file_drain_locks removes the name itself. */
+SYMBOL_EXPORT void chimera_smb_open_file_drain_locks_owed(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_open_file     *open_file,
+    struct chimera_smb_owed_delete   *owed);
+
 /* The same without waking waiters, for final shutdown (no live connection
- * is left to answer one). */
+ * is left to answer one).  A delete owed is dropped. */
 SYMBOL_EXPORT void chimera_smb_open_file_drain_locks_nopump(
     struct chimera_server_smb_thread *thread,
     struct chimera_smb_open_file     *open_file);

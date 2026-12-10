@@ -230,6 +230,11 @@ _Static_assert(CHIMERA_VFS_OP_NUM <= 64,
  * synchronous recall.  Callers with their own recall scheme (e.g. NFSv4, which
  * breaks the delegation and returns NFS4ERR_DELAY) leave it clear. */
 #define CHIMERA_VFS_REMOVE_RECALL               (1U << 2)
+/* The child_fh the caller supplies only identifies the victim (an inode-scoped
+* remove, chimera_vfs_remove_at_match_fh): the VFS recalls no caching holder
+* on it.  For a caller that has broken them itself and must spare its own,
+* such as an SMB CLOSE performing the delete-on-close of the open it closes. */
+#define CHIMERA_VFS_REMOVE_NO_RECALL            (1U << 3)
 
 /* Allocate flags */
 #define CHIMERA_VFS_ALLOCATE_DEALLOCATE         0x01
@@ -1184,8 +1189,12 @@ struct chimera_vfs_request {
              * original object was removed and a new one created with the same
              * name, the name is left intact.  Used by delete-on-close so an
              * async unlink cannot destroy an unrelated file another opener
-             * created at the same path.  Default 0 = unconditional by-name
-             * remove (every existing caller's behaviour is unchanged). */
+             * created at the same path.  memfs, cairn and diskfs check it
+             * under their own namespace; linux and io_uring check the name
+             * on the host just before unlinkat (two system calls, so not
+             * atomic); the nfs and smb client modules do not honor it.
+             * Default 0 = unconditional by-name remove (every existing
+             * caller's behaviour is unchanged). */
             uint8_t                         match_child_fh;
             /* Backend-set: the match_child_fh guard found the name resolving to
              * a different object and left it intact, so NO unlink happened.

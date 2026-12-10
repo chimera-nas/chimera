@@ -700,6 +700,44 @@ chimera_linux_map_child_attrs(
     return CHIMERA_VFS_OK;
 } /* chimera_linux_map_child_attrs */
 
+/* An inode-scoped remove (remove_at.match_child_fh) unlinks the name only
+ * while it names the caller's file.  child_rc and r_removed_attr are what
+ * chimera_linux_map_child_attrs read for the name just before the unlink: on
+ * the host, not from the VFS caches, since a local process may have replaced
+ * the name behind them.  Returns 1 when the request has been completed --
+ * the name is gone (its lookup error), or names another file (left alone,
+ * r_unmatched).  The check and the unlink that follows are two system calls:
+ * Linux cannot unlink a name only if it names a given inode, so a replacement
+ * made between them is not seen. */
+static inline int
+chimera_linux_remove_at_unmatched(
+    struct chimera_vfs_request *request,
+    int                         child_rc)
+{
+    const struct chimera_vfs_attrs *ra = &request->remove_at.r_removed_attr;
+
+    if (!request->remove_at.match_child_fh || !request->remove_at.child_fh ||
+        request->remove_at.child_fh_len <= 0) {
+        return 0;
+    }
+
+    if (child_rc != CHIMERA_VFS_OK || !(ra->va_set_mask & CHIMERA_VFS_ATTR_FH)) {
+        request->status = child_rc != CHIMERA_VFS_OK ? child_rc : CHIMERA_VFS_ENOENT;
+        request->complete(request);
+        return 1;
+    }
+
+    if (ra->va_fh_len != (uint32_t) request->remove_at.child_fh_len ||
+        memcmp(ra->va_fh, request->remove_at.child_fh, ra->va_fh_len) != 0) {
+        request->remove_at.r_unmatched = 1;
+        request->status                = CHIMERA_VFS_OK;
+        request->complete(request);
+        return 1;
+    }
+
+    return 0;
+} /* chimera_linux_remove_at_unmatched */
+
 static inline int
 chimera_linux_map_child_attrs_statx(
     uint8_t                     fh_magic,

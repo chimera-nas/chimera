@@ -439,6 +439,32 @@ set_tests_properties(chimera/server/smb/mbt/rename_recall_probe_cairn PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 120)
 
+# Delete-pending probe: when the open that armed delete-on-close closes while
+# another open still holds the file, the file stays, listed and answering
+# STATUS_DELETE_PENDING to an open by name, until its last open goes away.
+# Both ways of arming (the CREATE option and SET_INFO disposition).  The linux
+# leg removes through a delegated backend call, where memfs removes inline.
+add_executable(smb2_delete_pending_probe smb2_delete_pending_probe.c)
+target_include_directories(smb2_delete_pending_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(smb2_delete_pending_probe chimera_server chimera_metrics chimera_crypto)
+
+add_test(NAME chimera/server/smb/mbt/delete_pending_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_delete_pending_probe>)
+set_tests_properties(chimera/server/smb/mbt/delete_pending_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_delete_pending_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 120)
+
+if(CHIMERA_LINUX)
+    add_test(NAME chimera/server/smb/mbt/delete_pending_probe_linux
+        COMMAND $<TARGET_FILE:smb2_delete_pending_probe> -b linux)
+    set_tests_properties(chimera/server/smb/mbt/delete_pending_probe_linux PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_delete_pending_probe_linux"
+        LABELS "functional;probe;smb_mbt;linux"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120)
+endif()
+
 # Alternate-data-stream (ADS / named stream) probe: the whole named-stream
 # lifecycle the corpus never enables -- CREATE with the file:stream syntax,
 # independent stream WRITE/READ, FILE_STREAM_INFORMATION enumeration, and

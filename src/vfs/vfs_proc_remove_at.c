@@ -236,10 +236,14 @@ chimera_vfs_remove_at_dispatch(
 
     /* Recall any delegation/oplock on the file being removed before unlinking
      * it (the caller supplies its FH when known). */
-    chimera_vfs_io_recall(request, child_fh, child_fh_len,
-                          child_fh_len ? chimera_vfs_hash(child_fh, child_fh_len) : 0,
-                          0 /* namespace recall: revoke fully */,
-                          chimera_vfs_dispatch);
+    if (flags & CHIMERA_VFS_REMOVE_NO_RECALL) {
+        chimera_vfs_io_recall(request, NULL, 0, 0, 0, chimera_vfs_dispatch);
+    } else {
+        chimera_vfs_io_recall(request, child_fh, child_fh_len,
+                              child_fh_len ? chimera_vfs_hash(child_fh, child_fh_len) : 0,
+                              0 /* namespace recall: revoke fully */,
+                              chimera_vfs_dispatch);
+    }
 
 } /* chimera_vfs_remove_at_dispatch */
 
@@ -802,7 +806,9 @@ chimera_vfs_remove_at(
  * reports success (the caller's object is already gone).  Used by delete-on-
  * close so an async unlink cannot destroy an unrelated file (see
  * remove_at.match_child_fh).  Requires child_fh; a backend that does not honor
- * the flag falls back to an unconditional remove. */
+ * the flag (the nfs and smb client modules) falls back to an unconditional
+ * remove.  child_fh also drives the delegation/oplock recall on the victim,
+ * unless flags carries CHIMERA_VFS_REMOVE_NO_RECALL. */
 SYMBOL_EXPORT void
 chimera_vfs_remove_at_match_fh(
     struct chimera_vfs_thread       *thread,
@@ -812,6 +818,7 @@ chimera_vfs_remove_at_match_fh(
     int                              namelen,
     const uint8_t                   *child_fh,
     int                              child_fh_len,
+    unsigned int                     flags,
     uint64_t                         pre_attr_mask,
     uint64_t                         post_attr_mask,
     const uint8_t                   *parent_lease_skip,
@@ -820,6 +827,6 @@ chimera_vfs_remove_at_match_fh(
 {
     chimera_vfs_remove_at_common(thread, cred, handle, name, namelen,
                                  child_fh, child_fh_len, 1 /* match_child_fh */,
-                                 0 /* flags */, pre_attr_mask, post_attr_mask, parent_lease_skip,
+                                 flags, pre_attr_mask, post_attr_mask, parent_lease_skip,
                                  callback, private_data);
 } /* chimera_vfs_remove_at_match_fh */
