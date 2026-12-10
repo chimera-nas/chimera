@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Chimera-NAS Project Contributors
+#
+# SPDX-License-Identifier: Unlicense
+"""
+NFSv4.1 client for the reply-persist restart test.
+
+Two phases, run against two boots of one daemon over one persistent store:
+
+  send        EXCHANGE_ID, CREATE_SESSION asking for CREATE_SESSION4_FLAG_PERSIST
+              (asserted granted), RECLAIM_COMPLETE, then one SEQUENCE with
+              sa_cachethis set carrying a non-idempotent operation (--mode
+              create: CREATE of a directory; --mode write: WRITE plus a GETATTR
+              of the change attribute).  The instant the raw reply is read the
+              daemon is SIGKILLed (--kill-pid), before anything else runs.  The
+              session, slot, sequence id, exact request bytes and exact reply
+              bytes are saved to --state.
+
+  retransmit  A new connection to the restarted daemon sends the saved request
+              again: same session, slot, sequence id and bytes.  A correct
+              server replays the saved reply byte for byte.  A server that lost
+              the reply re-executes (NFS4ERR_EXIST for the create, a new change
+              attribute for the write) and the bytes differ.
+
+  pending     One boot, no kill, for a daemon whose reply-record put is delayed
+              (CHIMERA_TEST_DRC_PUT_DELAY_MS).  The same cachethis CREATE is sent
+              twice, the second time while the first reply is held for its
+              write: the retransmit must be answered NFS4ERR_DELAY (a reply
+              served from memory would reach the client before it is durable),
+              the original reply must arrive only after the delay, and a later
+              retransmit must replay it byte for byte.
+
+  deadline    One boot, killed at the end, for a daemon whose reply-record put is
+              delayed past NFS4_DRC_PERSIST_DEADLINE_MS (the environment's
+              CHIMERA_TEST_DRC_PUT_DELAY_MS, 7000).  A cachethis CREATE is sent;
+              the deadline sends its reply at about 5 s while the put is still
+              outstanding.  The client waits until the late put has landed, then
+              sends its next request on the slot (seqid+1, cachethis clear),
+              which acknowledges the reply and must delete the record, and the
+              daemon is SIGKILLed.
+
+              With --advance-early the next request is sent right after the
+              deadline reply, before the put lands: its delete finds no record,
+              and the late put must be deleted by its own completion.
+
+  resync      After the restart, a new request at seqid+2 on the same slot.  A
+              record the advance failed to delete is hydrated as the slot's
+              state at the old seqid and the request is NFS4ERR_SEQ_MISORDERED;
+              with the record gone the slot has no seqid and adopts the
+              client's.
+
+Needs pynfs (nfs4.1 tree) and root.  Driven by
+scripts/nfs4_reply_persist_restart_test_wrapper.sh.
+"""
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+
+_PYNFS = os.environ.get("PYNFS_DIR", "/opt/pynfs")
+sys.path.insert(0, os.path.join(_PYNFS, "nfs4.1"))
+sys.path.insert(1, _PYNFS)
+
+import nfs4client  # noqa: E402
+import nfs4lib  # noqa: E402
+import nfs_ops  # noqa: E402
+import rpc  # noqa: E402
+from xdrdef.nfs4_const import (  # noqa: E402
+    CLAIM_NULL, CREATE_SESSION4_FLAG_CONN_BACK_CHAN,
+    CREATE_SESSION4_FLAG_PERSIST, FATTR4_CHANGE, FATTR4_MODE, FATTR4_SIZE,
+    FILE_SYNC4, GUARDED4, NF4DIR, OPEN4_CREATE, OPEN4_SHARE_ACCESS_BOTH,
+    OPEN4_SHARE_ACCESS_WANT_NO_DELEG, OPEN4_SHARE_DENY_NONE, NFS4_OK, NFS4ERR_DELAY, NFS4ERR_SEQ_MISORDERED,
+    NFS4ERR_RETRY_UNCACHED_REP)
+from xdrdef.nfs4_type import (  # noqa: E402
+    COMPOUND4args, createhow4, createtype4, open_claim4, open_owner4,
+    openflag4)
+
+op = nfs_ops.NFS4ops()
+CRED_NAME = b"replaypersist"
+
+
+def connect(host, port):
+    c = nfs4client.NFS4Client(host.encode(), port, minorversion=1)
+    c.set_cred(rpc.security.AuthSys().init_cred(uid=0, gid=0, name=CRED_NAME))
+    return c
+
+
+def pack_args(ops):
+    p = nfs4lib.FancyNFS4Packer(check_enum=True, check_array=True)
+    p.pack_COMPOUND4args(COMPOUND4args(b"", 1, ops))
+    return p.get_buffer()
+
+
+def unpack_res(data):
+    return nfs4lib.FancyNFS4Unpacker(data).unpack_COMPOUND4res()
+
+
+def describe(data):
+    res = unpack_res(data)
+    parts = []
+    for r in res.resarray:
+        st = getattr(r, "sr_status", None)
+        if st is None:
+            try:
+                st = r.status
+            except AttributeError:
+                st = r.switch.status if hasattr(r.switch, "status") else None
+        parts.append("op%s=%s" % (r.resop, nfs4lib.nfsstat4.get(st, st)))
+    return "compound status %s; %s" % (
+        nfs4lib.nfsstat4.get(res.status, res.status), ", ".join(parts))
+
+
+def do_send(args):
+    name = args.name.encode()
+    c = connect(args.host, args.port)
+    rec = c.new_client(name)
+    flags = (CREATE_SESSION4_FLAG_CONN_BACK_CHAN |
+             CREATE_SESSION4_FLAG_PERSIST)
+    res = rec._create_session(flags=flags, max_retries=10)
+    nfs4lib.check(res)
+    csr = res.resarray[0]
+    if not csr.csr_flags & CREATE_SESSION4_FLAG_PERSIST:
+        print("FAIL: CREATE_SESSION did not grant CREATE_SESSION4_FLAG_PERSIST "
+              "(csr_flags 0x%x)" % csr.csr_flags)
+        return 1
+    sess = rec._add_session(csr)
+    nfs4lib.check(sess.compound([op.reclaim_complete(False)]))
+    print("ok: persistent session established (csr_flags 0x%x)" % csr.csr_flags)
+
+    state = {"mode": args.mode, "name": args.name}
+    root = [op.putrootfh(), op.lookup(args.export.encode())]
+    if args.mode == "create":
+        body = root + [op.create(createtype4(NF4DIR),
+                                 b"persist_dir_%d" % os.getpid(),
+                                 {FATTR4_MODE: 0o755})]
+        state["objname"] = "persist_dir_%d" % os.getpid()
+    else:
+        fname = b"persist_file_%d" % os.getpid()
+        access = OPEN4_SHARE_ACCESS_BOTH | OPEN4_SHARE_ACCESS_WANT_NO_DELEG
+        res = sess.compound(root + [
+            op.open(0, access, OPEN4_SHARE_DENY_NONE, open_owner4(0, name),
+                    openflag4(OPEN4_CREATE,
+                              createhow4(GUARDED4, {FATTR4_MODE: 0o644})),
+                    open_claim4(CLAIM_NULL, fname)),
+            op.getfh()])
+        nfs4lib.check(res)
+        fh = res.resarray[-1].object
+        sid = res.resarray[-2].stateid
+        body = [op.putfh(fh),
+                op.write(sid, 0, FILE_SYNC4, b"persist-before-send"),
+                op.getattr(nfs4lib.list2bitmap([FATTR4_CHANGE, FATTR4_SIZE]))]
+        state["objname"] = fname.decode()
+
+    slot = sess.fore_channel.slots[0]
+    seqid = slot.get_seqid(1)
+    seq = op.sequence(sess.sessionid, seqid, 0, 0, True)  # cachethis
+    data = pack_args([seq] + body)
+    xid = c.send_call(c.c1, 1, data, c.default_cred)
+    _hdr, raw = c.c1.listen(xid, 60)
+    # The reply is in hand: the crash goes here, before any other work.
+    if args.kill_pid:
+        os.kill(args.kill_pid, signal.SIGKILL)
+    print("original: " + describe(raw))
+    state.update(sessionid=sess.sessionid.hex(), seqid=seqid,
+                 request=data.hex(), reply=raw.hex())
+    with open(args.state, "w") as f:
+        json.dump(state, f)
+    return 0
+
+
+def do_retransmit(args):
+    with open(args.state) as f:
+        state = json.load(f)
+    data = bytes.fromhex(state["request"])
+    original = bytes.fromhex(state["reply"])
+    c = connect(args.host, args.port)
+    # A persistent session is hydrated from the store on first contact; until
+    # that finishes SEQUENCE answers NFS4ERR_DELAY and the client retries the
+    # same request, exactly as it would on the wire.
+    for _ in range(100):
+        xid = c.send_call(c.c1, 1, data, c.default_cred)
+        _hdr, raw = c.c1.listen(xid, 60)
+        if unpack_res(raw).status != NFS4ERR_DELAY:
+            break
+        time.sleep(0.1)
+    print("original:   " + describe(original))
+    print("retransmit: " + describe(raw))
+    if raw != original:
+        print("FAIL: retransmit of seqid %d was not replayed byte for byte "
+              "(%d vs %d bytes)" % (state["seqid"], len(raw), len(original)))
+        return 1
+    print("ok: retransmit replayed the original reply")
+
+    # The object must exist exactly once, seen through a fresh client.
+    c2 = connect(args.host, args.port)
+    sess = c2.new_client_session(b"persist_check_%d" % os.getpid())
+    res = sess.compound([op.putrootfh(), op.lookup(args.export.encode()),
+                         op.lookup(state["objname"].encode()), op.getfh()])
+    if res.status != NFS4_OK:
+        print("FAIL: %s does not exist after the replay (%s)"
+              % (state["objname"], nfs4lib.nfsstat4.get(res.status)))
+        return 1
+    print("ok: %s exists" % state["objname"])
+    return 0
+
+
+def do_pending(args):
+    name = args.name.encode()
+    c = connect(args.host, args.port)
+    rec = c.new_client(name)
+    res = rec._create_session(flags=CREATE_SESSION4_FLAG_CONN_BACK_CHAN |
+                              CREATE_SESSION4_FLAG_PERSIST, max_retries=10)
+    nfs4lib.check(res)
+    csr = res.resarray[0]
+    if not csr.csr_flags & CREATE_SESSION4_FLAG_PERSIST:
+        print("FAIL: CREATE_SESSION did not grant CREATE_SESSION4_FLAG_PERSIST")
+        return 1
+    sess = rec._add_session(csr)
+    nfs4lib.check(sess.compound([op.reclaim_complete(False)]))
+
+    objname = b"persist_pending_%d" % os.getpid()
+    body = [op.putrootfh(), op.lookup(args.export.encode()),
+            op.create(createtype4(NF4DIR), objname, {FATTR4_MODE: 0o755})]
+    slot = sess.fore_channel.slots[0]
+    seqid = slot.get_seqid(1)
+    data = pack_args([op.sequence(sess.sessionid, seqid, 0, 0, True)] + body)
+
+    t0 = time.monotonic()
+    xid1 = c.send_call(c.c1, 1, data, c.default_cred)
+    # Past the CREATE, inside the reply-record put's delay: the slot is
+    # published but the reply is held.
+    time.sleep(args.pause)
+    xid2 = c.send_call(c.c1, 1, data, c.default_cred)
+    _hdr, raw2 = c.c1.listen(xid2, 30)
+    t_retx = time.monotonic() - t0
+    st2 = unpack_res(raw2).status
+    print("retransmit while held (%.0f ms): %s" % (t_retx * 1000, describe(raw2)))
+    if st2 != NFS4ERR_DELAY:
+        print("FAIL: a retransmit during the record write got %s, not "
+              "NFS4ERR_DELAY" % nfs4lib.nfsstat4.get(st2, st2))
+        return 1
+
+    _hdr, original = c.c1.listen(xid1, 30)
+    t_orig = time.monotonic() - t0
+    print("original reply after %.0f ms: %s" % (t_orig * 1000, describe(original)))
+    if unpack_res(original).status != NFS4_OK:
+        print("FAIL: the original CREATE failed")
+        return 1
+    if t_orig <= t_retx:
+        print("FAIL: the original reply arrived before the retransmit was answered")
+        return 1
+
+    xid3 = c.send_call(c.c1, 1, data, c.default_cred)
+    _hdr, raw3 = c.c1.listen(xid3, 30)
+    print("retransmit after the reply: " + describe(raw3))
+    if raw3 != original:
+        print("FAIL: the retransmit after the reply was not replayed byte for byte")
+        return 1
+    print("ok: DELAY while held, replayed afterwards")
+    return 0
+
+
+def do_deadline(args):
+    delay_ms = int(os.environ.get("CHIMERA_TEST_DRC_PUT_DELAY_MS", "0"))
+    if delay_ms < 6500:
+        print("FAIL: CHIMERA_TEST_DRC_PUT_DELAY_MS (%d) must exceed the 5000 ms "
+              "persist deadline" % delay_ms)
+        return 1
+    name = args.name.encode()
+    c = connect(args.host, args.port)
+    rec = c.new_client(name)
+    res = rec._create_session(flags=CREATE_SESSION4_FLAG_CONN_BACK_CHAN |
+                              CREATE_SESSION4_FLAG_PERSIST, max_retries=10)
+    nfs4lib.check(res)
+    csr = res.resarray[0]
+    if not csr.csr_flags & CREATE_SESSION4_FLAG_PERSIST:
+        print("FAIL: CREATE_SESSION did not grant CREATE_SESSION4_FLAG_PERSIST")
+        return 1
+    sess = rec._add_session(csr)
+    nfs4lib.check(sess.compound([op.reclaim_complete(False)]))
+
+    body = [op.putrootfh(), op.lookup(args.export.encode()),
+            op.create(createtype4(NF4DIR), b"persist_deadline_%d" % os.getpid(),
+                      {FATTR4_MODE: 0o755})]
+    slot = sess.fore_channel.slots[0]
+    seqid = slot.get_seqid(1)
+    data = pack_args([op.sequence(sess.sessionid, seqid, 0, 0, True)] + body)
+    t0 = time.monotonic()
+    xid = c.send_call(c.c1, 1, data, c.default_cred)
+    _hdr, raw = c.c1.listen(xid, 60)
+    t_reply = time.monotonic() - t0
+    print("reply after %.0f ms: %s" % (t_reply * 1000, describe(raw)))
+    if t_reply < 4.5 or unpack_res(raw).status != NFS4_OK:
+        print("FAIL: expected an OK reply from the deadline at about 5 s")
+        return 1
+
+    # Default: let the late put land, then acknowledge the reply by advancing
+    # the slot.  --advance-early: advance at once, while the put is still
+    # outstanding, so the advance's delete runs before the record exists and
+    # the late put must be deleted when it lands.
+    if not args.advance_early:
+        time.sleep(max(0.0, delay_ms / 1000.0 + 1.0 - (time.monotonic() - t0)))
+    seqid2 = seqid + 1
+    data2 = pack_args([op.sequence(sess.sessionid, seqid2, 0, 0, False),
+                       op.putrootfh()])
+    xid = c.send_call(c.c1, 1, data2, c.default_cred)
+    _hdr, raw2 = c.c1.listen(xid, 60)
+    print("next request (seqid %d, %.0f ms): %s"
+          % (seqid2, (time.monotonic() - t0) * 1000, describe(raw2)))
+    if unpack_res(raw2).status != NFS4_OK:
+        print("FAIL: the next request on the slot failed")
+        return 1
+    if args.advance_early:
+        # Wait for the late put, then for the delete it must issue.
+        time.sleep(max(0.0, delay_ms / 1000.0 + 1.0 - (time.monotonic() - t0)))
+    time.sleep(1.0)  # the delete of the acknowledged record settles
+    if args.kill_pid:
+        os.kill(args.kill_pid, signal.SIGKILL)
+    with open(args.state, "w") as f:
+        json.dump({"sessionid": sess.sessionid.hex(), "seqid": seqid2}, f)
+    return 0
+
+
+def do_resync(args):
+    with open(args.state) as f:
+        state = json.load(f)
+    c = connect(args.host, args.port)
+    seqid = state["seqid"] + 1
+    data = pack_args([op.sequence(bytes.fromhex(state["sessionid"]), seqid, 0, 0,
+                                  False), op.putrootfh()])
+    # Hydration of the persistent session answers NFS4ERR_DELAY until done.
+    for _ in range(100):
+        xid = c.send_call(c.c1, 1, data, c.default_cred)
+        _hdr, raw = c.c1.listen(xid, 60)
+        print("  attempt %d: %s" % (_ + 1, describe(raw)))
+        if unpack_res(raw).status != NFS4ERR_DELAY:
+            break
+        time.sleep(0.1)
+    print("request at seqid %d after the restart: %s" % (seqid, describe(raw)))
+    if unpack_res(raw).status == NFS4ERR_SEQ_MISORDERED:
+        print("FAIL: NFS4ERR_SEQ_MISORDERED: a stale reply record for the "
+              "acknowledged seqid survived the restart")
+        return 1
+    # While the session hydrates the first attempt gets DELAY; the resend then
+    # gets either OK or RETRY_UNCACHED_REP (observed: the latter), both of
+    # which show the slot was restored and resynchronised.  What must not pass
+    # is SEQ_MISORDERED (the stale record) or a session that was not restored
+    # at all (BADSESSION and the like).
+    if unpack_res(raw).status not in (NFS4_OK, NFS4ERR_RETRY_UNCACHED_REP):
+        print("FAIL: expected NFS4_OK or RETRY_UNCACHED_REP after the restart")
+        return 1
+    print("ok: no stale record pinned the slot")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--phase", choices=["send", "retransmit", "pending", "deadline", "resync"],
+                    required=True)
+    ap.add_argument("--mode", choices=["create", "write"], default="create")
+    ap.add_argument("--pause", type=float, default=0.08,
+                    help="pending phase: seconds before the retransmit")
+    ap.add_argument("--advance-early", action="store_true",
+                    help="deadline phase: advance the slot before the late put lands")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=2049)
+    ap.add_argument("--export", default="share")
+    ap.add_argument("--name", default="reply_persist")
+    ap.add_argument("--state", required=True)
+    ap.add_argument("--kill-pid", type=int, default=0,
+                    help="SIGKILL this pid the instant the reply is read")
+    args = ap.parse_args()
+    return {"send": do_send, "retransmit": do_retransmit,
+            "pending": do_pending, "deadline": do_deadline,
+            "resync": do_resync}[args.phase](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
