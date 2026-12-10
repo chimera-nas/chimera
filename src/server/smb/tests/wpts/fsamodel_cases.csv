@@ -177,14 +177,14 @@ QueryFileInformationTestCaseS48,green,
 QueryFileInformationTestCaseS50,green,
 QueryFileInformationTestCaseS52,skip,inapplicable: model branch not executed
 QueryFileInformationTestCaseS54,green,
-QueryFileInformationTestCaseS56,skip,unimplemented: info-class/op
+QueryFileInformationTestCaseS56,green,
 QueryFileInformationTestCaseS58,green,
 QueryFileInformationTestCaseS6,green,
 QueryFileInformationTestCaseS60,green,
 QueryFileInformationTestCaseS62,skip,unimplemented: info-class/op
 QueryFileInformationTestCaseS64,skip,inapplicable: model branch not executed
 QueryFileInformationTestCaseS66,skip,inapplicable: model branch not executed
-QueryFileInformationTestCaseS68,xfail,fidelity: expected FieldOffsetFILE_NAME_INFORMATION_FileNameAddOutputBuffer_FileNameLength got NotSet
+QueryFileInformationTestCaseS68,green,
 QueryFileInformationTestCaseS70,green,
 QueryFileInformationTestCaseS72,green,
 QueryFileInformationTestCaseS74,green,
