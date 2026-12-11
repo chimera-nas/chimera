@@ -346,10 +346,22 @@ struct nfs4_replay_metrics {
     struct prometheus_counter_series   *seq_misordered_series;
     struct prometheus_counter_series   *bad_slot_series;
     struct prometheus_counter_series   *retry_uncached_series;
+    /* Replies held for their persistence write (nfs4_replay_hold_reply): how
+     * many, the summed wait in microseconds (mean = sum / held), writes that
+     * failed, and holds that ended on the deadline instead.  Counters, not a
+     * histogram: this family has none. */
+    struct prometheus_counter_series   *persist_held_series;
+    struct prometheus_counter_series   *persist_wait_us_series;
+    struct prometheus_counter_series   *persist_failed_series;
+    struct prometheus_counter_series   *persist_deadline_series;
     struct prometheus_counter_instance *hit;
     struct prometheus_counter_instance *seq_misordered;
     struct prometheus_counter_instance *bad_slot;
     struct prometheus_counter_instance *retry_uncached;
+    struct prometheus_counter_instance *persist_held;
+    struct prometheus_counter_instance *persist_wait_us;
+    struct prometheus_counter_instance *persist_failed;
+    struct prometheus_counter_instance *persist_deadline;
     struct prometheus_gauge            *bytes_gauge;
     struct prometheus_gauge_series     *bytes_series;
     struct prometheus_gauge_instance   *bytes_in_use;
@@ -639,6 +651,8 @@ struct chimera_server_nfs_thread {
     struct nfs3_drc_waiter           *drc_held;   /* via waiter->tprev/tnext */
     struct nfs3_drc_delay_ctx        *drc_parked; /* test delay only */
     struct nfs4_compound_gate_ctx    *compound_parked; /* test gate only */
+    struct nfs4_drc_delayed_put      *drc_put_parked;  /* test hooks only */
+    struct nfs4_reply_hold           *drc_reply_held;  /* replies held for their KV write */
     uint8_t                           drc_armed;
     uint8_t                           drc_timer_armed;
 };

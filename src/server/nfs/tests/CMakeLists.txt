@@ -173,6 +173,11 @@ target_include_directories(test_replay_slot PRIVATE
     ${NFS_COMMON_INCLUDE_DIR})
 target_link_libraries(test_replay_slot chimera_vfs chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
 add_dependencies(test_replay_slot chimera_nfs_common)
+# Built from the NFS server's own sources rather than linked against it, so
+# the server's exported data (the persistent reply cache's test hooks) is
+# defined here, and must be declared as the library declares it: dllexport, not
+# dllimport.
+target_compile_definitions(test_replay_slot PRIVATE CHIMERA_NFS_BUILD)
 # Quick tier: it holds the only direct checks for the may_cache gate and the
 # admission back-out, so the merge gate must run it.
 set(CHIMERA_TEST_TIER quick)
@@ -206,6 +211,8 @@ target_link_libraries(test_session_lifetime_trace
     chimera_vfs chimera_common evpl evpl_rpc2 jansson
     ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
 add_dependencies(test_session_lifetime_trace chimera_nfs_common)
+# Same as test_replay_slot: it defines the server's exported test hooks.
+target_compile_definitions(test_session_lifetime_trace PRIVATE CHIMERA_NFS_BUILD)
 
 # Cross-reboot persistence: record (de)serialization + cold-start session/slot
 # reconstruction.  Compiles the production source straight in (the persist /
@@ -553,6 +560,18 @@ if(CHIMERA_NETNS_TESTING AND EXISTS "/opt/pynfs/nfs4.1/nfs4client.py")
     set_tests_properties(chimera/server/nfs/nfs4_pnfs_layout_stateid_io PROPERTIES
         TIMEOUT 180
         ENVIRONMENT "PYTHONUNBUFFERED=1;PNFS_TEST_SCRIPT=${CMAKE_CURRENT_SOURCE_DIR}/nfs4_pnfs_layout_stateid_io.py")
+endif()
+
+# LD_PRELOAD shim that arms the persistent reply cache test hooks in a real
+# daemon from CHIMERA_TEST_DRC_PUT_DELAY_MS / CHIMERA_TEST_DRC_PUT_FAIL.
+# Linux only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(nfs4_drc_hooks_preload SHARED nfs4_drc_hooks_preload.c)
+    target_include_directories(nfs4_drc_hooks_preload PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/src/server/nfs
+        ${NFS_COMMON_INCLUDE_DIR})
+    target_link_libraries(nfs4_drc_hooks_preload chimera_nfs)
 endif()
 
 # Tag every test registered above with the 'nfs' label so these NFS server unit

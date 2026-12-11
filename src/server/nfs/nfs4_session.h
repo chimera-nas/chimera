@@ -21,6 +21,7 @@ struct chimera_vfs_thread;
 struct nfs_client;
 struct nfs_state_table;
 struct nfs_request;
+struct evpl_iovec;
 
 /* RPC slot table caps (NFS4.1 SEQUENCE replay cache).  These are *server*
  * ceilings on what a client can negotiate at CREATE_SESSION; the negotiated
@@ -85,6 +86,12 @@ struct nfs4_replay_slot {
     /* The KV store holds a reply record for the current seqid; it outlives a
      * demotion to COMPLETED and is retired when the slot advances. */
     bool             persisted;
+    /* A held reply's record write is outstanding (nfs4_replay_hold_reply): the
+     * slot is CACHED, but the reply has not been sent and is not durable yet,
+     * so a retransmit of this seqid is answered NFS4ERR_DELAY and not replayed
+     * from memory.  Set before the CACHED publish, cleared with release (after
+     * `persisted` is settled) once the reply is sent. */
+    _Atomic bool     persist_pending;
     /* Who sent the request this slot holds.  RFC 8881 Section 2.10.6.1.3.1: a
      * retry "that uses a different principal in the RPC request's credential
      * field that translates to a different user" is a false retry, and "if the
@@ -337,6 +344,10 @@ const char * nfs4_session_state_label(
  *   CB_QUEUE      the ref a session queued for the callback owner thread's
  *                 cleanup holds.
  *   RC_CTX        the RECLAIM_COMPLETE persist context (nfs4_drc_rc_ctx).
+ *   REPLY_HOLD    a persistent-session reply hold whose deadline sent the
+ *                 reply while the record write was outstanding: kept until
+ *                 the write completes so it can delete a record that landed
+ *                 after the client advanced (nfs4_hold_write_done).
  *
  * There is no unclassified get or put: the plain functions are gone, so a new
  * holder does not compile until it names its class, and in a debug build
@@ -354,6 +365,7 @@ enum nfs4_session_ref_kind {
     NFS4_REF_CB_CHAN,
     NFS4_REF_CB_QUEUE,
     NFS4_REF_RC_CTX,
+    NFS4_REF_REPLY_HOLD,
     NFS4_REF_NKINDS
 };
 
@@ -987,6 +999,35 @@ nfsstat4 nfs4_replay_slot_acquire(
  * capture the encoded reply bytes and transition to CACHED. */
 void nfs4_replay_slot_finalize(
     struct nfs_request *req);
+
+/* Persistent-session reply hold: a cachethis reply on a persistent
+ * session is sent only after its record is written.  The dispatcher calls
+ * nfs4_replay_hold_begin before encoding; if it returns true the capture hook
+ * is disarmed and the dispatcher encodes the COMPOUND4res itself and passes the
+ * message to nfs4_replay_hold_reply.  That returns true when it kept the
+ * request (the reply goes out later, and the request is freed, from here; the
+ * caller must not touch it again) and false when the reply is the caller's to
+ * send right now (an allocation failure or a cap race after the encode; see
+ * the dispatcher), followed by finalize.
+ *
+ * nfs4_replay_hold_begin takes the COMPOUND4res body length
+ * (marshall_length_COMPOUND4res) and answers false, before anything is
+ * encoded, when the reply would not be stored: over replay_maxresp_cached, over
+ * the per-session byte cap, or a session that may not cache.  The dispatcher
+ * then takes the ordinary generated send, which keeps the write chunk. */
+bool nfs4_replay_hold_begin(
+    struct nfs_request *req,
+    int                 body_length);
+
+bool nfs4_replay_hold_reply(
+    struct nfs_request *req,
+    struct evpl_iovec  *msg_iov,
+    int                 msg_niov,
+    int                 length);
+
+/* Server shutdown: release every held request without sending. */
+void nfs4_replay_hold_thread_destroy(
+    struct chimera_server_nfs_thread *thread);
 
 /* Called by the compound dispatcher after a cached reply has been replayed for
  * a retransmit.  Releases the slot the retransmit path claimed (CACHED ->

@@ -548,6 +548,24 @@ nfs_server_init(
             rm->counter,
             (const char *[]) { "op" }, (const char *[]) { "retry_uncached" }, 1);
 
+        rm->persist_held_series = prometheus_counter_create_series(
+            rm->counter,
+            (const char *[]) { "op" }, (const char *[]) { "persist_held" }, 1);
+        rm->persist_wait_us_series = prometheus_counter_create_series(
+            rm->counter,
+            (const char *[]) { "op" }, (const char *[]) { "persist_wait_us" }, 1);
+        rm->persist_failed_series = prometheus_counter_create_series(
+            rm->counter,
+            (const char *[]) { "op" }, (const char *[]) { "persist_failed" }, 1);
+        rm->persist_deadline_series = prometheus_counter_create_series(
+            rm->counter,
+            (const char *[]) { "op" }, (const char *[]) { "persist_deadline" }, 1);
+
+        rm->persist_held     = prometheus_counter_series_create_instance(rm->persist_held_series);
+        rm->persist_wait_us  = prometheus_counter_series_create_instance(rm->persist_wait_us_series);
+        rm->persist_failed   = prometheus_counter_series_create_instance(rm->persist_failed_series);
+        rm->persist_deadline = prometheus_counter_series_create_instance(rm->persist_deadline_series);
+
         rm->hit            = prometheus_counter_series_create_instance(rm->hit_series);
         rm->seq_misordered = prometheus_counter_series_create_instance(rm->seq_misordered_series);
         rm->bad_slot       = prometheus_counter_series_create_instance(rm->bad_slot_series);
@@ -1210,6 +1228,31 @@ nfs_server_destroy(void *data)
             prometheus_counter_series_destroy_instance(rm->retry_uncached_series, rm->retry_uncached);
         }
 
+        if (rm->persist_held) {
+            prometheus_counter_series_destroy_instance(rm->persist_held_series, rm->persist_held);
+        }
+        if (rm->persist_wait_us) {
+            prometheus_counter_series_destroy_instance(rm->persist_wait_us_series, rm->persist_wait_us);
+        }
+        if (rm->persist_failed) {
+            prometheus_counter_series_destroy_instance(rm->persist_failed_series, rm->persist_failed);
+        }
+        if (rm->persist_deadline) {
+            prometheus_counter_series_destroy_instance(rm->persist_deadline_series, rm->persist_deadline);
+        }
+        if (rm->persist_held_series) {
+            prometheus_counter_destroy_series(rm->counter, rm->persist_held_series);
+        }
+        if (rm->persist_wait_us_series) {
+            prometheus_counter_destroy_series(rm->counter, rm->persist_wait_us_series);
+        }
+        if (rm->persist_failed_series) {
+            prometheus_counter_destroy_series(rm->counter, rm->persist_failed_series);
+        }
+        if (rm->persist_deadline_series) {
+            prometheus_counter_destroy_series(rm->counter, rm->persist_deadline_series);
+        }
+
         if (rm->hit_series) {
             prometheus_counter_destroy_series(rm->counter, rm->hit_series);
         }
@@ -1479,6 +1522,10 @@ nfs_server_thread_destroy(void *data)
     /* Test only: a COMPOUND parked by the test gate is an active request the
      * drain below would wait on forever; release it unrun. */
     nfs4_compound_gate_thread_destroy(thread);
+    /* A reply held for its persistence write is an active request too: release
+     * it unsent, before the test hooks drop the writes it waits on. */
+    nfs4_replay_hold_thread_destroy(thread);
+    nfs4_drc_test_hooks_thread_destroy(thread);
 
     /* Let the in-flight NFS requests finish before destroying the RPC2
      * thread.  The destroy closes the connections first, so the replies to

@@ -9,6 +9,7 @@
 
 #include "prometheus-c.h"
 #include "nfs4_drc.h"
+#include "nfs4_drc_test_hooks.h"
 #include "clientid_format.h"
 #include "nfs4_lease.h"
 #include "nfs4_session.h"
@@ -34,10 +35,13 @@
 * ------------------------------------------------------------------ */
 
 struct nfs4_drc_kv_ctx {
-    uint8_t  key[CHIMERA_KV_REPLY_KEY_LEN];
-    uint32_t key_len;
-    uint8_t *value;     /* malloc'd; NULL for deletes */
-    uint32_t value_len;
+    uint8_t                 key[CHIMERA_KV_REPLY_KEY_LEN];
+    uint32_t                key_len;
+    uint8_t                *value; /* malloc'd; NULL for deletes */
+    uint32_t                value_len;
+    /* Completion of a put, or NULL (nfs4_drc_persist_done_t). */
+    nfs4_drc_persist_done_t done;
+    void                   *done_private;
 };
 
 static void
@@ -46,6 +50,12 @@ nfs4_drc_kv_done(
     void                  *private_data)
 {
     struct nfs4_drc_kv_ctx *ctx = private_data;
+
+    /* The put's completion runs first, while it still has nothing to wait for
+     * but the ctx: it may free the request this write belongs to. */
+    if (ctx->done) {
+        ctx->done((int) error_code, ctx->done_private);
+    }
 
     /* A delete that failed leaves its record in the store; report it (an
      * absent key is what a delete is after). */
@@ -107,31 +117,118 @@ nfs4_drc_reply_parse(
     return 0;
 } /* nfs4_drc_reply_parse */
 
+/* Test-only seam (nfs4_drc_test_hooks.h); never set in production.  Defined
+ * here, with its one reader, so every test that compiles this file carries it. */
+SYMBOL_EXPORT struct chimera_nfs4_drc_test_hooks chimera_nfs4_drc_test_hooks;
+
+/* A reply-record put held back by the test hooks' put_delay_ms, on its
+* thread's drc_put_parked list.  The ctx owns the key and the value. */
+struct nfs4_drc_delayed_put {
+    struct evpl_timer                 timer;
+    struct chimera_server_nfs_thread *thread;
+    struct nfs4_drc_kv_ctx           *ctx;
+    struct nfs4_drc_delayed_put      *prev, *next;
+};
+
+static void
+nfs4_drc_delayed_put_fire(
+    struct evpl       *evpl,
+    struct evpl_timer *timer)
+{
+    struct nfs4_drc_delayed_put      *dp = container_of(timer,
+                                                        struct nfs4_drc_delayed_put,
+                                                        timer);
+    struct chimera_server_nfs_thread *thread = dp->thread;
+    struct nfs4_drc_kv_ctx           *ctx    = dp->ctx;
+
+    DL_DELETE2(thread->drc_put_parked, dp, prev, next);
+    free(dp);
+
+    chimera_vfs_put_key(thread->vfs_thread, ctx->key, ctx->key_len,
+                        ctx->value, ctx->value_len, nfs4_drc_kv_done, ctx);
+} /* nfs4_drc_delayed_put_fire */
+
+void
+nfs4_drc_test_hooks_thread_destroy(struct chimera_server_nfs_thread *thread)
+{
+    struct nfs4_drc_delayed_put *dp, *tmp;
+
+    DL_FOREACH_SAFE2(thread->drc_put_parked, dp, tmp, next)
+    {
+        evpl_remove_timer(thread->evpl, &dp->timer);
+        chimera_nfs_abort_if(!thread->drc_put_parked,
+                             "delayed put %p parked but the list is empty",
+                             (void *) dp);
+        DL_DELETE2(thread->drc_put_parked, dp, prev, next);
+        /* The write is dropped unissued; whoever waits on it is told so. */
+        if (dp->ctx->done) {
+            dp->ctx->done(-1, dp->ctx->done_private);
+        }
+        free(dp->ctx->value);
+        free(dp->ctx);
+        free(dp);
+    }
+} /* nfs4_drc_test_hooks_thread_destroy */
+
 void
 nfs4_drc_persist_reply(
-    struct chimera_vfs_thread *vfs_thread,
-    struct nfs4_session       *session,
-    uint32_t                   slotid,
-    uint32_t                   seqid,
-    const void                *buf,
-    uint32_t                   len)
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *session,
+    uint32_t                          slotid,
+    uint32_t                          seqid,
+    const void                       *buf,
+    uint32_t                          len,
+    nfs4_drc_persist_done_t           done,
+    void                             *private_data)
 {
     struct nfs4_drc_kv_ctx *ctx;
+    unsigned int            delay_ms;
 
     if (!buf || len == 0 || len > session->replay_maxresp_cached) {
+        if (done) {
+            done(-1, private_data);
+        }
         return;
     }
 
-    ctx          = malloc(sizeof(*ctx));
-    ctx->key_len = nfs_kv_reply_key(ctx->key, session->nfs4_session_id,
-                                    slotid, seqid);
+    ctx               = malloc(sizeof(*ctx));
+    ctx->done         = done;
+    ctx->done_private = private_data;
+    ctx->key_len      = nfs_kv_reply_key(ctx->key, session->nfs4_session_id,
+                                         slotid, seqid);
 
     ctx->value     = malloc(NFS4_DRC_REPLY_HDR_LEN + len);
     ctx->value_len = nfs4_drc_reply_serialize(ctx->value,
                                               NFS4_DRC_REPLY_HDR_LEN + len,
                                               seqid, buf, len);
 
-    chimera_vfs_put_key(vfs_thread, ctx->key, ctx->key_len,
+    /* Test only (nfs4_drc_test_hooks.h); both read zero in production. */
+    if (atomic_load_explicit(&chimera_nfs4_drc_test_hooks.put_fail,
+                             memory_order_relaxed)) {
+        free(ctx->value);
+        free(ctx);
+        if (done) {
+            done(-1, private_data);
+        }
+        return;
+    }
+
+    delay_ms = atomic_load_explicit(&chimera_nfs4_drc_test_hooks.put_delay_ms,
+                                    memory_order_relaxed);
+    if (delay_ms) {
+        struct nfs4_drc_delayed_put *dp = calloc(1, sizeof(*dp));
+
+        chimera_nfs_abort_if(!dp, "DRC test hooks: allocation failed");
+        dp->thread = thread;
+        dp->ctx    = ctx;
+        DL_APPEND2(thread->drc_put_parked, dp, prev, next);
+        evpl_add_oneshot_timer(thread->evpl, &dp->timer,
+                               nfs4_drc_delayed_put_fire,
+                               (uint64_t) delay_ms * 1000);
+        return;
+    }
+
+    chimera_vfs_put_key(thread->vfs_thread, ctx->key, ctx->key_len,
                         ctx->value, ctx->value_len, nfs4_drc_kv_done, ctx);
 } /* nfs4_drc_persist_reply */
 
@@ -142,11 +239,13 @@ nfs4_drc_delete_reply(
     uint32_t                   slotid,
     uint32_t                   seqid)
 {
-    struct nfs4_drc_kv_ctx *ctx = malloc(sizeof(*ctx));
+    struct nfs4_drc_kv_ctx *ctx = calloc(1, sizeof(*ctx));
 
-    ctx->value     = NULL;
-    ctx->value_len = 0;
-    ctx->key_len   = nfs_kv_reply_key(ctx->key, sessionid, slotid, seqid);
+    ctx->value        = NULL;
+    ctx->value_len    = 0;
+    ctx->done         = NULL;
+    ctx->done_private = NULL;
+    ctx->key_len      = nfs_kv_reply_key(ctx->key, sessionid, slotid, seqid);
 
     chimera_vfs_delete_key(vfs_thread, ctx->key, ctx->key_len,
                            nfs4_drc_kv_done, ctx);
@@ -299,7 +398,7 @@ nfs4_drc_persist_session(
     rec.owner_len = uc->owner_len;
     memcpy(rec.owner, uc->owner_string, uc->owner_len);
 
-    ctx            = malloc(sizeof(*ctx));
+    ctx            = calloc(1, sizeof(*ctx));
     ctx->key_len   = nfs_kv_session_key(ctx->key, session->nfs4_session_id);
     ctx->value     = malloc(NFS4_DRC_SESSION_HDR_LEN + rec.mach_len + rec.owner_len);
     ctx->value_len = nfs4_drc_session_serialize(
@@ -499,7 +598,7 @@ nfs4_drc_forget_complete(
     (void) error_code;
 
     for (i = 0; i < ctx->nkeys; i++) {
-        struct nfs4_drc_kv_ctx *dctx = malloc(sizeof(*dctx));
+        struct nfs4_drc_kv_ctx *dctx = calloc(1, sizeof(*dctx));
 
         dctx->value     = NULL;
         dctx->value_len = 0;
@@ -520,7 +619,7 @@ nfs4_drc_delete_session_record(
 {
     struct nfs4_drc_kv_ctx *sctx;
 
-    sctx            = malloc(sizeof(*sctx));
+    sctx            = calloc(1, sizeof(*sctx));
     sctx->value     = NULL;
     sctx->value_len = 0;
     sctx->key_len   = nfs_kv_session_key(sctx->key, sessionid);
@@ -1187,7 +1286,7 @@ nfs4_drc_hydrate_reply_complete(
     /* Delete the records the scan dropped, from this (the owning) thread; see
      * nfs4_drc_hydrate_drop. */
     for (i = 0; i < ctx->ndrop; i++) {
-        struct nfs4_drc_kv_ctx *dctx = malloc(sizeof(*dctx));
+        struct nfs4_drc_kv_ctx *dctx = calloc(1, sizeof(*dctx));
 
         dctx->value     = NULL;
         dctx->value_len = 0;

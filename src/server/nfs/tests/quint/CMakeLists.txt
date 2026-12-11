@@ -447,6 +447,25 @@ foreach(slcheck close rebind destroy replay badsession bind race admitted dump r
         TIMEOUT 90)
 endforeach()
 
+# The persistent-session reply hold: what a cachethis reply held for its record
+# does under DESTROY_SESSION, a closed connection, a failed or slow write, and
+# with server.nfs4_drc off (see nfs4_reply_hold_probe.c).  Needs no corpus.
+add_executable(nfs4_reply_hold_probe nfs4_reply_hold_probe.c)
+target_include_directories(nfs4_reply_hold_probe PRIVATE
+    ${CMAKE_BINARY_DIR}/src/nfs_common)
+target_link_libraries(nfs4_reply_hold_probe
+    chimera_server chimera_nfs_common chimera_metrics jansson)
+mbt_add_krb5(nfs4_reply_hold_probe)
+foreach(rhcheck hold_basic hold_destroy hold_close hold_putfail hold_deadline drc_off)
+    add_test(NAME chimera/server/nfs/mbt4/reply_hold_probe_${rhcheck}_memfs
+        COMMAND $<TARGET_FILE:nfs4_reply_hold_probe> --check ${rhcheck})
+    set_tests_properties(chimera/server/nfs/mbt4/reply_hold_probe_${rhcheck}_memfs PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_reply_hold_probe_${rhcheck}_memfs"
+        LABELS "functional;probe;nfs4_mbt;memfs"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 90)
+endforeach()
+
 # Delegation policy probe: pins the deterministic grant/recall behavior the
 # delegation-enabled instances encode (see nfs4_deleg_probe.c).  Needs no corpus.
 add_test(NAME chimera/server/nfs/mbt4/deleg_probe_memfs

@@ -18,6 +18,7 @@
 #include "nfs4_state.h"
 #include "nfs4_callback.h"
 #include "nfs4_drc.h"
+#include "nfs4_drc_test_hooks.h"
 #include "nfs4_lease.h"
 #include "nfs_drc_reply.h"
 #include "nfs_internal.h"
@@ -2276,7 +2277,7 @@ nfs4_session_refs_check(
                          "%s: session %p refcount %u != sum of holder classes "
                          "%lld (table %d conn %d req_session %d req_replay %d "
                          "req_admitted %d caller %d cb_chan %d cb_queue %d "
-                         "rc_ctx %d): an unclassified or misclassified "
+                         "rc_ctx %d reply_hold %d): an unclassified or misclassified "
                          "get/put", where, (void *) s, rc, (long long) sum,
                          s->refs_by_kind[NFS4_REF_TABLE],
                          s->refs_by_kind[NFS4_REF_CONN],
@@ -2286,7 +2287,8 @@ nfs4_session_refs_check(
                          s->refs_by_kind[NFS4_REF_CALLER],
                          s->refs_by_kind[NFS4_REF_CB_CHAN],
                          s->refs_by_kind[NFS4_REF_CB_QUEUE],
-                         s->refs_by_kind[NFS4_REF_RC_CTX]);
+                         s->refs_by_kind[NFS4_REF_RC_CTX],
+                         s->refs_by_kind[NFS4_REF_REPLY_HOLD]);
     chimera_nfs_abort_if(table != 1,
                          "%s: session %p table refs %d, expected 1",
                          where, (void *) s, table);
@@ -3055,15 +3057,21 @@ nfs4_session_conn_associated(
  * will then return NFS4ERR_RETRY_UNCACHED_REP, which RFC 5661 2.10.6.1
  * explicitly permits (the server may override sa_cachethis).
  */
-static void
-nfs4_replay_capture_reply(
+/*
+ * Copy the reply into the slot's cache buffer, reserving against the per-slot
+ * and per-session caps.  Returns true if stored; false demotes the slot to
+ * COMPLETED (over a cap, or the allocation failed) and leaves nothing behind.
+ * Shared by the capture hook and the persistent-session hold path, so both
+ * store the same bytes under the same accounting.
+ */
+static bool
+nfs4_replay_store_reply(
+    struct nfs_request      *req,
     const struct evpl_iovec *iov,
     int                      niov,
     int                      total_length,
-    uint32_t                 body_offset,
-    void                    *private_data)
+    uint32_t                 body_offset)
 {
-    struct nfs_request      *req     = private_data;
     struct nfs4_session     *session = req->replay_session;
     struct nfs4_replay_slot *slot    = req->replay_slot;
     uint8_t                 *buf;
@@ -3072,7 +3080,7 @@ nfs4_replay_capture_reply(
     size_t                   cur;
 
     if (!slot || !session || total_length <= (int) body_offset) {
-        return;
+        return false;
     }
 
     /* Store the RPC reply, not the whole outgoing message: body_offset bytes of
@@ -3083,7 +3091,7 @@ nfs4_replay_capture_reply(
     total   = rpc_len;
 
     if (rpc_len > session->replay_maxresp_cached) {
-        return;
+        return false;
     }
 
     /* Reserve against the per-session byte cap with a CAS loop -- no lock.
@@ -3093,7 +3101,7 @@ nfs4_replay_capture_reply(
     cur = atomic_load_explicit(&session->replay_bytes_in_use, memory_order_relaxed);
     do {
         if (cur + total > NFS4_MAX_REPLY_CACHE_BYTES) {
-            return;  /* demote: over the per-session cap */
+            return false;  /* demote: over the per-session cap */
         }
     } while (!atomic_compare_exchange_weak_explicit(
                  &session->replay_bytes_in_use, &cur, cur + total,
@@ -3103,7 +3111,7 @@ nfs4_replay_capture_reply(
     if (!buf) {
         atomic_fetch_sub_explicit(&session->replay_bytes_in_use, total,
                                   memory_order_relaxed);
-        return;
+        return false;
     }
 
     /* Concatenate iovecs into a single contiguous buffer.  Loses
@@ -3113,15 +3121,29 @@ nfs4_replay_capture_reply(
         free(buf);
         atomic_fetch_sub_explicit(&session->replay_bytes_in_use, total,
                                   memory_order_relaxed);
-        return;
+        return false;
     }
 
-    /* Same thread runs finalize next, which release-publishes these via the
-     * state_word store -- a later reader that observes CACHED sees them. */
+    /* Same thread runs finalize (or the hold path's publish) next, which
+     * release-publishes these via the state_word store -- a later reader that
+     * observes CACHED sees them. */
     slot->cached_buf = buf;
     slot->cached_len = rpc_len;
 
     nfs4_replay_bytes_delta(req, rpc_len);
+    return true;
+} /* nfs4_replay_store_reply */
+
+static void
+nfs4_replay_capture_reply(
+    const struct evpl_iovec *iov,
+    int                      niov,
+    int                      total_length,
+    uint32_t                 body_offset,
+    void                    *private_data)
+{
+    (void) nfs4_replay_store_reply(private_data, iov, niov, total_length,
+                                   body_offset);
 } /* nfs4_replay_capture_reply */
 
 /*
@@ -3266,6 +3288,19 @@ nfs4_replay_slot_acquire(
             }
             break;
         } else if (state == NFS4_SLOT_CACHED || state == NFS4_SLOT_COMPLETED) {
+            /* A held reply (nfs4_replay_hold_reply) is published CACHED while
+             * its record write is outstanding, but the client has not been
+             * given the reply and it is not durable yet: answering a retransmit
+             * from memory would show it first.  Answer as for IN_PROGRESS.  The
+             * flag is cleared (release) only after the held send has copied
+             * cached_buf, and this acquire pairs with it; an advance is held
+             * off too, so the free below cannot overlap that copy. */
+            if ((seqid == cseq || seqid == (uint32_t) (cseq + 1)) &&
+                atomic_load_explicit(&slot->persist_pending,
+                                     memory_order_acquire)) {
+                status = NFS4ERR_DELAY;
+                break;
+            }
             if (seqid == (uint32_t) (cseq + 1)) {
                 /* Normal advance. */
                 if (!atomic_compare_exchange_weak_explicit(
@@ -3531,9 +3566,10 @@ nfs4_replay_slot_finalize(struct nfs_request *req)
          * bytes and reads `persisted`. */
         if (new_state == NFS4_SLOT_CACHED && session->nfs4_session_persist &&
             req->thread) {
-            nfs4_drc_persist_reply(req->thread->vfs_thread, session,
+            nfs4_drc_persist_reply(req->thread, session,
                                    req->replay_slot_id, fseqid,
-                                   slot->cached_buf, slot->cached_len);
+                                   slot->cached_buf, slot->cached_len,
+                                   NULL, NULL);
             slot->persisted = true;
         }
 
@@ -3544,6 +3580,391 @@ nfs4_replay_slot_finalize(struct nfs_request *req)
 
     req->replay_slot = NULL;
 } /* nfs4_replay_slot_finalize */
+
+/*
+ * Persistent-session reply hold.
+ *
+ * CREATE_SESSION4_FLAG_PERSIST promises that a cached reply survives a restart,
+ * so a cachethis reply on such a session must not reach the client before its
+ * record is durable.  The dispatcher encodes the reply itself, this stores it
+ * in the slot, starts the record write with a completion, publishes the slot
+ * CACHED, and keeps the request -- with its session references and admission --
+ * until the write completes or NFS4_DRC_PERSIST_DEADLINE_MS passes.  Then the
+ * stored bytes are sent through the cached-reply path and the request is freed.
+ *
+ * Completion: chimera_vfs_put_key delivers it on the thread that issued the put
+ * (a backend on another thread is marshalled back through the VFS thread's
+ * doorbell), and calls it inline when the request cannot even be allocated or a
+ * backend finishes inside its dispatch; the hold copes with that, see
+ * in_start.  First of {completion, timer} wins; the loser only drops its
+ * reference on the hold.
+ */
+struct nfs4_reply_hold {
+    struct evpl_timer                 timer;
+    struct chimera_server_nfs_thread *thread;
+    struct nfs_request               *req;  /* NULL once sent or released */
+    struct nfs4_replay_slot          *slot; /* alive while req holds the session */
+    struct nfs4_session              *late_session; /* REPLY_HOLD ref, deadline only */
+    struct nfs4_reply_hold           *prev, *next;
+    uint64_t                          start_ns;
+    int                               error;
+    uint32_t                          slotid;
+    uint32_t                          fseqid;
+    int                               refs; /* the request side, the write's completion */
+    bool                              in_start;
+    bool                              done_inline;
+    bool                              timer_armed;
+};
+
+static uint64_t
+nfs4_hold_now_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+} /* nfs4_hold_now_ns */
+
+static void
+nfs4_hold_unref_n(
+    struct nfs4_reply_hold *hold,
+    int                     n)
+{
+    hold->refs -= n;
+    if (hold->refs == 0) {
+        free(hold);
+    }
+} /* nfs4_hold_unref_n */
+
+static struct prometheus_counter_instance *
+replay_field_persist_held(struct nfs4_replay_metrics *rm)
+{
+    return rm->persist_held;
+} /* replay_field_persist_held */
+static struct prometheus_counter_instance *
+replay_field_persist_failed(struct nfs4_replay_metrics *rm)
+{
+    return rm->persist_failed;
+} /* replay_field_persist_failed */
+static struct prometheus_counter_instance *
+replay_field_persist_deadline(struct nfs4_replay_metrics *rm)
+{
+    return rm->persist_deadline;
+} /* replay_field_persist_deadline */
+
+enum nfs4_hold_end {
+    NFS4_HOLD_END_WRITE,    /* the write completed (ok or not) */
+    NFS4_HOLD_END_DEADLINE, /* the deadline timer fired first */
+};
+
+/* Send the held reply and free the request; runs once per hold. */
+static void
+nfs4_hold_finish(
+    struct nfs4_reply_hold *hold,
+    enum nfs4_hold_end      how)
+{
+    struct chimera_server_nfs_thread *thread = hold->thread;
+    struct nfs_request               *req    = hold->req;
+    struct nfs4_replay_slot          *slot   = hold->slot;
+    struct nfs4_replay_metrics       *rm     = &thread->shared->replay_metrics;
+    int                               rc;
+
+    if (hold->timer_armed) {
+        evpl_remove_timer(thread->evpl, &hold->timer);
+        hold->timer_armed = false;
+    }
+    if (how == NFS4_HOLD_END_DEADLINE) {
+        /* The put is still outstanding.  Take a session reference now, while
+         * the request still holds the slot's session, so the completion can
+         * delete a record that lands after the client advanced; the hold stays
+         * on the thread's list so thread destroy can drop that reference
+         * before the thread (and its VFS thread) goes away. */
+        hold->late_session = req->replay_session;
+        nfs4_session_get_for(hold->late_session, NFS4_REF_REPLY_HOLD);
+    } else {
+        DL_DELETE2(thread->drc_reply_held, hold, prev, next);
+    }
+
+    if (rm->persist_wait_us) {
+        prometheus_counter_add(rm->persist_wait_us,
+                               (nfs4_hold_now_ns() - hold->start_ns) / 1000);
+    }
+
+    if (how == NFS4_HOLD_END_DEADLINE) {
+        nfs4_replay_metric_inc(req, replay_field_persist_deadline);
+        chimera_nfs_error("NFS4.1 DRC: persisting the reply for slot %u did "
+                          "not complete in %u ms; sending it anyway (the "
+                          "slot stays cached; persisted is left set so a late "
+                          "record is deleted on advance)",
+                          req->replay_slot_id, NFS4_DRC_PERSIST_DEADLINE_MS);
+    } else if (hold->error != 0) {
+        nfs4_replay_metric_inc(req, replay_field_persist_failed);
+        chimera_nfs_error("NFS4.1 DRC: persisting the reply for slot %u "
+                          "failed (error %d); sending it anyway (the "
+                          "slot stays cached, not persisted)",
+                          req->replay_slot_id, hold->error);
+    }
+
+    /* While pending is set nothing else reads or writes the slot's `persisted`
+     * or frees its bytes, so settle `persisted` first, send, and only then
+     * release the flag.  The send copies cached_buf synchronously
+     * (nfs_drc_send_cached_reply allocates an evpl iovec and memcpys into it),
+     * so once it returns nothing reads the bytes again and a seqid+1 may free
+     * them.  Clearing the flag earlier would let a retransmit replay and a
+     * seqid+1 on another thread free cached_buf under the copy.
+     *
+     * `persisted` is cleared only on a real write error.  On the deadline the
+     * put is still outstanding and may land later; the record must stay
+     * counted so the advance path deletes it (a delete of a key that never
+     * landed is ENOENT and harmless), else it would survive to the next restart
+     * and hydrate the slot CACHED at the old seqid. */
+    if (hold->error != 0) {
+        slot->persisted = false;
+    }
+
+    /* If the connection has closed, the send path drops the reply and the slot
+     * stays CACHED: the client's retry on a new connection replays it. */
+    rc = nfs_drc_send_cached_reply(thread, req->encoding,
+                                   slot->cached_buf, slot->cached_len);
+    chimera_nfs_abort_if(rc, "Failed to send held RPC2 reply");
+
+    atomic_store_explicit(&slot->persist_pending, false, memory_order_release);
+
+    nfs_request_free(thread, req);
+    hold->req = NULL;
+    /* The caller drops the request side's reference (nfs4_hold_unref_n): the
+     * hold may be freed there and nothing touches it afterwards. */
+} /* nfs4_hold_finish */
+
+static void
+nfs4_hold_write_done(
+    int   error,
+    void *private_data)
+{
+    struct nfs4_reply_hold *hold = private_data;
+
+    hold->error = error;
+
+    if (hold->in_start) {
+        /* Inline, before the slot is published and the request is parked:
+         * the starter finishes it. */
+        hold->done_inline = true;
+        nfs4_hold_unref_n(hold, 1);
+    } else if (hold->req) {
+        /* Drop this completion's reference and the request side's together. */
+        nfs4_hold_finish(hold, NFS4_HOLD_END_WRITE);
+        nfs4_hold_unref_n(hold, 2);
+    } else {
+        /* The deadline already sent the reply (or the thread is gone).  The
+         * advance may have run before this put landed, in which case its
+         * delete found nothing and the record would survive to the next
+         * restart and pin the slot at the old seqid: delete it here, whatever
+         * the put's result.  If the slot has not moved on, the advance
+         * has yet to run and deletes it.  The slot is read through the session
+         * reference taken at the deadline, never through hold->slot. */
+        struct nfs4_session *session = hold->late_session;
+
+        if (session) {
+            struct chimera_server_nfs_thread *thread = hold->thread;
+            uint64_t                          cur;
+
+            DL_DELETE2(thread->drc_reply_held, hold, prev, next);
+            hold->late_session = NULL;
+
+            cur = atomic_load_explicit(
+                &session->replay_slots[hold->slotid].state_word,
+                memory_order_acquire);
+            /* Whatever the error: a remote or timed-out put can fail after the
+             * record landed, and deleting a key that is absent is ENOENT and
+             * harmless. */
+            if ((uint32_t) (cur >> NFS4_SLOT_SEQID_SHIFT) != hold->fseqid) {
+                nfs4_drc_delete_reply(thread->vfs_thread,
+                                      session->nfs4_session_id,
+                                      hold->slotid, hold->fseqid);
+            }
+            nfs4_session_put_for(session, NFS4_REF_REPLY_HOLD);
+        }
+        nfs4_hold_unref_n(hold, 1);
+    }
+} /* nfs4_hold_write_done */
+
+static void
+nfs4_hold_deadline(
+    struct evpl       *evpl,
+    struct evpl_timer *timer)
+{
+    struct nfs4_reply_hold *hold = container_of(timer, struct nfs4_reply_hold,
+                                                timer);
+
+    hold->timer_armed = false;
+    nfs4_hold_finish(hold, NFS4_HOLD_END_DEADLINE);
+    nfs4_hold_unref_n(hold, 1);
+} /* nfs4_hold_deadline */
+
+bool
+nfs4_replay_hold_begin(
+    struct nfs_request *req,
+    int                 body_length)
+{
+    struct nfs4_session *session = req->replay_session;
+
+    /* Armed capture is the mark of a cachethis request whose slot this request
+     * owns IN_PROGRESS; anything else keeps the ordinary path unchanged. */
+    if (!req->replay_slot || !session || !req->thread || !req->encoding ||
+        req->encoding->reply_capture_cb != nfs4_replay_capture_reply ||
+        !session->nfs4_session_persist ||
+        !nfs4_session_may_cache(session)) {
+        return false;
+    }
+
+    /* Decide now, before the dispatcher encodes inline, whether the reply will
+     * be stored: nfs4_replay_store_reply applies the same two caps to the same
+     * length (the stored bytes are the COMPOUND4res body).  A reply that would
+     * be demoted must keep the generated send, which carries the RDMA write
+     * chunk.  The session-wide cap is shared with other threads, so it can still
+     * be crossed between this check and the store; that residue is the
+     * dispatcher's in-hold fallback. */
+    if (body_length <= 0 ||
+        (uint32_t) body_length > session->replay_maxresp_cached ||
+        atomic_load_explicit(&session->replay_bytes_in_use,
+                             memory_order_relaxed) + (size_t) body_length >
+        NFS4_MAX_REPLY_CACHE_BYTES) {
+        return false;
+    }
+
+    /* This path stores the reply itself; the send must not capture again. */
+    req->encoding->reply_capture_cb      = NULL;
+    req->encoding->reply_capture_private = NULL;
+    return true;
+} /* nfs4_replay_hold_begin */
+
+bool
+nfs4_replay_hold_reply(
+    struct nfs_request *req,
+    struct evpl_iovec  *msg_iov,
+    int                 msg_niov,
+    int                 length)
+{
+    struct chimera_server_nfs_thread *thread  = req->thread;
+    struct nfs4_session              *session = req->replay_session;
+    struct nfs4_replay_slot          *slot    = req->replay_slot;
+    uint32_t                          reserve = req->encoding->program->reserve;
+    struct nfs4_reply_hold           *hold;
+    uint64_t                          cur;
+    uint32_t                          fseqid;
+
+    if (!nfs4_replay_store_reply(req, msg_iov, msg_niov, length, reserve)) {
+        return false;   /* demote: finalize publishes COMPLETED, send now */
+    }
+
+    /* The session may have been retired since the dispatcher looked: it then
+     * neither caches nor persists.  Take the bytes back out so the accounting
+     * stays balanced, and leave the slot IN_PROGRESS for finalize to skip, as
+     * it does today. */
+    if (!nfs4_session_may_cache(session)) {
+        nfs4_replay_bytes_delta(req, -(int64_t) slot->cached_len);
+        atomic_fetch_sub_explicit(&session->replay_bytes_in_use,
+                                  slot->cached_len, memory_order_relaxed);
+        free(slot->cached_buf);
+        slot->cached_buf = NULL;
+        slot->cached_len = 0;
+        return false;
+    }
+
+    hold = calloc(1, sizeof(*hold));
+    chimera_nfs_abort_if(!hold, "reply hold: allocation failed");
+    hold->thread   = thread;
+    hold->req      = req;
+    hold->slot     = slot;
+    hold->slotid   = req->replay_slot_id;
+    hold->refs     = 2;
+    hold->in_start = true;
+    hold->start_ns = nfs4_hold_now_ns();
+    DL_APPEND2(thread->drc_reply_held, hold, prev, next);
+
+    cur          = atomic_load_explicit(&slot->state_word, memory_order_relaxed);
+    fseqid       = (uint32_t) (cur >> NFS4_SLOT_SEQID_SHIFT);
+    hold->fseqid = fseqid;
+
+    /* Same order as finalize: `persisted` and the pending mark first, then the
+     * record write, then the publish.  Once CACHED is visible a seqid+1 could
+     * free the bytes, but pending holds it off until the reply is sent. */
+    slot->persisted = true;
+    atomic_store_explicit(&slot->persist_pending, true, memory_order_relaxed);
+
+    nfs4_drc_persist_reply(thread, session, req->replay_slot_id, fseqid,
+                           slot->cached_buf, slot->cached_len,
+                           nfs4_hold_write_done, hold);
+
+    atomic_store_explicit(&slot->state_word,
+                          nfs4_slot_word(fseqid, NFS4_SLOT_CACHED),
+                          memory_order_release);
+    req->replay_slot = NULL;  /* finalize's cleanup, done: it must not run again */
+
+    /* The reply is the hold's from here on. */
+    hold->in_start = false;
+    nfs4_replay_metric_inc(req, replay_field_persist_held);
+
+    /* The message was only needed to build the stored copy; the stored bytes
+     * are what goes out. */
+    evpl_iovecs_release(thread->evpl, msg_iov, msg_niov);
+
+    if (hold->done_inline) {
+        nfs4_hold_finish(hold, NFS4_HOLD_END_WRITE);
+        nfs4_hold_unref_n(hold, 1);
+    } else {
+        /* Test only (nfs4_drc_test_hooks.h); zero in production. */
+        uint32_t deadline_ms = atomic_load_explicit(
+            &chimera_nfs4_drc_test_hooks.hold_deadline_ms,
+            memory_order_relaxed);
+
+        if (!deadline_ms) {
+            deadline_ms = NFS4_DRC_PERSIST_DEADLINE_MS;
+        }
+        hold->timer_armed = true;
+        evpl_add_oneshot_timer(thread->evpl, &hold->timer, nfs4_hold_deadline,
+                               (uint64_t) deadline_ms * 1000);
+    }
+    return true;
+} /* nfs4_replay_hold_reply */
+
+void
+nfs4_replay_hold_thread_destroy(struct chimera_server_nfs_thread *thread)
+{
+    struct nfs4_reply_hold *hold, *tmp;
+
+    DL_FOREACH_SAFE2(thread->drc_reply_held, hold, tmp, next)
+    {
+        struct nfs_request *req = hold->req;
+
+        if (hold->timer_armed) {
+            evpl_remove_timer(thread->evpl, &hold->timer);
+            hold->timer_armed = false;
+        }
+        chimera_nfs_abort_if(!thread->drc_reply_held,
+                             "held reply %p but the held list is empty",
+                             (void *) hold);
+        DL_DELETE2(thread->drc_reply_held, hold, prev, next);
+
+        if (!req) {
+            /* The deadline already sent the reply; only the late-record
+             * delete is left, and it needs this thread.  Give it up. */
+            nfs4_session_put_for(hold->late_session, NFS4_REF_REPLY_HOLD);
+            hold->late_session = NULL;
+            nfs4_hold_unref_n(hold, 1);
+            continue;
+        }
+
+        atomic_store_explicit(&hold->slot->persist_pending, false,
+                              memory_order_release);
+        evpl_rpc2_discard_request(thread->evpl, req->encoding);
+        nfs_request_free(thread, req);
+        hold->req = NULL;
+        /* Its write, if still outstanding, completes into a hold with no
+         * request and only frees it. */
+        nfs4_hold_unref_n(hold, 1);
+    }
+} /* nfs4_replay_hold_thread_destroy */
 
 void
 nfs4_replay_slot_replay_done(struct nfs_request *req)

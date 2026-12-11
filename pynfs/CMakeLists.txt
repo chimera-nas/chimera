@@ -465,4 +465,65 @@ if(CAIRN_ENABLED)
         SKIP_RETURN_CODE 77
         TIMEOUT 180
         ENVIRONMENT "PYTHONUNBUFFERED=1")
+
+    # A cachethis reply on a persistent session must be durable before the
+    # client sees it: the daemon is SIGKILLed the instant the reply is read,
+    # restarted over the same cairn store, and the same slot / seqid is
+    # retransmitted on a new connection.  The reply must be replayed.
+    set(REPLY_PERSIST_WRAPPER ${CMAKE_SOURCE_DIR}/scripts/nfs4_reply_persist_restart_test_wrapper.sh)
+    set(REPLY_PERSIST_CLIENT ${CMAKE_SOURCE_DIR}/src/server/nfs/tests/nfs4_reply_persist_client.py)
+    foreach(_mode create write)
+        add_test(NAME chimera/pynfs/reply_persist_restart/${_mode}_cairn_nfs4.1
+            COMMAND bash ${REPLY_PERSIST_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${REPLY_PERSIST_CLIENT} ${_mode})
+        set_tests_properties(chimera/pynfs/reply_persist_restart/${_mode}_cairn_nfs4.1 PROPERTIES
+            LABELS "pynfs;pynfs_reply_persist;cairn;nfs4.1"
+            TIMEOUT 120
+            ENVIRONMENT "PYTHONUNBUFFERED=1")
+    endforeach()
+
+    # The same test with each reply-record put held back 200 ms by the test
+    # hooks (LD_PRELOAD shim), so a server that sends before the put is durable
+    # loses the record deterministically.
+    # The shim target is defined under src/, after this directory is processed,
+    # so `if(TARGET ...)` is false here; gate on the same condition that defines
+    # it (src/server/nfs/tests/CMakeLists.txt) and let the generator expression
+    # resolve the target.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        foreach(_mode create write)
+            add_test(NAME chimera/pynfs/reply_persist_restart/${_mode}_delayed_put_cairn_nfs4.1
+                COMMAND bash ${REPLY_PERSIST_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${REPLY_PERSIST_CLIENT} ${_mode})
+            set_tests_properties(chimera/pynfs/reply_persist_restart/${_mode}_delayed_put_cairn_nfs4.1 PROPERTIES
+                LABELS "pynfs;pynfs_reply_persist;cairn;nfs4.1"
+                TIMEOUT 120
+                ENVIRONMENT "PYTHONUNBUFFERED=1;CHIMERA_TEST_DRC_PUT_DELAY_MS=200;CHIMERA_TEST_DRC_HOOKS_PRELOAD=$<TARGET_FILE:nfs4_drc_hooks_preload>")
+        endforeach()
+
+        # A retransmit while a held reply's record write is outstanding must
+        # get NFS4ERR_DELAY (not be replayed from memory), then replay.
+        add_test(NAME chimera/pynfs/reply_persist_restart/pending_delayed_put_cairn_nfs4.1
+            COMMAND bash ${REPLY_PERSIST_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${REPLY_PERSIST_CLIENT} pending)
+        set_tests_properties(chimera/pynfs/reply_persist_restart/pending_delayed_put_cairn_nfs4.1 PROPERTIES
+            LABELS "pynfs;pynfs_reply_persist;cairn;nfs4.1"
+            TIMEOUT 120
+            ENVIRONMENT "PYTHONUNBUFFERED=1;CHIMERA_TEST_DRC_PUT_DELAY_MS=300;CHIMERA_TEST_DRC_HOOKS_PRELOAD=$<TARGET_FILE:nfs4_drc_hooks_preload>")
+
+        # A put that lands after the persist deadline (5 s) must still be
+        # deleted when the client acknowledges the reply, or it wins at the
+        # next restart.  About 15 s per run.
+        add_test(NAME chimera/pynfs/reply_persist_restart/deadline_late_put_cairn_nfs4.1
+            COMMAND bash ${REPLY_PERSIST_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${REPLY_PERSIST_CLIENT} deadline_late_put)
+        set_tests_properties(chimera/pynfs/reply_persist_restart/deadline_late_put_cairn_nfs4.1 PROPERTIES
+            LABELS "pynfs;pynfs_reply_persist;cairn;nfs4.1"
+            TIMEOUT 120
+            ENVIRONMENT "PYTHONUNBUFFERED=1;CHIMERA_TEST_DRC_PUT_DELAY_MS=7000;CHIMERA_TEST_DRC_HOOKS_PRELOAD=$<TARGET_FILE:nfs4_drc_hooks_preload>")
+
+        # The client advances before the late put lands: the advance's delete
+        # finds nothing, so the put's own completion must delete the record.
+        add_test(NAME chimera/pynfs/reply_persist_restart/deadline_late_put_after_advance_cairn_nfs4.1
+            COMMAND bash ${REPLY_PERSIST_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${REPLY_PERSIST_CLIENT} deadline_late_put_after_advance)
+        set_tests_properties(chimera/pynfs/reply_persist_restart/deadline_late_put_after_advance_cairn_nfs4.1 PROPERTIES
+            LABELS "pynfs;pynfs_reply_persist;cairn;nfs4.1"
+            TIMEOUT 120
+            ENVIRONMENT "PYTHONUNBUFFERED=1;CHIMERA_TEST_DRC_PUT_DELAY_MS=7000;CHIMERA_TEST_DRC_HOOKS_PRELOAD=$<TARGET_FILE:nfs4_drc_hooks_preload>")
+    endif()
 endif()
