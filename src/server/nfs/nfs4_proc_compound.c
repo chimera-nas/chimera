@@ -319,7 +319,8 @@ chimera_nfs4_compound_process(
             return;
         }
 
-        if (nfs4_replay_hold_begin(req, marshall_length_COMPOUND4res(
+        if (nfs4_replay_hold_possible(req) &&
+            nfs4_replay_hold_begin(req, marshall_length_COMPOUND4res(
                                        &req->res_compound))) {
             /* A cachethis reply on a persistent session: encode it here, as the
              * generated send-reply does, so it can be stored in the slot and

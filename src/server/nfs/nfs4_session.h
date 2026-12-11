@@ -1013,11 +1013,19 @@ void nfs4_replay_slot_finalize(
  * send right now (an allocation failure or a cap race after the encode; see
  * the dispatcher), followed by finalize.
  *
- * nfs4_replay_hold_begin takes the COMPOUND4res body length
- * (marshall_length_COMPOUND4res) and answers false, before anything is
- * encoded, when the reply would not be stored: over replay_maxresp_cached, over
- * the per-session byte cap, or a session that may not cache.  The dispatcher
- * then takes the ordinary generated send, which keeps the write chunk. */
+ * nfs4_replay_hold_possible is the cheap test, with no encoding or measuring:
+ * a cachethis request that owns its slot, on a persistent session that may
+ * cache, on a thread that is not shutting down.  The dispatcher measures the
+ * COMPOUND4res body (marshall_length_COMPOUND4res) only when it is true, so
+ * replies that can never be held do not pay for the walk.
+ *
+ * nfs4_replay_hold_begin takes that length and answers false, before anything
+ * is encoded, when the reply would not be stored: over replay_maxresp_cached or
+ * over the per-session byte cap.  The dispatcher then takes the ordinary
+ * generated send, which keeps the write chunk. */
+bool nfs4_replay_hold_possible(
+    struct nfs_request *req);
+
 bool nfs4_replay_hold_begin(
     struct nfs_request *req,
     int                 body_length);

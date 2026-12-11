@@ -43,10 +43,12 @@ struct nfs4_client_principal;
 
 /* Completion of a reply-record write: `error` is 0 (CHIMERA_VFS_OK) once the
  * record is stored, otherwise the VFS error (or a negative value when the write
- * was refused or dropped before it was issued).  Runs on the calling thread, at
- * most once, and possibly BEFORE nfs4_drc_persist_reply returns (an inline
- * allocation failure, a backend that completes inside its dispatch, the test
- * hooks' put_fail), so the caller must be ready for that. */
+ * was refused or dropped before it was issued).  Runs on the calling thread,
+ * exactly once, and possibly BEFORE nfs4_drc_persist_reply returns, so the
+ * caller must be ready for that.  The inline cases are: the argument check in
+ * nfs4_drc_persist_reply, the test hooks' put_fail, the VFS refusing the put
+ * before dispatch (no KV module or no KV capability: ESTALE / ENOTSUP), and a
+ * backend that completes inside its dispatch (memkv). */
 typedef void (*nfs4_drc_persist_done_t)(
     int   error,
     void *private_data);
@@ -56,7 +58,8 @@ typedef void (*nfs4_drc_persist_done_t)(
 #define NFS4_DRC_PERSIST_DEADLINE_MS 5000
 
 /* Write-through one cached reply (copies the bytes).  `done` may be NULL for
- * fire-and-forget; otherwise it is called exactly once, as described above. */
+ * fire-and-forget; otherwise it is called exactly once, as described above
+ * (the hold's reference count relies on that). */
 void
 nfs4_drc_persist_reply(
     struct chimera_server_nfs_thread *thread,
