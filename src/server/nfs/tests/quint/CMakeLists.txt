@@ -477,7 +477,7 @@ target_include_directories(nfs4_reply_hold_probe PRIVATE
 target_link_libraries(nfs4_reply_hold_probe
     chimera_server chimera_nfs_common chimera_metrics jansson)
 mbt_add_krb5(nfs4_reply_hold_probe)
-foreach(rhcheck hold_basic hold_destroy hold_close hold_putfail hold_deadline drc_off)
+foreach(rhcheck hold_basic hold_destroy hold_close hold_putfail hold_deadline hold_nodelay hold_decline hold_record hold_shutdown_held hold_shutdown_deadline drc_off)
     add_test(NAME chimera/server/nfs/mbt4/reply_hold_probe_${rhcheck}_memfs
         COMMAND $<TARGET_FILE:nfs4_reply_hold_probe> --check ${rhcheck})
     set_tests_properties(chimera/server/nfs/mbt4/reply_hold_probe_${rhcheck}_memfs PROPERTIES
