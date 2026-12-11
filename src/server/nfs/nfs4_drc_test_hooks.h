@@ -17,7 +17,7 @@
  *   put_fail      nonzero: the put is not issued at all and the record is
  *                 discarded, as if the store had refused it.
  *
- * (hold_deadline_ms is read in nfs4_session.c, not there.)
+ * (hold_deadline_ms and hold_decline are read in nfs4_session.c, not there.)
  *
  * An in-process test sets the fields directly.  A real daemon gets them from
  * the LD_PRELOAD shim in tests/nfs4_drc_hooks_preload.c; production code reads
@@ -33,6 +33,12 @@ struct chimera_nfs4_drc_test_hooks {
      * for the put instead of NFS4_DRC_PERSIST_DEADLINE_MS.  Read where the hold
      * arms its deadline timer (nfs4_session.c). */
     atomic_uint hold_deadline_ms;
+    /* Nonzero: nfs4_replay_hold_reply declines the hold after the dispatcher has
+     * encoded the reply, so the dispatcher's own send runs.  1: as if the
+     * session had stopped caching since the dispatcher looked (the stored bytes
+     * are taken back out); 2: as if the reply could not be stored (a cap
+     * crossed by another thread, an allocation failure). */
+    atomic_uint hold_decline;
 };
 
 /* CHIMERA_NFS_DATA, not SYMBOL_EXPORT: MSVC users must dllimport data. */

@@ -668,6 +668,7 @@ struct chimera_server_nfs_thread {
     struct nfs4_compound_gate_ctx    *compound_parked; /* test gate only */
     struct nfs4_drc_delayed_put      *drc_put_parked;  /* test hooks only */
     struct nfs4_reply_hold           *drc_reply_held;  /* replies held for their KV write */
+    bool                              drc_hold_closed; /* thread teardown began: no new holds */
     uint8_t                           drc_armed;
     uint8_t                           drc_timer_armed;
 };
