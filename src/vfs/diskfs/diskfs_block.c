@@ -438,6 +438,7 @@ diskfs_block_cow_swap(
     /* Publish Y as the live, writable copy at (device_id, device_offset). */
     y->device_id     = device_id;
     y->device_offset = device_offset;
+    chimera_atomic_store_n(&y->attach_tag, 0, CHIMERA_MEMORY_RELAXED);   /* new identity: no txn holds it */
     chimera_atomic_store_n(&y->seq, chimera_atomic_load_n(&x->seq, CHIMERA_MEMORY_RELAXED),
                            CHIMERA_MEMORY_RELEASE);
     y->wait_head           = NULL;
@@ -953,6 +954,7 @@ diskfs_block_claim(
                                 "still pinned) off=%lu", device_offset);
         blk->device_id     = device_id;
         blk->device_offset = device_offset;
+        chimera_atomic_store_n(&blk->attach_tag, 0, CHIMERA_MEMORY_RELAXED);   /* new identity: no txn holds it */
         chimera_atomic_store_n(&blk->state, DISKFS_BLOCK_CLEAN, CHIMERA_MEMORY_RELEASE);
         chimera_atomic_store_n(&blk->seq, 0, CHIMERA_MEMORY_RELEASE);
         blk->wait_head = NULL;
@@ -1461,6 +1463,7 @@ diskfs_bt_block_get(
         }
         blk->device_id     = device_id;
         blk->device_offset = device_offset;
+        chimera_atomic_store_n(&blk->attach_tag, 0, CHIMERA_MEMORY_RELAXED);   /* new identity: no txn holds it */
         chimera_atomic_store_n(&blk->state, DISKFS_BLOCK_LOADING, CHIMERA_MEMORY_RELEASE);
         blk->seq               = 0;
         blk->wait_head         = NULL;
@@ -1574,6 +1577,7 @@ diskfs_block_claim_async(
         }
         blk->device_id     = device_id;
         blk->device_offset = device_offset;
+        chimera_atomic_store_n(&blk->attach_tag, 0, CHIMERA_MEMORY_RELAXED);   /* new identity: no txn holds it */
         chimera_atomic_store_n(&blk->seq, 0, CHIMERA_MEMORY_RELEASE);
         blk->wait_head = NULL;
         blk->wait_tail = NULL;
@@ -1805,6 +1809,10 @@ diskfs_txn_drop_inode_block(
             break;
         }
     }
+    /* The block is no longer in this txn: forget the attach, or a later
+     * re-attach by this same txn would be taken for a repeat, skipped, and its
+     * modification never logged. */
+    chimera_atomic_store_n(&inode->block->attach_tag, 0, CHIMERA_MEMORY_RELAXED);
     diskfs_block_release(thread, inode->block);
     inode->block = NULL;
 } /* diskfs_txn_drop_inode_block */
@@ -1909,8 +1917,10 @@ diskfs_txn_unpin_blocks(struct diskfs_txn *txn)
          * hand the same blocks to another file, and deleting this one frees
          * ranges that are already free (which aborts in sm_ag_free_locked).
          *
-         * The list is LIFO, so a block attached more than once is restored
-         * newest-first and its oldest -- i.e. true pre-txn -- image lands last.
+         * diskfs_txn_add_block keeps one entry per block per txn, so this is
+         * the image from the block's first attach, i.e. its true pre-txn
+         * content.  (A CoW fork attached later is a different block struct and
+         * gets its own entry, with an undo taken at its own first attach.)
          */
         memcpy(tb->block->iov.data, tb->undo, DISKFS_BLOCK_SIZE);
 

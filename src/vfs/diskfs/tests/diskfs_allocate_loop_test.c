@@ -31,11 +31,18 @@
  *      remount the cache is cold: ALLOCATEs of files written before it, issued
  *      together, suspend on each uncached b+tree leaf and resume from its
  *      completion, so the walks interleave and re-enter the loop
- *   6. an ALLOCATE whose transaction would outgrow the intent log fails with
- *      NOSPC and rolls back, instead of building a redo record that can never
- *      be placed (which wedged every later commit); the pool stays usable
- *   7. the same for a transaction whose redo header would outgrow one evpl
- *      buffer, which aborted the commit thread
+ *   6. transaction size on a minimum (4 MiB) intent log:
+ *      a. 2048 gaps: every gap re-dirties the same few b+tree leaves.  The txn
+ *         keeps one entry per distinct block, so this fits and succeeds (it
+ *         used to log one 4 KiB image per edit and blow the bound)
+ *      b. enough gaps that the distinct leaves alone outgrow half the log:
+ *         fails with NOSPC and rolls back, instead of building a redo record
+ *         that can never be placed (which wedged every later commit); the
+ *         pool stays usable and survives a crash remount
+ *   7. a single gap of ~77k one-block chunks: the leaf is shared, but every
+ *      chunk adds a space delta to the redo header, which must fit one evpl
+ *      buffer.  Fails with NOSPC and rolls back instead of aborting the
+ *      commit thread; the same range in four pieces succeeds
  */
 #include <inttypes.h>
 #include <time.h>
@@ -50,22 +57,22 @@
 #define TEST_STACK (512 * 1024)
 #define RUN_LEN    (128 * MIB) /* test 1: 32768 single-block chunks */
 #define FRAG_LEN   (64 * MIB)  /* test 2: 8192 written blocks + 8192 gaps */
-#define POOL_LOG   (512 * MIB) /* half of it must hold test 2's ~2 block attaches per gap */
+#define POOL_LOG   (512 * MIB) /* half of it must hold any one ALLOCATE of tests 1-5 */
 #define NCOLD      4           /* test 5: files allocated together on a cold cache */
 #define COLD_LEN   (8 * MIB)   /* test 5: 1024 gaps each */
 #define NCONC      16          /* test 3: concurrent ALLOCATEs, one per file */
 #define CONC_LEN   (2 * MIB)   /* test 3: 512 chunks each */
 #define NSAME      4           /* test 3: overlapping ALLOCATEs on one file */
-/* Test 4 sizes stay inside test 6's bound: a chunk that does not coalesce
- * costs up to ~4 block attaches once the extent tree is a few levels deep. */
+/* Test 4 sizes stay inside test 6's bound, so its failure is a real ENOSPC. */
 #define LEFT       (32 * MIB)  /* test 4: free space left before the failing ALLOCATE */
 #define PIECE      (16 * MIB)  /* test 4: the filler is allocated in pieces this size */
 #define SMALL_LOG  (4 * MIB)   /* test 6: minimum intent log (SM_INTENT_LOG_SIZE_MIN) */
-#define BIG_FRAG   (16 * MIB)  /* test 6: 2048 gaps, ~2048 attaches > half the log */
-/* Test 7: 24576 gaps is ~49k attaches plus 24576 space deltas: a ~2.3 MiB
- * header against the 2 MiB evpl buffer, while the images (~192 MiB) stay
- * under half of POOL_LOG, so only the header bound can stop it. */
-#define HDR_FRAG   (192 * MIB)
+#define BIG_FRAG   (16 * MIB)  /* test 6a: 2048 gaps, ~4k edits of a few dozen leaves */
+#define HUGE_FRAG  (256 * MIB) /* test 6b: 32768 gaps, > 512 distinct leaves */
+/* Test 7: 76800 one-block chunks of one gap add 76800 space deltas, a ~2.4 MiB
+ * header against the 2 MiB evpl buffer, while the images (a few leaves) stay
+ * far under half of POOL_LOG, so only the header bound can stop it. */
+#define HDR_RUN    (300 * MIB)
 
 struct attr_result {
     struct dh               *dh;
@@ -476,64 +483,79 @@ test_header_bound(void)
 {
     struct dh                       dh;
     struct chimera_vfs_open_handle *root, *h;
-    uint64_t                        before;
+    uint8_t                         fh[CHIMERA_VFS_FH_SIZE];
+    uint32_t                        fhlen;
+    uint64_t                        off, before;
 
+    /* A log big enough that only the header limit can stop it. */
     dh_init_cfg(&dh, 2, 1024 * MIB, POOL_LOG, 16384, "\"allocate_max_extent\":4096");
-    root   = dh_root_handle(&dh);
-    h      = write_comb(&dh, root, "hdr", HDR_FRAG, 0x5a);
+    root = dh_root_handle(&dh);
+    assert(dh_create(&dh, root, "hdr", fh, &fhlen, &h) == CHIMERA_VFS_OK);
     before = settled_available(&dh);
-
-    assert(dh_allocate(&dh, h, 0, HDR_FRAG, 0) == CHIMERA_VFS_ENOSPC);
-    assert(attrs(&dh, h).va_size == HDR_FRAG - BLOCK);
+    assert(dh_allocate(&dh, h, 0, HDR_RUN, 0) == CHIMERA_VFS_ENOSPC);
+    assert(attrs(&dh, h).va_size == 0);
     assert(available(&dh) == before);
-    check_block(&dh, h, 0, 0x5a);
-    check_block(&dh, h, BLOCK, 0);
     check_fs(&dh, "header bound");
 
     /* Commits still go through, and the range in pieces succeeds. */
-    assert(dh_allocate(&dh, h, 0, HDR_FRAG / 4, 0) == CHIMERA_VFS_OK);
-    check_block(&dh, h, BLOCK, 0);
+    for (off = 0; off < HDR_RUN; off += HDR_RUN / 4) {
+        assert(dh_allocate(&dh, h, off, HDR_RUN / 4, 0) == CHIMERA_VFS_OK);
+    }
+    assert(attrs(&dh, h).va_size == HDR_RUN);
+    check_block(&dh, h, HDR_RUN - BLOCK, 0);
     check_fs(&dh, "header bound, after");
     dh_release(&dh, h);
     dh_release(&dh, root);
+    dh_remount_crash(&dh);
+    check_fs(&dh, "header bound, recovered");
     dh_fini(&dh);
-    printf("header bound: oversized ALLOCATE failed cleanly, pool usable\n");
+    printf("header bound: %" PRIu64 "-chunk ALLOCATE failed cleanly, pieces OK\n",
+           (uint64_t) (HDR_RUN / BLOCK));
 } /* test_header_bound */
 
 static void
 test_txn_bound(void)
 {
     struct dh                       dh;
-    struct chimera_vfs_open_handle *root, *h, *h2;
+    struct chimera_vfs_open_handle *root, *h, *w, *h2;
     uint8_t                         fh[CHIMERA_VFS_FH_SIZE];
     uint32_t                        fhlen;
     uint64_t                        off, before;
+    double                          t0;
 
-    dh_init(&dh, 2, 128 * MIB, SMALL_LOG, 16384);
+    dh_init(&dh, 2, 512 * MIB, SMALL_LOG, 16384);
     root = dh_root_handle(&dh);
 
-    assert(dh_create(&dh, root, "wide", fh, &fhlen, &h) == CHIMERA_VFS_OK);
-    for (off = 0; off < BIG_FRAG; off += 2 * BLOCK) {
-        assert(dh_write(&dh, h, off, BLOCK, 0xcd) == CHIMERA_VFS_OK);
-    }
-    diskfs_test_await_reclaim(dh.vfs, dh.evpl, 30000);
-    before = available(&dh);
+    /* 6a: repeat edits of the same leaves cost one log image per leaf. */
+    w  = write_comb(&dh, root, "wide", BIG_FRAG, 0xcd);
+    t0 = now_s();
+    assert(dh_allocate(&dh, w, 0, BIG_FRAG, 0) == CHIMERA_VFS_OK);
+    printf("txn bound: %" PRIu64 "-gap ALLOCATE on a %" PRIu64 " MiB log OK in %.2fs\n",
+           (uint64_t) (BIG_FRAG / (2 * BLOCK)), (uint64_t) (SMALL_LOG / MIB), now_s() - t0);
+    assert(attrs(&dh, w).va_size == BIG_FRAG);
+    check_block(&dh, w, 0, 0xcd);
+    check_block(&dh, w, BLOCK, 0);
+    check_block(&dh, w, BIG_FRAG - BLOCK, 0);
+    check_fs(&dh, "txn bound, one entry per block");
 
-    assert(dh_allocate(&dh, h, 0, BIG_FRAG, 0) == CHIMERA_VFS_ENOSPC);
-    assert(attrs(&dh, h).va_size == BIG_FRAG - BLOCK);
+    /* 6b: more distinct leaves than half the log holds. */
+    h      = write_comb(&dh, root, "huge", HUGE_FRAG, 0xce);
+    before = settled_available(&dh);
+    assert(dh_allocate(&dh, h, 0, HUGE_FRAG, 0) == CHIMERA_VFS_ENOSPC);
+    assert(attrs(&dh, h).va_size == HUGE_FRAG - BLOCK);
     assert(available(&dh) == before);
-    check_block(&dh, h, 0, 0xcd);
+    check_block(&dh, h, 0, 0xce);
     check_block(&dh, h, BLOCK, 0);
-    check_block(&dh, h, BIG_FRAG - 2 * BLOCK, 0xcd);
+    check_block(&dh, h, HUGE_FRAG - 2 * BLOCK, 0xce);
     check_fs(&dh, "txn bound");
 
     /* The pool is not wedged: later commits go through, and the same range
      * allocated in smaller pieces succeeds. */
-    for (off = 0; off < BIG_FRAG; off += BIG_FRAG / 32) {
-        assert(dh_allocate(&dh, h, off, BIG_FRAG / 32, 0) == CHIMERA_VFS_OK);
+    for (off = 0; off < HUGE_FRAG; off += HUGE_FRAG / 32) {
+        assert(dh_allocate(&dh, h, off, HUGE_FRAG / 32, 0) == CHIMERA_VFS_OK);
     }
-    assert(attrs(&dh, h).va_size == BIG_FRAG);
-    check_block(&dh, h, 0, 0xcd);
+    assert(attrs(&dh, h).va_size == HUGE_FRAG);
+    check_block(&dh, h, 0, 0xce);
     check_block(&dh, h, BLOCK, 0);
     assert(dh_create(&dh, root, "after", fh, &fhlen, &h2) == CHIMERA_VFS_OK);
     assert(dh_write(&dh, h2, 0, BLOCK, 0x42) == CHIMERA_VFS_OK);
@@ -541,17 +563,19 @@ test_txn_bound(void)
     check_fs(&dh, "txn bound, after");
     dh_release(&dh, h2);
     dh_release(&dh, h);
+    dh_release(&dh, w);
     dh_release(&dh, root);
 
     dh_remount_crash(&dh);
-    root = dh_root_handle(&dh);
-    assert(dh_lookup(&dh, root->fh, root->fh_len, "wide") == CHIMERA_VFS_OK);
-    h = dh_open_handle(&dh, dh.fh, dh.fh_len);
-    assert(h);
+    h = open_name(&dh, "huge");
+    assert(attrs(&dh, h).va_size == HUGE_FRAG);
+    check_block(&dh, h, 0, 0xce);
+    dh_release(&dh, h);
+    h = open_name(&dh, "wide");
     assert(attrs(&dh, h).va_size == BIG_FRAG);
     check_block(&dh, h, 0, 0xcd);
+    check_block(&dh, h, BLOCK, 0);
     dh_release(&dh, h);
-    dh_release(&dh, root);
     check_fs(&dh, "txn bound, recovered");
     dh_fini(&dh);
     printf("txn bound: oversized ALLOCATE failed cleanly, pool usable\n");
