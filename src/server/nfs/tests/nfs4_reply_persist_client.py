@@ -161,7 +161,7 @@ def do_send(args):
     _hdr, raw = c.c1.listen(xid, 60)
     # The reply is in hand: the crash goes here, before any other work.
     if args.kill_pid:
-        os.kill(args.kill_pid, signal.SIGKILL)
+        kill_daemon(args.kill_pid)
     print("original: " + describe(raw))
     state.update(sessionid=sess.sessionid.hex(), seqid=seqid,
                  request=data.hex(), reply=raw.hex())
@@ -206,7 +206,25 @@ def do_retransmit(args):
     return 0
 
 
+def kill_daemon(pid):
+    # A daemon that already died (a crash, a sanitizer abort) must fail the
+    # test, not be "killed" by a signal that finds nothing.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        print("FAIL: the daemon (pid %d) was not running at the kill" % pid)
+        sys.exit(1)
+    os.kill(pid, signal.SIGKILL)
+
+
 def do_pending(args):
+    delay_ms = int(os.environ.get("CHIMERA_TEST_DRC_PUT_DELAY_MS", "0"))
+    if delay_ms < 2 * int(args.pause * 1000):
+        print("FAIL: CHIMERA_TEST_DRC_PUT_DELAY_MS (%d) must be at least twice "
+              "--pause (%.0f ms), or the retransmit may reach the slot before "
+              "the reply is held and still be answered NFS4ERR_DELAY"
+              % (delay_ms, args.pause * 1000))
+        return 1
     name = args.name.encode()
     c = connect(args.host, args.port)
     rec = c.new_client(name)
@@ -248,8 +266,9 @@ def do_pending(args):
     if unpack_res(original).status != NFS4_OK:
         print("FAIL: the original CREATE failed")
         return 1
-    if t_orig <= t_retx:
-        print("FAIL: the original reply arrived before the retransmit was answered")
+    if t_orig * 1000 < delay_ms:
+        print("FAIL: the original reply arrived after %.0f ms, before the "
+              "%d ms record write could have completed" % (t_orig * 1000, delay_ms))
         return 1
 
     xid3 = c.send_call(c.c1, 1, data, c.default_cred)
@@ -317,7 +336,7 @@ def do_deadline(args):
         time.sleep(max(0.0, delay_ms / 1000.0 + 1.0 - (time.monotonic() - t0)))
     time.sleep(1.0)  # the delete of the acknowledged record settles
     if args.kill_pid:
-        os.kill(args.kill_pid, signal.SIGKILL)
+        kill_daemon(args.kill_pid)
     with open(args.state, "w") as f:
         json.dump({"sessionid": sess.sessionid.hex(), "seqid": seqid2}, f)
     return 0
@@ -360,7 +379,7 @@ def main():
     ap.add_argument("--phase", choices=["send", "retransmit", "pending", "deadline", "resync"],
                     required=True)
     ap.add_argument("--mode", choices=["create", "write"], default="create")
-    ap.add_argument("--pause", type=float, default=0.08,
+    ap.add_argument("--pause", type=float, default=1.0,
                     help="pending phase: seconds before the retransmit")
     ap.add_argument("--advance-early", action="store_true",
                     help="deadline phase: advance the slot before the late put lands")
