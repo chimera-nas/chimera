@@ -1986,6 +1986,7 @@ nfs4_create_session(
 #endif /* ifndef NDEBUG */
     atomic_init(&session->state, NFS4_SESSION_ACTIVE);
     atomic_init(&session->admitted, 0);
+    atomic_init(&session->nfs4_session_cb_seq, 1);
 
     /* Lazy hydrate reconstructs a session with its original id so a
      * persistent client's retransmit on the old sessionid still resolves

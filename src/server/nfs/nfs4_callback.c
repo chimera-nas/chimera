@@ -254,7 +254,6 @@ nfs4_cb_channel_open(
     chan->cb_prog                   = thread->shared->nfs_v4_cb;
     chan->cb_prog.rpc2.program      = cb->cb_program;
     chan->cb_prog.rpc2.program_data = &chan->cb_prog;
-    atomic_init(&chan->cb_seq, 1);
     atomic_init(&chan->refcount, 1); /* the owning cb_path's reference */
 
     if (cb->cb_minorversion == 0) {
@@ -626,7 +625,8 @@ nfs4_cb_recall_complete(
             struct nfs4_cb_recall_retry *r = calloc(1, sizeof(*r));
 
             chimera_nfs_abort_if(r == NULL, "recall retry alloc failed");
-            atomic_store_explicit(&ctx->chan->cb_seq, 1, memory_order_release);
+            atomic_store_explicit(&ctx->chan->session->nfs4_session_cb_seq, 1,
+                                  memory_order_release);
             r->deleg  = deleg;
             r->thread = thread;
             atomic_fetch_add_explicit(&deleg->refcount, 1, memory_order_acq_rel);
@@ -716,8 +716,8 @@ nfs4_cb_recall_send(
         struct CB_SEQUENCE4args *seq = &ops[nops].opcbsequence;
         ops[nops].argop = OP_CB_SEQUENCE;
         memcpy(seq->csa_sessionid, chan->sessionid, NFS4_SESSIONID_SIZE);
-        seq->csa_sequenceid = atomic_fetch_add_explicit(&chan->cb_seq, 1,
-                                                        memory_order_relaxed);
+        seq->csa_sequenceid = atomic_fetch_add_explicit(
+            &chan->session->nfs4_session_cb_seq, 1, memory_order_relaxed);
         seq->csa_slotid                   = 0;
         seq->csa_highest_slotid           = 0;
         seq->csa_cachethis                = 0;
@@ -869,8 +869,8 @@ nfs4_cb_layoutrecall(
         struct CB_SEQUENCE4args *seq = &ops[nops].opcbsequence;
         ops[nops].argop = OP_CB_SEQUENCE;
         memcpy(seq->csa_sessionid, chan->sessionid, NFS4_SESSIONID_SIZE);
-        seq->csa_sequenceid = atomic_fetch_add_explicit(&chan->cb_seq, 1,
-                                                        memory_order_relaxed);
+        seq->csa_sequenceid = atomic_fetch_add_explicit(
+            &chan->session->nfs4_session_cb_seq, 1, memory_order_relaxed);
         seq->csa_slotid                   = 0;
         seq->csa_highest_slotid           = 0;
         seq->csa_cachethis                = 0;
@@ -1160,8 +1160,8 @@ nfs4_cb_getattr_send(
         struct CB_SEQUENCE4args *seq = &ops[nops].opcbsequence;
         ops[nops].argop = OP_CB_SEQUENCE;
         memcpy(seq->csa_sessionid, chan->sessionid, NFS4_SESSIONID_SIZE);
-        seq->csa_sequenceid = atomic_fetch_add_explicit(&chan->cb_seq, 1,
-                                                        memory_order_relaxed);
+        seq->csa_sequenceid = atomic_fetch_add_explicit(
+            &chan->session->nfs4_session_cb_seq, 1, memory_order_relaxed);
         seq->csa_slotid                   = 0;
         seq->csa_highest_slotid           = 0;
         seq->csa_cachethis                = 0;

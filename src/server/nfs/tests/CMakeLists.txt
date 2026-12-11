@@ -276,6 +276,40 @@ set(CHIMERA_TEST_TIER quick)
 add_test(NAME chimera/server/nfs/nfs_failover COMMAND test_nfs_failover)
 set(CHIMERA_TEST_TIER extended)
 
+# Rebuilding a 4.1+ client's delegation callback channel on
+# BIND_CONN_TO_SESSION/BACKCHANNEL_CTL (same session, new transport) must
+# carry the backchannel's CB_SEQUENCE slot-0 sequence id forward rather than
+# resetting it to 1, which only a genuinely new session (CREATE_SESSION) may
+# do.  Drives nfs4_cb_resend_recalls_on_rebind() directly; no network.
+add_executable(test_nfs4_cb_rebind_seq
+    test_nfs4_cb_rebind_seq.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_session.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_state.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_layout_table.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_lease.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/nsm_renew_stub.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_recovery.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs3_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_v40_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_drc_reply.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_callback.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_peer_probe.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_cb.c)
+target_include_directories(test_nfs4_cb_rebind_seq PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_SOURCE_DIR}/src
+    ${NFS_COMMON_INCLUDE_DIR})
+target_link_libraries(test_nfs4_cb_rebind_seq chimera_vfs chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
+add_dependencies(test_nfs4_cb_rebind_seq chimera_nfs_common)
+# Built from the NFS server's own sources rather than linked against it, so
+# the server's exported data (the NFSv3 cache's test gate) is defined here, and
+# must be declared as the library declares it: dllexport, not dllimport.
+target_compile_definitions(test_nfs4_cb_rebind_seq PRIVATE CHIMERA_NFS_BUILD)
+set(CHIMERA_TEST_TIER quick)
+add_test(NAME chimera/server/nfs/nfs4_cb_rebind_seq COMMAND test_nfs4_cb_rebind_seq)
+set(CHIMERA_TEST_TIER extended)
+
 # NSM/statd persistence: KV key/value formats, odd-state bump, monitor table.
 # Compiles nfs_nsm_state.c straight in (its helpers are not SYMBOL_EXPORT'd).
 add_executable(test_nsm_persist
