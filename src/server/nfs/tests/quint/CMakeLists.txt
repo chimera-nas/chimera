@@ -1518,3 +1518,14 @@ foreach(trace ${SESSION_LIFETIME_TRACE_NAMES})
     set_tests_properties(chimera/server/nfs/session_lifetime_trace/${trace}
         PROPERTIES LABELS "quint;nfs4_mbt" TIMEOUT 60)
 endforeach()
+
+foreach(backend memfs linux)
+    if(backend STREQUAL "linux" AND NOT CHIMERA_LINUX)
+        continue()
+    endif()
+    add_test(NAME chimera/server/nfs/mbt4/clone_bounds_${backend}
+        COMMAND $<TARGET_FILE:nfs4_deleg_probe> --clone ${backend})
+    set_tests_properties(chimera/server/nfs/mbt4/clone_bounds_${backend} PROPERTIES
+        LABELS "functional;probe;nfs4_mbt;${backend}"
+        SKIP_RETURN_CODE 77 TIMEOUT 90)
+endforeach()
