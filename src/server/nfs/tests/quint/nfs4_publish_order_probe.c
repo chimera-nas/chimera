@@ -620,7 +620,10 @@ pb_status_name(uint32_t st)
 
 /* PB_LOOP_ROUNDS COMPOUNDs on one slot, each sent the instant the previous
  * reply arrives.  A MISORDERED answer is counted and the same sequence id is
- * sent again (a bounded number of times). */
+ * sent again (a bounded number of times).  With check_result clear only the
+ * SEQUENCE status and the sequence-id progression are checked, not the
+ * COMPOUND status or the READ result (used where the reply may exceed the
+ * session's cached-reply size). */
 static void
 loop_phase(
     struct mbt_env        *env,
@@ -629,6 +632,7 @@ loop_phase(
     const struct mbt_fh   *fh,
     int                    cachethis,
     uint32_t               readlen,
+    int                    check_result,
     const char            *label)
 {
     int      i, tries, misordered = 0, badslot = 0, other = 0, first = -1;
@@ -662,8 +666,9 @@ loop_phase(
             break;
         }
         sess->seq++;
-        if (scratch_reply.status != NFS4_OK || scratch_reply.st[1] != NFS4_OK ||
-            scratch_reply.read_len != readlen) {
+        if (check_result &&
+            (scratch_reply.status != NFS4_OK || scratch_reply.st[1] != NFS4_OK ||
+             scratch_reply.read_len != readlen)) {
             other++;
             break;
         }
@@ -696,9 +701,9 @@ check_seq_loop(struct mbt_env *env)
     fh = pb_make_file(env, a, &s1, clientid, "pb-seq-loop-file", 'A',
                       PB_FILE_LEN);
 
-    loop_phase(env, a, &s1, &fh, 1, PB_SMALL_READ, "cachethis set");
-    loop_phase(env, a, &s1, &fh, 0, PB_SMALL_READ, "cachethis clear");
-    loop_phase(env, a, &s1, &fh, 1, PB_FILE_LEN, "reply over the cache size");
+    loop_phase(env, a, &s1, &fh, 1, PB_SMALL_READ, 1, "cachethis set");
+    loop_phase(env, a, &s1, &fh, 0, PB_SMALL_READ, 1, "cachethis clear");
+    loop_phase(env, a, &s1, &fh, 1, PB_FILE_LEN, 0, "reply over the cache size");
     evpl_rpc2_client_disconnect(env->rpc2_thread, a);
 } /* check_seq_loop */
 
