@@ -27,6 +27,17 @@
  *                  at the deadline and counts it; the late put is harmless.
  *   drc_off        with server.nfs4_drc off the persist flag is not granted
  *                  and the hooks delay nothing.
+ *   hold_nodelay   no hooks: the record is written at once (the put may complete
+ *                  inline) and the retransmit replays.
+ *   hold_decline   the dispatcher's own send takes over when the hold is declined
+ *                  after the reply was encoded; the slot is then uncached.
+ *   hold_record    the record, read back from the store: written before the
+ *                  reply, deleted on advance, also when it lands after the
+ *                  deadline, and when it lands after the client advanced.
+ *   hold_shutdown_held / hold_shutdown_deadline
+ *                  the server is stopped with a reply still held, or sent by the
+ *                  deadline with its write outstanding; the pass condition is a
+ *                  clean exit under the sanitizers (no use after free, no leak).
  */
 
 #include <time.h>
@@ -35,6 +46,9 @@
 #include "common/mbt_watchdog.h"
 #include "server/nfs/nfs4_drc.h"
 #include "server/nfs/nfs4_drc_test_hooks.h"
+#include "server/nfs/nfs_kv_keys.h"
+#include "vfs/vfs.h"
+#include "vfs/vfs_procs.h"
 #include "prometheus-c.h"
 
 static int failures = 0;
@@ -485,7 +499,80 @@ hooks_reset(void)
     atomic_store(&chimera_nfs4_drc_test_hooks.put_delay_ms, 0);
     atomic_store(&chimera_nfs4_drc_test_hooks.put_fail, 0);
     atomic_store(&chimera_nfs4_drc_test_hooks.hold_deadline_ms, 0);
+    atomic_store(&chimera_nfs4_drc_test_hooks.hold_decline, 0);
 } /* hooks_reset */
+
+/* ---- the reply record, read back from the store --------------------------- */
+
+struct hp_kv {
+    int      done;
+    int      error;
+    uint32_t len;
+};
+
+static void
+hp_kv_get_done(
+    enum chimera_vfs_error error_code,
+    const void            *value,
+    uint32_t               value_len,
+    void                  *private_data)
+{
+    struct hp_kv *w = private_data;
+
+    (void) value;
+    w->error = (int) error_code;
+    w->len   = error_code == CHIMERA_VFS_OK ? value_len : 0;
+    w->done  = 1;
+} /* hp_kv_get_done */
+
+static struct chimera_vfs_thread *hp_vfs_thr;
+
+/* Whether the store holds the reply record of `sess`, slot 0, sequence id
+ * `seqid` (the id on the wire, not hp_session.seq). */
+static int
+hp_record_exists(
+    struct mbt_env          *env,
+    const struct hp_session *sess,
+    uint32_t                 seqid)
+{
+    uint8_t      key[CHIMERA_KV_NFS_KEY_MAX];
+    struct hp_kv w = { 0 };
+    uint32_t     key_len;
+
+    if (!hp_vfs_thr) {
+        hp_vfs_thr = chimera_vfs_thread_init(env->evpl,
+                                             chimera_server_get_vfs(env->server));
+        if (!hp_vfs_thr) {
+            fprintf(stderr, "cannot open a VFS thread\n");
+            exit(2);
+        }
+    }
+    key_len = nfs_kv_reply_key(key, sess->id, 0, seqid);
+    chimera_vfs_get_key(hp_vfs_thr, key, key_len, hp_kv_get_done, &w);
+    while (!w.done) {
+        evpl_continue(env->evpl);
+    }
+    return w.error == CHIMERA_VFS_OK && w.len > 0;
+} /* hp_record_exists */
+
+/* Poll until the record is gone (a delete is fire-and-forget) or `ms` pass. */
+static int
+hp_wait_record_gone(
+    struct mbt_env          *env,
+    const struct hp_session *sess,
+    uint32_t                 seqid,
+    int                      ms)
+{
+    uint64_t start = now_ms();
+
+    do {
+        if (!hp_record_exists(env, sess, seqid)) {
+            return 1;
+        }
+        hp_pump(env, 20);
+    } while (now_ms() - start < (uint64_t) ms);
+    return !hp_record_exists(env, sess, seqid);
+} /* hp_wait_record_gone */
 
 /* Replies are written to long after the check that sent them returns when
  * their connection is closed, so they are not on any stack. */
@@ -802,6 +889,248 @@ check_hold_deadline(struct mbt_env *env)
 } /* check_hold_deadline */
 
 static void
+check_hold_nodelay(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = hp_connect(env);
+    struct hp_session      s;
+    struct hp_reply        again;
+    uint64_t               clientid;
+    uint32_t               csa_seq, flags, seq;
+    long long              held0;
+
+    printf("hold_nodelay: the record is written with no hooks set\n");
+    clientid = hp_exchange_id(env, a, "hp-nodelay", &csa_seq);
+    flags    = hp_create_session(env, a, clientid, &csa_seq, &s);
+    expect("hold_nodelay", (flags & CREATE_SESSION4_FLAG_PERSIST) != 0,
+           "the persist flag is granted: csr_flags 0x%x", flags);
+
+    held0 = hp_metric(env, "persist_held");
+    seq   = s.seq;
+    hp_send_create(env, a, &s, "hold_nodelay_dir", &held_reply);
+    hp_wait(env, &held_reply);
+    expect("hold_nodelay", hp_create_ok(&held_reply),
+           "the reply is sent: COMPOUND %u, CREATE %u", held_reply.status,
+           held_reply.st[3]);
+    expect("hold_nodelay", hp_metric(env, "persist_held") == held0 + 1,
+           "the reply went through the hold: persist_held %lld -> %lld", held0,
+           hp_metric(env, "persist_held"));
+    expect("hold_nodelay", hp_record_exists(env, &s, seq + 1),
+           "the record is in the store once the reply has arrived");
+
+    hp_send_create(env, a, &s, "hold_nodelay_dir", &again);
+    hp_wait(env, &again);
+    expect("hold_nodelay", hp_create_ok(&again) &&
+           again.cinfo_after == held_reply.cinfo_after,
+           "the retransmit replays: COMPOUND %u, CREATE %u, change id %llu vs "
+           "%llu", again.status, again.st[3],
+           (unsigned long long) again.cinfo_after,
+           (unsigned long long) held_reply.cinfo_after);
+
+    hooks_reset();
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+} /* check_hold_nodelay */
+
+/* The dispatcher sends the reply itself when the hold is declined after the
+ * reply was encoded: mode 1 takes the stored bytes back out (the session
+ * stopped caching), mode 2 never stores them. */
+static void
+hold_decline_round(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *a,
+    struct hp_session     *s,
+    unsigned int           mode,
+    const char            *name)
+{
+    struct hp_reply again;
+    struct hp_reply plain;
+    uint32_t        seq   = s->seq;
+    long long       held0 = hp_metric(env, "persist_held");
+
+    atomic_store(&chimera_nfs4_drc_test_hooks.put_delay_ms, 500);
+    atomic_store(&chimera_nfs4_drc_test_hooks.hold_decline, mode);
+    hp_send_create(env, a, s, name, &held_reply);
+    hp_wait(env, &held_reply);
+    expect("hold_decline", hp_create_ok(&held_reply) &&
+           held_reply.done_ms - held_reply.sent_ms < 250,
+           "mode %u: the reply is sent at once, not held: CREATE %u, %llu ms",
+           mode, held_reply.st[3],
+           (unsigned long long) (held_reply.done_ms - held_reply.sent_ms));
+    expect("hold_decline", hp_metric(env, "persist_held") == held0,
+           "mode %u: nothing was held: persist_held %lld -> %lld", mode, held0,
+           hp_metric(env, "persist_held"));
+
+    /* The slot ends COMPLETED: a retransmit is not replayed, and is not
+     * executed again. */
+    hp_send_create(env, a, s, name, &again);
+    hp_wait(env, &again);
+    expect("hold_decline", again.status == NFS4ERR_RETRY_UNCACHED_REP &&
+           again.st[0] != NFS4ERR_RETRY_UNCACHED_REP,
+           "mode %u: the retransmit is NFS4ERR_RETRY_UNCACHED_REP on the "
+           "COMPOUND, never on SEQUENCE: COMPOUND %u, SEQUENCE %u (= %u)",
+           mode, again.status, again.st[0], NFS4ERR_RETRY_UNCACHED_REP);
+    hp_pump(env, 700);
+    expect("hold_decline", !hp_record_exists(env, s, seq + 1),
+           "mode %u: no record was written", mode);
+
+    atomic_store(&chimera_nfs4_drc_test_hooks.hold_decline, 0);
+    s->seq = seq + 1;
+    hp_send(env, a, s, 0, NULL, 0, &plain);
+    hp_wait(env, &plain);
+    expect("hold_decline", plain.st[0] == NFS4_OK,
+           "mode %u: the next sequence id is accepted: %u", mode, plain.st[0]);
+    s->seq = seq + 2;
+} /* hold_decline_round */
+
+static void
+check_hold_decline(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = hp_connect(env);
+    struct hp_session      s;
+    uint64_t               clientid;
+    uint32_t               csa_seq, flags;
+
+    printf("hold_decline: the hold is declined after the reply was encoded\n");
+    clientid = hp_exchange_id(env, a, "hp-decline", &csa_seq);
+    flags    = hp_create_session(env, a, clientid, &csa_seq, &s);
+    expect("hold_decline", (flags & CREATE_SESSION4_FLAG_PERSIST) != 0,
+           "the persist flag is granted: csr_flags 0x%x", flags);
+
+    hold_decline_round(env, a, &s, 1, "hold_decline_dir1");
+    hold_decline_round(env, a, &s, 2, "hold_decline_dir2");
+
+    hooks_reset();
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+} /* check_hold_decline */
+
+/* The record in the store, through the three ways a reply's life can go: the
+ * client advances after the put landed; after a put that landed past the
+ * deadline (`persisted` must still be set then); and before it landed (the
+ * put's own completion must delete it). */
+static void
+check_hold_record(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = hp_connect(env);
+    struct hp_session      s;
+    uint64_t               clientid;
+    uint32_t               csa_seq, flags, seq, st;
+
+    printf("hold_record: the reply record, read back from the store\n");
+    clientid = hp_exchange_id(env, a, "hp-record", &csa_seq);
+    flags    = hp_create_session(env, a, clientid, &csa_seq, &s);
+    expect("hold_record", (flags & CREATE_SESSION4_FLAG_PERSIST) != 0,
+           "the persist flag is granted: csr_flags 0x%x", flags);
+
+    /* 1. A put that completes before the reply is sent. */
+    atomic_store(&chimera_nfs4_drc_test_hooks.put_delay_ms, 200);
+    seq = s.seq;
+    hp_send_create(env, a, &s, "hold_record_dir1", &held_reply);
+    hp_wait(env, &held_reply);
+    expect("hold_record", hp_create_ok(&held_reply) &&
+           hp_record_exists(env, &s, seq + 1),
+           "the record is in the store when the reply arrives");
+    s.seq = seq + 1;
+    st    = hp_sequence(env, a, &s);
+    expect("hold_record", st == NFS4_OK &&
+           hp_wait_record_gone(env, &s, seq + 1, 2000),
+           "the advance (%u) deletes it", st);
+
+    /* 2. A put that lands after the deadline: the reply goes out first, the
+     * record appears later, and the advance must still delete it. */
+    atomic_store(&chimera_nfs4_drc_test_hooks.put_delay_ms, 1500);
+    atomic_store(&chimera_nfs4_drc_test_hooks.hold_deadline_ms, 300);
+    seq = s.seq;
+    hp_send_create(env, a, &s, "hold_record_dir2", &held_reply);
+    hp_wait(env, &held_reply);
+    expect("hold_record", hp_create_ok(&held_reply) &&
+           !hp_record_exists(env, &s, seq + 1),
+           "the deadline sends the reply with its record not yet written");
+    hp_pump(env, 1800);
+    expect("hold_record", hp_record_exists(env, &s, seq + 1),
+           "the record lands after the deadline");
+    s.seq = seq + 1;
+    st    = hp_sequence(env, a, &s);
+    expect("hold_record", st == NFS4_OK &&
+           hp_wait_record_gone(env, &s, seq + 1, 2000),
+           "the advance (%u) deletes the late record: persisted stayed set", st);
+
+    /* 3. The client advances before the late put lands. */
+    seq = s.seq;
+    hp_send_create(env, a, &s, "hold_record_dir3", &held_reply);
+    hp_wait(env, &held_reply);
+    expect("hold_record", hp_create_ok(&held_reply), "the deadline reply: CREATE %u",
+           held_reply.st[3]);
+    s.seq = seq + 1;
+    st    = hp_sequence(env, a, &s);
+    expect("hold_record", st == NFS4_OK, "the advance before the put lands: %u",
+           st);
+    hp_pump(env, 1800);
+    expect("hold_record", hp_wait_record_gone(env, &s, seq + 1, 2000),
+           "the late put's own completion deleted the record");
+
+    /* 4. The session is destroyed after the deadline, before the late put
+     * lands: the slot never moves on, so only the session's state says the
+     * record is orphaned. */
+    {
+        struct hp_session s4;
+        uint32_t          flags4;
+
+        flags4 = hp_create_session(env, a, clientid, &csa_seq, &s4);
+        expect("hold_record", (flags4 & CREATE_SESSION4_FLAG_PERSIST) != 0,
+               "a second persistent session: csr_flags 0x%x", flags4);
+        seq = s4.seq;
+        hp_send_create(env, a, &s4, "hold_record_dir4", &held_reply);
+        hp_wait(env, &held_reply);
+        expect("hold_record", hp_create_ok(&held_reply),
+               "the deadline reply: CREATE %u", held_reply.st[3]);
+        st = hp_destroy_session(env, a, &s4);
+        expect("hold_record", st == NFS4_OK, "DESTROY_SESSION: %u", st);
+        hp_pump(env, 1800);
+        expect("hold_record", hp_wait_record_gone(env, &s4, seq + 1, 2000),
+               "the late put's completion deleted the record of the destroyed "
+               "session");
+    }
+
+    hooks_reset();
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+} /* check_hold_record */
+
+/* The server is stopped by main() right after the check returns, with the
+ * client still connected: the pass condition is a clean exit under the
+ * sanitizers. */
+static void
+check_hold_shutdown(
+    struct mbt_env *env,
+    int             deadline_first)
+{
+    struct evpl_rpc2_conn *a = hp_connect(env);
+    struct hp_session      s;
+    uint64_t               clientid;
+    uint32_t               csa_seq, flags;
+
+    printf("hold_shutdown: the server stops with a reply %s\n",
+           deadline_first ? "sent by the deadline, its write outstanding" :
+           "still held");
+    clientid = hp_exchange_id(env, a, "hp-shutdown", &csa_seq);
+    flags    = hp_create_session(env, a, clientid, &csa_seq, &s);
+    expect("hold_shutdown", (flags & CREATE_SESSION4_FLAG_PERSIST) != 0,
+           "the persist flag is granted: csr_flags 0x%x", flags);
+
+    atomic_store(&chimera_nfs4_drc_test_hooks.put_delay_ms, 5000);
+    if (deadline_first) {
+        atomic_store(&chimera_nfs4_drc_test_hooks.hold_deadline_ms, 300);
+        hp_send_create(env, a, &s, "hold_shutdown_dir", &held_reply);
+        hp_wait(env, &held_reply);
+        expect("hold_shutdown", hp_create_ok(&held_reply),
+               "the deadline reply: CREATE %u", held_reply.st[3]);
+    } else {
+        hp_send_create(env, a, &s, "hold_shutdown_dir", &held_reply);
+        hp_pump(env, 100);
+        expect("hold_shutdown", !held_reply.done, "the reply is held");
+    }
+    /* No pumping: the server goes down with the hold outstanding. */
+} /* check_hold_shutdown */
+
+static void
 check_drc_off(struct mbt_env *env)
 {
     struct evpl_rpc2_conn *a = hp_connect(env);
@@ -866,7 +1195,7 @@ main(
     }
     if (!check) {
         fprintf(stderr,
-                "usage: %s --check hold_basic|hold_destroy|hold_close|hold_putfail|hold_deadline|drc_off\n",
+                "usage: %s --check hold_basic|hold_destroy|hold_close|hold_putfail|hold_deadline|hold_nodelay|hold_decline|hold_record|hold_shutdown_held|hold_shutdown_deadline|drc_off\n",
                 argv[0]);
         free(env);
         return 2;
@@ -889,6 +1218,16 @@ main(
         check_hold_putfail(env);
     } else if (strcmp(check, "hold_deadline") == 0) {
         check_hold_deadline(env);
+    } else if (strcmp(check, "hold_nodelay") == 0) {
+        check_hold_nodelay(env);
+    } else if (strcmp(check, "hold_decline") == 0) {
+        check_hold_decline(env);
+    } else if (strcmp(check, "hold_record") == 0) {
+        check_hold_record(env);
+    } else if (strcmp(check, "hold_shutdown_held") == 0) {
+        check_hold_shutdown(env, 0);
+    } else if (strcmp(check, "hold_shutdown_deadline") == 0) {
+        check_hold_shutdown(env, 1);
     } else if (strcmp(check, "drc_off") == 0) {
         check_drc_off(env);
     } else {
@@ -898,6 +1237,9 @@ main(
         return 2;
     }
 
+    if (hp_vfs_thr) {
+        chimera_vfs_thread_destroy(hp_vfs_thr);
+    }
     mbt_env_stop(env);
     free(env);
 
