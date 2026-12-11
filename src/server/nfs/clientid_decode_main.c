@@ -7,7 +7,7 @@
  *
  *   chimera-clientid decode [--json] 0x102a000069000001 [...]
  *
- * It prints the raw ID and the fields of a known Type/Version, or reports an
+ * It prints the raw ID and the fields of a known Type (1 or 2), or reports an
  * unknown or invalid encoding.  It does not infer which backend minted an ID,
  * and it knows nothing about live ownership or persisted client state.
  * Client IDs are printed as hex strings in JSON so 64-bit values survive.
@@ -54,19 +54,34 @@ decode_one(
     }
 
     printf("{\"clientid\":\"0x%016llx\",\"type\":%u", v, d.type);
-    if (rc == ENOTSUP) {
-        printf(",\"status\":\"unsupported\"}\n");
-        return 1;
-    }
-    if (rc == EINVAL) {
-        printf(",\"version\":%u,\"status\":\"invalid\"}\n", d.version);
-        return 1;
-    }
-    printf(",\"version\":%u,\"status\":\"ok\",\"node_id\":%u,\"instance\":%u,"
-           "\"generation\":%u,\"sequence\":%u}\n", d.version,
-           d.payload.type1_v0.node_id, d.payload.type1_v0.instance,
-           d.payload.type1_v0.generation, d.payload.type1_v0.sequence);
-    return 0;
+    switch (d.type) {
+        case CLIENTID_TYPE_NODE_EPOCH:
+            if (rc) {
+                printf(",\"status\":\"invalid\"}\n");
+                return 1;
+            }
+            printf(",\"status\":\"ok\",\"node_id\":%u,\"epoch\":%llu,\"sequence\":%u}\n",
+                   d.payload.type2.node, (unsigned long long) d.payload.type2.epoch,
+                   d.payload.type2.sequence);
+            return 0;
+        case CLIENTID_TYPE_SUPERVISOR:
+            if (rc == ENOTSUP) {
+                printf(",\"status\":\"unsupported\"}\n");
+                return 1;
+            }
+            if (rc) {
+                printf(",\"version\":%u,\"status\":\"invalid\"}\n", d.version);
+                return 1;
+            }
+            printf(",\"version\":%u,\"status\":\"ok\",\"node_id\":%u,\"instance\":%u,"
+                   "\"generation\":%u,\"sequence\":%u}\n", d.version,
+                   d.payload.type1_v0.node_id, d.payload.type1_v0.instance,
+                   d.payload.type1_v0.generation, d.payload.type1_v0.sequence);
+            return 0;
+        default:
+            printf(",\"status\":\"unsupported\"}\n");
+            return 1;
+    } /* switch */
 } /* decode_one */
 
 int
