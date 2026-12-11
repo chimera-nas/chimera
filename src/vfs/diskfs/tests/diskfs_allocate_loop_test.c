@@ -26,11 +26,11 @@
  *      On its own pool, first filled in pieces until LEFT is free, so the
  *      failing ALLOCATE runs out of space after ~8k chunks -- well inside
  *      test 6's transaction bound, so the failure is a real ENOSPC
- *   5. crash then clean remount keep what 1-3 allocated (the crash remount
- *      replays the walks' redo records) and the free space.  After the crash
- *      remount the cache is cold: ALLOCATEs of files written before it, issued
- *      together, suspend on each uncached b+tree leaf and resume from its
- *      completion, so the walks interleave and re-enter the loop
+ *   5. crash then clean remount keep what 1-3 allocated, and the free
+ *      space.  After the crash remount the cache is cold: ALLOCATEs of
+ *      files written before it, issued together, suspend on each uncached
+ *      b+tree leaf and resume from its completion, so the walks interleave
+ *      and re-enter the loop
  *   6. an ALLOCATE whose transaction would outgrow the intent log fails with
  *      NOSPC and rolls back, instead of building a redo record that can never
  *      be placed (which wedged every later commit); the pool stays usable
