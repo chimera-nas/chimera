@@ -2590,6 +2590,51 @@ chimera_smb_create_max_access(
     return access;
 } /* chimera_smb_create_max_access */
 
+/* Whether the caller holds FILE_WRITE_DATA on an object, by the rules
+ * chimera_smb_create_check_access applies to a CREATE that asks for it: the
+ * owner of a mode-only object holds it, anyone else as its ACL or mode
+ * grants it.  `attr` must carry the ACL. */
+static inline bool
+chimera_smb_create_holds_write_data(
+    struct chimera_smb_request     *request,
+    const struct chimera_vfs_attrs *attr)
+{
+    if (chimera_smb_create_owner_of_mode_only(request, attr)) {
+        return true;
+    }
+
+    return (chimera_smb_access_check(attr, &request->session_handle->session->cred,
+                                     CHIMERA_ACE_WRITE_DATA) &
+            CHIMERA_ACE_WRITE_DATA) != 0;
+} /* chimera_smb_create_holds_write_data */
+
+/* The existing file a CREATE opened refuses what it asks for.  Answers
+ * `status` and returns true, except for the FILE_CREATE of a named stream: a
+ * stream that exists is a name collision whatever was asked for (MS-FSA
+ * 2.1.5.1.2), so the first refusal is kept for the stream open to answer if
+ * the stream is missing (chimera_smb_create_open_stream_callback). */
+static bool
+chimera_smb_create_refuse_existing(
+    struct chimera_smb_request     *request,
+    struct chimera_vfs_open_handle *oh,
+    uint32_t                        status)
+{
+    struct chimera_vfs_thread *vfs_thread = request->compound->thread->vfs_thread;
+
+    if (request->create.has_stream &&
+        request->create.create_disposition == SMB2_FILE_CREATE) {
+        if (request->create.stream_create_status == SMB2_STATUS_SUCCESS) {
+            request->create.stream_create_status = status;
+        }
+        return false;
+    }
+
+    chimera_vfs_release(vfs_thread, oh);
+    chimera_vfs_release(vfs_thread, request->create.parent_handle);
+    chimera_smb_complete_request(request, status);
+    return true;
+} /* chimera_smb_create_refuse_existing */
+
 static inline uint32_t
 chimera_smb_create_check_access(
     struct chimera_smb_request     *request,
@@ -2939,7 +2984,12 @@ chimera_smb_create_open_stream_callback(
     if (error_code != CHIMERA_VFS_OK) {
         uint32_t status;
 
-        if (error_code == CHIMERA_VFS_ENOENT) {
+        if (error_code == CHIMERA_VFS_ENOENT &&
+            request->create.stream_create_status != SMB2_STATUS_SUCCESS) {
+            /* The stream would have to be created, and the caller may not
+             * create one on this file (chimera_smb_create_open_stream_chain). */
+            status = request->create.stream_create_status;
+        } else if (error_code == CHIMERA_VFS_ENOENT) {
             /* Opening a non-existent stream (FILE_OPEN / FILE_OVERWRITE). */
             status = SMB2_STATUS_OBJECT_NAME_NOT_FOUND;
         } else if (error_code == CHIMERA_VFS_EEXIST) {
@@ -2951,6 +3001,19 @@ chimera_smb_create_open_stream_callback(
         request->create.base_oh = NULL;
         chimera_smb_create_release_parent(request);
         chimera_smb_complete_request(request, status);
+        return;
+    }
+
+    /* A FILE_CREATE opened without create permission found the stream
+     * already there: a name collision, as the exclusive create would have
+     * answered (chimera_smb_create_open_stream_chain). */
+    if (request->create.stream_create_status != SMB2_STATUS_SUCCESS &&
+        request->create.create_disposition == SMB2_FILE_CREATE) {
+        chimera_smb_create_release_handle(vfs_thread, stream_oh);
+        chimera_vfs_release(vfs_thread, base_oh);
+        request->create.base_oh = NULL;
+        chimera_smb_create_release_parent(request);
+        chimera_smb_complete_request(request, SMB2_STATUS_OBJECT_NAME_COLLISION);
         return;
     }
 
@@ -3060,6 +3123,16 @@ chimera_smb_create_open_stream_chain(
             sflags |= CHIMERA_VFS_OPEN_CREATE;
             break;
     } /* switch */
+
+    /* A caller the existing file refuses a new stream (stream_create_status)
+     * may still open one that exists: MS-FSA 2.1.5.1.2 looks the stream up
+     * before it requires the right.  So the stream is opened, not created,
+     * and the callback answers a missing stream that status and an existing
+     * one, for FILE_CREATE, OBJECT_NAME_COLLISION.  Nothing is created, so a
+     * refused CREATE leaves the file as it was. */
+    if (request->create.stream_create_status != SMB2_STATUS_SUCCESS) {
+        sflags &= ~(CHIMERA_VFS_OPEN_CREATE | CHIMERA_VFS_OPEN_EXCLUSIVE);
+    }
 
     /* The stream is opened read-write only when the open can write data or
     * replaces the stream's content (see chimera_smb_create_issue_open). */
@@ -3389,12 +3462,21 @@ chimera_smb_create_open_at_callback(
     /* Enforce the requested access against the object's ACL for every
      * disposition that can open an existing object.  A FILE_CREATE of a file
      * makes a new object (and fails with a collision otherwise), so it is not
-     * gated here.  The FILE_CREATE of a named stream opens its base file,
-     * which may already exist, and is not gated either.  An object that
+     * gated here.  The FILE_CREATE of a named stream on a file that already
+     * exists opens that file (MS-FSA 2.1.5.1.2) and is checked for the rights
+     * it asks for like any other open of it, so the new stream's handle holds
+     * no right the file's descriptor refuses the caller, DELETE aside, which
+     * no open checks here (see chimera_smb_create_check_access).  Its refusal
+     * is answered only once the stream is known to be missing
+     * (chimera_smb_create_refuse_existing).  One that also creates the file
+     * makes a new object and is not gated.  An object that
      * OPEN_IF, OVERWRITE_IF or SUPERSEDE just created is checked against its
      * inherited ACL, except for SYNCHRONIZE (oh->r_created; see
      * chimera_smb_create_check_access). */
-    if (request->create.create_disposition != SMB2_FILE_CREATE) {
+    request->create.stream_create_status = SMB2_STATUS_SUCCESS;
+
+    if (request->create.create_disposition != SMB2_FILE_CREATE ||
+        (request->create.has_stream && !oh->r_created)) {
         uint32_t access_missing = 0;
         uint32_t access_status  = chimera_smb_create_check_access(request, attr,
                                                                   oh->r_created,
@@ -3436,10 +3518,8 @@ chimera_smb_create_open_at_callback(
             return;
         }
 
-        if (access_status != SMB2_STATUS_SUCCESS) {
-            chimera_vfs_release(vfs_thread, oh);
-            chimera_vfs_release(vfs_thread, request->create.parent_handle);
-            chimera_smb_complete_request(request, access_status);
+        if (access_status != SMB2_STATUS_SUCCESS &&
+            chimera_smb_create_refuse_existing(request, oh, access_status)) {
             return;
         }
 
@@ -3456,13 +3536,15 @@ chimera_smb_create_open_at_callback(
          * chimera_smb_max_allowed_trim), and a
          * FILE_DELETE_ON_CLOSE fails with CANNOT_DELETE (a read-only file
          * cannot be deleted).  Truncating dispositions are gated earlier, so
-         * this covers the OPEN / OPEN_IF paths.  Skipped for a durable
+         * this covers the OPEN / OPEN_IF paths and the FILE_CREATE of a named
+         * stream on a file that already exists.  Skipped for a durable
          * reconnect, whose access was settled at the original open, and when
          * THIS open just created the file (oh->r_created): the readonly
          * attribute set by a create does not fence that same creating handle
          * from writing (smb2.durable-open.read-only).  FSAModel
          * OpenFileTestCase S44/S46 (write/append) and S48 (delete-on-close).
-         * Only the plain OPEN / OPEN_IF dispositions are fenced: a truncating
+         * Only the plain OPEN / OPEN_IF dispositions (and that stream
+         * FILE_CREATE, which opens the file as they do) are fenced: a truncating
          * disposition (SUPERSEDE/OVERWRITE/OVERWRITE_IF) replaces the file and
          * the READONLY bit it carries is the NEW state being applied, not a
          * pre-existing constraint (smb2.openattr trunc-opens a file to set
@@ -3479,10 +3561,9 @@ chimera_smb_create_open_at_callback(
 
         if (request->create.readonly_fenced) {
 
-            if (request->create.create_options & SMB2_FILE_DELETE_ON_CLOSE) {
-                chimera_vfs_release(vfs_thread, oh);
-                chimera_vfs_release(vfs_thread, request->create.parent_handle);
-                chimera_smb_complete_request(request, SMB2_STATUS_CANNOT_DELETE);
+            if ((request->create.create_options & SMB2_FILE_DELETE_ON_CLOSE) &&
+                chimera_smb_create_refuse_existing(request, oh,
+                                                   SMB2_STATUS_CANNOT_DELETE)) {
                 return;
             }
 
@@ -3492,10 +3573,10 @@ chimera_smb_create_open_at_callback(
                 chimera_smb_debug("CREATE access denied: write open of a "
                                   "FILE_ATTRIBUTE_READONLY file (dos attributes %x)",
                                   (unsigned) attr->va_dos_attributes);
-                chimera_vfs_release(vfs_thread, oh);
-                chimera_vfs_release(vfs_thread, request->create.parent_handle);
-                chimera_smb_complete_request(request, SMB2_STATUS_ACCESS_DENIED);
-                return;
+                if (chimera_smb_create_refuse_existing(request, oh,
+                                                       SMB2_STATUS_ACCESS_DENIED)) {
+                    return;
+                }
             }
         }
     }
@@ -3612,6 +3693,26 @@ chimera_smb_create_open_at_callback(
     /* Named-stream open: the base file is now open; open the stream on it and
      * build the SMB open_file around the stream handle. */
     if (request->create.has_stream) {
+        /* Creating a stream on a file that already exists takes
+         * FILE_WRITE_DATA on the file, whatever the CREATE asks for (MS-FSA
+         * 2.1.5.1.2, stream not found).  FILE_ATTRIBUTE_READONLY takes that
+         * right out of a MAXIMUM_ALLOWED grant, and so refuses the stream
+         * (MS-FSA 2.1.5.1.2.1) to a FILE_CREATE or FILE_OPEN_IF; the
+         * truncating dispositions are not fenced by it (readonly_fenced,
+         * above).  Opening a stream that exists does not take the right, so
+         * this decides only whether the stream open may create
+         * (chimera_smb_create_open_stream_chain). */
+        if (!oh->r_created &&
+            request->create.stream_create_status == SMB2_STATUS_SUCCESS &&
+            (request->create.create_disposition == SMB2_FILE_CREATE ||
+             request->create.create_disposition == SMB2_FILE_OPEN_IF ||
+             request->create.create_disposition == SMB2_FILE_OVERWRITE_IF ||
+             request->create.create_disposition == SMB2_FILE_SUPERSEDE) &&
+            (!chimera_smb_create_holds_write_data(request, attr) ||
+             (request->create.readonly_fenced &&
+              (request->create.desired_access & SMB2_MAXIMUM_ALLOWED)))) {
+            request->create.stream_create_status = SMB2_STATUS_ACCESS_DENIED;
+        }
         chimera_smb_create_open_stream_chain(request, oh);
         return;
     }
@@ -6057,6 +6158,7 @@ chimera_smb_create(struct chimera_smb_request *request)
     request->create.access_retries         = 0;
     request->create.ro_retried             = 0;
     request->create.readonly_fenced        = 0;
+    request->create.stream_create_status   = SMB2_STATUS_SUCCESS;
     request->create.r_created              = 0;
     request->create.r_granted_valid        = 0;
     request->create.access_retry_oh        = NULL;
