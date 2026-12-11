@@ -62,7 +62,8 @@ chimera_vfs_state_destroy(struct chimera_vfs_state *state)
     /* Sweep backend work enqueued after the service thread detached; the
      * backends it targeted are already torn down, so the entries are inert
      * (a deferred TICKET's callback is abandoned with the rest of the
-     * shutdown). */
+     * shutdown).  A waited RELEASE is abandoned the same way: its release
+     * wait never reaches zero, so the owner's completion never runs. */
     while ((work = state->work_head) != NULL) {
         state->work_head = work->next;
         free(work);
@@ -1800,6 +1801,41 @@ chimera_vfs_claim_acquire(
        private_data);
 } /* chimera_vfs_claim_acquire */
 
+/* Confirm a range claim the core already holds with the backend, in place.
+ * Unlike a ticketed acquire the claim is neither released nor admitted again,
+ * so nothing can slip into its bytes while the backend answers.  cb fires
+ * once: GRANTED with claim->backend_token set, or DENIED after the claim is
+ * unlinked, as for a refused acquire.  A claim that does not project is
+ * GRANTED inline. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_project_held(
+    struct chimera_vfs_thread          *thread,
+    struct chimera_vfs_state           *state,
+    struct chimera_vfs_file_state      *file,
+    struct chimera_vfs_claim           *claim,
+    struct chimera_vfs_pending_acquire *ticket,
+    chimera_vfs_claim_acquire_cb_t      cb,
+    void                               *private_data)
+{
+    ticket->claim        = claim;
+    ticket->cb           = cb;
+    ticket->private_data = private_data;
+    ticket->file         = file;
+    ticket->queued       = false;
+    ticket->wait         = false;
+    ticket->wait_hard    = false;
+    ticket->prev         = NULL;
+    ticket->next         = NULL;
+
+    if (claim->klass == CHIMERA_CLAIM_CLASS_RANGE &&
+        chimera_vfs_claim_backend_range_projects(state, file, thread, claim)) {
+        chimera_vfs_claim_backend_project_range(thread, state, ticket, false);
+        return;
+    }
+
+    cb(CHIMERA_CLAIM_GRANTED, claim, NULL, private_data);
+} /* chimera_vfs_claim_project_held */
+
 /* Historical alias: ordering is now structural (releases enqueue under
  * file->lock; confirms drain matching releases first), so the thread is
  * unused and this is plain release. */
@@ -1838,16 +1874,18 @@ chimera_vfs_claim_grant_release_locked(struct chimera_vfs_claim_grant *grant)
     return true;
 } /* chimera_vfs_claim_grant_release_locked */
 
-static void
+static bool
 chimera_vfs_claim_release_common(
-    struct chimera_vfs_state       *state,
-    struct chimera_vfs_file_state  *file,
-    struct chimera_vfs_claim       *claim,
-    struct chimera_vfs_claim_grant *grant,
-    bool                            pump)
+    struct chimera_vfs_state        *state,
+    struct chimera_vfs_file_state   *file,
+    struct chimera_vfs_claim        *claim,
+    struct chimera_vfs_claim_grant  *grant,
+    bool                             pump,
+    struct chimera_vfs_release_wait *wait)
 {
     uint64_t token;
-    bool     last = false;
+    bool     last   = false;
+    bool     queued = false;
 
     chimera_vfs_abort_if(grant && grant->file != file,
                          "open claim and cache grant belong to different files");
@@ -1865,7 +1903,8 @@ chimera_vfs_claim_release_common(
         /* Enqueued UNDER file->lock: any admit that sees these bytes free
          * happens-after this entry exists, so the inline-confirm drain
          * always finds it (release-then-relock ordering, all paths). */
-        chimera_vfs_claim_backend_release_token(state, file, token);
+        queued = chimera_vfs_claim_backend_release_token_wait(state, file,
+                                                              token, wait);
     }
     evpl_mutex_unlock(&file->lock);
 
@@ -1877,6 +1916,7 @@ chimera_vfs_claim_release_common(
         chimera_vfs_claim_pump_io(state, file);
     }
     chimera_vfs_claim_backend_reeval(state, file);
+    return queued;
 } /* chimera_vfs_claim_release_common */
 
 SYMBOL_EXPORT void
@@ -1886,7 +1926,8 @@ chimera_vfs_claim_release_open(
     struct chimera_vfs_claim       *claim,
     struct chimera_vfs_claim_grant *grant)
 {
-    chimera_vfs_claim_release_common(state, file, claim, grant, true);
+    (void) chimera_vfs_claim_release_common(state, file, claim, grant, true,
+                                            NULL);
 } /* chimera_vfs_claim_release_open */
 
 SYMBOL_EXPORT void
@@ -1895,8 +1936,20 @@ chimera_vfs_claim_release(
     struct chimera_vfs_file_state *file,
     struct chimera_vfs_claim      *claim)
 {
-    chimera_vfs_claim_release_common(state, file, claim, NULL, true);
+    (void) chimera_vfs_claim_release_common(state, file, claim, NULL, true,
+                                            NULL);
 } /* chimera_vfs_claim_release */
+
+SYMBOL_EXPORT bool
+chimera_vfs_claim_release_ranged_wait(
+    struct chimera_vfs_state        *state,
+    struct chimera_vfs_file_state   *file,
+    struct chimera_vfs_claim        *claim,
+    struct chimera_vfs_release_wait *wait)
+{
+    return chimera_vfs_claim_release_common(state, file, claim, NULL, true,
+                                            wait);
+} /* chimera_vfs_claim_release_ranged_wait */
 
 SYMBOL_EXPORT void
 chimera_vfs_claim_release_nopump(
@@ -1904,7 +1957,8 @@ chimera_vfs_claim_release_nopump(
     struct chimera_vfs_file_state *file,
     struct chimera_vfs_claim      *claim)
 {
-    chimera_vfs_claim_release_common(state, file, claim, NULL, false);
+    (void) chimera_vfs_claim_release_common(state, file, claim, NULL, false,
+                                            NULL);
 } /* chimera_vfs_claim_release_nopump */
 
 SYMBOL_EXPORT void

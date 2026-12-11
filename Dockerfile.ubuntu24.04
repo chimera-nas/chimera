@@ -113,3 +113,7 @@ RUN if [ "$ENABLE_XLIO" = "1" ] ; then \
     make install ; \
     fi
 
+# gcc 13's AddressSanitizer runtime misreads some dynamic TLS blocks and
+# LeakSanitizer then crashes scanning them at exit; see the note at the end of
+# Dockerfile.ubuntu22.04.
+ENV ASAN_OPTIONS=intercept_tls_get_addr=0

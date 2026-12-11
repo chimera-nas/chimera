@@ -36,6 +36,15 @@
  *   W12 3.0  + signing, no KEY_EXCH  -- the session key is the key-exchange
  *                                       key itself, as for every client that
  *                                       follows the server's flags
+ *   W16 3.1.1 + signing, steered     -- a Kerberos-first SPNEGO logon the
+ *                                       server steers to NTLMSSP, with the
+ *                                       extra round trip in the preauth hash
+ *                                       (the probe's server has Kerberos off)
+ *   W17 3.1.1 + signing, steered     -- the same from a NEGOEX-first client
+ *   W18 3.1.1 + signing, steered     -- a NEGOEX-first client whose list also
+ *                                       offers Kerberos, against a server
+ *                                       that has Kerberos enabled: still
+ *                                       steered to NTLMSSP (GSSAPI builds only)
  *
  * A bad-credential case (W9) pins the negative: authentication must FAIL, so
  * that a profile passing tells us the exchange was actually verified rather
@@ -46,8 +55,8 @@
  * as a bad token (MS-NLMP 3.2.5.1.2) rather than keyed with the wrong key.
  * W12 is the allowed side of that refusal: no KEY_EXCH, no key, accepted.
  *
- * The E profiles pin each smb_encryption mode, as the server presents it and
- * as it answers:
+ * The E profiles pin each server.protocols.smb.encryption mode, as the server
+ * presents it and as it answers:
  *   E1, E2    off: no ENCRYPTION_CAPABILITIES context (3.1.1), no
  *             SMB2_GLOBAL_CAP_ENCRYPTION (3.0)
  *   E8, E12   off with a share marked encrypt_data: the cipher (3.1.1) or the
@@ -67,7 +76,34 @@
  * 3.3.5.5.1), L2 "required" refusing a client that does not encrypt, L3 a
  * mode outside the four refusing it the same way.
  *
- * The C profiles pin cipher selection against smb_encryption_ciphers:
+ * The T profiles pin MS-SMB2 3.3.5.7's rule for a TREE_CONNECT that is
+ * neither signed nor encrypted:
+ *   T1        3.1.1 on an authenticated session, signing not required: the
+ *             server disconnects
+ *   T2, T5    3.1.1 with signing required, or on a session that requires
+ *             encryption: STATUS_ACCESS_DENIED first (MS-SMB2 3.3.5.2.4,
+ *             3.3.5.2.9), connection kept
+ *   T3        3.1.1 on an anonymous (null) session: served
+ *   T4        3.0 on an authenticated session: served (the rule is 3.1.1's)
+ *   T6        T1's session with the TREE_CONNECT signed: served
+ *   T7        a related TREE_CONNECT in a compound on an authenticated
+ *             session, with a null session set up after it on the same
+ *             connection: disconnected (the session is the compound's, not
+ *             the connection's last)
+ *   T8, T9    T2's and T5's sessions with the TREE_CONNECT related to a
+ *             signed ECHO: STATUS_ACCESS_DENIED, as unrelated
+ *   T10       a TREE_CONNECT related to the SESSION_SETUP leg that completes
+ *             an authenticated logon: disconnected
+ *   T11       T1's session with the TREE_CONNECT related to a named-pipe
+ *             TRANSCEIVE that carries no input, on a request recycled from
+ *             one that did: disconnected, releasing none of the earlier
+ *             request's input vectors
+ *   T12       T1's session with the TREE_CONNECT related to a SET_INFO
+ *             FileFullEaInformation: disconnected, freeing the EA buffer the
+ *             parse allocated
+ *
+ * The C profiles pin cipher selection against
+ * server.protocols.smb.encryption_ciphers:
  *   C1-C3     3.1.1 takes the first cipher in the client's list that the
  *             server allows
  *   C4, C5    3.1.1 with nothing in common: the context carries cipher 0;
@@ -92,7 +128,11 @@
  * no root, netns or DC, so the winbind branch of the server's NTLM validation
  * runs in the quick tier too.  Against the stub, whose SIDs are known, WB15
  * also checks the identity the logon produced: a file the domain user creates
- * is owned by the user's SID, with its primary group's SID as the group.
+ * is owned by the user's SID, with its primary group's SID as the group.  WB16
+ * sets a DACL naming a user the stub deletes -- winbind cannot name the SID,
+ * its idmap cache still maps it -- and reads the same ACE back.  WB17 logs on
+ * as a user of a trusted domain whose controller winbind cannot reach, and a
+ * DENY naming that user must still refuse it.
  */
 
 #include "smb2_mbt_common.h"
@@ -385,10 +425,10 @@ wire_io(
     CHECK(st == ST_SUCCESS, "%s: %s CLOSE -> 0x%08x", name, step, st);
 } /* wire_io */
 
-/* With smb_encryption off the server must not claim to encrypt: a 3.1.1
- * NEGOTIATE that carries an ENCRYPTION_CAPABILITIES context gets none back
- * (MS-SMB2 3.3.5.4: "If IsEncryptionSupported is FALSE, the server MUST
- * ignore the context"), and a 3.0 client that advertises
+/* With server.protocols.smb.encryption off the server must not claim to
+ * encrypt: a 3.1.1 NEGOTIATE that carries an ENCRYPTION_CAPABILITIES context
+ * gets none back (MS-SMB2 3.3.5.4: "If IsEncryptionSupported is FALSE, the
+ * server MUST ignore the context"), and a 3.0 client that advertises
  * SMB2_GLOBAL_CAP_ENCRYPTION does not get it echoed.  A client that sees
  * neither knows at NEGOTIATE that the server does not encrypt, instead of
  * encrypting anyway and being disconnected. */
@@ -450,10 +490,10 @@ run_encryption_off(void)
     smb2_env_stop(&env);
 } /* run_encryption_off */
 
-/* smb_encryption "available": the server offers encryption but does not ask
- * for it.  A client that encrypts on its own is answered encrypted; the
- * session is not marked ENCRYPT_DATA, so the same session's cleartext
- * requests are answered in cleartext. */
+/* server.protocols.smb.encryption "available": the server offers encryption
+ * but does not ask for it.  A client that encrypts on its own is answered
+ * encrypted; the session is not marked ENCRYPT_DATA, so the same session's
+ * cleartext requests are answered in cleartext. */
 static void
 run_encryption_available(const struct smb2_wire_profile *w)
 {
@@ -921,8 +961,9 @@ run_reconnect_other_dialect(void)
     smb2_env_stop(&env);
 } /* run_reconnect_other_dialect */
 
-/* smb_encryption_ciphers: the server selects from the client's list in the
- * client's order, skipping any cipher the setting leaves out. */
+/* server.protocols.smb.encryption_ciphers: the server selects from the
+ * client's list in the client's order, skipping any cipher the setting leaves
+ * out. */
 static void
 run_cipher_list(void)
 {
@@ -987,6 +1028,325 @@ run_cipher_list(void)
         run_cipher_none(&none[i]);
     }
 } /* run_cipher_list */
+
+/* ---- SPNEGO steering ---------------------------------------------------- */
+
+/* *INDENT-OFF* */
+/* negTokenInit, mechTypes [MS KRB5, KRB5, NEGOEX, NTLMSSP] with an opaque
+ * mechToken standing in for the AP-REQ: the first SESSION_SETUP leg of a
+ * domain-joined Windows client that holds a ticket for the server name. */
+static const uint8_t spnego_windows_kerberos_first[] = {
+    0x60, 0x46,
+    0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02,
+    0xa0, 0x3c,
+    0x30, 0x3a,
+    0xa0, 0x30,
+    0x30, 0x2e,
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x82, 0xf7, 0x12, 0x01, 0x02, 0x02,
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x1e,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+    0xa2, 0x06,
+    0x04, 0x04, 0xde, 0xad, 0xbe, 0xef,
+};
+
+/* negTokenInit, mechTypes [NEGOEX, NTLMSSP] with an opaque mechToken: a
+ * NEGOEX-first client that does not offer Kerberos. */
+static const uint8_t spnego_negoex_first[] = {
+    0x60, 0x30,
+    0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02,
+    0xa0, 0x26,
+    0x30, 0x24,
+    0xa0, 0x1a,
+    0x30, 0x18,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x1e,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+    0xa2, 0x06,
+    0x04, 0x04, 0xde, 0xad, 0xbe, 0xef,
+};
+
+#ifdef CHIMERA_HAVE_GSSAPI
+/* negTokenInit, mechTypes [NEGOEX, KRB5, NTLMSSP] with an opaque mechToken:
+ * NEGOEX first; Kerberos offered, but not as the optimistic mechanism. */
+static const uint8_t spnego_negoex_then_kerberos[] = {
+    0x60, 0x3b,
+    0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02,
+    0xa0, 0x31,
+    0x30, 0x2f,
+    0xa0, 0x25,
+    0x30, 0x23,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x1e,
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+    0xa2, 0x06,
+    0x04, 0x04, 0xde, 0xad, 0xbe, 0xef,
+};
+#endif /* ifdef CHIMERA_HAVE_GSSAPI */
+
+/* The steering reply: negTokenResp { negState accept-incomplete,
+ * supportedMech NTLMSSP } and no responseToken. */
+static const uint8_t spnego_ntlmssp_hint[] = {
+    0xa1, 0x15,
+    0x30, 0x13,
+    0xa0, 0x03, 0x0a, 0x01, 0x01,
+    0xa1, 0x0c,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+};
+
+/* The reply that completes the logon: negTokenResp { negState
+ * accept-completed }. */
+static const uint8_t spnego_accept_completed[] = {
+    0xa1, 0x07,
+    0x30, 0x05,
+    0xa0, 0x03, 0x0a, 0x01, 0x00,
+};
+/* *INDENT-ON* */
+
+static int
+der_len_size(int len)
+{
+    return len < 0x80 ? 1 : (len < 0x100 ? 2 : 3);
+} /* der_len_size */
+
+static int
+der_put_header(
+    uint8_t *o,
+    uint8_t  tag,
+    int      len)
+{
+    int n = 0;
+
+    o[n++] = tag;
+    if (len < 0x80) {
+        o[n++] = (uint8_t) len;
+    } else if (len < 0x100) {
+        o[n++] = 0x81;
+        o[n++] = (uint8_t) len;
+    } else {
+        o[n++] = 0x82;
+        o[n++] = (uint8_t) (len >> 8);
+        o[n++] = (uint8_t) len;
+    }
+    return n;
+} /* der_put_header */
+
+/* negTokenResp { responseToken tok }: how a client carries each token of the
+ * mechanism it was steered to (a1 L  30 L  a2 L  04 L tok). */
+static int
+spnego_response_token(
+    const uint8_t *tok,
+    int            tok_len,
+    uint8_t       *o)
+{
+    int octet = 1 + der_len_size(tok_len) + tok_len;
+    int a2    = 1 + der_len_size(octet) + octet;
+    int seq   = 1 + der_len_size(a2) + a2;
+    int n     = 0;
+
+    n += der_put_header(o + n, 0xa1, seq);
+    n += der_put_header(o + n, 0x30, a2);
+    n += der_put_header(o + n, 0xa2, octet);
+    n += der_put_header(o + n, 0x04, tok_len);
+    memcpy(o + n, tok, tok_len);
+    return n + tok_len;
+} /* spnego_response_token */
+
+/* The security buffer of the SESSION_SETUP response in c->rbuf, or NULL and
+ * a zero length when the response carries none or is too short to hold the
+ * one it declares. */
+static const uint8_t *
+session_setup_reply_token(
+    struct smb2_conn *c,
+    int              *len)
+{
+    const uint8_t *rbody = c->rbuf + 4 + SMB2_HDR_SIZE;
+    uint16_t       soff, slen;
+
+    *len = 0;
+    if (c->rlen < 4 + SMB2_HDR_SIZE + 8) {
+        return NULL;
+    }
+    soff = g16(rbody, 4);
+    slen = g16(rbody, 6);
+    if (slen == 0 || 4 + (int) soff + slen > c->rlen) {
+        return NULL;
+    }
+    *len = slen;
+    return c->rbuf + 4 + soff;
+} /* session_setup_reply_token */
+
+/* Step *off past the DER header of the element at p[*off], which must carry
+ * `tag`.  Returns 0 when the tag differs, the header does not fit in len
+ * bytes, or the length uses a form no SESSION_SETUP token needs. */
+static int
+der_enter(
+    const uint8_t *p,
+    int            len,
+    int           *off,
+    uint8_t        tag)
+{
+    int left = len - *off;
+
+    if (left < 2 || p[*off] != tag) {
+        return 0;
+    }
+    if (p[*off + 1] < 0x80) {
+        *off += 2;
+    } else if (p[*off + 1] == 0x81 && left >= 3) {
+        *off += 3;
+    } else if (p[*off + 1] == 0x82 && left >= 4) {
+        *off += 4;
+    } else {
+        return 0;
+    }
+    return 1;
+} /* der_enter */
+
+/* The mechanism token of a negTokenResp { negState accept-incomplete,
+ * supportedMech NTLMSSP, responseToken }, which is how the server carries its
+ * CHALLENGE to a client that wraps its own tokens.  NULL and a zero length
+ * for any other shape. */
+static const uint8_t *
+spnego_challenge_token(
+    const uint8_t *tok,
+    int            tok_len,
+    int           *len)
+{
+    /* The steering hint is the same negState and supportedMech with no
+     * responseToken after them, so its body is the prefix expected here. */
+    const uint8_t *state     = spnego_ntlmssp_hint + 4;
+    const int      state_len = (int) sizeof(spnego_ntlmssp_hint) - 4;
+    int            off       = 0;
+
+    *len = 0;
+    if (!tok || !der_enter(tok, tok_len, &off, 0xa1) ||
+        !der_enter(tok, tok_len, &off, 0x30)) {
+        return NULL;
+    }
+    if (tok_len - off < state_len || memcmp(tok + off, state, state_len) != 0) {
+        return NULL;
+    }
+    off += state_len;
+    if (!der_enter(tok, tok_len, &off, 0xa2) ||
+        !der_enter(tok, tok_len, &off, 0x04)) {
+        return NULL;
+    }
+    *len = tok_len - off;
+    return tok + off;
+} /* spnego_challenge_token */
+
+/* A complete steered logon.  The client opens with a negTokenInit whose
+ * optimistic mechanism the server does not accept but which also offers
+ * NTLMSSP.  The server must answer with the steering hint rather than refuse,
+ * and the client then runs NTLMSSP on the same SessionId, each token inside a
+ * negTokenResp:
+ *
+ *   negTokenInit              -> MORE_PROCESSING_REQUIRED, hint
+ *   NTLMSSP NEGOTIATE         -> MORE_PROCESSING_REQUIRED, CHALLENGE
+ *   NTLMSSP AUTHENTICATE      -> SUCCESS
+ *   signed file I/O
+ *
+ * At 3.1.1 the signing key is bound to the preauth-integrity hash, and the
+ * steering round trip is one more request and one more response in it.  If
+ * either side left that leg out, the keys would differ, so the signed
+ * TREE_CONNECT and the file I/O after it are what show the hash was kept
+ * right across the extra leg. */
+static void
+run_steered_logon(
+    const struct smb2_wire_profile *w,
+    const uint8_t                  *init_token,
+    int                             init_len)
+{
+    struct smb2_env      env;
+    struct smb2_env_opts opts = { 0 };
+    struct smb2_conn    *c;
+    const uint8_t       *tok, *chal;
+    uint8_t              ntlm[2048], blob[2048];
+    uint8_t              preauth_at_auth[SMB2W_PREAUTH_HASH_SIZE];
+    uint64_t             session_id;
+    uint32_t             st;
+    int                  n, tok_len = 0, chal_len = 0, have_chal;
+
+    printf("# --- %s ---\n", w->name);
+
+    smb2_env_open_wire(&env, &opts, w);
+    smb2_env_fs_setup(&env, "fs0");
+
+    c = smb2_conn_open(&env);
+
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS, "%s: NEGOTIATE -> 0x%08x", w->name, st);
+    CHECK(c->dialect == w->max_dialect,
+          "%s: negotiated 0x%04x (wanted 0x%04x)", w->name, c->dialect, w->max_dialect);
+
+    /* Leg 1: the optimistic token the server cannot take. */
+    st = smb2c_session_setup_leg(c, init_token, init_len);
+    CHECK(st == ST_MORE_PROCESSING_REQUIRED,
+          "%s: the first leg is steered, not refused (0x%08x)", w->name, st);
+    if (st != ST_MORE_PROCESSING_REQUIRED) {
+        goto out;
+    }
+
+    session_id = g64(c->rbuf + 4, 40);
+    CHECK(session_id != 0, "%s: the steering reply carries a SessionId", w->name);
+
+    tok = session_setup_reply_token(c, &tok_len);
+    CHECK(tok && tok_len == (int) sizeof(spnego_ntlmssp_hint) &&
+          memcmp(tok, spnego_ntlmssp_hint, sizeof(spnego_ntlmssp_hint)) == 0,
+          "%s: the steering reply names NTLMSSP as supportedMech (%d bytes)",
+          w->name, tok_len);
+
+    c->session_id = session_id;
+
+    /* Leg 2: restart with NTLMSSP on the SessionId the hint came back with. */
+    n  = smb2w_ntlm_negotiate(ntlm, 0, 1);
+    n  = spnego_response_token(ntlm, n, blob);
+    st = smb2c_session_setup_leg(c, blob, n);
+    CHECK(st == ST_MORE_PROCESSING_REQUIRED,
+          "%s: NTLMSSP NEGOTIATE on the steered session -> 0x%08x", w->name, st);
+    if (st != ST_MORE_PROCESSING_REQUIRED) {
+        goto out;
+    }
+    CHECK(g64(c->rbuf + 4, 40) == session_id,
+          "%s: the CHALLENGE comes back on the same SessionId", w->name);
+
+    tok       = session_setup_reply_token(c, &tok_len);
+    chal      = spnego_challenge_token(tok, tok_len, &chal_len);
+    have_chal = chal && chal_len >= 48 &&
+        memcmp(chal, "NTLMSSP\0", 8) == 0 && g32(chal, 8) == 2;
+    CHECK(have_chal,
+          "%s: the reply is negTokenResp accept-incomplete carrying an NTLMSSP CHALLENGE (%d bytes)",
+          w->name, chal_len);
+    if (!have_chal) {
+        goto out;
+    }
+
+    /* Leg 3: AUTHENTICATE.  The session keys bind to the preauth hash as it
+     * stands once this request is folded in. */
+    n = smb2w_ntlm_auth_ntlmv2(chal, chal_len, SMB2W_USER, SMB2W_PASSWORD,
+                               SMB2W_DOMAIN, 1, ntlm, c->session_key);
+    n  = spnego_response_token(ntlm, n, blob);
+    st = smb2c_session_setup_leg_capture(c, blob, n, preauth_at_auth);
+    CHECK(st == ST_SUCCESS, "%s: AUTHENTICATE completes the logon (0x%08x)", w->name, st);
+    if (st != ST_SUCCESS) {
+        goto out;
+    }
+    tok = session_setup_reply_token(c, &tok_len);
+    CHECK(tok && tok_len == (int) sizeof(spnego_accept_completed) &&
+          memcmp(tok, spnego_accept_completed, sizeof(spnego_accept_completed)) == 0,
+          "%s: the final reply is negTokenResp accept-completed (%d bytes)",
+          w->name, tok_len);
+    smb2c_arm_protection(c, preauth_at_auth);
+
+    st = smb2_tree_connect(c, "\\\\127.0.0.1\\share");
+    CHECK(st == ST_SUCCESS, "%s: signed TREE_CONNECT -> 0x%08x", w->name, st);
+
+    wire_io(c, w->name, "steered");
+
+ out:
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_steered_logon */
 
 #ifdef SMB2W_WBSTUB
 /* The account the stub answers for. */
@@ -1108,6 +1468,201 @@ run_winbind_identity(const char *domain)
     smb2_env_fs_teardown(&env, "fs0");
     smb2_env_stop(&env);
 } /* run_winbind_identity */
+
+/* A DACL that still names a deleted user, as a client applying an inherited
+ * ACL to existing files sends it.  Winbind can no longer name the SID, though
+ * its idmap cache still maps it to a uid: the server must take the DACL and
+ * keep that ACE as the same SID -- an opaque principal that matches nobody --
+ * not refuse the descriptor or drop the entry. */
+static void
+run_winbind_deleted_ace(const char *domain)
+{
+    struct smb2_env        env;
+    struct smb2_env_opts   opts = { 0 };
+    struct smb2_conn      *c;
+    struct smb2_create_out co;
+    struct smb2_sd         sd;
+    struct smb2_sd_ace     ace[2];
+    uint8_t                built[1024], buf[2048];
+    uint32_t               st, len = 0;
+    unsigned               before;
+    int                    nlen, i, found = 0;
+
+    /* *INDENT-OFF* */
+    const struct smb2_wire_profile w = {
+        .name = "WB16 a DACL naming a deleted domain user round-trips",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC, .winbind_domain = domain
+    };
+    /* *INDENT-ON* */
+
+    printf("# --- %s ---\n", w.name);
+
+    smb2_env_open_wire(&env, &opts, &w);
+    smb2_env_fs_setup(&env, "fs0");
+
+    c = smb2_conn_open(&env);
+
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS, "%s: NEGOTIATE -> 0x%08x", w.name, st);
+
+    st = smb2_session_setup_as(c, WINBIND_USER, WINBIND_PASSWORD);
+    CHECK(st == ST_SUCCESS, "%s: SESSION_SETUP -> 0x%08x", w.name, st);
+
+    st = smb2_tree_connect(c, "\\\\127.0.0.1\\share");
+    CHECK(st == ST_SUCCESS, "%s: TREE_CONNECT -> 0x%08x", w.name, st);
+
+    st = smb2_create(c, "gone_ace.txt", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "%s: CREATE -> 0x%08x", w.name, st);
+
+    if (st == ST_SUCCESS) {
+        memset(ace, 0, sizeof(ace));
+        ace[0].type        = 0; /* ACCESS_ALLOWED */
+        ace[0].access_mask = MBT_FILE_ALL_ACCESS;
+        snprintf(ace[0].sid, sizeof(ace[0].sid), "%s", WBSTUB_USER_SID);
+        ace[1].type        = 0;
+        ace[1].access_mask = 0x00120089u; /* FILE_GENERIC_READ */
+        snprintf(ace[1].sid, sizeof(ace[1].sid), "%s", WBSTUB_GONE_SID);
+
+        nlen = smb2_sd_build(built, sizeof(built), NULL, NULL, ace, 2);
+        CHECK(nlen > 0, "%s: built the DACL (%d bytes)", w.name, nlen);
+
+        before = __atomic_load_n(&wbstub_lookup_calls, __ATOMIC_RELAXED);
+        st     = nlen > 0 ?
+            smb2_set_info_addl(c, SMB2_INFO_SECURITY_T, 0, co.file_id,
+                               SMB2_SEC_DACL, built, (uint32_t) nlen) :
+            ST_INVALID_PARAMETER;
+        CHECK(st == ST_SUCCESS, "%s: SET_INFO dacl -> 0x%08x", w.name, st);
+        CHECK(__atomic_load_n(&wbstub_lookup_calls, __ATOMIC_RELAXED) > before,
+              "%s: the server asked winbind about the DACL's SIDs", w.name);
+
+        st = smb2_query_info(c, SMB2_INFO_SECURITY_T, 0, co.file_id,
+                             SMB2_SEC_DACL, buf, sizeof(buf), &len);
+        CHECK(st == ST_SUCCESS, "%s: QUERY_INFO dacl -> 0x%08x", w.name, st);
+
+        if (st == ST_SUCCESS && smb2_sd_parse(buf, len, &sd) == 0) {
+            CHECK(sd.have_dacl, "%s: the descriptor has a DACL", w.name);
+            for (i = 0; i < sd.nace; i++) {
+                if (strcmp(sd.ace[i].sid, WBSTUB_GONE_SID) == 0 &&
+                    sd.ace[i].type == 0 &&
+                    sd.ace[i].access_mask == 0x00120089u) {
+                    found++;
+                }
+            }
+            CHECK(found == 1, "%s: the ACE for %s comes back once, unchanged "
+                  "(%d found in %d ACEs)", w.name, WBSTUB_GONE_SID, found,
+                  sd.nace);
+        } else if (st == ST_SUCCESS) {
+            CHECK(0, "%s: security descriptor parses (%u bytes)", w.name, len);
+        }
+
+        st = smb2_close(c, co.file_id);
+        CHECK(st == ST_SUCCESS, "%s: CLOSE -> 0x%08x", w.name, st);
+    }
+
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_winbind_deleted_ace */
+
+/* A DENY naming a live user of a trusted domain while winbind cannot name
+ * that user.  Winbind looks a trusted domain's SIDs up through its own
+ * controller, which answers here while the trusted domain's does not (the
+ * stub names none of its SIDs), so the failed lookup says nothing about the
+ * account.  The user denies itself FILE_READ_DATA and allows Everyone
+ * everything: a read open must be refused by the DENY, and a write open shows
+ * the ALLOW still applies. */
+static void
+run_winbind_trusted_deny(const char *domain)
+{
+    struct smb2_env        env;
+    struct smb2_env_opts   opts = { 0 };
+    struct smb2_conn      *c;
+    struct smb2_create_out co;
+    struct smb2_sd_ace     ace[2];
+    uint8_t                built[1024];
+    uint32_t               st;
+    int                    nlen;
+
+    /* *INDENT-OFF* */
+    const struct smb2_wire_profile w = {
+        .name = "WB17 a DENY naming a trusted-domain user holds while its "
+                "controller is out of reach",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC, .winbind_domain = domain
+    };
+    /* *INDENT-ON* */
+
+    printf("# --- %s ---\n", w.name);
+
+    smb2_env_open_wire(&env, &opts, &w);
+    smb2_env_fs_setup(&env, "fs0");
+
+    c = smb2_conn_open(&env);
+
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS, "%s: NEGOTIATE -> 0x%08x", w.name, st);
+
+    st = smb2_session_setup_in(c, WBSTUB_TRUST_DOMAIN, WBSTUB_TRUST_USER,
+                               WBSTUB_PASSWORD);
+    CHECK(st == ST_SUCCESS, "%s: SESSION_SETUP as %s\\%s -> 0x%08x", w.name,
+          WBSTUB_TRUST_DOMAIN, WBSTUB_TRUST_USER, st);
+
+    /* The logon caches the user's SID and uid for ten minutes, and a session
+     * outlives that.  Drop the entry, as its expiry would, so that the
+     * DACL's SID is resolved through winbind. */
+    CHECK(chimera_server_remove_user(env.server, WBSTUB_TRUST_USER) == 0,
+          "%s: dropped the identity the logon cached", w.name);
+
+    st = smb2_tree_connect(c, "\\\\127.0.0.1\\share");
+    CHECK(st == ST_SUCCESS, "%s: TREE_CONNECT -> 0x%08x", w.name, st);
+
+    st = smb2_create(c, "trust_deny.txt", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "%s: CREATE -> 0x%08x", w.name, st);
+
+    if (st == ST_SUCCESS) {
+        memset(ace, 0, sizeof(ace));
+        ace[0].type        = 1; /* ACCESS_DENIED */
+        ace[0].access_mask = MBT_FILE_READ_DATA;
+        snprintf(ace[0].sid, sizeof(ace[0].sid), "%s", WBSTUB_TRUST_SID);
+        ace[1].type        = 0; /* ACCESS_ALLOWED */
+        ace[1].access_mask = MBT_FILE_ALL_ACCESS;
+        snprintf(ace[1].sid, sizeof(ace[1].sid), "S-1-1-0"); /* Everyone */
+
+        nlen = smb2_sd_build(built, sizeof(built), NULL, NULL, ace, 2);
+        CHECK(nlen > 0, "%s: built the DACL (%d bytes)", w.name, nlen);
+
+        st = nlen > 0 ?
+            smb2_set_info_addl(c, SMB2_INFO_SECURITY_T, 0, co.file_id,
+                               SMB2_SEC_DACL, built, (uint32_t) nlen) :
+            ST_INVALID_PARAMETER;
+        CHECK(st == ST_SUCCESS, "%s: SET_INFO dacl -> 0x%08x", w.name, st);
+
+        st = smb2_close(c, co.file_id);
+        CHECK(st == ST_SUCCESS, "%s: CLOSE -> 0x%08x", w.name, st);
+
+        st = smb2_create(c, "trust_deny.txt", MBT_FILE_OPEN, MBT_FILE_READ_DATA,
+                         MBT_FILE_SHARE_RWD, NULL, &co);
+        CHECK(st == ST_ACCESS_DENIED,
+              "%s: the DENY refuses a read open -> 0x%08x", w.name, st);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, co.file_id);
+        }
+
+        st = smb2_create(c, "trust_deny.txt", MBT_FILE_OPEN, MBT_FILE_WRITE_DATA,
+                         MBT_FILE_SHARE_RWD, NULL, &co);
+        CHECK(st == ST_SUCCESS,
+              "%s: the ALLOW still grants a write open -> 0x%08x", w.name, st);
+        if (st == ST_SUCCESS) {
+            st = smb2_close(c, co.file_id);
+            CHECK(st == ST_SUCCESS, "%s: CLOSE -> 0x%08x", w.name, st);
+        }
+    }
+
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_winbind_trusted_deny */
 #endif /* ifdef SMB2W_WBSTUB */
 
 static int
@@ -1163,6 +1718,8 @@ run_winbind(void)
     run_bad_winbind_password(domain);
 #ifdef SMB2W_WBSTUB
     run_winbind_identity(domain);
+    run_winbind_deleted_ace(domain);
+    run_winbind_trusted_deny(domain);
 
     /* Every check above can fail for one reason: the server's libwbclient
      * calls bound to the real library, not the stub.  Name it. */
@@ -1172,6 +1729,623 @@ run_winbind(void)
 #endif /* ifdef SMB2W_WBSTUB */
     return 0;
 } /* run_winbind */
+
+/* Pump until the server answers (1, its status in *status) or closes the
+ * connection (0).  -1 is the hang ceiling: neither happened. */
+static int
+wait_reply_or_drop(
+    struct smb2_conn *c,
+    uint32_t         *status)
+{
+    uint64_t deadline = smb2c_now_ms() + SMB2C_HANG_MS;
+
+    while (!c->reply_ready && !c->disconnected) {
+        smb2_pump(c->env);
+        if (smb2c_now_ms() >= deadline) {
+            return -1;
+        }
+    }
+    if (c->reply_ready) {
+        *status = g32(c->rbuf + 4, 8);
+        return 1;
+    }
+    return 0;
+} /* wait_reply_or_drop */
+
+/* Send a TREE_CONNECT with neither a signature nor encryption, whatever the
+ * session would otherwise apply, and wait for the outcome. */
+static int
+tree_connect_unprotected(
+    struct smb2_conn *c,
+    uint32_t         *status)
+{
+    int      b          = smb2c_begin(c, SMB2_TREE_CONNECT, 0);
+    uint8_t *body       = c->sbuf + b;
+    int      plen       = utf16le("\\\\127.0.0.1\\share", body + 8);
+    int      signing_on = c->signing_on;
+    int      encrypt_on = c->encrypt_on;
+
+    p16(body, 0, 9);                        /* StructureSize */
+    p16(body, 4, SMB2_HDR_SIZE + 8);        /* PathOffset */
+    p16(body, 6, plen);                     /* PathLength */
+
+    c->signing_on = 0;
+    c->encrypt_on = 0;
+    smb2c_send(c, 8 + plen);
+    c->signing_on = signing_on;
+    c->encrypt_on = encrypt_on;
+
+    return wait_reply_or_drop(c, status);
+} /* tree_connect_unprotected */
+
+/* Wait for the answer to a two-element compound.  On a reply, *status is the
+ * second element's status: the TREE_CONNECT's. */
+static int
+wait_compound_reply_or_drop(
+    struct smb2_conn *c,
+    uint32_t         *status)
+{
+    int      r = wait_reply_or_drop(c, status);
+    uint32_t next;
+
+    if (r == 1) {
+        next = g32(c->rbuf + 4, 20);
+        if (next == 0 || 4 + next + SMB2_HDR_SIZE > (uint32_t) c->rlen) {
+            *status = 0xFFFFFFFF;            /* one element only */
+        } else {
+            *status = g32(c->rbuf + 4 + next, 8);
+        }
+    }
+    return r;
+} /* wait_compound_reply_or_drop */
+
+/* Append a TREE_CONNECT at `h2`, related to the element at `h1`, whose header
+ * it copies; returns its length.  The caller sets h1's NextCommand. */
+static int
+append_related_tree_connect(
+    struct smb2_conn *c,
+    const uint8_t    *h1,
+    uint8_t          *h2)
+{
+    uint8_t *body = h2 + SMB2_HDR_SIZE;
+    int      plen;
+
+    memset(h2, 0, SMB2_HDR_SIZE + 8 + 128);
+    memcpy(h2, h1, SMB2_HDR_SIZE);
+    p16(h2, 12, SMB2_TREE_CONNECT);
+    p32(h2, 16, SMB2_FLAGS_RELATED_OPERATIONS);
+    p32(h2, 20, 0);                          /* NextCommand: last */
+    p64(h2, 24, c->msg_id + 1);
+    memset(h2 + 48, 0, 16);                  /* Signature: unsigned */
+    plen = utf16le("\\\\127.0.0.1\\share", body + 8);
+    p16(body, 0, 9);                         /* StructureSize */
+    p16(body, 4, SMB2_HDR_SIZE + 8);         /* PathOffset */
+    p16(body, 6, plen);                      /* PathLength */
+    return SMB2_HDR_SIZE + 8 + plen;
+} /* append_related_tree_connect */
+
+/* Send a built compound of `len` bytes after the first header with neither
+ * session signing nor encryption applied, and wait for the outcome. */
+static int
+send_compound_unprotected(
+    struct smb2_conn *c,
+    int               len,
+    uint32_t         *status)
+{
+    int signing_on = c->signing_on;
+    int encrypt_on = c->encrypt_on;
+    int r;
+
+    c->signing_on = 0;
+    c->encrypt_on = 0;
+    smb2c_send(c, len - SMB2_HDR_SIZE);
+    c->msg_id++;                             /* the related element's id */
+    r             = wait_compound_reply_or_drop(c, status);
+    c->signing_on = signing_on;
+    c->encrypt_on = encrypt_on;
+    return r;
+} /* send_compound_unprotected */
+
+/* A compound on the connection's current session: an ECHO, then an unsigned,
+ * unencrypted TREE_CONNECT related to it, which inherits the ECHO's session
+ * (MS-SMB2 3.3.5.2.7.2).  With `sign_lead` the ECHO alone is signed with the
+ * session's key, as each element of a compound is signed on its own. */
+static int
+compound_related_tree_connect(
+    struct smb2_conn *c,
+    int               sign_lead,
+    uint32_t         *status)
+{
+    int      b    = smb2c_begin(c, SMB2_ECHO, 0);
+    uint8_t *h1   = c->sbuf + 4;
+    int      len1 = SMB2_HDR_SIZE + 8;       /* ECHO body 4, padded to 8 */
+    int      len2;
+
+    p16(c->sbuf + b, 0, 4);                  /* ECHO StructureSize */
+    p32(h1, 20, len1);                       /* NextCommand */
+    len2 = append_related_tree_connect(c, h1, h1 + len1);
+
+    if (sign_lead) {
+        uint8_t sig[16];
+
+        p32(h1, 16, g32(h1, 16) | SMB2_FLAGS_SIGNED);
+        memset(h1 + 48, 0, 16);
+        smb2w_sign(c->dialect, c->signing_alg, c->signing_key, h1, len1, sig);
+        memcpy(h1 + 48, sig, 16);
+    }
+
+    return send_compound_unprotected(c, len1 + len2, status);
+} /* compound_related_tree_connect */
+
+/* Log on in a compound: the NTLM NEGOTIATE leg alone, then the AUTHENTICATE
+ * leg with an unsigned, unencrypted TREE_CONNECT related to it.  The related
+ * TREE_CONNECT inherits the session the AUTHENTICATE leg completes. */
+static int
+compound_authenticate_tree_connect(
+    struct smb2_conn *c,
+    uint32_t         *status)
+{
+    const struct smb2_wire_profile *w = c->wire;
+    uint8_t                         blob[2048];
+    uint8_t                         session_key[16];
+    uint8_t                        *h1;
+    uint8_t                        *body;
+    int                             b, n, len1, len2;
+    uint32_t                        st;
+
+    n  = smb2w_ntlm_negotiate(blob, 0, !w->no_key_exch);
+    st = smb2c_session_setup_leg(c, blob, n);
+    CHECK(st == ST_MORE_PROCESSING_REQUIRED,
+          "%s: SESSION_SETUP NEGOTIATE leg -> 0x%08x", w->name, st);
+    c->session_id = g64(c->rbuf + 4, 40);
+    {
+        const uint8_t *rbody = c->rbuf + 4 + SMB2_HDR_SIZE;
+        uint16_t       soff  = g16(rbody, 4);
+        uint16_t       slen  = g16(rbody, 6);
+
+        n = smb2w_ntlm_auth_ntlmv2(c->rbuf + 4 + soff, slen, SMB2W_USER,
+                                   SMB2W_PASSWORD, SMB2W_DOMAIN,
+                                   !w->no_key_exch, blob, session_key);
+    }
+
+    b    = smb2c_begin(c, SMB2_SESSION_SETUP, 0);
+    h1   = c->sbuf + 4;
+    body = c->sbuf + b;
+    p16(body, 0, 25);                        /* StructureSize */
+    body[3] = 1;                             /* SecurityMode = SIGNING_ENABLED */
+    p16(body, 12, SMB2_HDR_SIZE + 24);       /* SecurityBufferOffset */
+    p16(body, 14, (uint16_t) n);             /* SecurityBufferLength */
+    memcpy(body + 24, blob, (size_t) n);
+    len1 = (SMB2_HDR_SIZE + 24 + n + 7) & ~7;
+    memset(body + 24 + n, 0, (size_t) (len1 - (SMB2_HDR_SIZE + 24 + n)));
+    p32(h1, 20, len1);                       /* NextCommand */
+    len2 = append_related_tree_connect(c, h1, h1 + len1);
+
+    return send_compound_unprotected(c, len1 + len2, status);
+} /* compound_authenticate_tree_connect */
+
+#define WIRE_FSCTL_PIPE_TRANSCEIVE 0x0011C017u
+
+/* Send the request built at the start of c->sbuf, `len1` bytes with its
+ * padding, signed with the session's key, followed by an unsigned,
+ * unencrypted TREE_CONNECT related to it. */
+static int
+compound_signed_lead_tree_connect(
+    struct smb2_conn *c,
+    int               len1,
+    uint32_t         *status)
+{
+    uint8_t *h1 = c->sbuf + 4;
+    int      len2;
+    uint8_t  sig[16];
+
+    p32(h1, 20, len1);                       /* NextCommand */
+    len2 = append_related_tree_connect(c, h1, h1 + len1);
+
+    p32(h1, 16, g32(h1, 16) | SMB2_FLAGS_SIGNED);
+    memset(h1 + 48, 0, 16);
+    smb2w_sign(c->dialect, c->signing_alg, c->signing_key, h1, len1, sig);
+    memcpy(h1 + 48, sig, 16);
+
+    return send_compound_unprotected(c, len1 + len2, status);
+} /* compound_signed_lead_tree_connect */
+
+/* A signed named-pipe TRANSCEIVE with no input on `file_id`, then an
+ * unsigned, unencrypted TREE_CONNECT related to it. */
+static int
+compound_transceive_tree_connect(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16],
+    uint32_t         *status)
+{
+    int      b    = smb2c_begin(c, SMB2_IOCTL, 0);
+    uint8_t *body = c->sbuf + b;
+    int      len1 = SMB2_HDR_SIZE + 56;      /* already 8-aligned */
+
+    memset(body, 0, 56);
+    p16(body, 0, 57);                        /* StructureSize */
+    p32(body, 4, WIRE_FSCTL_PIPE_TRANSCEIVE);
+    memcpy(body + 8, file_id, 16);           /* FileId */
+    p32(body, 24, (uint32_t) len1);          /* InputOffset */
+    p32(body, 28, 0);                        /* InputCount: no input */
+    p32(body, 36, (uint32_t) len1);          /* OutputOffset */
+    p32(body, 44, 4096);                     /* MaxOutputResponse */
+    p32(body, 48, SMB2C_IOCTL_IS_FSCTL);
+
+    return compound_signed_lead_tree_connect(c, len1, status);
+} /* compound_transceive_tree_connect */
+
+/* A signed SET_INFO FileFullEaInformation on `file_id`, carrying one EA, then
+ * an unsigned, unencrypted TREE_CONNECT related to it. */
+static int
+compound_set_ea_tree_connect(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16],
+    uint32_t         *status)
+{
+    int      b    = smb2c_begin(c, SMB2_SET_INFO, 0);
+    uint8_t *body = c->sbuf + b;
+    uint8_t *ea   = body + 32;
+    int      ea_len, len1;
+
+    /* FILE_FULL_EA_INFORMATION (MS-FSCC 2.4.15): one entry, "T12" = "x". */
+    memset(ea, 0, 16);
+    ea[5] = 3;                               /* EaNameLength */
+    p16(ea, 6, 1);                           /* EaValueLength */
+    memcpy(ea + 8, "T12", 4);                /* EaName, with its NUL */
+    ea[12] = 'x';                            /* EaValue */
+    ea_len = 13;
+
+    memset(body, 0, 32);
+    p16(body, 0, 33);                        /* StructureSize */
+    body[2] = SMB2_INFO_FILE_T;
+    body[3] = SMB2_FILE_FULL_EA_INFO_T;
+    p32(body, 4, (uint32_t) ea_len);         /* BufferLength */
+    p16(body, 8, SMB2_HDR_SIZE + 32);        /* BufferOffset */
+    memcpy(body + 16, file_id, 16);          /* FileId */
+    len1 = (SMB2_HDR_SIZE + 32 + ea_len + 7) & ~7;
+    memset(body + 32 + ea_len, 0, (size_t) (len1 - (SMB2_HDR_SIZE + 32 + ea_len)));
+
+    return compound_signed_lead_tree_connect(c, len1, status);
+} /* compound_set_ea_tree_connect */
+
+enum tcon_expect {
+    TCON_DISCONNECT,
+    TCON_SERVED,
+    TCON_DENIED,
+};
+
+static const char *
+tcon_outcome(int r)
+{
+    return r == 1 ? "answered" : r == 0 ? "disconnected" : "no reply";
+} /* tcon_outcome */
+
+static void
+check_tcon(
+    const char      *name,
+    const char      *what,
+    enum tcon_expect expect,
+    int              r,
+    uint32_t         st)
+{
+    switch (expect) {
+        case TCON_DISCONNECT:
+            CHECK(r == 0, "%s: %s disconnects (%s, 0x%08x)", name, what,
+                  tcon_outcome(r), st);
+            break;
+        case TCON_SERVED:
+            CHECK(r == 1 && st == ST_SUCCESS, "%s: %s served (%s, 0x%08x)",
+                  name, what, tcon_outcome(r), st);
+            break;
+        case TCON_DENIED:
+            CHECK(r == 1 && st == ST_ACCESS_DENIED,
+                  "%s: %s answered ACCESS_DENIED, connection kept (%s, 0x%08x)",
+                  name, what, tcon_outcome(r), st);
+            break;
+    } /* switch */
+} /* check_tcon */
+
+/* MS-SMB2 3.3.5.7: "If Connection.Dialect is "3.1.1" and Session.IsAnonymous
+ * and Session.IsGuest are set to FALSE and the request is not signed or not
+ * encrypted, then the server MUST disconnect the connection."  The general
+ * request checks come first: with signing required (T2) MS-SMB2 3.3.5.2.4
+ * fails an unsigned request with STATUS_ACCESS_DENIED, and on a session that
+ * requires encryption (T5) 3.3.5.2.9 fails an unencrypted one the same way.
+ * So the disconnect is for a connection that does not require signing (T1).
+ * Null sessions (T3) and dialects before 3.1.1 (T4) are left out, and a
+ * signed TREE_CONNECT is served (T6). */
+static void
+run_tree_connect_unprotected(void)
+{
+    /* *INDENT-OFF* */
+    static const struct {
+        struct smb2_wire_profile w;
+        enum tcon_expect         expect;
+        int                      sign;      /* send it signed, as a client does */
+    } cases[] = {
+        { { .name = "T1 3.1.1 authenticated, signing not required",
+            .max_dialect = 0x0311, .ntlmv2 = 1,
+            .signing_alg = SMB2W_SIGN_AES_GMAC }, TCON_DISCONNECT, 0 },
+        { { .name = "T2 3.1.1 authenticated, signing required",
+            .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+            .signing_alg = SMB2W_SIGN_AES_GMAC }, TCON_DENIED, 0 },
+        { { .name = "T3 3.1.1 anonymous",
+            .max_dialect = 0x0311,
+            .signing_alg = SMB2W_SIGN_AES_GMAC }, TCON_SERVED, 0 },
+        { { .name = "T4 3.0 authenticated",
+            .max_dialect = 0x0300, .ntlmv2 = 1 }, TCON_SERVED, 0 },
+        { { .name = "T5 3.1.1 authenticated, encryption required",
+            .max_dialect = 0x0311, .ntlmv2 = 1, .encrypt = 1,
+            .cipher = SMB2W_CIPHER_AES128_GCM,
+            .signing_alg = SMB2W_SIGN_AES_GMAC }, TCON_DENIED, 0 },
+        { { .name = "T6 3.1.1 authenticated, signing not required, signed",
+            .max_dialect = 0x0311, .ntlmv2 = 1,
+            .signing_alg = SMB2W_SIGN_AES_GMAC }, TCON_SERVED, 1 },
+    };
+    /* *INDENT-ON* */
+    struct smb2_env      env;
+    struct smb2_env_opts opts = { .leases = 1, .oplocks = 1 };
+    struct smb2_conn    *c;
+    unsigned int         i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const struct smb2_wire_profile *w  = &cases[i].w;
+        uint32_t                        st = 0;
+        int                             r;
+
+        printf("# --- %s ---\n", w->name);
+        smb2_env_open_wire(&env, &opts, w);
+        smb2_env_fs_setup(&env, "fs0");
+        c  = smb2_conn_open(&env);
+        st = smb2_negotiate(c);
+        CHECK(st == ST_SUCCESS && c->dialect == w->max_dialect,
+              "%s: NEGOTIATE -> 0x%08x (0x%04x)", w->name, st, c->dialect);
+        st = smb2_session_setup(c);
+        CHECK(st == ST_SUCCESS, "%s: SESSION_SETUP -> 0x%08x", w->name, st);
+
+        if (cases[i].sign) {
+            st = smb2_tree_connect(c, "\\\\127.0.0.1\\share");
+            check_tcon(w->name, "signed TREE_CONNECT", cases[i].expect, 1, st);
+        } else {
+            r = tree_connect_unprotected(c, &st);
+            check_tcon(w->name, "unsigned TREE_CONNECT", cases[i].expect, r, st);
+        }
+
+        smb2_env_fs_teardown(&env, "fs0");
+        smb2_env_stop(&env);
+    }
+} /* run_tree_connect_unprotected */
+
+/* T7: a related TREE_CONNECT takes the session of the request before it in
+ * the compound, not the session the connection set up last.  Session A
+ * authenticates, then a null session B is set up on the same connection, and
+ * an unsigned compound on A (ECHO, then a related TREE_CONNECT) must still be
+ * disconnected under MS-SMB2 3.3.5.7. */
+static void
+run_tree_connect_related(void)
+{
+    /* *INDENT-OFF* */
+    static const struct smb2_wire_profile auth = {
+        .name = "T7 3.1.1 related TREE_CONNECT, null session set up after",
+        .max_dialect = 0x0311, .ntlmv2 = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
+    static const struct smb2_wire_profile anon = {
+        .name = "T7 anonymous", .max_dialect = 0x0311,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
+    /* *INDENT-ON* */
+    struct smb2_env      env;
+    struct smb2_env_opts opts = { .leases = 1, .oplocks = 1 };
+    struct smb2_conn    *c;
+    uint64_t             session_a;
+    uint32_t             st = 0;
+    int                  r;
+
+    printf("# --- %s ---\n", auth.name);
+    smb2_env_open_wire(&env, &opts, &auth);
+    smb2_env_fs_setup(&env, "fs0");
+    c  = smb2_conn_open(&env);
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS && c->dialect == 0x0311,
+          "%s: NEGOTIATE -> 0x%08x (0x%04x)", auth.name, st, c->dialect);
+    st = smb2_session_setup(c);
+    CHECK(st == ST_SUCCESS, "%s: SESSION_SETUP A -> 0x%08x", auth.name, st);
+    session_a = c->session_id;
+
+    c->wire       = &anon;
+    c->session_id = 0;
+    st            = smb2_session_setup(c);
+    CHECK(st == ST_SUCCESS && c->session_id != session_a,
+          "%s: SESSION_SETUP B (anonymous) -> 0x%08x", auth.name, st);
+    c->wire       = &auth;
+    c->session_id = session_a;
+
+    r = compound_related_tree_connect(c, 0, &st);
+    check_tcon(auth.name, "unsigned related TREE_CONNECT on A",
+               TCON_DISCONNECT, r, st);
+
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_tree_connect_related */
+
+/* T8, T9: MS-SMB2 3.3.5.2.4 and 3.3.5.2.9 check every request of a compound.
+ * So on a connection that requires signing (T8), or a session that requires
+ * encryption (T9), an unsigned related TREE_CONNECT after a signed ECHO is
+ * answered STATUS_ACCESS_DENIED, as an unrelated one is (T2, T5).  T10: a
+ * TREE_CONNECT related to the SESSION_SETUP that completes the logon is
+ * disconnected under MS-SMB2 3.3.5.7, though the session is not yet
+ * authenticated when the compound arrives. */
+static void
+run_tree_connect_related_protected(void)
+{
+    /* *INDENT-OFF* */
+    static const struct smb2_wire_profile cases[] = {
+        { .name = "T8 3.1.1 related TREE_CONNECT, signing required",
+          .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+          .signing_alg = SMB2W_SIGN_AES_GMAC },
+        { .name = "T9 3.1.1 related TREE_CONNECT, encryption required",
+          .max_dialect = 0x0311, .ntlmv2 = 1, .encrypt = 1,
+          .cipher = SMB2W_CIPHER_AES128_GCM,
+          .signing_alg = SMB2W_SIGN_AES_GMAC },
+    };
+    static const struct smb2_wire_profile auth = {
+        .name = "T10 3.1.1 TREE_CONNECT related to the AUTHENTICATE leg",
+        .max_dialect = 0x0311, .ntlmv2 = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
+    /* *INDENT-ON* */
+    struct smb2_env      env;
+    struct smb2_env_opts opts = { .leases = 1, .oplocks = 1 };
+    struct smb2_conn    *c;
+    unsigned int         i;
+    uint32_t             st;
+    int                  r;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const struct smb2_wire_profile *w = &cases[i];
+
+        printf("# --- %s ---\n", w->name);
+        smb2_env_open_wire(&env, &opts, w);
+        smb2_env_fs_setup(&env, "fs0");
+        c  = smb2_conn_open(&env);
+        st = smb2_negotiate(c);
+        CHECK(st == ST_SUCCESS && c->dialect == 0x0311,
+              "%s: NEGOTIATE -> 0x%08x (0x%04x)", w->name, st, c->dialect);
+        st = smb2_session_setup(c);
+        CHECK(st == ST_SUCCESS, "%s: SESSION_SETUP -> 0x%08x", w->name, st);
+
+        st = 0;
+        r  = compound_related_tree_connect(c, 1, &st);
+        check_tcon(w->name, "unsigned related TREE_CONNECT after a signed ECHO",
+                   TCON_DENIED, r, st);
+
+        smb2_env_fs_teardown(&env, "fs0");
+        smb2_env_stop(&env);
+    }
+
+    printf("# --- %s ---\n", auth.name);
+    smb2_env_open_wire(&env, &opts, &auth);
+    smb2_env_fs_setup(&env, "fs0");
+    c  = smb2_conn_open(&env);
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS && c->dialect == 0x0311,
+          "%s: NEGOTIATE -> 0x%08x (0x%04x)", auth.name, st, c->dialect);
+
+    st = 0;
+    r  = compound_authenticate_tree_connect(c, &st);
+    check_tcon(auth.name, "unsigned TREE_CONNECT related to the AUTHENTICATE leg",
+               TCON_DISCONNECT, r, st);
+
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_tree_connect_related_protected */
+
+/* T11: the disconnect releases the input vectors that the parse moved into
+ * the requests already in the compound.  A TRANSCEIVE with input, then one
+ * with none: the second takes the first's request off the server's free
+ * list, with the first's input vector count still in it.  With the second
+ * leading a compound whose related TREE_CONNECT is disconnected, the
+ * teardown must release nothing for it.  A double release here is a
+ * heap-use-after-free under ASan. */
+static void
+run_tree_connect_recycled_transceive(void)
+{
+    /* *INDENT-OFF* */
+    static const struct smb2_wire_profile w = {
+        .name = "T11 3.1.1 TREE_CONNECT related to a TRANSCEIVE with no input",
+        .max_dialect = 0x0311, .ntlmv2 = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
+    /* *INDENT-ON* */
+    struct smb2_env        env;
+    struct smb2_env_opts   opts = { .leases = 1, .oplocks = 1 };
+    struct smb2_conn      *c;
+    struct smb2_create_out po;
+    uint8_t                junk[16];
+    uint32_t               st;
+    int                    r;
+
+    printf("# --- %s ---\n", w.name);
+    smb2_env_open_wire(&env, &opts, &w);
+    smb2_env_fs_setup(&env, "fs0");
+    c  = smb2_conn_open(&env);
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS && c->dialect == 0x0311,
+          "%s: NEGOTIATE -> 0x%08x (0x%04x)", w.name, st, c->dialect);
+    st = smb2_session_setup(c);
+    CHECK(st == ST_SUCCESS, "%s: SESSION_SETUP -> 0x%08x", w.name, st);
+    st = smb2_tree_connect(c, "\\\\127.0.0.1\\IPC$");
+    CHECK(st == ST_SUCCESS, "%s: TREE_CONNECT IPC$ -> 0x%08x", w.name, st);
+    st = smb2_create_opts(c, "srvsvc", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                          MBT_FILE_SHARE_RWD, 0, NULL, &po);
+    CHECK(st == ST_SUCCESS, "%s: CREATE srvsvc -> 0x%08x", w.name, st);
+
+    if (st == ST_SUCCESS) {
+        /* Not a DCE/RPC PDU: the pipe refuses it, after the parse has moved
+         * the bytes into the request's input vectors. */
+        memset(junk, 0xA5, sizeof(junk));
+        st = smb2_ioctl(c, WIRE_FSCTL_PIPE_TRANSCEIVE, po.file_id, junk,
+                        sizeof(junk));
+        CHECK(st != ST_SUCCESS, "%s: TRANSCEIVE of 16 junk bytes -> 0x%08x",
+              w.name, st);
+
+        st = 0;
+        r  = compound_transceive_tree_connect(c, po.file_id, &st);
+        check_tcon(w.name, "unsigned TREE_CONNECT related to an empty TRANSCEIVE",
+                   TCON_DISCONNECT, r, st);
+    }
+
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_tree_connect_recycled_transceive */
+
+/* T12: the disconnect frees the EA buffer that the parse allocated for a
+ * SET_INFO FileFullEaInformation already in the compound.  A leak here is a
+ * LeakSanitizer report at exit. */
+static void
+run_tree_connect_set_ea(void)
+{
+    /* *INDENT-OFF* */
+    static const struct smb2_wire_profile w = {
+        .name = "T12 3.1.1 TREE_CONNECT related to a SET_INFO FileFullEaInformation",
+        .max_dialect = 0x0311, .ntlmv2 = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
+    /* *INDENT-ON* */
+    struct smb2_env        env;
+    struct smb2_env_opts   opts = { .leases = 1, .oplocks = 1 };
+    struct smb2_conn      *c;
+    struct smb2_create_out co;
+    uint32_t               st;
+    int                    r;
+
+    printf("# --- %s ---\n", w.name);
+    smb2_env_open_wire(&env, &opts, &w);
+    smb2_env_fs_setup(&env, "fs0");
+    c  = smb2_conn_open(&env);
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS && c->dialect == 0x0311,
+          "%s: NEGOTIATE -> 0x%08x (0x%04x)", w.name, st, c->dialect);
+    st = smb2_session_setup(c);
+    CHECK(st == ST_SUCCESS, "%s: SESSION_SETUP -> 0x%08x", w.name, st);
+    st = smb2_tree_connect(c, "\\\\127.0.0.1\\share");
+    CHECK(st == ST_SUCCESS, "%s: TREE_CONNECT share -> 0x%08x", w.name, st);
+    st = smb2_create(c, "t12", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "%s: CREATE t12 -> 0x%08x", w.name, st);
+
+    if (st == ST_SUCCESS) {
+        st = 0;
+        r  = compound_set_ea_tree_connect(c, co.file_id, &st);
+        check_tcon(w.name, "unsigned TREE_CONNECT related to a SET_INFO "
+                   "FileFullEaInformation", TCON_DISCONNECT, r, st);
+    }
+
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_tree_connect_set_ea */
 
 int
 main(
@@ -1195,6 +2369,23 @@ main(
         .name = "W14 key exchange with a 24-byte key", .max_dialect = 0x0300,
         .ntlmv2 = 1
     };
+    static const struct smb2_wire_profile steered_kerberos = {
+        .name = "W16 3.1.1 signed, Kerberos-first SPNEGO steered to NTLMSSP",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
+    static const struct smb2_wire_profile steered_negoex = {
+        .name = "W17 3.1.1 signed, NEGOEX-first SPNEGO steered to NTLMSSP",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
+#ifdef CHIMERA_HAVE_GSSAPI
+    static const struct smb2_wire_profile steered_negoex_kerberos = {
+        .name = "W18 3.1.1 signed, NEGOEX-first SPNEGO offering Kerberos, Kerberos-enabled server",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC, .server_kerberos = 1
+    };
+#endif /* ifdef CHIMERA_HAVE_GSSAPI */
     /* *INDENT-ON* */
 
     /* The server logs to stderr; keeping stdout unbuffered means a drop or an
@@ -1218,6 +2409,19 @@ main(
         run_cipher_list();
         run_reconnect_other_dialect();
         run_required_refusal();
+        run_tree_connect_unprotected();
+        run_tree_connect_related();
+        run_tree_connect_related_protected();
+        run_tree_connect_recycled_transceive();
+        run_tree_connect_set_ea();
+        run_steered_logon(&steered_kerberos, spnego_windows_kerberos_first,
+                          sizeof(spnego_windows_kerberos_first));
+        run_steered_logon(&steered_negoex, spnego_negoex_first,
+                          sizeof(spnego_negoex_first));
+#ifdef CHIMERA_HAVE_GSSAPI
+        run_steered_logon(&steered_negoex_kerberos, spnego_negoex_then_kerberos,
+                          sizeof(spnego_negoex_then_kerberos));
+#endif /* ifdef CHIMERA_HAVE_GSSAPI */
     }
 
     if (failures) {

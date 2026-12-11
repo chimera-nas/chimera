@@ -1333,8 +1333,19 @@ chimera_vfs_remove_xattr(
  * referenced by `handle`.  On success `oh` is a VFS open handle for the
  * stream: read/write/getattr/setattr against it operate on the stream's own
  * data and size, while metadata (mode/owner/timestamps) mirror the base file.
- * `set_attr` may be NULL.  Stream-open `flags` use CHIMERA_VFS_OPEN_* (CREATE/
- * EXCLUSIVE/TRUNCATE) with the same semantics as chimera_vfs_open_at. */
+ * Stream-open `flags` use CHIMERA_VFS_OPEN_* (CREATE/EXCLUSIVE/TRUNCATE) with
+ * the same semantics as chimera_vfs_open_at.
+ *
+ * `set_attr` may be NULL.  It is not the set_attr of chimera_vfs_open_at: the
+ * base file exists before this call, so there is nothing to create with it.
+ * When the open creates the stream, a module takes the DOS attributes from
+ * it and ADDS them to the ones the base file holds, in the same step that
+ * makes the stream.  A module may do the same when the open truncates a
+ * stream that exists (memfs and cairn do, diskfs does not), and does it on
+ * no other open.  A bit is never cleared, and every other attribute in
+ * set_attr is ignored.  SMB passes FILE_ATTRIBUTE_ARCHIVE, which is all
+ * MS-FSA 2.1.5.1.2 changes on a file that gains a stream, and never asks
+ * this call to truncate. */
 typedef void (*chimera_vfs_open_stream_callback_t)(
     enum chimera_vfs_error          error_code,
     struct chimera_vfs_open_handle *oh,
@@ -1459,6 +1470,29 @@ chimera_vfs_claim_acquire_backend(
         uint64_t       token,
         uint8_t        retain),
     void                                  *recall_arg,
+    chimera_vfs_claim_acquire_backend_cb_t callback,
+    void                                  *private_data);
+
+/* Ask the RANGE arbiter whether a byte-range lock would conflict, without
+ * taking one (NFSv4 LOCKT).  Use after the node-local probe found nothing:
+ * the backend is the only place that sees holders on other nodes.  `file`
+ * may be NULL when this node tracks no state for the file.  Queued releases
+ * for `file` are dispatched first, so an unlock this node has already
+ * answered cannot look still held.  `callback` fires exactly once, possibly
+ * inline: ENOTSUP means the backend does not arbitrate ranges, and a refusal
+ * arrives as GRANTED=0 with the conflict fields set. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_test_range(
+    struct chimera_vfs_thread             *thread,
+    struct chimera_vfs_state              *state,
+    struct chimera_vfs_file_state         *file,
+    const uint8_t                         *fh,
+    uint8_t                                fh_len,
+    uint64_t                               fh_hash,
+    uint8_t                                exclusive,
+    uint64_t                               offset,
+    uint64_t                               length,
+    const struct chimera_claim_owner      *owner,
     chimera_vfs_claim_acquire_backend_cb_t callback,
     void                                  *private_data);
 

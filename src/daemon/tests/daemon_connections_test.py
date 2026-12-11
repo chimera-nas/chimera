@@ -10,6 +10,7 @@ abandoned halfway or sent in a burst neither crash the daemon nor leave it
 unable to answer afterwards.
 """
 import json
+import os
 from pathlib import Path
 import signal
 import socket
@@ -24,6 +25,14 @@ import urllib.request
 
 HOST = "127.0.0.1"
 NFS_PROGRAM = 100003
+
+
+def _clientid_test_env():
+    """A stand-in supervisor grant for the daemon under test: NFSv4 is offered
+    only with a client ID namespace (scripts/chimera_clientid_test_env.sh is
+    the shell counterpart).  Generation comes from the millisecond clock."""
+    return {"CHIMERA_NODE_ID": "1", "CHIMERA_INSTANCE": "0",
+            "CHIMERA_GENERATION": str(int(time.time() * 1000) % 1048575 + 1)}
 
 
 def unused_ports(count):
@@ -86,9 +95,14 @@ def main(daemon):
         config = {
             "common": {"huge_pages": False, "sync_delegation_threads": 1},
             "server": {
-                "threads": 2, "nfs_enabled": True, "nfs_port": nfs_port,
-                "nfs3_disabled": True, "data_server": True, "external_portmap": True,
-                "smb_enabled": False, "s3_enabled": False,
+                "threads": 2,
+                "protocols": {
+                    "nfs": {
+                        "enabled": True, "port": nfs_port, "data_server": True,
+                        "versions": {"3": {"enabled": False, "external_portmap": True}},
+                    },
+                    "smb": {"enabled": False}, "s3": {"enabled": False},
+                },
                 "rest_http_port": rest_port, "rest_auth_enabled": False,
                 "metrics_port": 0, "state_dir": root.as_posix(),
             },
@@ -101,7 +115,10 @@ def main(daemon):
         log_path = root / "daemon.log"
         sockets = []
         with log_path.open("w+b") as log:
-            proc = subprocess.Popen([daemon, "-c", str(config_path)], stdout=log, stderr=log)
+            env = dict(os.environ)
+            env.update(_clientid_test_env())
+            proc = subprocess.Popen([daemon, "-c", str(config_path)], stdout=log, stderr=log,
+                                    env=env)
             try:
                 deadline = time.monotonic() + 60
                 while b"Server is ready." not in log_path.read_bytes():

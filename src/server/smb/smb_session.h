@@ -68,9 +68,10 @@ struct chimera_smb_file_id {
  * the open has not completed.  A replayed durable create whose create_guid
  * matches a still-pending open is answered from the pending open rather than
  * parking a second time and timing out: STATUS_FILE_NOT_AVAILABLE by default,
- * STATUS_ACCESS_DENIED under the Windows profile (smb_replay_pending_windows --
- * MS-SMB2 3.3.5.9 / 3.3.5.9.10 do not cover a create that has not completed, so
- * the two implementations diverge).  Covers both halves of
+ * STATUS_ACCESS_DENIED under the Windows profile
+ * (server.protocols.smb.replay_pending_windows -- MS-SMB2 3.3.5.9 /
+ * 3.3.5.9.10 do not cover a create that has not completed, so the two
+ * implementations diverge).  Covers both halves of
  * smb2.replay.dhv2-pending{1,2,3}{l,n,o}-vs-{lease,oplock}-{sane,windows}.
  * Cleared on resume / break-deadline.  A create deferred BEFORE it is hashed
  * (share conflict) is not covered here -- see tree->pending_creates. */
@@ -155,6 +156,31 @@ typedef int (*chimera_smb_pipe_transceive_t)(
     int                         input_niov,
     struct evpl_iovec          *output_iov);
 
+/* The most DCE/RPC presentation contexts one pipe holds.  A client holds one
+ * or two: Windows binds LSA (one of the three contexts it offers is accepted)
+ * and adds DSSETUP by an alter-context, so this is ample; a context past it is
+ * refused. */
+#define CHIMERA_SMB_RPC_MAX_CONTEXTS 8
+
+/* The presentation contexts the binds on a pipe accepted (DCE C706 12.6.3.1):
+ * each names the client's p_cont_id and the interface, by its index in the
+ * table the pipe's transceive passes to dce_rpc(), that the context selected.
+ * A request is dispatched by its p_cont_id, so one pipe can serve more than
+ * one interface (lsarpc serves LSA and DSSETUP). */
+struct chimera_smb_rpc_assoc {
+    uint32_t ncontexts;
+    struct {
+        uint16_t p_cont_id;
+        uint16_t iface;
+    }        contexts[CHIMERA_SMB_RPC_MAX_CONTEXTS];
+};
+
+/* How a transport finishes a pipe call (smb_pipe.h): status is the
+ * transceive's, 0 on success. */
+typedef void (*chimera_smb_pipe_done_t)(
+    struct chimera_smb_request *request,
+    int                         status);
+
 struct chimera_smb_notify_state;
 struct chimera_smb_lock_entry;
 
@@ -169,6 +195,10 @@ struct chimera_smb_open_file {
     uint8_t                         *rpc_resp;
     uint32_t                         rpc_resp_len;
     uint32_t                         rpc_resp_off;
+    /* The presentation contexts this pipe's binds and alter-contexts
+     * accepted; empty until the first bind, and reset when the open is freed
+     * (the pool is reused without zeroing). */
+    struct chimera_smb_rpc_assoc     rpc_assoc;
     struct UT_hash_handle            hh;
     struct chimera_smb_file_id       file_id;
     struct chimera_vfs_open_handle  *handle;
@@ -409,6 +439,9 @@ struct chimera_smb_tree {
  * Windows Server 2012R2/2016 limit asserted by smb2.multichannel.num_channels. */
 #define SMB2_MAX_CHANNELS                32
 
+/* DCE/RPC context (policy) handles one session can hold open at a time. */
+#define CHIMERA_SMB_RPC_MAX_HANDLES      16
+
 struct chimera_smb_session {
     uint64_t                    session_id;
     /* Stable per-CLIENT identity used as the owner key for cache claims,
@@ -454,6 +487,20 @@ struct chimera_smb_session {
 
     int                         max_trees;
     uint8_t                     signing_key[16];
+
+    /* DCE/RPC context (policy) handles the session holds open on its named
+     * pipes (smb_rpc_handles.h): each 16-byte slot holds an issued handle's
+     * id, an all-zero slot is free.  An op presented a handle not in this set
+     * -- issued to another session, already closed, or never issued -- faults
+     * with nca_s_fault_context_mismatch (MS-LSAD, smbtorture rpc.handles).
+     * The set belongs to the session, not to a connection or a pipe open: the
+     * channels of a multichannel session carry the calls of one pipe on
+     * different connections, and a client may use a handle through any pipe
+     * it has open.  16 slots is far more than the one or two policy handles a
+     * client holds at once.  Guarded by rpc_handles_lock, a leaf lock: the
+     * session's channels run on different threads. */
+    evpl_mutex_t                rpc_handles_lock;
+    uint8_t                     rpc_handles[CHIMERA_SMB_RPC_MAX_HANDLES][16];
 
     /* Number of channels (connections) bound to this session, including the
      * primary.  Bounded at SMB2_MAX_CHANNELS so a client cannot bind an
@@ -526,6 +573,7 @@ chimera_smb_session_create()
     struct chimera_smb_session *session = calloc(1, sizeof(struct chimera_smb_session));
 
     evpl_mutex_init(&session->lock, NULL);
+    evpl_mutex_init(&session->rpc_handles_lock, NULL);
 
     session->max_trees = 32;
     session->flags     = 0;
@@ -545,7 +593,8 @@ chimera_smb_session_create()
 static void
 chimera_smb_session_destroy(struct chimera_smb_session *session)
 {
+    evpl_mutex_destroy(&session->rpc_handles_lock);
     evpl_mutex_destroy(&session->lock);
     free(session->trees);
     free(session);
-} /* chimera_smb_session_release */
+} /* chimera_smb_session_destroy */

@@ -47,6 +47,10 @@
 
 set -u
 
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
+
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
     QEMU_BIN="qemu-system-aarch64"
@@ -174,9 +178,7 @@ generate_mds_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "external_portmap": false,
         "vfs": {
             "diskfs": {
                 "config": {
@@ -192,7 +194,15 @@ generate_mds_config() {
                 }
             }
         },
-        "pnfs": { "enabled": true }
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "pnfs": { "enabled": true } }
+                }
+            }
+        }
     },
     "filesystems": { "fs0": { "module": "diskfs" } },
     "mounts": { "share": { "module": "diskfs", "path": "fs0" } },
@@ -234,6 +244,7 @@ ip netns exec "${NETNS_NAME}" ip addr add 10.0.0.5/24 dev "${TAP_NAME}"
 ip netns exec "${NETNS_NAME}" ip link set "${TAP_NAME}" up
 
 generate_mds_config
+chimera_clientid_test_env   # a fresh supervisor grant per start
 ip netns exec "${NETNS_NAME}" "$CHIMERA_BINARY" -c "$MDS_CONFIG" > "$MDS_LOG" 2>&1 &
 MDS_PID=$!
 wait_for_port "$MDS_IP" "$MDS_PORT" "$MDS_PID" || exit 1

@@ -14,8 +14,14 @@ the **client** library and benchmarking tools. This page documents every
 parameter, its type, default, and effect.
 
 All values are parsed with [jansson](https://github.com/akheron/jansson).
-Unknown keys are ignored, and any key that is absent falls back to the default
-listed below, so a minimal config only needs the sections you actually use.
+Any key that is absent falls back to the default listed below, so a minimal
+config only needs the sections you actually use. The server checks every key
+of its `server` section and every top-level section name: an unknown key, a
+value of the wrong type or an out-of-range number is logged and the setting
+keeps its default. An unknown key under `server.protocols`, and a bad value in
+a few keys, stops the daemon instead (see
+[Invalid parameters](#invalid-parameters)). Keys that moved or were
+removed are listed under [Renamed and removed keys](#renamed-and-removed-keys).
 
 1. TOC
 {:toc}
@@ -30,7 +36,7 @@ reads the file:
 | Section | Type | Read by | Purpose |
 |---|---|---|---|
 | `common` | object | server + client | Shared transport, memory, and delegation settings. |
-| `server` | object | server | Daemon-wide settings (threads, protocols, ports, REST, pNFS...). |
+| `server` | object | server | Daemon-wide settings (threads, REST, metrics, VFS modules) and the protocol servers under `server.protocols`. |
 | `filesystems` | object | server | Named filesystems to create inside memfs, diskfs or cairn before mounting. |
 | `mounts` | object | server | VFS backends to instantiate, keyed by name. |
 | `exports` | object | server | NFS exports. |
@@ -39,8 +45,10 @@ reads the file:
 | `fuse_mounts` | object | server | Local kernel FUSE mounts (Linux only). |
 | `users` | array | server + client | Built-in user accounts (uid/gid, passwords). |
 | `s3_access_keys` | array | server | S3 access/secret key pairs, each bound to a user. |
-| `s3_anon` | object | server | Identity an S3 key with no user binding acts as. |
 | `config` | object | client | Client-library settings (the client's analogue of `server`). |
+
+The server reports any other top-level name as an unknown parameter and
+ignores it.
 
 A typical server config wires a **mount** (a VFS backend) and then publishes it
 through one or more of `exports`, `shares`, and `buckets`. A memfs, diskfs or
@@ -49,7 +57,14 @@ cairn mount names a filesystem declared under `filesystems`:
 ```json
 {
     "common": { "tcp_flavor": "plain" },
-    "server": { "threads": 16, "nfs_enabled": true, "smb_enabled": true, "s3_enabled": true },
+    "server": {
+        "threads": 16,
+        "protocols": {
+            "nfs": { "enabled": true },
+            "smb": { "enabled": true },
+            "s3":  { "enabled": true }
+        }
+    },
     "filesystems": { "data": { "module": "memfs" } },
     "mounts":  { "data": { "module": "memfs", "path": "data" } },
     "exports": { "/nfs":  { "path": "/data" } },
@@ -73,16 +88,16 @@ trailing `iB`/`B`), e.g. `"2M"` or `"1G"`.
 ## `common` (shared)
 
 Honored identically by the server and the client. The delegation keys here take
-**precedence** over the per-side equivalents in `server`/`config`, so this is
-the canonical place to set them.
+**precedence** over the client's equivalents in `config`, and the server reads
+them only from here, so this is the canonical place to set them.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `tcp_flavor` | string | `"plain"` | TCP stream backend: `"plain"` (kernel sockets), `"io_uring"`, or `"xlio"` (Mellanox userspace TCP). |
-| `sync_delegation` | bool | - | Enable the synchronous VFS delegation thread pool. Overrides `server.sync_delegation` / `config.sync_delegation`. |
-| `sync_delegation_threads` | int | - | Size of the synchronous delegation pool. |
-| `async_delegation` | bool | - | Enable the asynchronous VFS delegation thread pool. |
-| `async_delegation_threads` | int | - | Size of the asynchronous delegation pool. |
+| `sync_delegation` | bool | `true` | Enable the synchronous VFS delegation thread pool. Overrides `config.sync_delegation`. |
+| `sync_delegation_threads` | int | `8` (server), `64` (client) | Size of the synchronous delegation pool. |
+| `async_delegation` | bool | `false` | Enable the asynchronous VFS delegation thread pool. |
+| `async_delegation_threads` | int | `8` | Size of the asynchronous delegation pool. |
 | `tls_verify_peer` | bool | `true` | Verify TLS peer certificates; servers require a client certificate. Applies to all libevpl TLS connections in this process, including outbound clients. |
 | `tls_ca_file` | string | libevpl default | PEM CA bundle used for TLS peer verification. |
 | `huge_pages` | bool | libevpl default | Allocate libevpl memory from huge pages. |
@@ -101,46 +116,16 @@ the canonical place to set them.
 
 ### `server` section
 
+Settings of the daemon as a whole. The protocol servers have their own
+blocks, under [`server.protocols`](#serverprotocols).
+
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `threads` | int | `8` | Core event-loop worker threads. |
 | `max_open_files` | int | `65535` | `RLIMIT_NOFILE` the daemon raises itself to. |
-| `sync_delegation` | bool | `true` | Enable the synchronous delegation pool (prefer the `common` key). |
-| `sync_delegation_threads` | int | `8` | Synchronous delegation pool size. |
-| `async_delegation` | bool | `false` | Enable the asynchronous delegation pool. |
-| `async_delegation_threads` | int | `8` | Asynchronous delegation pool size. |
-| `nfs_port` | int | `2049` | NFS (v3/v4) listen port, NFSv4 only with `nfs3_disabled` |
-| `lockmgr_port` | int | `32803` | NLM (NFSv3 lock manager) port. |
-| `rdma` | bool | `false` | Enable NFS-over-RDMA. |
-| `rdma_hostname` | string | - | Address to bind the RDMA listener to. |
-| `rdma_port` | int | `20049` | NFS-over-RDMA listen port. |
-| `external_portmap` | bool | `false` | Register with an external `rpcbind`/portmap instead of the built-in one. |
-| `portmap_hostname` | string | - | Hostname/IP to advertise in portmap registrations. |
-| `nfs4_session_slots` | int | `64` | Max in-flight compounds per NFSv4.1 session. |
-| `nfs4_delegations` | bool | `false` | Hand out NFSv4 read/write delegations. |
-| `nfs4_lease_time` | int (s) | `90` | NFSv4 lease duration. |
-| `nfs4_grace_time` | int (s) | `180` | NFSv4 grace period after restart (state reclaim window). |
-| `nfs4_node_id` | int | derived | This instance's id (1..65534) in the key space of a shared `kv_module`: every persisted recovery and NSM monitor record is scoped to it, and a restart reloads only its own records. Unset, it is derived by hashing the hostname, the chimera version and the machine id, so it changes whenever any of them does -- in particular on every upgrade -- and the restarted server then finds no records to reclaim from. Pin it on any deployment where NFSv4 recovery or NLM lock reclaim across a restart matters. |
-| `nfs4_courtesy_time` | int (s) | `86400` | How long expired-but-courteous client state is retained. |
-| `nfs_server_scope` | int | `42` | NFSv4.1 `EXCHANGE_ID` server scope. Give independent servers (e.g. an MDS and a co-located DS) distinct values so clients don't coalesce them. |
-| `nfs_max_exports` | int | `4096` | Maximum number of NFS exports that may exist at once (1..65535). Distinct from the export id space, which is always 1..65535; creating an export past this cap fails. |
-| `data_server` | bool | `false` | pNFS data-server mode: bind only the NFSv4 service (no portmap/mount/NLM) so a DS can share a host with its MDS. |
-| `nfs3_disabled` | bool | `false` | NFSv4 only mode, disables NFSv3: bind only the NFSv4 service (no portmap/mount/NLM/NSM). NFSv3 calls get PROG_MISMATCH. Do not combine with `data_server` that clients reach over NFSv3 (a pNFS data server's version defaults to 3).|
-| `fuse_enabled` | bool | `false` | Serve the `fuse_mounts` section as local kernel FUSE mounts. Linux only; the daemon must run as root to issue the mounts. |
-| `fuse_io_uring` | bool | `true` | Carry FUSE requests over io_uring (FUSE-over-io_uring) whenever the kernel offers it: Linux 6.14+ with the `fuse` module's `enable_uring` parameter set. Otherwise, or when `false`, mounts use plain `/dev/fuse` reads and writes. |
 | `kv_module` | string | - | Key-value module used to persist server state. |
-| `nfs3_drc` | bool | `false` | NFSv3 duplicate-request cache: replay the cached reply of a retransmitted non-idempotent op instead of re-executing it. |
-| `nfs3_nsm_persist` | bool | `true` | Persist NSM/statd state (state number and per-host monitor records) in `kv_module` so a restart notifies lock holders and opens the NLM grace window. `false` keeps it in memory even on a persistent store: no reboot notify, no NLM grace. Ignored on `memkv`. Monitor records are scoped to `nfs4_node_id`: leave that derived and an upgrade or a hostname change makes the restart find none, so pin it where reclaim matters. |
-| `nfs3_drc_persist` | bool | `true` | Write the NFSv3 reply cache (`nfs3_drc`) through to `kv_module`. `false` keeps the cache in memory only, which avoids one KV put per cacheable reply at the cost of replays across a restart. Ignored on `memkv`. |
-| `nfs_nsm_name` | string | hostname | Name this server sends as `mon_name` in SM_NOTIFY after a restart. Clients' statd only act on a notify whose name matches the server name they mounted, so behind a load balancer or Kubernetes Service set it to that service name or address. With `nfs3_nsm_persist` false the name is only used by SM_SIMU_CRASH. |
-| `nfs3_nsm_monitor_expiry` | int (s) | `86400` | A persisted NSM monitor record not renewed for this long is dropped at the next restart instead of notified, so a client that is gone for good stops being notified and stops holding the NLM grace window open. A record is rewritten once it is older than half the expiry, checked every quarter of the expiry, while the client holds locks or stays connected; age is measured against the time this node was last known alive, so server downtime does not count. Monitor records written by a release before this format are not reloaded: the first restart after upgrading sends no reboot notify and holds no NLM grace window. Ignored when `nfs3_nsm_persist` is false. |
 | `state_dir` | string | `<prefix>/share/state` | Directory for persisted NFS/SMB state. |
-| `smb_persistent_handles` | bool | `false` | Enable SMB durable/persistent handles (needed for Continuous Availability). |
-| `smb_named_streams` | bool | `false` | Enable SMB named streams (alternate data streams). Honored only on backends that support them, and advertised to clients as `FILE_NAMED_STREAMS` in `FileFsAttributeInformation` only when both hold. |
-| `smb_encryption` | string/int | `"off"` | SMB3 transport encryption: `"off"`/`"disabled"` (0) does not offer it; `"available"` (no integer form) offers it, and each client decides whether to encrypt (Chimera's own SMB client, with `seal=yes`, encrypts only against `"enabled"` or `"required"`); `"enabled"`/`"on"` (1) encrypts every authenticated session that can encrypt; `"required"` (2) also refuses authenticated sessions that cannot. Anonymous sessions are never forced to encrypt. A share's `encrypt_data` requires transport encryption for that share under any mode, so with this off the server still offers encryption when a share sets it. Any other value stops the daemon at startup. |
-| `smb_encryption_ciphers` | array | all four | The ciphers the server may select, by name in either case: `"AES-128-CCM"`, `"AES-128-GCM"`, `"AES-256-CCM"`, `"AES-256-GCM"`. A cipher left out is never selected. Order does not matter: an SMB 3.1.1 client gets the first cipher in its own list that this list allows, and a client with none of them gets no cipher (the negotiate response says so with cipher 0). SMB 3.0 and 3.0.2 have one cipher, AES-128-CCM: without it those clients still connect but cannot encrypt, and `"required"` refuses their sessions; the daemon logs this at startup. An unknown name, or a list that allows no cipher while the server supports encryption (`smb_encryption` not off, or a share with `encrypt_data`), stops the daemon at startup. |
-| `smb_acl_inherited_canonicalize` | bool | `true` | Canonicalize inherited ACLs on SMB. |
-| `smb_replay_pending_windows` | bool | `false` | Answer a replayed durable-v2 CREATE that collides with a still-deferred CREATE the way Windows servers do (`STATUS_ACCESS_DENIED`, and no replay detection while the original waits on a share conflict). The default answers `STATUS_FILE_NOT_AVAILABLE`, which clients retry until the original create completes. MS-SMB2 does not specify this race; the two profiles are mutually exclusive. |
+| `named_streams` | bool | `false` | Enable named streams: SMB named streams (alternate data streams) and NFSv4 named attributes (`OPENATTR`). Honored only on backends that support them, and advertised to SMB clients as `FILE_NAMED_STREAMS` in `FileFsAttributeInformation` only when both hold. |
 | `metrics_port` | int | `9000` | Prometheus metrics port (`/metrics`). Make it distinct when running multiple daemons per host. On Linux the page includes `chimera_thread_cpu_nanoseconds_total{thread}`, the CPU time of each worker thread (`chm_core_*`, `chm_sync_*`, `chm_async_*`), read from the kernel when the page is scraped. `rate()` of it is the fraction of a core the thread uses, so a value near 1 marks a saturated worker. |
 | `metrics_hostname` | string | `"0.0.0.0"` | Address the metrics endpoint listens on: an IPv4 or IPv6 literal or a hostname. `"::"` listens on all interfaces for both IPv4 and IPv6 where the kernel allows it. The endpoint is plain HTTP with no authentication, so set `"127.0.0.1"` or `"::1"` when only a local collector scrapes it. |
 | `rest_http_port` | int | - | HTTP port for the REST admin API. Set to enable it (examples use `8080`). |
@@ -150,6 +135,9 @@ the canonical place to set them.
 | `rest_ssl_key` | string | - | TLS private-key path. Auto-generated alongside the cert if unset. |
 | `rest_auth_enabled` | bool | `true` | Require authentication (JWT Bearer token or HTTP Basic credentials) on all `/api/v1/*` endpoints. Set to `false` to disable auth entirely - only safe on a trusted/loopback-only management network. |
 | `soft_fail_bad_req` | bool | `false` | Return a soft error on a malformed REST request instead of dropping the connection. |
+| `vfs` | object | - | VFS modules to load; see [`server.vfs`](#servervfs---loading-vfs-modules). |
+| `smb_auth` | object | - | Winbind domain authentication; see [`server.smb_auth`](#serversmb_auth). |
+| `protocols` | object | - | The NFS, SMB, S3 and FUSE servers; see [`server.protocols`](#serverprotocols). |
 
 See [Advanced and testing options](#advanced-and-testing-options) for a small set
 of keys that exist for development and benchmarking and should not be used on a
@@ -157,56 +145,18 @@ production server.
 
 #### `server.smb_auth`
 
-Domain-authentication backends for SMB.
+Winbind domain authentication for SMB. The Kerberos keys are settings of the
+SMB server and sit in [`server.protocols.smb.auth`](#serverprotocolssmbauth).
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `winbind_enabled` | bool | `false` | Authenticate via Winbind (domain-joined). |
 | `winbind_domain` | string | - | Winbind domain name. |
-| `kerberos_enabled` | bool | `false` | Enable Kerberos authentication. |
-| `kerberos_keytab` | string | - | Path to the Kerberos keytab. |
-| `kerberos_realm` | string | - | Kerberos realm. |
-| `kerberos_anonymous_fallback` | bool | `false` | Serve an authenticated Kerberos principal as uid/gid 65534 when `winbind_enabled` is off. Off, a Kerberos logon without winbind is refused with `NT_STATUS_LOGON_FAILURE`. Ignored when `winbind_enabled` is set. |
 
 Winbind and Kerberos both require setup outside chimera (a domain join, a
 keytab, and NSS pointed at winbind). See
 [SMB Domain Authentication](smb-domain-auth) for worked procedures against
 Active Directory and against an OpenLDAP directory with the Samba schema.
-
-#### `server.smb_multichannel`
-
-An **array** of NIC descriptors advertised to SMB clients for multichannel.
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `address` | string | required | Interface address/IP (IPv4 or IPv6). |
-| `speed` | int | required | Link speed in **Gbps**, 1 to 1000000 (e.g. `100` for 100 GbE, `10` for 10 GbE); reported to clients as bits per second. Values above 1600 are logged at startup as a likely Mbps figure. |
-| `rss` | bool | `false` | Advertise this NIC as RSS-capable (`RSS_CAPABLE` in `FSCTL_QUERY_NETWORK_INTERFACE_INFO`). A Windows client without RDMA opens several TCP connections only to an RSS- or RDMA-capable address, so set this to use multichannel over a single NIC. Chimera already spreads those connections across its core threads; the flag only changes what is advertised. |
-| `rdma` | bool | `false` | Advertise this NIC as RDMA-capable and listen for SMB Direct. Independent of `rss`; set both so an RDMA client uses SMB Direct while a TCP-only client falls back to RSS. |
-
-At most 16 interfaces may be listed. Example:
-
-```json
-"smb_multichannel": [
-    { "address": "192.0.2.10", "speed": 100, "rss": true, "rdma": false }
-]
-```
-
-#### `server.pnfs`
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `enabled` | bool | `false` | Act as a pNFS metadata server (MDS). |
-| `data_servers` | array | `[]` | Data-server descriptors (below). |
-
-Each entry of `data_servers`:
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `netid` | string | - | Transport: `"tcp"`, `"tcp6"`, `"rdma"`, or `"rdma6"`. |
-| `uaddr` | string | required | Data server address as `host` or `host:port`. |
-| `backing_path` | string | required | Chimera VFS path (an `nfs`-module mount) the MDS uses to create backing files on the DS. |
-| `version` | int/string | `3` | NFS version clients use to reach the DS: `3`, `4`, `"4.0"`, or `"4.1"`. |
 
 #### `server.vfs` - loading VFS modules
 
@@ -222,13 +172,15 @@ module) is registered here, keyed by module name, before it can be used in
 `mounts`:
 
 ```json
-"server": {
-    "vfs": {
-        "cairn": {
-            "config": { "path": "/var/lib/chimera/cairn" }
-        },
-        "vendorfs": {
-            "path": "/opt/vendor/lib/vfs_vendorfs.so"
+{
+    "server": {
+        "vfs": {
+            "cairn": {
+                "config": { "path": "/var/lib/chimera/cairn" }
+            },
+            "vendorfs": {
+                "path": "/opt/vendor/lib/vfs_vendorfs.so"
+            }
         }
     }
 }
@@ -238,6 +190,408 @@ module) is registered here, keyed by module name, before it can be used in
 |---|---|---|
 | `path` | string | Optional path to the module's `.so`, for a module outside the module directory. |
 | `config` | object | Module-specific options passed to the module at init (see [VFS module options](#vfs-module-options)). |
+
+Any other key in a module's entry is logged as
+`config: server.vfs.<module>.<key>: unknown parameter` and ignored; the module
+is still loaded.
+
+### `server.protocols`
+
+Each protocol server has its own block under `server.protocols`: `nfs`,
+`smb`, `s3` and `fuse`, and serves only when its `enabled` key is `true`
+(every protocol defaults to off; the ports keep their customary defaults and
+matter only once the protocol is enabled). A setting sits at the most
+specific level where it has meaning: a setting of the whole NFS server sits in
+`nfs`, one that only NFSv3 uses, together with the MOUNT, NLM, NSM and
+portmap services that NFSv3 brings, sits in `nfs.versions.3`, and one that
+only NFSv4 uses sits in `nfs.versions.4`; a setting shared by several
+protocols, such as `named_streams`, stays in `server`. `versions` holds only
+the blocks `"3"` and `"4"`, with no per-minor-version blocks. The shape:
+
+```json
+{
+    "server": {
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "port": 2049,
+                "auth": { "kerberos_enabled": false },
+                "versions": {
+                    "3": { "enabled": true, "drc": true },
+                    "4": { "lease_time": 90, "pnfs": { "enabled": false } }
+                }
+            },
+            "smb": {
+                "enabled": true,
+                "encryption": "available",
+                "auth": { "kerberos_enabled": false }
+            },
+            "s3": { "enabled": true, "anon": { "uid": 65534, "gid": 65534 } },
+            "fuse": { "enabled": false }
+        }
+    }
+}
+```
+
+#### `server.protocols.nfs`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Serve NFS (NFSv3 and NFSv4, see `versions`) and the `exports` section. A config with `exports` and NFS off fails startup. |
+| `port` | int | `2049` | NFS (v3/v4) listen port, NFSv4 only with `versions.3.enabled` false. |
+| `rdma` | bool | `false` | Enable NFS-over-RDMA. |
+| `rdma_hostname` | string | `"0.0.0.0"` | Address to bind the RDMA listener to. |
+| `rdma_port` | int | `20049` | NFS-over-RDMA listen port. |
+| `server_scope` | int | `42` | NFSv4.1 `EXCHANGE_ID` server scope (0..9223372036854775807). Give independent servers (e.g. an MDS and a co-located DS) distinct values so clients don't coalesce them. |
+| `fh_sign` | bool | `true` | Sign NFS file handles so a client cannot forge one. `false` hands out unsigned handles. Any value but a JSON boolean is reported and signing stays on. |
+| `fh_key` | string | - | File-handle signing key: 32 hex characters (128 bits). Unset, the key is read from `state_dir`, or generated and persisted there. Nodes that do not share a `kv_module` must share this key to verify each other's handles. A key of the wrong length or with a non-hex character turns signing off, with an error logged. |
+| `node_id` | int | derived | This instance's id (1..65534) in the key space of a shared `kv_module`: every persisted recovery and NSM monitor record is scoped to it, and a restart reloads only its own records. Unset, it is derived by hashing the hostname, the chimera version and the machine id, so it changes whenever any of them does -- in particular on every upgrade -- and the restarted server then finds no records to reclaim from. Pin it on any deployment where NFSv4 recovery or NLM lock reclaim across a restart matters. Unrelated to `CHIMERA_NODE_ID` (the client ID grant), despite the name. |
+| `max_exports` | int | `4096` | Maximum number of NFS exports that may exist at once (1..65535). Distinct from the export id space, which is always 1..65535; creating an export past this cap fails. Any other value stops the daemon at startup. |
+| `data_server` | bool | `false` | pNFS data-server mode: bind only the NFSv4 service (no portmap/mount/NLM) so a DS can share a host with its MDS. |
+| `auth` | object | - | RPCSEC_GSS Kerberos; see [below](#serverprotocolsnfsauth). |
+| `versions` | object | - | Per-version settings, in the blocks `"3"` and `"4"`. |
+
+#### `server.protocols.nfs.auth`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `kerberos_enabled` | bool | `false` | Accept RPCSEC_GSS Kerberos (`krb5`, `krb5i`, `krb5p`) from NFS clients; an export's `sec` list decides which flavors it takes. Startup aborts when the keytab cannot be registered or the build has no GSSAPI provider. |
+| `kerberos_keytab` | string | - | Keytab used to accept Kerberos contexts. If unset, the default keytab (`KRB5_KTNAME`) applies. |
+
+#### `server.protocols.nfs.versions.3`
+
+NFSv3 and the MOUNT, NLM (lock manager), NSM (statd) and portmap services
+that come with it.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `true` | `false` is NFSv4 only mode: bind only the NFSv4 service (no portmap/mount/NLM/NSM), and NFSv3 calls get PROG_MISMATCH; the other keys of this block are then ignored. With NFSv4 not offered either (no client ID grant) there is nothing to serve and startup fails. Do not set it to `false` on a `data_server` that clients reach over NFSv3 (a pNFS data server's version defaults to 3). Any value but a JSON boolean stops the daemon at startup. |
+| `drc` | bool | `false` | NFSv3 duplicate-request cache: replay the cached reply of a retransmitted non-idempotent op instead of re-executing it. |
+| `drc_persist` | bool | `true` | Write the NFSv3 reply cache (`drc`) through to `kv_module`. `false` keeps the cache in memory only, which avoids one KV put per cacheable reply at the cost of replays across a restart. Ignored on `memkv`. |
+| `nsm_persist` | bool | `true` | Persist NSM/statd state (state number and per-host monitor records) in `kv_module` so a restart notifies lock holders and opens the NLM grace window. `false` keeps it in memory even on a persistent store: no reboot notify, no NLM grace. Ignored on `memkv`. Monitor records are scoped to `server.protocols.nfs.node_id`: leave that derived and an upgrade or a hostname change makes the restart find none, so pin it where reclaim matters. |
+| `nsm_name` | string | hostname | Name this server sends as `mon_name` in SM_NOTIFY after a restart. Clients' statd only act on a notify whose name matches the server name they mounted, so behind a load balancer or Kubernetes Service set it to that service name or address. With `nsm_persist` false the name is only used by SM_SIMU_CRASH. |
+| `nsm_monitor_expiry` | int (s) | `86400` | A persisted NSM monitor record not renewed for this long (1..2147483647) is dropped at the next restart instead of notified, so a client that is gone for good stops being notified and stops holding the NLM grace window open. A record is rewritten once it is older than half the expiry, checked every quarter of the expiry, while the client holds locks or stays connected; age is measured against the time this node was last known alive, so server downtime does not count. Monitor records written by a release before this format are not reloaded: the first restart after upgrading sends no reboot notify and holds no NLM grace window. Ignored when `nsm_persist` is false. |
+| `mount_port` | int | `20048` | MOUNT protocol listen port. |
+| `lockmgr_port` | int | `32803` | NLM (NFSv3 lock manager) port. |
+| `external_portmap` | bool | `false` | Register with an external `rpcbind`/portmap instead of the built-in one. |
+| `portmap_hostname` | string | - | Hostname/IP to advertise in portmap registrations. Ignored with `external_portmap`. |
+| `portmap_port` | int | `111` | Listen port of the built-in portmap/rpcbind service (not used with `external_portmap`). |
+
+#### `server.protocols.nfs.versions.4`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `lease_time` | int (s) | `90` | NFSv4 lease duration (1..2147483647). |
+| `grace_time` | int (s) | `180` | NFSv4 grace period after restart (state reclaim window), 1..2147483647. |
+| `courtesy_time` | int (s) | `86400` | How long expired-but-courteous client state is retained (1..2147483647). |
+| `delegations` | bool | `false` | Hand out NFSv4 read/write delegations. |
+| `session_slots` | int | `256` | Max in-flight compounds per NFSv4.1 session. |
+| `drc` | bool | `false` | Persist the NFSv4.1 session reply cache: each cached reply is written through to `kv_module` and the server advertises `CREATE_SESSION4_FLAG_PERSIST`, so a client's retransmit of a non-idempotent op replays its cached reply across a server restart. Client recovery records are persisted either way. |
+| `clientid_allocator` | object | - | NFSv4 client ID allocator, for tests or a supervisor that rewrites the file on every start. NFSv4 needs a client ID grant; see [NFSv4 client ID grant](#nfsv4-client-id-grant). A value that is not an object, or one longer than 4095 bytes as text, stops the daemon at startup. |
+| `pnfs` | object | - | pNFS metadata-server settings; see [below](#serverprotocolsnfsversions4pnfs). |
+
+#### `server.protocols.nfs.versions.4.pnfs`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Act as a pNFS metadata server (MDS). |
+| `data_servers` | array | `[]` | Data-server descriptors (below). |
+
+Each entry of `data_servers`:
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `tcp` | string | required | The data server's TCP address handed to clients, as `host` or `host:port` (the port defaults to 2049). |
+| `rdma` | string | - | An additional RDMA address, as `host` or `host:port` (the port defaults to 20049), advertised as the preferred address alongside `tcp`, so RDMA-capable clients use RDMA and others fall back to TCP. |
+| `backing_path` | string | required | Chimera VFS path (an `nfs`-module mount) the MDS uses to create backing files on the DS. |
+| `version` | int/string | `3` | NFS version clients use to reach the DS: `3` or `4` (an integer or a string), `"4.0"`, or `"4.1"`. `4` alone means NFSv4.1. |
+
+A problem with an entry is logged as
+`config: server.protocols.nfs.versions.4.pnfs.data_servers: entry <i>: <text>`.
+An entry without `tcp` or `backing_path`, with an unsupported `version` or
+with a `tcp` address that does not parse is skipped; one whose `rdma` address
+does not parse is kept without the RDMA address; the other entries, and
+startup, go on. Any other key in an entry is logged as
+`config: server.protocols.nfs.versions.4.pnfs.data_servers.<i>.<key>: unknown parameter`
+and stops the daemon, like any unknown key under `server.protocols`.
+
+#### NFSv4 client ID grant
+
+NFSv4 is offered only when this process has been granted a client ID
+namespace, so that client IDs are never reused across restarts or between
+Chimera processes. The grant comes from the process that starts Chimera (the
+supervisor), as three environment variables:
+
+| Variable | Range | Meaning |
+|---|---|---|
+| `CHIMERA_NODE_ID` | 1..1023 | Unique per node in the fleet. Unrelated to `server.protocols.nfs.node_id`. |
+| `CHIMERA_INSTANCE` | 0..15 | Unique per Chimera process on the node. A pNFS data server is a separate process and needs its own (Node ID, Instance). |
+| `CHIMERA_GENERATION` | 1..1048575 | **New on every start**, never repeated for that (Node ID, Instance). Reusing a Generation reissues client IDs that clients still hold. |
+
+All three must be set, as decimal integers. Alternatively
+`server.protocols.nfs.versions.4.clientid_allocator` can hold the same grant
+as an object (`{"schema": 1, "backend": "local", "type": 1, "kwargs":
+{"version": 0, "node_id": N, "instance": I, "generation": G}}`), but its
+Generation is fixed, so use it only for tests or with a supervisor that
+rewrites the file on every start.
+
+| Situation | Result |
+|---|---|
+| Neither the variables nor the object | Chimera starts without NFSv4: clients fall back to NFSv3, the log says "NFSv4 is NOT offered" and the metric `chimera_nfs4_offered` is `0`. |
+| Both the variables and the object | Startup fails. |
+| A partial or invalid grant (a missing or non-decimal variable, an unknown key, Node ID 0) | Startup fails, with the reason logged. |
+
+**Upgrading:** a server upgraded from a release without this requirement
+starts serving NFSv3 only until a grant is supplied. This first grant (Type 1)
+is a proof of concept: making a fresh Generation on every start is the
+supervisor's job. See `docs/design/nfs4_clientid_allocator.md`.
+
+#### `server.protocols.smb`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Serve SMB and the `shares` section. A config with `shares` and SMB off fails startup. |
+| `port` | int | `445` | SMB listen port. |
+| `min_dialect` | string | `"2.0.2"` | Lowest SMB dialect offered: `"2.0.2"`, `"2.1"`, `"3.0"`, `"3.0.2"` or `"3.1.1"`. Every dialect from it up to 3.1.1 is offered. Any other value stops the daemon at startup. |
+| `encryption` | string | `"off"` | SMB3 transport encryption: `"off"` does not offer it; `"available"` offers it, and each client decides whether to encrypt (Chimera's own SMB client, with `seal=yes`, encrypts only against `"enabled"` or `"required"`); `"enabled"` encrypts every authenticated session that can encrypt; `"required"` also refuses authenticated sessions that cannot. Anonymous sessions are never forced to encrypt. A share's `encrypt_data` requires transport encryption for that share under any mode, so with this off the server still offers encryption when a share sets it. Any other value stops the daemon at startup. |
+| `encryption_ciphers` | array | all four | The ciphers the server may select, by name in either case: `"AES-128-CCM"`, `"AES-128-GCM"`, `"AES-256-CCM"`, `"AES-256-GCM"`. A cipher left out is never selected. Order does not matter: an SMB 3.1.1 client gets the first cipher in its own list that this list allows, and a client with none of them gets no cipher (the negotiate response says so with cipher 0). SMB 3.0 and 3.0.2 have one cipher, AES-128-CCM: without it those clients still connect but cannot encrypt, and `"required"` refuses their sessions; the daemon logs this at startup. An unknown name, a value that is not an array, or a list that allows no cipher while the server supports encryption (`encryption` not off, or a share with `encrypt_data`), stops the daemon at startup. |
+| `compression` | bool | `false` | Offer SMB3 transport compression; it is used when the client opts in. |
+| `leases` | bool | `false` | Grant SMB2 leases. Off, a lease request is answered with lease state NONE: clients run uncached and no lease break can stall a conflicting open. |
+| `oplocks` | bool | `false` | Grant legacy SMB oplocks. Off, an oplock request is answered with `OPLOCK_LEVEL_NONE`. |
+| `directory_leases` | bool | `false` | Advertise `SMB2_GLOBAL_CAP_DIRECTORY_LEASING` and grant read/handle leases on directory opens (SMB 3.0 and later, version 2 lease requests only). |
+| `persistent_handles` | bool | `false` | Enable SMB durable/persistent handles (needed for Continuous Availability). |
+| `acl_inherited_canonicalize` | bool | `true` | Canonicalize inherited ACLs on SMB. |
+| `replay_pending_windows` | bool | `false` | Answer a replayed durable-v2 CREATE that collides with a still-deferred CREATE the way Windows servers do (`STATUS_ACCESS_DENIED`, and no replay detection while the original waits on a share conflict). The default answers `STATUS_FILE_NOT_AVAILABLE`, which clients retry until the original create completes. MS-SMB2 does not specify this race; the two profiles are mutually exclusive. |
+| `max_async_credits` | int | `512` | Per-connection ceiling on outstanding asynchronous (`STATUS_PENDING`) operations. A blocking named-pipe READ, a CHANGE_NOTIFY and an LSARPC lookup waiting on the identity resolver go asynchronous until the connection holds one less than this many; past that the READ and the CHANGE_NOTIFY are refused with `STATUS_INSUFFICIENT_RESOURCES` and the lookup is answered from the caches. |
+| `fs_physical_bytes_per_sector` | int | `4096` | Physical sector size, in bytes, reported in `FileFsSectorSizeInformation` (0..4294967295). |
+| `fs_sector_size_flags` | int | `3` | `Flags` reported in `FileFsSectorSizeInformation` (0..4294967295). The default sets `SSINFO_FLAGS_ALIGNED_DEVICE` (1) and `SSINFO_FLAGS_PARTITION_ALIGNED_ON_DEVICE` (2). |
+| `multichannel` | array | - | Network interfaces advertised for multichannel; see [below](#serverprotocolssmbmultichannel). |
+| `auth` | object | - | Kerberos authentication; see [below](#serverprotocolssmbauth). |
+
+#### `server.protocols.smb.auth`
+
+Kerberos authentication for SMB. Winbind is configured in
+[`server.smb_auth`](#serversmb_auth).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `kerberos_enabled` | bool | `false` | Enable Kerberos authentication. |
+| `kerberos_keytab` | string | - | Path to the Kerberos keytab. |
+| `kerberos_realm` | string | - | Kerberos realm. |
+| `kerberos_anonymous_fallback` | bool | `false` | Serve an authenticated Kerberos principal as uid/gid 65534 when `server.smb_auth.winbind_enabled` is off. Off, a Kerberos logon without winbind is refused with `NT_STATUS_LOGON_FAILURE`. Ignored when `server.smb_auth.winbind_enabled` is set. |
+
+#### `server.protocols.smb.multichannel`
+
+An **array** of NIC descriptors advertised to SMB clients for multichannel.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `address` | string | required | Interface address/IP (IPv4 or IPv6). |
+| `speed` | int | required | Link speed in **Gbps**, 1 to 1000000 (e.g. `100` for 100 GbE, `10` for 10 GbE); reported to clients as bits per second. Values above 1600 are logged at startup as a likely Mbps figure. |
+| `rss` | bool | `false` | Advertise this NIC as RSS-capable (`RSS_CAPABLE` in `FSCTL_QUERY_NETWORK_INTERFACE_INFO`). A Windows client without RDMA opens several TCP connections only to an RSS- or RDMA-capable address, so set this to use multichannel over a single NIC. Chimera already spreads those connections across its core threads; the flag only changes what is advertised. |
+| `rdma` | bool | `false` | Advertise this NIC as RDMA-capable and listen for SMB Direct. Independent of `rss`; set both so an RDMA client uses SMB Direct while a TCP-only client falls back to RSS. |
+
+At most 16 interfaces may be listed; a longer list stops the daemon at
+startup. So does a value that is not an array of objects, and an entry whose
+`address` or `speed` is missing or invalid, or whose `rss` or `rdma` is not a
+boolean; a missing `rss` or `rdma` is `false`. Any other key in an entry is
+logged as `config: server.protocols.smb.multichannel.<i>.<key>: unknown parameter`
+and stops the daemon, like any unknown key under `server.protocols`. Example:
+
+```json
+{
+    "server": {
+        "protocols": {
+            "smb": {
+                "multichannel": [
+                    { "address": "192.0.2.10", "speed": 100, "rss": true, "rdma": false }
+                ]
+            }
+        }
+    }
+}
+```
+
+#### `server.protocols.s3`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Serve S3 and the `buckets` section. A config with `buckets` and S3 off fails startup. |
+| `port` | int | `5000` | S3 listen port. |
+| `bucket_root` | string | first mount | VFS path under which a runtime `CreateBucket` creates the new bucket's directory. Unset, the first entry of `mounts` (`/<mount-name>`); with neither, runtime bucket creation is disabled. |
+| `anon` | object | nobody/nogroup | Identity an unbound S3 access key acts as (below). |
+
+`anon`:
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `uid` | int | `65534` | POSIX user ID for unbound keys (0..4294967295). |
+| `gid` | int | `65534` | POSIX group ID for unbound keys (0..4294967295). |
+
+#### `server.protocols.fuse`
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Serve the `fuse_mounts` section as local kernel FUSE mounts. Linux only; the daemon must run as root to issue the mounts. |
+| `io_uring` | bool | `true` | Carry FUSE requests over io_uring (FUSE-over-io_uring) whenever the kernel offers it: Linux 6.14+ with the `fuse` module's `enable_uring` parameter set. Otherwise, or when `false`, mounts use plain `/dev/fuse` reads and writes. |
+
+### Invalid parameters
+
+These rules apply to the `server` section and everything under it, and to the
+names of the top-level sections. Each problem is logged as one error line,
+`config: <path>: <text>`, where `<path>` is the dotted path from the top of
+the file, for example:
+
+```
+config: server.protocols.nfs.versions.4.leas_time: unknown parameter
+config: server.protocols.nfs.versions.4.lease_time: expected an integer, got a string
+config: server.protocols.nfs.node_id: 70000 is out of range 1..65534
+```
+
+| Case | What happens |
+|---|---|
+| Key has no row in the tables above, outside `server.protocols` | Error line `config: <path>: unknown parameter`; ignored; startup continues. |
+| Key has no row in the tables above, anywhere under `server.protocols` (a `multichannel` interface and a `data_servers` entry included) | Error line `config: <path>: unknown parameter`; the daemon exits with status 1 once the rest of the `server` section and the keys of every `exports` entry have been checked, as for the keys listed below. |
+| Value has the wrong JSON type | Error line naming the path, the type expected and the type found; the default stays; startup continues. |
+| Integer out of range | Error line naming the path, the value and the range; the default stays; startup continues. |
+| A block (`protocols`, a protocol, `versions`, `auth`, ...) is not a JSON object | Treated as a wrong type: one error line for the block; everything inside it stays at its defaults. |
+| Unknown key inside an entry of `server.vfs` | Error line `config: <path>: unknown parameter`, where the path names the entry by module name, for example `server.vfs.cairn.confg`; the key is ignored and the rest of the entry is read as usual; startup continues. An entry of `server.protocols.smb.multichannel` or `server.protocols.nfs.versions.4.pnfs.data_servers` is named by its index from 0, for example `server.protocols.smb.multichannel.0.rmda`, and an unknown key there stops the daemon, as in the row above. |
+| Unknown top-level section name | Error line `config: <name>: unknown parameter`; ignored. |
+
+Every problem in the file is reported, not just the first. A boolean accepts
+only a JSON boolean: `"true"`, `1` or `null` is reported and the default stays
+(for `fh_sign`, signing stays on). An integer accepts only a JSON integer, so
+`90.0` and `"90"` are reported too.
+
+**Keys that stop the daemon.** A bad value in any of these seven is reported
+like any other problem, and then the daemon exits with status 1 once the rest
+of the `server` section and the keys of every `exports` entry have been
+checked, because the fallback would be weaker than what was asked for (a typo
+in a security setting must not leave encryption off):
+
+- `server.protocols.smb.encryption`
+- `server.protocols.smb.encryption_ciphers`
+- `server.protocols.smb.min_dialect`
+- `server.protocols.smb.multichannel`
+- `server.protocols.nfs.max_exports`
+- `server.protocols.nfs.versions.3.enabled`
+- `server.protocols.nfs.versions.4.clientid_allocator`
+
+**Unknown keys under `server.protocols`.** For the same reason, an unknown key
+anywhere under `server.protocols` stops the daemon the same way: a misspelt
+key leaves its setting at the default, so `"encrytpion": "required"` would
+otherwise start with encryption off, and a misspelt `enabled` under
+`versions.3` would leave NFSv3 on. This covers the `protocols` block itself
+(an unknown protocol name), each protocol block, the `auth`, `versions` and
+`pnfs` blocks, the S3 `anon` block, and each `multichannel` interface and
+`data_servers` entry. An unknown key elsewhere in the `server` section, or an
+unknown top-level section name, is still only logged.
+
+**Exports.** An [`exports`](#exports-nfs) entry accepts only the keys `path`,
+`export_id`, `access`, `squash`, `anonuid`, `anongid` and `sec`. Any other
+key is logged as `config: exports.<name>.<key>: unknown parameter` and stops
+the daemon, since ignoring it could bring the export up more openly than
+written (read-write, or unsquashed). The keys of every entry are checked
+together with the `server` section, before a problem in either stops the
+daemon, so one run reports all such keys along with a bad `server` value. The
+values of the accepted keys are checked later, as the exports are created,
+and keep their own messages (for example
+`Invalid export '/nfs' squash value 'yes' (expected none/root/all)`); an
+invalid value also stops the daemon.
+
+**No protocol enabled.** When none of `server.protocols.nfs.enabled`,
+`server.protocols.smb.enabled`, `server.protocols.s3.enabled` and
+`server.protocols.fuse.enabled` is `true`, as in a file still in the old flat
+form, the daemon logs one line:
+`No protocol is enabled: set server.protocols.<nfs|smb|s3|fuse>.enabled to serve`.
+A file that declares no `shares`, `exports`, `buckets` or `fuse_mounts` then
+starts and serves nothing. A file that declares any of them stops the daemon:
+each protocol is off by default, so the first such section that is checked
+fails with `Config declares SMB shares but server.protocols.smb.enabled is false`
+or its NFS (exports), S3 (buckets) or FUSE (FUSE mounts) form. An old-form
+`exports` entry that uses `options`, `root_squash`, `all_squash` or
+`no_root_squash` stops the daemon even earlier, as an unknown export key.
+
+### Renamed and removed keys
+
+Earlier releases read the keys and values below; none of them is read any
+more. An old key, if present, is reported as an unknown parameter like any
+other stray key: logged only at its old place in the `server` section or at
+the top level, and stopping the daemon where it falls under
+`server.protocols` (an old key inside a `data_servers` entry, or an old name
+written inside a new block). The last rows say what happens to the old values
+and to the old keys of an `exports` entry. An old-form file that declares
+shares, exports, buckets or FUSE mounts does not start; see "No protocol
+enabled" under [Invalid parameters](#invalid-parameters). This table is the
+only place the old names appear.
+
+| Old key | New path, or removed |
+|---|---|
+| `server.nfs_enabled` | `server.protocols.nfs.enabled` |
+| `server.nfs_port` | `server.protocols.nfs.port` |
+| `server.nfs_max_exports` | `server.protocols.nfs.max_exports` |
+| `server.nfs_server_scope` | `server.protocols.nfs.server_scope` |
+| `server.nfs_fh_sign` | `server.protocols.nfs.fh_sign` |
+| `server.nfs_fh_key` | `server.protocols.nfs.fh_key` |
+| `server.nfs4_node_id` | `server.protocols.nfs.node_id` |
+| `server.data_server` | `server.protocols.nfs.data_server` |
+| `server.rdma` | `server.protocols.nfs.rdma` |
+| `server.rdma_hostname` | `server.protocols.nfs.rdma_hostname` |
+| `server.rdma_port` | `server.protocols.nfs.rdma_port` |
+| `server.nfs_auth` (`kerberos_enabled`, `kerberos_keytab`) | `server.protocols.nfs.auth` (same contents) |
+| `server.nfs3_disabled` | `server.protocols.nfs.versions.3.enabled`, inverted: `"nfs3_disabled": true` becomes `"enabled": false` |
+| `server.nfs3_drc` | `server.protocols.nfs.versions.3.drc` |
+| `server.nfs3_drc_persist` | `server.protocols.nfs.versions.3.drc_persist` |
+| `server.nfs3_nsm_persist` | `server.protocols.nfs.versions.3.nsm_persist` |
+| `server.nfs3_nsm_monitor_expiry` | `server.protocols.nfs.versions.3.nsm_monitor_expiry` |
+| `server.nfs_nsm_name` | `server.protocols.nfs.versions.3.nsm_name` |
+| `server.mount_port` | `server.protocols.nfs.versions.3.mount_port` |
+| `server.lockmgr_port` | `server.protocols.nfs.versions.3.lockmgr_port` |
+| `server.external_portmap` | `server.protocols.nfs.versions.3.external_portmap` |
+| `server.portmap_hostname` | `server.protocols.nfs.versions.3.portmap_hostname` |
+| `server.portmap_port` | `server.protocols.nfs.versions.3.portmap_port` |
+| `server.nfs4_lease_time` | `server.protocols.nfs.versions.4.lease_time` |
+| `server.nfs4_grace_time` | `server.protocols.nfs.versions.4.grace_time` |
+| `server.nfs4_courtesy_time` | `server.protocols.nfs.versions.4.courtesy_time` |
+| `server.nfs4_delegations` | `server.protocols.nfs.versions.4.delegations` |
+| `server.nfs4_session_slots` | `server.protocols.nfs.versions.4.session_slots` |
+| `server.nfs4_drc` | `server.protocols.nfs.versions.4.drc` |
+| `server.nfs4_clientid_allocator` | `server.protocols.nfs.versions.4.clientid_allocator` (same contents) |
+| `server.pnfs` | `server.protocols.nfs.versions.4.pnfs` (same contents) |
+| `server.pnfs.data_servers[].netid`, `.uaddr` (documented, never read) | `tcp` and `rdma` in each `server.protocols.nfs.versions.4.pnfs.data_servers` entry; each old key is reported as an unknown parameter and stops the daemon |
+| `server.smb_enabled` | `server.protocols.smb.enabled` |
+| `server.smb_port` | `server.protocols.smb.port` |
+| `server.smb_min_dialect` | `server.protocols.smb.min_dialect` |
+| `server.smb_encryption` | `server.protocols.smb.encryption` |
+| `server.smb_encryption_ciphers` | `server.protocols.smb.encryption_ciphers` |
+| `server.smb_compression` | `server.protocols.smb.compression` |
+| `server.smb_leases` | `server.protocols.smb.leases` |
+| `server.smb_oplocks` | `server.protocols.smb.oplocks` |
+| `server.smb_directory_leases` | `server.protocols.smb.directory_leases` |
+| `server.smb_persistent_handles` | `server.protocols.smb.persistent_handles` |
+| `server.smb_acl_inherited_canonicalize` | `server.protocols.smb.acl_inherited_canonicalize` |
+| `server.smb_replay_pending_windows` | `server.protocols.smb.replay_pending_windows` |
+| `server.smb2_max_async_credits` | `server.protocols.smb.max_async_credits` |
+| `server.smb_fs_physical_bytes_per_sector` | `server.protocols.smb.fs_physical_bytes_per_sector` |
+| `server.smb_fs_sector_size_flags` | `server.protocols.smb.fs_sector_size_flags` |
+| `server.smb_multichannel` | `server.protocols.smb.multichannel` (same contents) |
+| `server.smb_auth.kerberos_enabled` | `server.protocols.smb.auth.kerberos_enabled` |
+| `server.smb_auth.kerberos_keytab` | `server.protocols.smb.auth.kerberos_keytab` |
+| `server.smb_auth.kerberos_realm` | `server.protocols.smb.auth.kerberos_realm` |
+| `server.smb_auth.kerberos_anonymous_fallback` | `server.protocols.smb.auth.kerberos_anonymous_fallback` |
+| `server.smb_named_streams` | `server.named_streams` (it also gates NFSv4 named attributes) |
+| `server.s3_enabled` | `server.protocols.s3.enabled` |
+| `server.s3_port` | `server.protocols.s3.port` |
+| `s3_anon` (top level; `uid`, `gid`) | `server.protocols.s3.anon` (same contents) |
+| `s3_bucket_root` (top level) | `server.protocols.s3.bucket_root` |
+| `server.fuse_enabled` | `server.protocols.fuse.enabled` |
+| `server.fuse_io_uring` | `server.protocols.fuse.io_uring` |
+| `server.sync_delegation`, `server.sync_delegation_threads`, `server.async_delegation`, `server.async_delegation_threads` | Removed: set them in [`common`](#common-shared). |
+| `root_squash`, `no_root_squash`, `all_squash` (keys of an `exports` entry) | Removed: use `squash`. Each now stops the daemon as an unknown export key. |
+| `"root_squash"`, `"no_root_squash"`, `"all_squash"` (values of `squash`) | Removed: use `"root"`, `"none"`, `"all"`. Each now stops the daemon as an invalid `squash` value. |
+| `options` (key of an `exports` entry) | Removed: use `access`. It stops the daemon as an unknown export key, like any other. |
+| `encryption` as a boolean, as an integer 0-2, or as `"on"` or `"disabled"` | Removed: use `"off"`, `"available"`, `"enabled"` or `"required"`. Each now stops the daemon as an invalid value. |
+| `compression` as an integer 0/1 | Removed: a boolean only. An integer is reported as the wrong type and compression stays off. |
 
 ### `filesystems`
 
@@ -254,8 +608,10 @@ in the config permanently.
 | `options` | string | - | Module-specific creation options. |
 
 ```json
-"filesystems": { "fs0": { "module": "memfs" } },
-"mounts":      { "data": { "module": "memfs", "path": "fs0" } }
+{
+    "filesystems": { "fs0": { "module": "memfs" } },
+    "mounts":      { "data": { "module": "memfs", "path": "fs0" } }
+}
 ```
 
 A filesystem name is scoped to its module. A `memfs` filesystem and a `diskfs`
@@ -311,9 +667,8 @@ tree instead; its intermediate directories are real and walkable.
 |---|---|---|---|
 | `path` | string | required | VFS path to export; a missing or non-string value fails startup. |
 | `export_id` | int | auto | Stable id (1..65535) embedded in every NFS file handle minted for this export; auto-assigned when omitted. Clustered servers exporting the same directory must pin the same id so file handles stay valid across failover. Startup fails on an out-of-range or already-used id. |
-| `access` | string | `"rw"` | Access mode, `"ro"` or `"rw"`; any other value fails startup. (Renamed from `options`; the old key is rejected at startup.) |
-| `squash` | string | `"none"` | Credential squashing policy: `"none"` (aka `"no_root_squash"`), `"root"` (aka `"root_squash"`), or `"all"` (aka `"all_squash"`); any other value fails startup. |
-| `root_squash` / `no_root_squash` / `all_squash` | bool | - | Boolean aliases for `squash`; an explicit `squash` string takes precedence. |
+| `access` | string | `"rw"` | Access mode, `"ro"` or `"rw"`; any other value fails startup. |
+| `squash` | string | `"none"` | Credential squashing policy: `"none"`, `"root"`, or `"all"`, in either case; any other value fails startup. |
 | `anonuid` | int | `65534` | Anonymous uid that squashed callers are mapped to (0..4294967295; anything else fails startup). |
 | `anongid` | int | `65534` | Anonymous gid that squashed callers are mapped to (0..4294967295; anything else fails startup). |
 | `sec` | array | any | Allowed RPC security flavors: any of `"sys"` (aka `"auth_sys"`), `"krb5"`, `"krb5i"`, `"krb5p"`. Absent or empty permits any flavor; a non-empty list rejects others (NFSv4: `NFS4ERR_WRONGSEC`). An unknown flavor, non-string entry, or non-array value fails startup (silently dropping one would leave the export open to any flavor). |
@@ -327,22 +682,24 @@ accepts one extra key.
 | Section | Key | Type | Default | Description |
 |---|---|---|---|---|
 | `shares` (SMB) | `path` | string | required | VFS path to share. |
-| `shares` (SMB) | `continuous_availability` | bool | `false` | Advertise SMB Continuous Availability (requires `smb_persistent_handles`). |
+| `shares` (SMB) | `continuous_availability` | bool | `false` | Advertise SMB Continuous Availability (requires `server.protocols.smb.persistent_handles`). |
 | `buckets` (S3) | `path` | string | required | VFS path backing the bucket. |
 
 ### `fuse_mounts`
 
 Local kernel mounts of Chimera namespace paths, served by the daemon speaking
 the FUSE protocol directly against `/dev/fuse`. Linux only, requires
-`"fuse_enabled": true` in `server`, and the daemon must run as root (the mount
+`server.protocols.fuse.enabled`, and the daemon must run as root (the mount
 syscall is issued directly, without a `fusermount` helper). Keyed by the host
 mountpoint directory, which must exist.
 
 ```json
-"server":      { "fuse_enabled": true },
-"filesystems": { "data": { "module": "memfs" } },
-"mounts":      { "data": { "module": "memfs", "path": "data" } },
-"fuse_mounts": { "/mnt/chimera": { "path": "/data", "options": "allow_other" } }
+{
+    "server":      { "protocols": { "fuse": { "enabled": true } } },
+    "filesystems": { "data": { "module": "memfs" } },
+    "mounts":      { "data": { "module": "memfs", "path": "data" } },
+    "fuse_mounts": { "/mnt/chimera": { "path": "/data", "options": "allow_other" } }
+}
 ```
 
 | Key | Type | Default | Description |
@@ -352,11 +709,12 @@ mountpoint directory, which must exist.
 
 Notes:
 
-- With `fuse_io_uring` in effect the kernel keeps one request queue per
-  possible CPU, and every queue needs `uring_depth` entries before the mount
-  switches over. The depth is how many requests callers on one CPU can have
-  in flight before the rest wait in the kernel. Each entry reserves about
-  1 MiB of buffer (the maximum request size), so a mount reserves roughly
+- With `server.protocols.fuse.io_uring` in effect the kernel keeps one
+  request queue per possible CPU, and every queue needs `uring_depth` entries
+  before the mount switches over. The depth is how many requests callers on
+  one CPU can have in flight before the rest wait in the kernel. Each entry
+  reserves about 1 MiB of buffer (the maximum request size), so a mount
+  reserves roughly
   `CPUs x uring_depth` MiB — 768 MiB on a 48-CPU host at the default of 16.
   Pages become resident only as requests fill them (an idle mount costs
   little), but an entry that has carried a large read or write keeps them, so
@@ -459,14 +817,16 @@ protocol. Give two tenants two keys bound to two users and neither can read or
 write the other's buckets.
 
 ```json
-"users": [
-    { "username": "alice", "uid": 1001, "gid": 1001 },
-    { "username": "bob",   "uid": 1002, "gid": 1002 }
-],
-"s3_access_keys": [
-    { "access_key": "AKIAALICE", "secret_key": "...", "username": "alice" },
-    { "access_key": "AKIABOB",   "secret_key": "...", "username": "bob" }
-]
+{
+    "users": [
+        { "username": "alice", "uid": 1001, "gid": 1001 },
+        { "username": "bob",   "uid": 1002, "gid": 1002 }
+    ],
+    "s3_access_keys": [
+        { "access_key": "AKIAALICE", "secret_key": "...", "username": "alice" },
+        { "access_key": "AKIABOB",   "secret_key": "...", "username": "bob" }
+    ]
+}
 ```
 
 `user_id` and `display_name` are S3 identity strings with no POSIX equivalent;
@@ -474,18 +834,10 @@ they name the principal in `GET ?acl` output and nowhere else. Access is decided
 by the uid/gid `username` resolves to, never by these.
 
 A key with no `username` — or one naming a user that does not exist — is
-**unbound**: it acts as the anonymous identity below rather than as root, and is
+**unbound**: it acts as the anonymous identity set in
+[`server.protocols.s3.anon`](#serverprotocolss3) rather than as root, and is
 logged at startup. Such a key authenticates successfully but will be denied
 anything the anonymous user may not do, so bind every key you expect to work.
-
-### `s3_anon`
-
-Identity an unbound S3 access key acts as. Defaults to nobody/nogroup.
-
-| Key | Type | Default | Description |
-|---|---|---|---|
-| `uid` | int | `65534` | POSIX user ID for unbound keys. |
-| `gid` | int | `65534` | POSIX group ID for unbound keys. |
 
 ### S3 access control
 
@@ -526,14 +878,22 @@ an AllUsers READ or WRITE grant when the world bits are set.
     },
     "server": {
         "threads": 16,
-        "nfs_enabled": true,
-        "smb_enabled": true,
-        "s3_enabled": true,
-        "nfs4_delegations": true,
-        "smb_encryption": "enabled",
-        "smb_persistent_handles": true,
         "metrics_port": 9000,
-        "rest_http_port": 8080
+        "rest_http_port": 8080,
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "4": { "delegations": true }
+                }
+            },
+            "smb": {
+                "enabled": true,
+                "encryption": "enabled",
+                "persistent_handles": true
+            },
+            "s3": { "enabled": true }
+        }
     },
     "filesystems": {
         "data": { "module": "memfs" }
@@ -583,8 +943,8 @@ read `server`/`mounts`/`exports`/`shares`/`buckets`.
 | `kv_module` | string | - | Key-value module for client-side state. |
 | `vfs` | object | - | Per-module config, keyed by module name; each value is `{ "path": ..., "config": ... }` (both strings). Used to register/point at VFS modules. |
 
-> The `common.*` delegation keys override the values in `config`, exactly as they
-> override `server` on the daemon side.
+> The `common.*` delegation keys override the values in `config`. The daemon
+> reads its delegation settings from `common` only.
 
 ### Client example
 

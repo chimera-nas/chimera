@@ -90,10 +90,10 @@ chimera_vfs_acl_windows_gate_install(
  * request->acl_windows.saved_set_attr non-NULL marking the normalized state
  * so re-entry falls through.  Applies to ops carrying a set_attr:
  * setattr/fsetattr, open_at (create or truncate), mkdir_at, mknod_at,
- * symlink_at, create_unlinked -- and open_stream (create or truncate),
- * whose set_attr a module applies to the base file -- on a mount with
+ * symlink_at, create_unlinked, on a mount with
  * CHIMERA_VFS_MOUNT_ATTR_WINDOWS_ACL whose set_attr carries an ACL, a uid or
- * a gid.
+ * a gid.  Not open_stream: a module takes only DOS attributes from its
+ * set_attr (see chimera_vfs_open_stream).
  *
  * The op is handed a private copy of the set_attr (and its ACL) in request
  * memory; the caller's buffers are never written, and the completion

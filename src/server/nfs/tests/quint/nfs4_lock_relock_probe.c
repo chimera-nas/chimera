@@ -614,6 +614,26 @@ static const struct cell cells[] = {
         { S_LOCKT, OC, WRITE_LT,    0,    100, NFS4ERR_DENIED, READ_LT,     0,    100 },
         { S_LOCKT, OC, READ_LT,     0,    100, NFS4_OK },
     } },
+    /* A LOCK from another owner is denied by a lock it overlaps, and the
+     * reply names that lock; once A lets go the same LOCK is granted. */
+    { "other-owner-lock-denied", {
+        { S_LOCK,  OA, READ_LT,     0,    100, NFS4_OK },
+        { S_LOCK,  OB, WRITE_LT,    0,    100, NFS4ERR_DENIED, READ_LT,     0,    100 },
+        { S_LOCK,  OB, WRITE_LT,   50,    100, NFS4ERR_DENIED, READ_LT,     0,    100 },
+        { S_LOCKU, OA, READ_LT,     0,    100, NFS4_OK },
+        { S_LOCK,  OB, WRITE_LT,    0,    100, NFS4_OK },
+    } },
+    /* A denied LOCK takes no part of its range: the bytes it asked for past
+     * A's lock stay free for C, and once B's LOCK is granted it names only
+     * B's own range. */
+    { "refused-lock-takes-nothing", {
+        { S_LOCK,  OA, WRITE_LT,    0,    100, NFS4_OK },
+        { S_LOCK,  OB, WRITE_LT,   50,    150, NFS4ERR_DENIED, WRITE_LT,    0,    100 },
+        { S_LOCKT, OC, WRITE_LT,  100,    100, NFS4_OK },
+        { S_LOCKU, OA, WRITE_LT,    0,    100, NFS4_OK },
+        { S_LOCK,  OB, WRITE_LT,   50,    150, NFS4_OK },
+        { S_LOCKT, OC, WRITE_LT,    0,    300, NFS4ERR_DENIED, WRITE_LT,   50,    150 },
+    } },
     /* A downgrade next to a READ lock coalesces with it into one READ lock. */
     { "downgrade-merges-read-neighbour", {
         { S_LOCK,  OA, READ_LT,     0,    100, NFS4_OK },
@@ -719,26 +739,41 @@ describe(
     }
 } /* describe */
 
+/* Deny mode (argv[1] == "deny"): the memfs arbiter refuses every byte-range
+ * grant.  Nothing else in the process holds the bytes, so the local claim core
+ * would grant on its own, and a DENIED here means the LOCK was confirmed with
+ * the backend first.  Projection reverted turns these cells into OK replies.
+ * The arbiter names no holder, so the reply is the whole file as READ_LT.
+ * A refused LOCK leaves no state behind: the next attempt is refused the same
+ * way, and a second owner is refused too. */
+static const struct cell deny_cells[] = {
+    { "backend-refused-lock-is-denied", {
+                { S_LOCK,                           OA, WRITE_LT,    0,    100, NFS4ERR_DENIED, READ_LT, 0, TO_EOF },
+                { S_LOCK,                           OA, WRITE_LT,    0,    100, NFS4ERR_DENIED, READ_LT, 0, TO_EOF },
+                { S_LOCK,                           OB, READ_LT,     0,    100, NFS4ERR_DENIED, READ_LT, 0, TO_EOF },
+            } },
+};
+
 static void
 run_cell(
     struct pc           *pc,
     const struct mbt_fh *root,
+    const struct cell   *c,
     unsigned int         ci)
 {
-    const struct cell *c = &cells[ci];
-    char               fname[32], open_owner[40];
-    char               lock_owner[N_OWNERS][40];
-    char               label[96], want[64], got_desc[64], rng[48];
-    char               buf[512];
-    struct nfs_argop4  ops[3];
-    struct prep        p;
-    struct mbt_fh      fh;
-    struct stateid4    open_sid;
-    struct stateid4    sid[N_OWNERS];
-    int                has_sid[N_OWNERS];
-    int                closed = 0;
-    int                i, w, ok;
-    uint32_t           got;
+    char              fname[32], open_owner[40];
+    char              lock_owner[N_OWNERS][40];
+    char              label[96], want[64], got_desc[64], rng[48];
+    char              buf[512];
+    struct nfs_argop4 ops[3];
+    struct prep       p;
+    struct mbt_fh     fh;
+    struct stateid4   open_sid;
+    struct stateid4   sid[N_OWNERS];
+    int               has_sid[N_OWNERS];
+    int               closed = 0;
+    int               i, w, ok;
+    uint32_t          got;
 
     /* Fresh file and owners per cell: nothing an earlier cell left can
      * coalesce with or conflict with this one. */
@@ -851,16 +886,29 @@ run_cell(
 } /* run_cell */
 
 int
-main(void)
+main(
+    int    argc,
+    char **argv)
 {
     struct mbt_env_opts opts;
     struct mbt_env     *env = malloc(sizeof(*env));
     struct pc           pc;
     struct mbt_fh       root;
+    const struct cell  *table   = cells;
+    size_t              n_cells = sizeof(cells) / sizeof(cells[0]);
+    bool                deny    = argc > 1 && strcmp(argv[1], "deny") == 0;
     unsigned int        i;
 
     setvbuf(stdout, NULL, _IONBF, 0);
     mbt_watchdog_arm(60);
+
+    /* The memfs arbiter reads its knob at module init, so the deny mode must
+     * be set before the environment starts. */
+    if (deny) {
+        setenv("CHIMERA_MEMFS_LEASE_RANGE_DENY", "1", 1);
+        table   = deny_cells;
+        n_cells = sizeof(deny_cells) / sizeof(deny_cells[0]);
+    }
 
     memset(&opts, 0, sizeof(opts));
     opts.module = "memfs";
@@ -900,10 +948,11 @@ main(void)
 
     pc_setup(&pc, env);
 
-    printf("# --- NFSv4 byte-range re-lock (memfs) ---\n");
+    printf("# --- NFSv4 byte-range %s (memfs) ---\n",
+           deny ? "lock refused by the backend" : "re-lock");
 
-    for (i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
-        run_cell(&pc, &root, i);
+    for (i = 0; i < n_cells; i++) {
+        run_cell(&pc, &root, &table[i], i);
     }
 
     mbt_env_stop(env);

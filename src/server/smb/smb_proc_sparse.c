@@ -74,7 +74,7 @@ chimera_smb_set_sparse_getattr_cb(
     }
 
     /* Read-modify-write so the SPARSE toggle preserves the settable DOS bits
-     * (READONLY/HIDDEN/SYSTEM/ARCHIVE). */
+     * (READONLY/HIDDEN/SYSTEM/ARCHIVE/NOT_CONTENT_INDEXED). */
     dos = (attr->va_set_mask & CHIMERA_VFS_ATTR_DOS_ATTRIBUTES) ?
         attr->va_dos_attributes & ~SMB2_FILE_ATTRIBUTE_SPARSE_FILE : 0;
     if (request->ioctl.sp_set_sparse) {

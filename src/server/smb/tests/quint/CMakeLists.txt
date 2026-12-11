@@ -40,7 +40,8 @@ set_tests_properties(chimera/server/smb/mbt/smoke_probe_memfs PROPERTIES
     TIMEOUT 60)
 
 # SMB Direct (MS-SMBD) framing over the in-process datagram transport: reply
-# fragmentation, which no other quick-tier test reaches without RDMA hardware.
+# fragmentation and request reassembly, which no other quick-tier test reaches
+# without RDMA hardware.
 add_executable(smb2_direct_probe smb2_direct_probe.c)
 target_include_directories(smb2_direct_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(smb2_direct_probe chimera_server chimera_metrics)
@@ -61,6 +62,15 @@ set_tests_properties(chimera/server/smb/mbt/direct_probe_memfs_signed311 PROPERT
     LABELS "functional;probe;smb_mbt;memfs"
     TIMEOUT 60)
 
+# The same probe with 256 KiB libevpl buffers, so a request the server
+# reassembles to 1 MiB spans several of them.
+add_test(NAME chimera/server/smb/mbt/direct_probe_memfs_smallbuf
+    COMMAND $<TARGET_FILE:smb2_direct_probe> smallbuf)
+set_tests_properties(chimera/server/smb/mbt/direct_probe_memfs_smallbuf PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_probe_memfs_smallbuf"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 60)
+
 # Hold a backend rename across TREE_DISCONNECT to exercise a completion after
 # the requesting tree has released its share.  The probe embeds memfs to hook
 # its dispatch; ENABLE_EXPORTS lets the server's VFS find that hooked vfs_memfs
@@ -75,6 +85,52 @@ add_test(NAME chimera/server/smb/mbt/rename_disconnect_probe_memfs
     COMMAND $<TARGET_FILE:smb2_rename_disconnect_probe>)
 set_tests_properties(chimera/server/smb/mbt/rename_disconnect_probe_memfs PROPERTIES
     ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_rename_disconnect_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 60)
+
+# A client that disconnects while an SMB Direct READ is held at the backend must
+# not abort the server when the request is released and its RDMA Write is due.
+# The write mode holds a FLUSH ahead of an RDMA WRITE in one compound; the
+# disconnect bumps the connection generation, so the request stops at the
+# generation check in chimera_smb_compound_advance and completes with
+# STATUS_CONNECTION_DISCONNECTED, and the mode only checks that the compound
+# completes and the server keeps serving.  The
+# write_guard and read_guard modes keep the client connected and flag its
+# connection disconnecting while a FLUSH ahead of an RDMA WRITE or READ is held,
+# so the open still resolves and the request reaches the guard in
+# chimera_smb_write or chimera_smb_read, which must end it before any backend I/O.
+add_executable(smb2_direct_disconnect_probe smb2_direct_disconnect_probe.c
+    smb2_direct_disconnect_server.c)
+target_include_directories(smb2_direct_disconnect_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(smb2_direct_disconnect_probe chimera_server chimera_metrics
+    chimera_vfs_memfs_objs evpl chimera_smb)
+set_target_properties(smb2_direct_disconnect_probe PROPERTIES ENABLE_EXPORTS ON)
+
+add_test(NAME chimera/server/smb/mbt/direct_disconnect_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_direct_disconnect_probe>)
+set_tests_properties(chimera/server/smb/mbt/direct_disconnect_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_disconnect_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 60)
+
+add_test(NAME chimera/server/smb/mbt/direct_disconnect_write_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_direct_disconnect_probe> write)
+set_tests_properties(chimera/server/smb/mbt/direct_disconnect_write_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_disconnect_write_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 60)
+
+add_test(NAME chimera/server/smb/mbt/direct_disconnect_write_guard_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_direct_disconnect_probe> write_guard)
+set_tests_properties(chimera/server/smb/mbt/direct_disconnect_write_guard_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_disconnect_write_guard_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 60)
+
+add_test(NAME chimera/server/smb/mbt/direct_disconnect_read_guard_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_direct_disconnect_probe> read_guard)
+set_tests_properties(chimera/server/smb/mbt/direct_disconnect_read_guard_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_direct_disconnect_read_guard_probe_memfs"
     LABELS "functional;probe;smb_mbt;memfs"
     TIMEOUT 60)
 
@@ -187,6 +243,20 @@ if(WBCLIENT_FOUND AND NOT APPLE)
         ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_wire_probe_wbstub"
         LABELS "functional;probe;smb_mbt;memfs"
         TIMEOUT 180)
+
+    # The identity handler against the same stub, without the SMB server: the
+    # handler is called directly.
+    add_executable(wbstub_account_test wbstub_account_test.c wbclient_stub.c)
+    target_include_directories(wbstub_account_test PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${WBCLIENT_INCLUDE_DIRS})
+    target_link_libraries(wbstub_account_test chimera_server chimera_smb chimera_metrics chimera_crypto)
+    set_target_properties(wbstub_account_test PROPERTIES ENABLE_EXPORTS ON)
+
+    add_test(NAME chimera/server/smb/wbstub_account
+        COMMAND $<TARGET_FILE:wbstub_account_test>)
+    set_tests_properties(chimera/server/smb/wbstub_account PROPERTIES
+        LABELS "smb"
+        TIMEOUT 60)
 endif()
 
 # The signed profiles again as a domain user validated through winbind, against
@@ -212,6 +282,51 @@ if(CHIMERA_NETNS_TESTING AND WBCLIENT_FOUND)
             SKIP_RETURN_CODE 77
             TIMEOUT 300)
     endif()
+endif()
+
+# LSARPC probe: MS-LSAT spoken over the "lsarpc" named pipe through both pipe
+# transports (FSCTL_PIPE_TRANSCEIVE, and SMB2 WRITE + READ) by the hand-built
+# client in smb2_lsarpc_wire.h.  The server's NDR code is generated for its own
+# end of the pipe only, so the probe compiles the generated lsarpc_ndr.c too
+# and its self-test checks the client against it; the server library's copy
+# of those symbols is hidden, so it stays bound to itself.  The generated file
+# is a custom-command output of chimera_smb, in the parent directory: mark it
+# GENERATED here and order each probe after chimera_smb, so it exists before
+# it is compiled.
+set_source_files_properties(${NDR_GEN_DIR}/lsarpc_ndr.c PROPERTIES
+    GENERATED TRUE
+    COMPILE_OPTIONS "${CHIMERA_GENERATED_C_OPTIONS}")
+
+add_executable(smb2_lsarpc_probe smb2_lsarpc_probe.c ${NDR_GEN_DIR}/lsarpc_ndr.c)
+target_include_directories(smb2_lsarpc_probe PRIVATE ${CMAKE_SOURCE_DIR}/src ${NDR_GEN_DIR})
+target_link_libraries(smb2_lsarpc_probe chimera_server chimera_metrics chimera_crypto)
+add_dependencies(smb2_lsarpc_probe chimera_smb)
+
+add_test(NAME chimera/server/smb/mbt/lsarpc_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_lsarpc_probe>)
+set_tests_properties(chimera/server/smb/mbt/lsarpc_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_lsarpc_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 180)
+
+# The same probe against wbclient_stub.c, as a domain user the server
+# validates through winbind (see smb2_wire_probe_wbstub above).
+if(WBCLIENT_FOUND AND NOT APPLE)
+    add_executable(smb2_lsarpc_probe_wbstub smb2_lsarpc_probe.c
+        ${NDR_GEN_DIR}/lsarpc_ndr.c wbclient_stub.c)
+    target_compile_definitions(smb2_lsarpc_probe_wbstub PRIVATE SMB2W_WBSTUB=1)
+    target_include_directories(smb2_lsarpc_probe_wbstub PRIVATE
+        ${CMAKE_SOURCE_DIR}/src ${NDR_GEN_DIR} ${WBCLIENT_INCLUDE_DIRS})
+    target_link_libraries(smb2_lsarpc_probe_wbstub chimera_server chimera_metrics chimera_crypto)
+    set_target_properties(smb2_lsarpc_probe_wbstub PROPERTIES ENABLE_EXPORTS ON)
+    add_dependencies(smb2_lsarpc_probe_wbstub chimera_smb)
+
+    add_test(NAME chimera/server/smb/mbt/lsarpc_probe_wbstub
+        COMMAND $<TARGET_FILE:smb2_lsarpc_probe_wbstub> --winbind)
+    set_tests_properties(chimera/server/smb/mbt/lsarpc_probe_wbstub PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_lsarpc_probe_wbstub"
+        LABELS "functional;probe;smb_mbt;memfs"
+        TIMEOUT 180)
 endif()
 
 # FSCTL ground-truth probe: server-side copy, copy-offload tokens, block
@@ -288,6 +403,42 @@ if(CHIMERA_VFS_IO_URING)
         TIMEOUT 120)
 endif()
 
+# Directory-rename probe: a rename must be refused while any child is open,
+# including a child that sits where one readdir pass of the rename's scan for
+# open children ends and the next begins.  A blocking backend (linux, cairn)
+# stages each pass in a fixed-size bounce buffer, so a directory of a few
+# hundred entries takes several passes; memfs lists in one.  The linux tree
+# lives under $CHIMERA_MBT_SCRATCH as for the open-access probe; cairn exits
+# 77 (skip) where it is not built.
+add_executable(smb2_rename_recall_probe smb2_rename_recall_probe.c)
+target_include_directories(smb2_rename_recall_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(smb2_rename_recall_probe chimera_server chimera_metrics chimera_crypto)
+
+add_test(NAME chimera/server/smb/mbt/rename_recall_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_rename_recall_probe>)
+set_tests_properties(chimera/server/smb/mbt/rename_recall_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_rename_recall_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 120)
+
+if(CHIMERA_LINUX)
+    add_test(NAME chimera/server/smb/mbt/rename_recall_probe_linux
+        COMMAND $<TARGET_FILE:smb2_rename_recall_probe> -b linux)
+    set_tests_properties(chimera/server/smb/mbt/rename_recall_probe_linux PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_rename_recall_probe_linux"
+        LABELS "functional;probe;smb_mbt;linux"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120)
+endif()
+
+add_test(NAME chimera/server/smb/mbt/rename_recall_probe_cairn
+    COMMAND $<TARGET_FILE:smb2_rename_recall_probe> -b cairn)
+set_tests_properties(chimera/server/smb/mbt/rename_recall_probe_cairn PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_rename_recall_probe_cairn"
+    LABELS "functional;probe;smb_mbt;cairn"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120)
+
 # Alternate-data-stream (ADS / named stream) probe: the whole named-stream
 # lifecycle the corpus never enables -- CREATE with the file:stream syntax,
 # independent stream WRITE/READ, FILE_STREAM_INFORMATION enumeration, and
@@ -307,6 +458,17 @@ add_test(NAME chimera/server/smb/mbt/stream_probe_memfs
 set_tests_properties(chimera/server/smb/mbt/stream_probe_memfs PROPERTIES
     ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_stream_probe_memfs"
     LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 120)
+
+# The cairn leg: what a stream CREATE does to the file it is added to, which
+# each backend's stream ops decide for themselves.  Exits 77 and is reported
+# as skipped where cairn is not built.
+add_test(NAME chimera/server/smb/mbt/stream_probe_cairn
+    COMMAND $<TARGET_FILE:smb2_stream_probe> cairn)
+set_tests_properties(chimera/server/smb/mbt/stream_probe_cairn PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_stream_probe_cairn"
+    LABELS "functional;probe;smb_mbt;cairn"
+    SKIP_RETURN_CODE 77
     TIMEOUT 120)
 
 # Transport-compression ground-truth probe: the MS-XCA codecs (LZ77, LZNT1,

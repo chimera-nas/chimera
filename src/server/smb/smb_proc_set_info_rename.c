@@ -381,7 +381,8 @@ chimera_smb_set_info_rename_recall_free(struct chimera_smb_request *request)
 } /* chimera_smb_set_info_rename_recall_free */
 
 /* Abandon the rename with ACCESS_DENIED: a contained holder kept its file open
- * across the handle-lease break (or a new open raced the rename). */
+ * across the handle-lease break (or a new open raced the rename), or the
+ * directory handle went away before the scan could check every child. */
 static void
 chimera_smb_set_info_rename_recall_deny(struct chimera_smb_request *request)
 {
@@ -480,7 +481,10 @@ chimera_smb_set_info_rename_recall_readdir_cb(
     struct chimera_smb_rename_recall *rc;
 
     (void) inum;
-    (void) cookie;
+
+    /* Every entry handed over moves the resume point, whether it is kept or
+     * not: the next pass starts after the last entry this one saw. */
+    request->set_info.recall_readdir_cookie = cookie;
 
     if ((namelen == 1 && name[0] == '.') ||
         (namelen == 2 && name[0] == '.' && name[1] == '.')) {
@@ -532,7 +536,21 @@ chimera_smb_set_info_rename_recall_readdir_complete(
     struct chimera_smb_request *request = private_data;
 
     (void) handle;
+    (void) cookie;
     (void) attr;
+
+    if (!request->set_info.open_file->handle) {
+        /* A CLOSE of this open, pipelined behind the rename, cleared the
+         * directory handle while the page was in flight: CLOSE does not wait
+         * for the rename (a CLOSE in the same compound does, as compound
+         * elements run in turn).  Refuse the rename, as
+         * chimera_smb_set_info_rename_recall_scan does when the handle is gone
+         * before a scan starts: without the handle the scan cannot read the
+         * rest of the directory.  Test this before the error branch below,
+         * which would rename unchecked if that page failed. */
+        chimera_smb_set_info_rename_recall_deny(request);
+        return;
+    }
 
     if (error_code != CHIMERA_VFS_OK) {
         /* Could not enumerate (e.g. the dir handle lacks list access): fall back
@@ -543,14 +561,22 @@ chimera_smb_set_info_rename_recall_readdir_complete(
     }
 
     if (!eof) {
-        request->set_info.recall_readdir_cookie = cookie;
+        /* Resume after the last entry the callback saw, not from the cookie
+         * the pass completed with.  A blocking module's pass ends at the first
+         * entry that does not fit the VFS bounce buffer, and the cookie the
+         * module returns then lies past that entry: resuming there would skip
+         * it, and a child open at that point would never be checked.  A pass
+         * that is not at the end has always handed over at least one entry --
+         * an empty bounce buffer takes any entry, and
+         * chimera_smb_set_info_rename_recall_readdir_cb refuses none -- so the
+         * scan always moves forward. */
         chimera_vfs_readdir(
             request->compound->thread->vfs_thread,
             &request->session_handle->session->cred,
             request->set_info.open_file->handle,
             CHIMERA_VFS_ATTR_FH,
             0,
-            cookie,
+            request->set_info.recall_readdir_cookie,
             verifier,
             0,
             NULL, 0,
@@ -585,14 +611,18 @@ chimera_smb_set_info_rename_recall_scan(struct chimera_smb_request *request)
 {
     chimera_smb_set_info_rename_recall_free(request);
 
-    /* The operating connection can disconnect while a child recall is parked
-     * (the peer timed out); its teardown releases open_file->handle.  Abort the
-     * scan cleanly rather than dereferencing a NULL directory handle in readdir
-     * (recall_deny releases the parent handles + the open file and replies). */
+    /* The directory handle can be gone by now: a CLOSE of this open clears
+     * open_file->handle without waiting for the rename, and so does the purge
+     * or expiry of a durable open that a dropped connection left parked while
+     * a child recall was pending.  Abort the scan cleanly rather than
+     * dereferencing a NULL directory handle in readdir (recall_deny releases
+     * the parent handles + the open file and replies). */
     if (!request->set_info.open_file || !request->set_info.open_file->handle) {
         chimera_smb_set_info_rename_recall_deny(request);
         return;
     }
+
+    request->set_info.recall_readdir_cookie = 0;
 
     chimera_vfs_readdir(
         request->compound->thread->vfs_thread,

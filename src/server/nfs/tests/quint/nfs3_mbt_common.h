@@ -21,6 +21,7 @@
  */
 
 #include "common/test_host.h"
+#include "common/rpc2_drain.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,7 @@
 #include "evpl/evpl_rpc2_gss.h"
 
 #include "krb5_local.h"
+#include "common/test_clientid_env.h"
 
 #define MBT_MAX_ENTRIES        512 /* readdir entries copied out per reply */
 #define MBT_NAME_MAX           256
@@ -335,10 +337,10 @@ struct mbt_env_opts {
      * and write chunk paths -- the RDMA framing is genuinely under test here,
      * not emulated away. */
     int             rdma;
-    /* server.portmap_hostname: when set, portmap universal addresses are
-     * built from this host instead of the connection's local address.  The
-     * aux suite uses it to make the uaddr predictable (the inproc local
-     * address is not an IP). */
+    /* server.protocols.nfs.versions.3.portmap_hostname: when set, portmap
+     * universal addresses are built from this host instead of the
+     * connection's local address.  The aux suite uses it to make the uaddr
+     * predictable (the inproc local address is not an IP). */
     const char     *portmap_hostname;
     int             pnfs_num_ds;  /* >0: run as a pNFS metadata server with
                                    * this many in-process data servers */
@@ -403,9 +405,10 @@ struct mbt_env_opts {
      * anything else stands a Kerberos realm up in this process and runs every
      * call under a context established against the server's own acceptor. */
     int             sec;
-    /* server.nfs3_drc: the NFSv3 duplicate-request cache.  Off by default in
-     * the server and here; the DRC suite is the only caller that turns it on.
-     * The NFSv4.0 cache needs no flag -- it is always installed. */
+    /* server.protocols.nfs.versions.3.drc: the NFSv3 duplicate-request cache.
+     * Off by default in the server and here; the DRC suite is the only caller
+     * that turns it on.  The NFSv4.0 cache needs no flag -- it is always
+     * installed. */
     int             nfs3_drc;
 };
 
@@ -423,6 +426,11 @@ struct mbt_env {
      * every other suite. */
     struct evpl_http_agent      *rest_agent;
     const char                  *module; /* backend for mkfs/mount/rmfs */
+    int                          ext_module; /* module is an external VFS
+                                              * module (--backend ext) */
+    const char                  *ext_path;   /* its shared object, or NULL */
+    const char                  *ext_config; /* its config JSON, or NULL */
+    const char                  *ext_mount;  /* mount path template */
 
     int                          rdma;   /* NFS carried over RPC-over-RDMA */
 
@@ -583,13 +591,14 @@ mbt_module_is_passthrough(const char *module)
 /*
  * Bring up one in-process pNFS data server.
  *
- * A DS is a whole second chimera server living in this process: nfs_enabled,
+ * A DS is a whole second chimera server living in this process: NFS enabled,
  * inproc, and in data_server mode so it binds only the NFSv4 service (no
  * mountd/portmap/NLM) and can therefore share the process with the MDS -- the
  * inproc registry keys services by port, exactly as a host does, so the MDS's
- * 2049/20048 and each DS's 12050+i coexist.  nfs_server_scope is distinct from
- * the MDS's for the same reason the split KVM topology gives its DS a distinct
- * scope: a real client keys server identity on it.
+ * 2049/20048 and each DS's 12050+i coexist.  Its server scope
+ * (server.protocols.nfs.server_scope) is distinct from the MDS's for the same
+ * reason the split KVM topology gives its DS a distinct scope: a real client
+ * keys server identity on it.
  *
  * The DS exports "/ds_export"; the MDS mounts that through the nfs client
  * module and creates one backing file per pNFS file under it.
@@ -872,6 +881,9 @@ mbt_pnfs_ds_start(
     chimera_server_config_set_state_dir(config, dir);
     chimera_server_config_set_tcp_flavor(config, CHIMERA_TCP_FLAVOR_INPROC);
     chimera_server_config_set_nfs_enabled(config, 1);
+    /* Stand-in supervisor grant.  Each data server is its own Chimera
+     * process in the design and needs its own (Node ID, Instance): 1..4. */
+    chimera_test_clientid_env_as(1, 1 + idx);
     chimera_server_config_set_nfs_port(config, MBT_DS_PORT_BASE + idx);
     chimera_server_config_set_nfs_data_server(config, 1);
     chimera_server_config_set_nfs_server_scope(config, 43 + idx);
@@ -941,6 +953,9 @@ mbt_pnfs_proxy_start(struct mbt_env *env)
     chimera_server_config_set_state_dir(config, dir);
     chimera_server_config_set_tcp_flavor(config, CHIMERA_TCP_FLAVOR_INPROC);
     chimera_server_config_set_nfs_enabled(config, 1);
+    /* Stand-in supervisor grant: the proxy is another Chimera process, so it
+     * gets an Instance no data server uses. */
+    chimera_test_clientid_env_as(1, 1 + MBT_MAX_DS);
     chimera_server_config_set_nfs_port(config, MBT_PROXY_PORT);
     chimera_server_config_set_nfs_mount_port(config, MBT_PROXY_MOUNT_PORT);
     chimera_server_config_set_nfs_portmap_port(config, MBT_PROXY_PORTMAP_PORT);
@@ -1077,6 +1092,7 @@ mbt_env_open_opts(
     chimera_server_config_set_state_dir(config, env->session_dir);
     chimera_server_config_set_tcp_flavor(config, CHIMERA_TCP_FLAVOR_INPROC);
     chimera_server_config_set_nfs_enabled(config, 1);
+    chimera_test_clientid_env(); /* stand-in supervisor grant */
 
     if (env->sec != MBT_SEC_SYS) {
         uint32_t uid;
@@ -1117,6 +1133,29 @@ mbt_env_open_opts(
     }
 
     env->module = (opts && opts->module) ? opts->module : "memfs";
+
+    /* --backend ext: an external VFS module, loaded by name and/or shared
+     * object path and configured through the environment:
+     *   CHIMERA_MBT_EXT_NAME   module name (required)
+     *   CHIMERA_MBT_EXT_PATH   shared object to dlopen (optional)
+     *   CHIMERA_MBT_EXT_CONFIG module config JSON (optional)
+     *   CHIMERA_MBT_EXT_MOUNT  path handed to the mount; a "%s" is replaced
+     *                          by the per-trace filesystem name (default "/")
+     * The module has no mkfs: each trace gets a fresh mount of that path. */
+    if (strcmp(env->module, "ext") == 0) {
+        env->ext_module = 1;
+        env->module     = getenv("CHIMERA_MBT_EXT_NAME");
+        if (!env->module || !env->module[0]) {
+            fprintf(stderr, "--backend ext needs CHIMERA_MBT_EXT_NAME\n");
+            exit(1);
+        }
+        env->ext_path   = getenv("CHIMERA_MBT_EXT_PATH");
+        env->ext_config = getenv("CHIMERA_MBT_EXT_CONFIG");
+        env->ext_mount  = getenv("CHIMERA_MBT_EXT_MOUNT");
+        if (!env->ext_mount || !env->ext_mount[0]) {
+            env->ext_mount = "/";
+        }
+    }
 
     /* Deliberately NOT raising common.umount_timeout_ms here.
      *
@@ -1212,7 +1251,12 @@ mbt_env_open_opts(
      * default-registered and need a config pointing at scratch storage, which
      * we self-provision under the per-process session_dir so every replay
      * process is isolated and is cleaned up with its temp dir. */
-    if (strcmp(env->module, "diskfs") == 0) {
+    if (env->ext_module) {
+        chimera_server_config_add_module(config, env->module,
+                                         env->ext_path && env->ext_path[0] ?
+                                         env->ext_path : NULL,
+                                         env->ext_config ? env->ext_config : "");
+    } else if (strcmp(env->module, "diskfs") == 0) {
         char img[300], cfg[512];
         int  fd;
 
@@ -1538,6 +1582,36 @@ mbt_env_fs_setup_as(
                     env->module, dir, mrc);
             _exit(1);
         }
+    } else if (env->ext_module) {
+        char        mpath[300];
+        const char *pct = strstr(env->ext_mount, "%s");
+        int         mrc, n;
+
+        /* Substitute the fs name for the first "%s" of the template; a
+         * template without one is used verbatim.  The template comes from the
+         * environment, so it is never used as a printf format. */
+        if (pct) {
+            n = snprintf(mpath, sizeof(mpath), "%.*s%s%s",
+                         (int) (pct - env->ext_mount), env->ext_mount, fsname,
+                         pct + 2);
+        } else {
+            n = snprintf(mpath, sizeof(mpath), "%s", env->ext_mount);
+        }
+
+        /* A truncated path would make distinct fs names share one tree. */
+        if (n < 0 || (size_t) n >= sizeof(mpath)) {
+            fprintf(stderr,
+                    "CHIMERA_MBT_EXT_MOUNT expands to more than %zu bytes\n",
+                    sizeof(mpath) - 1);
+            _exit(1);
+        }
+        mrc = chimera_server_mount(env->server, path + 1, env->module, mpath,
+                                   NULL);
+        if (mrc != 0) {
+            fprintf(stderr, "mount %s at %s failed: status=%d\n",
+                    env->module, mpath, mrc);
+            _exit(1);
+        }
     } else {
         if (chimera_server_mkfs(env->server, env->module, fsname, NULL) != 0) {
             fprintf(stderr, "failed to create %s filesystem %s\n", env->module,
@@ -1697,7 +1771,7 @@ mbt_env_fs_teardown_as(
      * mid-run, see mbt_env_fs_setup) and is reaped with the session_dir.
      * Unlike a leaked named fs, an unmounted host dir is inert -- the VFS does
      * not walk it -- so there is no quadratic cost. */
-    if (mbt_module_is_passthrough(env->module)) {
+    if (mbt_module_is_passthrough(env->module) || env->ext_module) {
         return;
     }
 
@@ -1784,7 +1858,7 @@ mbt_env_stop(struct mbt_env *env)
 
     evpl_rpc2_client_disconnect(env->rpc2_thread, env->nfs_conn);
     evpl_rpc2_client_disconnect(env->rpc2_thread, env->mount_conn);
-    evpl_rpc2_thread_destroy(env->rpc2_thread);
+    evpl_rpc2_thread_destroy(env->rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
     evpl_destroy(env->evpl);
 
     /* The proxy is a client of the MDS, so it goes first: destroying the MDS

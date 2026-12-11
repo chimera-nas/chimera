@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: LGPL-2.1-only
 
 #include "nfs4_dump.h"
+#include "nfs.h"
 #include "nfs_internal.h"
+#include "nfs_common.h"
+#include "nfs4_session.h"
 #include "common/format.h"
 
 
@@ -389,3 +392,16 @@ _nfs4_dump_compound(
     }
 } /* nfs4_dump_compound */ /* nfs4_dump_compound */
 
+
+SYMBOL_EXPORT int
+chimera_nfs_session_dump_lookup(
+    void          *nfs_shared,
+    const uint8_t *sessionid,
+    const char   **state,
+    uint32_t      *admitted)
+{
+    struct chimera_server_nfs_shared *shared = nfs_shared;
+
+    return nfs4_session_report_lookup(&shared->nfs4_shared_clients,
+                                      sessionid, state, admitted);
+} /* chimera_nfs_session_dump_lookup */

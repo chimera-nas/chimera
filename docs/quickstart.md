@@ -38,11 +38,21 @@ The ports map as follows:
 | Port | Protocol                                            |
 |------|-----------------------------------------------------|
 | 111  | Sun RPC portmap (required for NFSv3 mounts)         |
-| 2049 | NFSv3 / NFSv4                                       |
+| 2049 | NFSv3 / NFSv4 (NFSv4 needs a client ID grant, below) |
 | 445  | SMB2 / SMB3                                         |
 | 5000 | S3                                                  |
 | 8080 | Admin REST API                                      |
 | 9000 | Prometheus metrics                                  |
+
+> **NFSv4:** as run above, the server offers NFSv3 only, and NFSv4 mounts fall
+> back to it. NFSv4 needs a client ID grant from whatever starts Chimera:
+> `CHIMERA_NODE_ID`, `CHIMERA_INSTANCE` and a `CHIMERA_GENERATION` that is
+> new on every start (see the
+> [NFSv4 client ID grant](configuration.md#nfsv4-client-id-grant)). For a
+> quick trial, add
+> `-e CHIMERA_NODE_ID=1 -e CHIMERA_INSTANCE=0 -e CHIMERA_GENERATION=$(( $(date +%s) % 1048575 + 1 ))`
+> to `docker run`. `docker restart` reuses the old value, so start the
+> container with `docker run` each time.
 
 > **Warning:** Chimera binds the standard NFS, SMB, and Sun RPC portmap ports.
 > If the host is already running `rpcbind`, `nfs-server`, `smbd`, or any other
@@ -91,19 +101,27 @@ with RDMA enabled:
 
 ```json
 {
-    "server": {
-        "nfs_enabled": true,
-        "threads": 32,
+    "common": {
         "sync_delegation_threads": 32,
         "async_delegation": false,
         "async_delegation_threads": 8,
         "preallocate_slabs": 8,
-        "preallocate_threads": 4,
+        "preallocate_threads": 4
+    },
+    "server": {
+        "threads": 32,
         "max_open_files": 262144,
-        "external_portmap": 0,
-        "rdma": true,
-        "rdma_hostname": "0.0.0.0",
-        "rdma_port": 20049
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "rdma": true,
+                "rdma_hostname": "0.0.0.0",
+                "rdma_port": 20049,
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     "filesystems": {
         "memfs": { "module": "memfs" }

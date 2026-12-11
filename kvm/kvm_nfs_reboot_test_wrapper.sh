@@ -8,7 +8,7 @@
 # Cross-reboot persistence test.  Exercises the NFSv4 recovery-record + DRC
 # persistence end to end across a real chimera server restart, backed by a
 # persistent cairn store (initialize=true on first boot, false on restart) with
-# server.kv_module=cairn and server.nfs4_drc=true:
+# server.kv_module=cairn and server.protocols.nfs.versions.4.drc=true:
 #
 #   1. Start chimera A; a guest mounts NFSv4.1 and creates a known tree under
 #      /mnt/persist (writing a file => OPEN => confirmed client => a recovery
@@ -26,6 +26,10 @@
 # stable-storage tier the in-memory server lacked.
 
 set -u
+
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
 
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
@@ -117,18 +121,22 @@ generate_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
         "kv_module": "cairn",
-        "nfs4_drc": true,
-        "nfs4_grace_time": 2,
         "vfs": {
             "cairn": {
                 "config": {"initialize":${init},"path":"$CAIRN_DIR"}
             }
         },
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "drc": true, "grace_time": 2 }
+                }
+            }
+        }
     },
     "filesystems": {
         "fs0": {
@@ -156,6 +164,7 @@ start_chimera() {
     # Fresh per-boot log so CHIMERA_LOG always reflects the current daemon
     # (the post-restart assertions grep the restarted daemon's cold-start line).
     CHIMERA_LOG="${SESSION_DIR}/chimera_${BOOT_N}.log"
+    chimera_clientid_test_env   # a fresh supervisor grant per boot
     ip netns exec "${NETNS_NAME}" "$CHIMERA_BINARY" -c "$CONFIG_FILE" \
         > "$CHIMERA_LOG" 2>&1 &
     CHIMERA_PID=$!

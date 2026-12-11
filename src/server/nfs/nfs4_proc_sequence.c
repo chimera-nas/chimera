@@ -100,8 +100,12 @@ chimera_nfs4_sequence(
         return;
     }
 
-    if (nfs4_drc_session_hydrating(thread, args->sa_sessionid)) {
-        nfs4_session_put(session);
+    /* The session state owns the answer for a session that exists; the call
+     * only restarts a failed reply scan.  Admission below answers the same
+     * DELAY for a hydrate that has not finished by then. */
+    if (nfs4_session_is_hydrating(session)) {
+        nfs4_drc_session_hydrate_resume(thread, args->sa_sessionid);
+        nfs4_session_put_for(session, NFS4_REF_CALLER);
         res->sr_status = NFS4ERR_DELAY;
         chimera_nfs4_compound_complete(req, NFS4ERR_DELAY);
         return;
@@ -117,19 +121,30 @@ chimera_nfs4_sequence(
     if (!nfs4_session_conn_associated(req->conn, session) &&
         nfs4_session_mach_cred_enforced(&thread->shared->nfs4_shared_clients,
                                         session)) {
-        nfs4_session_put(session);
+        nfs4_session_put_for(session, NFS4_REF_CALLER);
         res->sr_status = NFS4ERR_CONN_NOT_BOUND_TO_SESSION;
         chimera_nfs4_compound_complete(req, NFS4ERR_CONN_NOT_BOUND_TO_SESSION);
         return;
     }
 
-    /* Bind this session to the conn (idempotent if already bound) and
-     * drop the +1 ref returned by nfs4_session_lookup -- the conn's ref
-     * keeps the session alive for the rest of this compound. */
-    nfs4_session_bind_conn(req->conn, session);
-    nfs4_session_put(session);
+    /* Admit the request on the session (HYDRATING or retired sessions are
+     * refused). */
+    status = nfs4_request_admit(req, session);
 
-    req->session = session;
+    if (status != NFS4_OK) {
+        /* HYDRATING: DELAY.  Retired: BADSESSION, as for a destroyed id. */
+        nfs4_session_put_for(session, NFS4_REF_CALLER);
+        res->sr_status = status;
+        chimera_nfs4_compound_complete(req, status);
+        return;
+    }
+
+    /* Bind this session to the conn (idempotent if already bound) and drop
+     * the +1 ref returned by nfs4_session_lookup -- the request now holds its
+     * own ref, which keeps the session alive for the rest of this compound. */
+    nfs4_session_bind_conn(thread, req->conn, session);
+    nfs4_request_set_session(req, session);
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
 
     /*
      * The COMPOUND-shape limits are checked before the slot is touched.

@@ -300,10 +300,11 @@ if(CHIMERA_NETNS_TESTING AND WPTS_DOTNET AND WPTS_SMB2_DLL AND WPTS_ARCH_SUPPORT
     set(_wpts_envfrag_compression_encryption  ";CHIMERA_SMB_COMPRESSION=1;CHIMERA_SMB_ENCRYPTION=1")
     set(_wpts_envfrag_multichannel_encryption ";CHIMERA_SMB_MULTICHANNEL=1;CHIMERA_SMB_ENCRYPTION=1")
     # Directory-leasing configs.  CHIMERA_SMB_DIRLEASE=1 turns on
-    # smb_directory_leases + advertises IsDirectoryLeasingSupported.  Two cases
-    # need it combined with other features: the Replay change-notify/query-dir
-    # pair needs persistent handles, and the AppInstanceId failover case also
-    # needs multichannel (a second client NIC).
+    # server.protocols.smb.directory_leases + advertises
+    # IsDirectoryLeasingSupported.  Two cases need it combined with other
+    # features: the Replay change-notify/query-dir pair needs persistent
+    # handles, and the AppInstanceId failover case also needs multichannel (a
+    # second client NIC).
     set(_wpts_envfrag_dirlease                ";CHIMERA_SMB_DIRLEASE=1")
     set(_wpts_envfrag_dirlease_persistent     ";CHIMERA_SMB_DIRLEASE=1;CHIMERA_SMB_PERSISTENT=1")
     set(_wpts_envfrag_dirlease_appinstance    ";CHIMERA_SMB_DIRLEASE=1;CHIMERA_SMB_PERSISTENT=1;CHIMERA_SMB_MULTICHANNEL=1")
@@ -698,19 +699,26 @@ set_tests_properties(chimera/server/smb/rpcclient_lsa PROPERTIES
 #                        Explorer browsing, exercised over the SMB2 WRITE/READ
 #                        ncacn_np transport (named subtest; pinned Samba image).
 #   rpc.handles.lsarpc : DCE/RPC context (policy) handle association -- a handle
-#                        opened on one connection, used on another, must fault
-#                        with CONTEXT_MISMATCH, and a closed handle must too.
+#                        opened in one session, used from another session, must
+#                        fault with CONTEXT_MISMATCH, and a closed handle must
+#                        too (each smbtorture pipe connection logs on a session
+#                        of its own).
 #   rpc.lsa.lookupnames : name->SID via LookupNames / LookupNames2 / LookupNames3
 #                        (opnums 14/58/68), including well-known names and the
 #                        NULL-name and policy-handle cases.
 #   rpc.wkssvc...NetWkstaGetInfo : workstation info levels 100/101/102/502,
 #                        exercising a multi-arm [switch_is] union.
+#   rpc.dssetup         : DsRoleGetPrimaryDomainInformation levels 1-3 over
+#                        the DSSETUP interface, which binds on the lsarpc pipe
+#                        (the Windows permission editor asks it before its
+#                        user picker opens).
 set(SMBTORTURE_RPC_SUITES_ENABLED
     rpc.lsa.lookupsids
     rpc.lsa.lookupnames
     rpc.handles.lsarpc
     "rpc.srvsvc.srvsvc (admin access).NetShareEnumAll"
-    rpc.wkssvc.wkssvc.NetWkstaGetInfo)
+    rpc.wkssvc.wkssvc.NetWkstaGetInfo
+    rpc.dssetup)
 
 foreach(SUITE ${SMBTORTURE_RPC_SUITES_ENABLED})
     string(REGEX REPLACE "[^A-Za-z0-9]" "_" SUITE_ID ${SUITE})
@@ -2240,6 +2248,7 @@ set(SMBTORTURE_ENABLED_linux
     smb2.dir.file-index
     smb2.dir.find
     smb2.dir.fixed
+    smb2.dir.many
     smb2.dir.sorted
     # smb2.dirlease
     smb2.dirlease.hardlink
@@ -3351,6 +3360,7 @@ set(SMBTORTURE_ENABLED_cairn
     smb2.dir.1kfiles_rename
     smb2.dir.file-index
     smb2.dir.find
+    smb2.dir.many
     smb2.dir.sorted
     # smb2.dirlease
     smb2.dirlease.hardlink
@@ -5175,10 +5185,10 @@ set(SMBTORTURE_ISOLATE_SUITES
     smb2.oplock
     # smb2.replay must ALSO stay per-subtest for a second, non-timing reason: the
     # driver selects the replay-vs-pending-create profile per subtest name
-    # (smb_replay_pending_windows for dhv2-pending*-windows, default for
-    # *-sane), and those two profiles cannot coexist in one daemon.  A
-    # consolidated run would put every subtest in whichever profile the batch
-    # happened to select and fail the other half.
+    # (server.protocols.smb.replay_pending_windows for dhv2-pending*-windows,
+    # default for *-sane), and those two profiles cannot coexist in one
+    # daemon.  A consolidated run would put every subtest in whichever profile
+    # the batch happened to select and fail the other half.
     smb2.replay
     # smb2.session needs per-subtest isolation: the anon-encryption* cases make
     # the test driver enable SMB3 transport encryption for the whole daemon, and

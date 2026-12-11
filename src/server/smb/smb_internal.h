@@ -33,6 +33,7 @@
 #include "smb1.h"
 #include "smb_attr.h"
 #include "smb_session.h"
+#include "smb_rpc_handles.h"
 #include "smb_string.h"
 #include "smb_ntlm.h"
 #include "smb_gssapi.h"
@@ -263,7 +264,8 @@ struct chimera_smb_config {
     int                            compression;
     /* SMB2 leases (RqLs) and legacy SMB oplocks: 0 = the server grants none
      * (clients run uncached, so no caching break can stall a conflicting open),
-     * 1 = grant on request.  Both default off; opt in via smb_leases/smb_oplocks. */
+     * 1 = grant on request.  Both default off; opt in via
+     * server.protocols.smb.leases / server.protocols.smb.oplocks. */
     int                            leases;
     int                            oplocks;
     /* When set, CHANGE_NOTIFY is disabled for the server's shares: the
@@ -291,10 +293,16 @@ struct chimera_smb_config {
      * see chimera_server_config_set_smb_replay_pending_windows.  Default 0. */
     int                            replay_pending_windows;
     /* Per-connection ceiling on simultaneously outstanding async (STATUS_PENDING)
-     * operations.  A blocking named-pipe READ that cannot be served now is made
-     * async until the connection holds (smb2_max_async_credits - 1) of them;
-     * beyond that it is rejected with STATUS_INSUFFICIENT_RESOURCES (the contract
-     * smb2.credits.*_ipc_max_async_credits asserts).  Default 512. */
+     * operations, counted in conn->async_outstanding.  A blocking named-pipe READ
+     * that cannot be served now, a CHANGE_NOTIFY and an LSARPC lookup waiting on
+     * the identity resolver are made async until the connection holds
+     * (smb2_max_async_credits - 1) of them.  Beyond that the READ and the
+     * CHANGE_NOTIFY are rejected with STATUS_INSUFFICIENT_RESOURCES (the
+     * contracts smb2.credits.*_ipc_max_async_credits and
+     * *_notify_max_async_credits assert), and the lookup is answered from the
+     * caches without waiting.  A lookup is further limited to
+     * CHIMERA_SMB_LSARPC_MAX_PARKED waiting at once on a connection.  Default
+     * 512. */
     int                            smb2_max_async_credits;
     /* FileFsSectorSizeInformation values returned from SMB_QUERY_INFO. */
     uint32_t                       fs_physical_bytes_per_sector;
@@ -333,13 +341,13 @@ struct chimera_smb_share {
     /* Continuous-availability share: advertised to clients (SMB2_SHARE_CAP_
      * CONTINUOUS_AVAILABILITY) and required before a persistent (as opposed to
      * merely durable) handle may be granted.  For this initial pass it is set
-     * from the global smb_persistent_handles flag; a per-share config knob
-     * will replace that later. */
+     * from the global server.protocols.smb.persistent_handles flag; a
+     * per-share config knob will replace that later. */
     bool                               continuous_availability;
     /* Per-share SMB3 encryption (MS-SMB2 §2.2.10 SMB2_SHAREFLAG_ENCRYPT_DATA):
      * advertised at TREE_CONNECT and enforced so all traffic on this tree must
      * be encrypted (an unsigned, unencrypted access is rejected).  Independent
-     * of the global smb_encryption knob. */
+     * of the global server.protocols.smb.encryption knob. */
     bool                               encrypt_data;
     /* Per-share SMB2_SHAREFLAG_FORCE_LEVELII_OPLOCK (MS-SMB2 §2.2.10): the share
      * forces level-2 oplocks, so the server grants at most a read (LEVEL_II)
@@ -489,6 +497,19 @@ struct chimera_smb_request {
          * decrement that counter when the request leaves the parked list. */
         uint8_t                        pipe_read;
     } async;
+
+    /* A named-pipe call (smb_pipe.h) from the IOCTL or WRITE transport, kept
+     * outside the union: a transceive that parks finishes the call from here,
+     * after the handler that started it has returned.  Set by
+     * chimera_smb_pipe_call. */
+    struct {
+        struct chimera_smb_open_file *open_file;    /* reference held for the call      */
+        struct evpl_iovec            *input_iov;    /* request-owned; released by finish */
+        int                           input_niov;
+        struct evpl_iovec            *output_iov;   /* where the reply PDU is written   */
+        struct evpl_iovec             write_output; /* WRITE's reply buffer             */
+        chimera_smb_pipe_done_t       done;
+    } pipe;
 
     union {
 
@@ -760,6 +781,10 @@ struct chimera_smb_request {
             uint8_t                            trunc_deferred;
             uint8_t                            gen_truncating;
             struct chimera_vfs_attrs           trunc_attr;
+            /* What a named-stream CREATE hands the stream open to put on the
+             * base file: ARCHIVE and nothing else (see
+             * chimera_smb_create_open_stream_chain). */
+            struct chimera_vfs_attrs           stream_set_attr;
             /* Set by chimera_smb_create_gen_open_file_normal when the share
              * conflict it could not resolve is against a durable holder that will
              * park+yield shortly: an enum chimera_smb_durable_yield value telling
@@ -1240,6 +1265,8 @@ struct chimera_smb_request {
             uint32_t                           recall_child_count;
             uint32_t                           recall_child_cap;
             uint32_t                           recall_child_idx;
+            /* Cookie of the last entry the scan's readdir callback saw; the
+             * scan's next pass resumes after it. */
             uint64_t                           recall_readdir_cookie;
             uint8_t                            recall_deny;
             /* Second enumeration pass: after the contained holders have been
@@ -1392,6 +1419,16 @@ struct chimera_smb_session_handle {
      * such a handle is answered STATUS_USER_SESSION_DELETED (MS-SMB2
      * 3.3.5.2.9, Samba bug 14512). */
     uint8_t                            is_channel;
+    /* Set once the handle is taken off its connection for good
+     * (chimera_smb_conn_remove_session_handle).  A request of a compound
+     * resolved its session handle when the compound was parsed, so one whose
+     * turn comes after that point still holds this handle: it is answered
+     * STATUS_USER_SESSION_DELETED instead of being run
+     * (chimera_smb_compound_advance).  The handle then goes back to the
+     * thread's pool, and the flag is cleared when another logon takes it
+     * from there: from that point such a request tells it by the session id
+     * the handle now carries. */
+    uint8_t                            closing;
     struct UT_hash_handle              hh;
     struct chimera_smb_session_handle *next;
 #ifdef CHIMERA_HAVE_GSSAPI
@@ -1423,8 +1460,7 @@ struct chimera_smb_session_handle {
 #define CHIMERA_SMB_NEGOTIATE_CTX_SIGNING           (1u << 6)
 
 struct chimera_smb_notify_request;
-
-#define CHIMERA_SMB_RPC_MAX_HANDLES                 16
+struct chimera_smb_lsarpc_pending;
 
 /* Ceiling on the credit balance the server will let a single connection
  * accumulate.  A response grants the credits the client asked for, but never so
@@ -1435,6 +1471,15 @@ struct chimera_smb_notify_request;
  * Defined here (ahead of struct chimera_smb_conn) because the connection's
  * sequence-window bitmap is sized to it. */
 #define CHIMERA_SMB_MAX_CREDITS                     8192
+
+/* The most iovecs the buffer an SMB Direct request is reassembled into may
+ * span: one per libevpl buffer it fills, since evpl_iovec_alloc starts a
+ * fresh buffer rather than use the rest of a part-used one.  A request of
+ * SMB_DIRECT_MAX_FRAGMENTED_SIZE (1 MiB) takes one iovec with the daemon's
+ * 8 MiB buffer_size or libevpl's 2 MiB default, and 16 covers a buffer_size
+ * down to 64 KiB.  Defined here (ahead of struct chimera_smb_conn) because
+ * the connection holds the iovecs. */
+#define SMB_DIRECT_REASSEMBLY_MAX_IOV               16
 
 struct chimera_smb_conn {
 #ifdef CHIMERA_HAVE_GSSAPI
@@ -1449,15 +1494,6 @@ struct chimera_smb_conn {
     uint8_t                           *ntlm_output;
     size_t                             ntlm_output_len;
     unsigned int                       flags;
-    /* DCE/RPC context (policy) handles currently open on this connection: each
-     * 16-byte slot holds an issued handle's id, an all-zero slot is free.  An op
-     * presented a handle not in this set -- issued on another connection,
-     * already closed, or never issued -- faults with
-     * nca_s_fault_context_mismatch.  Scoping the set to the connection is what
-     * makes a cross-connection use and a double-close fail (MS-LSAD,
-     * smbtorture rpc.handles).  16 slots is far more than the one or two policy
-     * handles a client holds at once. */
-    uint8_t                            rpc_handles[CHIMERA_SMB_RPC_MAX_HANDLES][16];
     /* Set under the owning thread's lease_break_lock while conn_free drains
      * this connection's queued lease-break notifications, so a break_cb racing
      * on another thread does not enqueue a send for a connection whose bind is
@@ -1546,8 +1582,21 @@ struct chimera_smb_conn {
      * thread. */
     uint64_t                           generation;
     int                                rdma_max_send;
-    int                                rdma_niov;
-    int                                rdma_length;
+    /* SMB Direct request reassembly (MS-SMBD 3.1.5.8).  A request larger than
+     * the peer's send size arrives in several data-transfer messages.  Each
+     * one's payload is copied into rdma_reasm_iov while its message is being
+     * handled, so no receive slot outlives its own message, and the request
+     * is dispatched from this buffer once its last fragment lands.
+     * rdma_reasm_niov is how many iovecs the buffer spans, 0 when no
+     * reassembly is in progress; rdma_reasm_total is the request's size as
+     * its first fragment announced it (DataLength + RemainingDataLength); and
+     * rdma_reasm_length is how many bytes have been copied so far.  A request
+     * that arrives in one message is dispatched where it lies and never
+     * touches these. */
+    struct evpl_iovec                  rdma_reasm_iov[SMB_DIRECT_REASSEMBLY_MAX_IOV];
+    int                                rdma_reasm_niov;
+    uint32_t                           rdma_reasm_length;
+    uint32_t                           rdma_reasm_total;
     /* Algorithms selected at NEGOTIATE time from the client's offer; consumed
      * by Phase 2 (preauth/encryption/signing), Phase 4 (RDMA transform), and
      * Phase 5 (RDMA path). Zero means "not selected / not supported". */
@@ -1572,12 +1621,30 @@ struct chimera_smb_conn {
      * SMB2_CANCEL walks this list by AsyncId; conn_free drains it before tearing
      * down the bind. */
     struct chimera_smb_request        *parked_requests;
-    /* Count of currently-parked async named-pipe READs on this connection.
-     * Capped at (config.smb2_max_async_credits - 1); reaching the cap makes
-     * further blocking pipe reads fail with STATUS_INSUFFICIENT_RESOURCES.
-     * Incremented when a pipe read parks, decremented when it is cancelled or
-     * drained at teardown. */
+    /* Count of currently-parked async operations on this connection, capped
+     * at (config.smb2_max_async_credits - 1); see that field for what happens
+     * at the cap.  Taken when one of them parks:
+     *   - a blocking named-pipe READ (smb_proc_read.c), given back when it is
+     *     cancelled;
+     *   - a CHANGE_NOTIFY (smb_proc_change_notify.c), given back by
+     *     chimera_smb_notify_unlink however it ends;
+     *   - an LSARPC lookup waiting on the identity resolver (smb_lsarpc.c),
+     *     given back when its last answer comes in, or earlier when its
+     *     session leaves the connection.
+     * chimera_smb_async_interim_drain zeroes it at teardown; a lookup that
+     * finishes after that leaves it alone. */
     uint32_t                           async_outstanding;
+    /* LSARPC lookups parked on this connection waiting on the identity
+     * resolver (each also holds an async_outstanding credit), capped at
+     * CHIMERA_SMB_LSARPC_MAX_PARKED: past the cap a lookup is answered from
+     * the caches without waiting.  Taken and given back with that credit by
+     * smb_lsarpc.c; a lookup that finishes after teardown leaves it alone, and
+     * connection setup zeroes it. */
+    uint32_t                           lsarpc_parked;
+    /* Those parked lookups (smb_lsarpc.c), so that a session leaving the
+     * connection can fail its own.  Teardown empties it: the lookups left
+     * finish without touching the connection, and none parks on it again. */
+    struct chimera_smb_lsarpc_pending *lsarpc_pending;
     /* Server-side estimate of the client's current SMB2 credit balance (granted
      * minus charged), used to cap how many credits a response grants so a client
      * that keeps requesting more (e.g. the smb2.credits async flood) cannot
@@ -1606,7 +1673,6 @@ struct chimera_smb_conn {
      * its owning thread without disturbing free-list bookkeeping. */
     struct chimera_smb_conn           *active_prev;
     struct chimera_smb_conn           *active_next;
-    struct evpl_iovec                  rdma_iov[256];
     char                               local_addr[128];
     char                               remote_addr[128];
 };
@@ -1615,30 +1681,44 @@ struct chimera_smb_conn {
  * Direct endpoint (chimera-inproc-5445): inproc endpoint names are a single
  * namespace shared by stream and datagram listeners, so SMB Direct cannot
  * reuse the name the SMB stream listener already holds. */
-#define SMB_DIRECT_INPROC_PORT      5445
+#define SMB_DIRECT_INPROC_PORT         5445
 
 /* Where the payload starts in an SMB Direct data-transfer message: the
  * 20-byte header (struct smb_direct_hdr) padded to 8 bytes (MS-SMBD 2.2.3). */
-#define SMB_DIRECT_DATA_OFFSET      24
+#define SMB_DIRECT_DATA_OFFSET         24
+
+/* The MaxFragmentedSize this server advertises: the largest request a peer
+ * may split over several messages, and so the largest buffer one connection
+ * reassembles into.  A message whose DataLength + RemainingDataLength exceeds
+ * it closes the connection (MS-SMBD 3.1.5.8). */
+#define SMB_DIRECT_MAX_FRAGMENTED_SIZE (1024 * 1024)
+
+/* The largest request reassembled on a connection that has no session yet.
+ * Until a SESSION_SETUP succeeds, a peer has cause to send only NEGOTIATE and
+ * SESSION_SETUP, and MS-SMB2 3.3.5.2 has the server terminate the connection
+ * over a request of either that exceeds 68 KiB.  Applying that to the size a
+ * first fragment announces keeps a peer that has not logged on from making
+ * the server set aside a MaxFragmentedSize buffer with one small message. */
+#define SMB_DIRECT_MAX_PRESESSION_SIZE (68 * 1024)
 
 /* The smallest MaxReceiveSize a peer may offer: MS-SMBD requires at least
  * 128.  Enforcing it also keeps rdma_max_send (MaxReceiveSize less
  * SMB_DIRECT_DATA_OFFSET) positive, which chimera_smb_direct_send_reply
  * depends on. */
-#define SMB_DIRECT_MIN_RECEIVE_SIZE 128
+#define SMB_DIRECT_MIN_RECEIVE_SIZE    128
 
 /* The MaxReceiveSize this server advertises, and the most it ever sends in
  * one fragment however large a buffer the peer offers.  The negotiate
  * response's PreferredSendSize is this or the peer's MaxReceiveSize,
  * whichever is smaller. */
-#define SMB_DIRECT_MAX_SEND_SIZE    8192
+#define SMB_DIRECT_MAX_SEND_SIZE       8192
 
 /* The most iovecs one SMB Direct reply fragment is sent with: its header plus
  * up to seven payload segments.  On RDMA each iovec is one SGE of a single
  * send work request, so this must stay within the QP's send-SGE budget: the
  * smaller of libevpl's rdmacm_max_sge (default 31) and the device's own limit
  * (13 on bnxt_re). */
-#define SMB_DIRECT_FRAGMENT_MAX_IOV 8
+#define SMB_DIRECT_FRAGMENT_MAX_IOV    8
 
 /* Does this connection speak SMB Direct (MS-SMBD) framing rather than
  * NetBIOS-framed TCP?  RDMA does; so does the in-process datagram transport,
@@ -1651,6 +1731,30 @@ chimera_smb_conn_is_direct(const struct chimera_smb_conn *conn)
     return conn->protocol == EVPL_DATAGRAM_RDMACM_RC ||
            conn->protocol == EVPL_DATAGRAM_INPROC;
 } /* chimera_smb_conn_is_direct */
+
+/* Has the connection this compound arrived on gone away since the compound
+ * was created?  True when the conn was freed (possibly recycled) while work
+ * was in flight, when its disconnect has begun, or when its bind is closing,
+ * whether the peer closed it or this server called evpl_close; a
+ * server-initiated flush-then-close (conn->finishing) does not count.  The
+ * checks run in that order and short-circuit, so a recycled conn's bind, which
+ * belongs to another connection by then, is never dereferenced.  The reply
+ * path drops the reply when this holds, and any code that would start an RDMA
+ * transfer on conn->bind after an asynchronous step must check it first.
+ * libevpl aborts on an RDMA call against a disconnected bind, but only until
+ * it reuses the bind (evpl_rdma.h says so); after that the call would go to
+ * another connection, which is what the generation check protects against.
+ * Runs on conn->thread. */
+static inline int
+chimera_smb_compound_conn_gone(const struct chimera_smb_compound *compound)
+{
+    const struct chimera_smb_conn *conn = compound->conn;
+
+    return conn->generation != compound->conn_generation ||
+           conn->disconnecting ||
+           !conn->bind ||
+           (evpl_bind_is_closing(conn->bind) && !conn->finishing);
+} /* chimera_smb_compound_conn_gone */
 
 /* Does a READ or WRITE Channel value (MS-SMB2 2.2.19, 2.2.21) move the data
  * by RDMA, through the buffer descriptors the request carries?  Both RDMA
@@ -1870,6 +1974,8 @@ struct chimera_smb_durable_record {
     char     name[SMB_FILENAME_MAX];
 };
 
+struct chimera_smb_account_cache;
+
 struct chimera_server_smb_shared {
     struct chimera_smb_config         config;
     int                               rdma;
@@ -1889,6 +1995,9 @@ struct chimera_server_smb_shared {
      * at startup from a stable per-host id (see chimera_smb_server_init).  The
      * LSARPC/SAMR services issue domain-relative SIDs under this. */
     uint32_t                          machine_domain_sub[3];
+    /* The winbind account answers the LSARPC lookups name SIDs and names
+     * from; NULL unless winbind is enabled. */
+    struct chimera_smb_account_cache *account_cache;
 #ifdef CHIMERA_HAVE_GSSAPI
     gss_name_t                        svc;
     gss_cred_id_t                     srv_cred;
@@ -1903,11 +2012,12 @@ struct chimera_server_smb_shared {
     evpl_mutex_t                      sessions_lock;
     struct chimera_smb_share         *shares;
     evpl_mutex_t                      shares_lock;
-    /* Set when any share has encrypt_data enabled.  With smb_encryption off
-     * the server still supports encryption when this is set (a client may
-     * tree-connect to a per-share-encrypted share): NEGOTIATE then selects a
-     * cipher and, for 3.0/3.0.2, echoes SMB2_GLOBAL_CAP_ENCRYPTION, and
-     * SESSION_SETUP derives per-session encryption keys. */
+    /* Set when any share has encrypt_data enabled.  With
+     * server.protocols.smb.encryption off the server still supports
+     * encryption when this is set (a client may tree-connect to a
+     * per-share-encrypted share): NEGOTIATE then selects a cipher and, for
+     * 3.0/3.0.2, echoes SMB2_GLOBAL_CAP_ENCRYPTION, and SESSION_SETUP derives
+     * per-session encryption keys. */
     int                               any_share_encrypt;
     struct chimera_smb_tree          *free_trees;
     evpl_mutex_t                      trees_lock;
@@ -2329,6 +2439,8 @@ chimera_smb_open_file_free(
     }
     open_file->rpc_resp_len = 0;
     open_file->rpc_resp_off = 0;
+    /* Likewise the presentation contexts: a new pipe starts unbound. */
+    open_file->rpc_assoc.ncontexts = 0;
     LL_PREPEND(thread->free_open_files, open_file);
 } /* chimera_smb_open_file_free */
 
@@ -2389,6 +2501,8 @@ chimera_smb_session_alloc(struct chimera_server_smb_shared *shared)
     session->flags        = 0;
     session->refcnt       = 1;
     session->num_channels = 0;
+    /* A recycled session starts with no RPC handle of the logon before it. */
+    chimera_smb_rpc_handles_reset(session);
 
     evpl_mutex_unlock(&shared->sessions_lock);
 
@@ -2722,6 +2836,7 @@ chimera_smb_session_handle_alloc(struct chimera_server_smb_thread *thread)
 
     session_handle->bound_channel = 0;
     session_handle->is_channel    = 0;
+    session_handle->closing       = 0;
 
     return session_handle;
 } /* chimera_smb_session_handle_alloc */
@@ -2733,6 +2848,23 @@ chimera_smb_session_handle_free(
 {
     LL_PREPEND(thread->free_session_handles, session_handle);
 } /* chimera_smb_session_handle_free */
+
+/* Take a session handle off its connection, as the first step of ending the
+ * session there (LOGOFF, a SESSION_SETUP that tears the session down).  From
+ * here on no request finds the session on this connection: a later message
+ * does not resolve it, and a request that already holds the handle -- a later
+ * element of a compound parsed before this point -- is refused when its turn
+ * comes.  So nothing the rest of the teardown runs can start work on the
+ * session, or begin tearing it down a second time. */
+static inline void
+chimera_smb_conn_remove_session_handle(
+    struct chimera_smb_conn           *conn,
+    struct chimera_smb_session_handle *session_handle)
+{
+    HASH_DELETE(hh, conn->session_handles, session_handle);
+    conn->last_session_handle = NULL;
+    session_handle->closing   = 1;
+} /* chimera_smb_conn_remove_session_handle */
 
 static inline struct chimera_smb_conn *
 chimera_smb_conn_alloc(struct chimera_server_smb_thread *thread)
@@ -2748,10 +2880,6 @@ chimera_smb_conn_alloc(struct chimera_server_smb_thread *thread)
     } else {
         conn = calloc(1, sizeof(*conn));
     }
-
-    /* No RPC context handles open yet; clear the set since the connection pool
-    * does not zero on reuse (a stale slot would validate a foreign handle). */
-    memset(conn->rpc_handles, 0, sizeof(conn->rpc_handles));
 
     return conn;
 } /* chimera_smb_conn_alloc */
@@ -2823,6 +2951,22 @@ chimera_smb_create_break_waiter_retire(struct chimera_smb_request *request)
  * through smb_internal.h). */
 void chimera_smb_async_interim_drain(
     struct chimera_smb_conn *conn);
+
+/* Abandon the SMB Direct request reassembly in progress on conn, if any:
+ * release its buffer and zero the counters.  Idempotent. */
+static inline void
+chimera_smb_direct_reasm_reset(
+    struct evpl             *evpl,
+    struct chimera_smb_conn *conn)
+{
+    for (int i = 0; i < conn->rdma_reasm_niov; i++) {
+        evpl_iovec_release(evpl, &conn->rdma_reasm_iov[i]);
+    }
+
+    conn->rdma_reasm_niov   = 0;
+    conn->rdma_reasm_length = 0;
+    conn->rdma_reasm_total  = 0;
+} /* chimera_smb_direct_reasm_reset */
 
 static inline void
 chimera_smb_conn_free(
@@ -3053,11 +3197,19 @@ chimera_smb_conn_free(
     // Cleanup GSSAPI context if initialized
     smb_gssapi_cleanup(&conn->gssapi_ctx);
 
+    /* A peer that went away part way through sending a request over SMB
+     * Direct leaves its reassembly buffer behind. */
+    chimera_smb_direct_reasm_reset(thread->evpl, conn);
+
     /* Invalidate compounds still in flight for this connection: any whose VFS
      * work completes after this point sees the generation mismatch in
      * chimera_smb_compound_reply and drops its reply rather than sending into
      * a freed (or recycled) bind. */
     conn->generation++;
+
+    /* The lookups still parked on this connection finish without it: they
+     * are no longer its to list. */
+    conn->lsarpc_pending = NULL;
 
     /* Drop from the owning thread's active-connection list before returning the
      * conn to the pool (the resume doorbell walks active_conns). */

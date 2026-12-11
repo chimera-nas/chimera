@@ -163,7 +163,7 @@ chimera_nfs4_open_deleg_none(
  * the OPEN response.  A read open is offered an OPEN_DELEGATE_READ; an open
  * that requests write access is offered an OPEN_DELEGATE_WRITE.  A delegation
  * is granted only when:
- *   - the nfs4_delegations config knob is on,
+ *   - the server.protocols.nfs.versions.4.delegations config knob is on,
  *   - this is a normal open (CLAIM_NULL / CLAIM_FH, not a reclaim),
  *   - the client's callback path has been validated (CB_NULL probe UP), and
  *   - no conflicting access is present on the file (a write delegation also
@@ -586,6 +586,19 @@ chimera_nfs4_open_install_state(
                 new_state->base_stream_file_state = base_fs;
             }
         }
+    }
+
+    /* RFC 7530 §9.1.11: the server MUST NOT require confirmation on a
+     * reclaim-type open.  After a restart every open_owner is new to this
+     * server, so a CLAIM_PREVIOUS that got this far confirms its owner, as
+     * nfsd does.  Asking for OPEN_CONFIRM instead makes the Linux client,
+     * whose reclaim compound has no GETFH, send it with an empty filehandle
+     * and drop the reclaimed state.  (CLAIM_DELEGATE_PREV, the other
+     * reclaim-type claim, is refused with NFS4ERR_NOTSUPP before here.) */
+    if (req->minorversion == 0 && args->claim.claim == CLAIM_PREVIOUS) {
+        evpl_mutex_lock(&owner->lock);
+        owner->confirmed = true;
+        evpl_mutex_unlock(&owner->lock);
     }
 
     /* RFC 7530 §16.18.5: signal OPEN4_RESULT_CONFIRM for an unconfirmed
@@ -1827,10 +1840,11 @@ chimera_nfs4_open(
 
             if (found) {
                 client = found->client_unified;
-                nfs4_session_bind_conn(req->conn, found);
-                req->session = found;
-                /* Drop the +1 ref from find_by_clientid; the conn owns it. */
-                nfs4_session_put(found);
+                nfs4_session_bind_conn(thread, req->conn, found);
+                nfs4_request_set_session(req, found);
+                /* Drop the +1 ref from find_by_clientid; the conn and the
+                 * request each hold their own. */
+                nfs4_session_put_for(found, NFS4_REF_CALLER);
             }
         }
 

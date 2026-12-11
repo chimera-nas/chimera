@@ -76,7 +76,7 @@ esac
 # change rather than a fix -- the suite has always run them as one identity.
 cat > "$WORK/chimera.conf" <<EOF
 {
-  "server": { "s3_enabled": true, "s3_port": $PORT },
+  "server": { "protocols": { "s3": { "enabled": true, "port": $PORT, "bucket_root": "/share" } } },
   "users": [
     { "username": "s3test", "uid": $(id -u), "gid": $(id -g) }
   ],
@@ -87,7 +87,6 @@ cat > "$WORK/chimera.conf" <<EOF
   ],
   $FS_SECTION
   "mounts": { "share": { "module": "$BACKEND", "path": "$MOUNT_PATH" } },
-  "s3_bucket_root": "/share",
   "buckets": {}
 }
 EOF

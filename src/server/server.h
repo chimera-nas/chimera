@@ -400,6 +400,18 @@ SYMBOL_EXPORT int
 chimera_server_config_get_nfs4_node_id(
     const struct chimera_server_config *config);
 
+/* The NFSv4 client ID allocator configuration (a JSON object as text; see
+ * src/server/nfs/clientid_allocator.h).  Returns -1 if it is too long. */
+SYMBOL_EXPORT int
+chimera_server_config_set_nfs4_clientid_allocator(
+    struct chimera_server_config *config,
+    const char                   *json_text);
+
+/* NULL when not configured. */
+SYMBOL_EXPORT const char *
+chimera_server_config_get_nfs4_clientid_allocator(
+    const struct chimera_server_config *config);
+
 SYMBOL_EXPORT void
 chimera_server_config_set_nfs4_courtesy_time(
     struct chimera_server_config *config,
@@ -1010,6 +1022,16 @@ chimera_server_create_export(
     const char                           *share_path,
     uint32_t                              export_id,
     const struct chimera_nfs_export_opts *opts);
+
+/* Per-session state report: returns 0 and fills the lifecycle state name and
+ * the admitted-compound count if the session exists, -1 otherwise.  For
+ * tests and diagnostics. */
+SYMBOL_EXPORT int
+chimera_nfs4_session_dump_lookup(
+    struct chimera_server *server,
+    const uint8_t         *sessionid,
+    const char           **state,
+    uint32_t              *admitted);
 
 SYMBOL_EXPORT int
 chimera_server_export_set_options(

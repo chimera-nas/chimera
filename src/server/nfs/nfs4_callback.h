@@ -69,9 +69,10 @@ struct nfs4_cb_client {
      * RPC (CB_RECALL / CB_GETATTR / CB_LAYOUTRECALL), each of which keeps
      * &cb_prog alive until its reply dispatches.  The path ref is dropped by
      * nfs4_cb_path_teardown(); RPC refs by their completions.  Whoever drops
-     * the last ref frees the channel, but the free always runs on owner_thread
-     * (completions run there; teardown marshals via cb_doorbell) so it cannot
-     * race reply handling on the owner thread. */
+     * the last ref frees the channel.  A 4.0 channel is freed on owner_thread,
+     * which owns its conn (teardown marshals via cb_doorbell); a 4.1 channel is
+     * freed on the thread whose completion dropped the last ref or, through
+     * teardown, on owner_thread. */
     _Atomic uint32_t                  refcount;
     struct nfs4_cb_client            *teardown_next; /* cb_teardown_queue link */
 };
@@ -107,6 +108,17 @@ struct nfs4_cb_path;
 void nfs4_cb_path_teardown(
     struct nfs4_cb_path *cb,
     bool                 synchronous);
+
+/* A session has been reclaimed (retired, nothing admitted).  Queue its callback
+ * cleanup to the thread that owns its backchannel connection; a no-op for a
+ * session that never had a backchannel.  Safe from any thread, outside the
+ * client table lock; if the owner thread is already gone the cleanup is done
+ * in-line.  The queued task is bounded to the session's backchannel pointers
+ * and the client's path state; per-session callback state beyond that is
+ * not handled here. */
+void nfs4_cb_session_retired(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *session);
 
 /* Per-thread doorbell + recall queue setup/teardown. */
 void nfs4_cb_thread_init(

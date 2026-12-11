@@ -22,7 +22,8 @@ struct evpl_rpc2_encoding;
 struct evpl_rpc2_cred;
 
 /*
- * NFSv3 duplicate-request cache (DRC), gated by server.nfs3_drc (default off).
+ * NFSv3 duplicate-request cache (DRC), gated by
+ * server.protocols.nfs.versions.3.drc (default off).
  *
  * NFSv3 has no sessions or client ids, so -- following the classic server DRC
  * pattern -- a request is identified by {client address, xid, procedure,
@@ -233,7 +234,8 @@ struct nfs3_drc {
 };
 
 /* Wrap the NFS_V3 program's call dispatcher with the DRC (call once at server
- * init, after NFS_V3_init, only when nfs3_drc is enabled). */
+ * init, after NFS_V3_init, only when server.protocols.nfs.versions.3.drc is
+ * enabled). */
 void
 nfs3_drc_install(
     struct chimera_server_nfs_shared *shared,

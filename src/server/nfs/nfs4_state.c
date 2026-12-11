@@ -497,6 +497,14 @@ state_table_lookup_locked(
                 atomic_fetch_add_explicit(
                     &((struct nfs_delegation *) slot->state)->refcount, 1,
                     memory_order_acq_rel);
+            } else if (slot->type == NFS4_SLOT_TYPE_LAYOUT) {
+                /* nfs_state_table_release drops a LAYOUT reference, so the
+                 * acquire must take one: without it a FREE_STATEID (or any
+                 * op handed a layout stateid) releases a reference it never
+                 * held and the layout underflows on its later teardown. */
+                atomic_fetch_add_explicit(
+                    &((struct nfs_layout_state *) slot->state)->refcount, 1,
+                    memory_order_acq_rel);
             }
         }
         status = NFS4_OK;
@@ -1488,7 +1496,6 @@ nfs_layout_state_create(
     uint16_t                         fh_len,
     uint16_t                         export_id,
     uint32_t                         iomode,
-    uint32_t                         client_short_id,
     struct nfs_state_table          *table,
     struct nfs_layout_table         *layout_table,
     struct stateid4                 *out_stateid,
@@ -1531,14 +1538,15 @@ nfs_layout_state_create(
 
     st->client = client;
     memcpy(st->fh, fh, fh_len);
-    st->fh_len       = fh_len;
-    st->export_id    = export_id;
-    st->seqid        = 1;
-    st->iomode       = iomode;
-    st->shard        = shard;
-    st->slot_idx     = slot_idx;
-    st->generation   = gen;
-    st->global_table = layout_table;
+    st->fh_len        = fh_len;
+    st->export_id     = export_id;
+    st->seqid         = 1;
+    st->iomode        = iomode;
+    st->shard         = shard;
+    st->slot_idx      = slot_idx;
+    st->generation    = gen;
+    st->stateid_epoch = table->epoch;
+    st->global_table  = layout_table;
     atomic_init(&st->refcount, 1);
     atomic_init(&st->destroyed, 0);
 
@@ -1560,14 +1568,13 @@ nfs_layout_state_create(
     }
 
     nfs4_stateid_encode(out_stateid, st->seqid, NFS4_STATEID_TYPE_LAYOUT,
-                        shard, slot_idx, gen, client_short_id);
+                        shard, slot_idx, gen, st->stateid_epoch);
     return st;
 } /* nfs_layout_state_create */
 
 nfsstat4
 nfs_layout_state_bump(
     struct nfs_layout_state *st,
-    uint32_t                 client_short_id,
     struct stateid4         *out_stateid)
 {
     /* RFC 8881 §12.5.3: the server owns the layout stateid seqid and advances
@@ -1584,7 +1591,7 @@ nfs_layout_state_bump(
     }
     nfs4_stateid_encode(out_stateid, st->seqid, NFS4_STATEID_TYPE_LAYOUT,
                         st->shard, st->slot_idx, st->generation,
-                        client_short_id);
+                        st->stateid_epoch);
     return NFS4_OK;
 } /* nfs_layout_state_bump */
 
@@ -1887,6 +1894,96 @@ nfs4_range_lease_insert(
     return rl;
 } /* nfs4_range_lease_insert */
 
+static void
+nfs4_range_lease_carry_token(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *rl,
+    uint64_t                  token)
+{
+    uint64_t *grown;
+
+    (void) vfs_state;
+
+    if (!token) {
+        return;
+    }
+
+    grown = realloc(rl->carried, ((size_t) rl->n_carried + 1) * sizeof(*grown));
+
+    /* Releasing the record here would hand its bytes to other nodes while the
+     * local lease still holds them, so out of memory stops the server instead. */
+    chimera_nfs_abort_if(!grown, "out of memory carrying an NFSv4 range token");
+
+    grown[rl->n_carried++] = token;
+    rl->carried            = grown;
+} /* nfs4_range_lease_carry_token */
+
+void
+nfs4_range_lease_adopt(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *dst,
+    uint64_t                  token)
+{
+    nfs4_range_lease_carry_token(vfs_state, dst, token);
+} /* nfs4_range_lease_adopt */
+
+void
+nfs4_range_lease_carry(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *dst,
+    struct nfs4_range_lease  *src,
+    bool                      own)
+{
+    uint32_t i;
+
+    if (own) {
+        nfs4_range_lease_carry_token(
+            vfs_state, dst,
+            chimera_vfs_claim_backend_take_token(src->file_state,
+                                                 &src->claim));
+    }
+
+    if (dst == src) {
+        return;
+    }
+
+    for (i = 0; i < src->n_carried; i++) {
+        nfs4_range_lease_carry_token(vfs_state, dst, src->carried[i]);
+    }
+
+    free(src->carried);
+    src->carried   = NULL;
+    src->n_carried = 0;
+} /* nfs4_range_lease_carry */
+
+void
+nfs4_range_lease_drop_carried_wait(
+    struct chimera_vfs_state        *vfs_state,
+    struct nfs4_range_lease         *rl,
+    struct chimera_vfs_release_wait *wait)
+{
+    uint32_t i;
+
+    for (i = 0; i < rl->n_carried; i++) {
+        (void) chimera_vfs_claim_backend_release_token_wait(vfs_state,
+                                                            rl->file_state,
+                                                            rl->carried[i],
+                                                            wait);
+    }
+
+    free(rl->carried);
+    rl->carried   = NULL;
+    rl->n_carried = 0;
+} /* nfs4_range_lease_drop_carried_wait */
+
+void
+nfs4_range_lease_drop_carried(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs4_range_lease  *rl)
+{
+    nfs4_range_lease_drop_carried_wait(vfs_state, rl, NULL);
+} /* nfs4_range_lease_drop_carried */
+
 /* Release the claim backing `rl` and free it.  Caller has already
  * unlinked it from lock_state->range_leases. */
 void
@@ -1894,6 +1991,7 @@ nfs4_range_lease_free(
     struct chimera_vfs_state *vfs_state,
     struct nfs4_range_lease  *rl)
 {
+    nfs4_range_lease_drop_carried(vfs_state, rl);
     chimera_vfs_claim_release(vfs_state, rl->file_state, &rl->claim);
     chimera_vfs_state_put(vfs_state, rl->file_state);
     free(rl);
@@ -1915,9 +2013,11 @@ lock_state_cleanup(
     while (rl) {
         tmp = rl->next;
         if (vfs_state) {
+            nfs4_range_lease_drop_carried(vfs_state, rl);
             chimera_vfs_claim_release(vfs_state, rl->file_state, &rl->claim);
             chimera_vfs_state_put(vfs_state, rl->file_state);
         }
+        free(rl->carried);
         free(rl);
         rl = tmp;
     }
@@ -2006,9 +2106,15 @@ nfs_lock_state_lock_begin(struct nfs_lock_state *state)
     bool                   pinned     = false;
 
     /* Off the owner list means a FREE_STATEID committed (or a CLOSE /
-     * expiry / RELEASE_LOCKOWNER teardown unlinked it): too late to pin. */
+     * expiry / RELEASE_LOCKOWNER teardown unlinked it): too late to pin.  A
+     * LOCKU walking range_leases also refuses the pin, and so does another
+     * LOCK's pin: its carve and regrant write range_leases, and a second LOCK
+     * carving beside them would see a half-applied coverage.  Refusing for any
+     * pin, not only a regrant, covers both orders.  The client retries. */
     evpl_mutex_lock(&lock_owner->lock);
     if (state->on_owner_list &&
+        state->locks_inflight == 0 &&
+        !state->locku_inflight &&
         !atomic_load_explicit(&state->destroyed, memory_order_acquire)) {
         state->locks_inflight++;
         pinned = true;
@@ -2017,6 +2123,37 @@ nfs_lock_state_lock_begin(struct nfs_lock_state *state)
 
     return pinned;
 } /* nfs_lock_state_lock_begin */
+
+bool
+nfs_lock_state_locku_begin(struct nfs_lock_state *state)
+{
+    struct nfs_lock_owner *lock_owner = state->lock_owner;
+    bool                   gated      = false;
+
+    /* A LOCK holding a pin has its carve and regrant running on
+     * range_leases; refuse until it completes.  Check and set under one
+     * lock, so a LOCK cannot pin in between. */
+    evpl_mutex_lock(&lock_owner->lock);
+    if (state->locks_inflight == 0 && !state->locku_inflight) {
+        state->locku_inflight = true;
+        gated                 = true;
+    }
+    evpl_mutex_unlock(&lock_owner->lock);
+
+    return gated;
+} /* nfs_lock_state_locku_begin */
+
+void
+nfs_lock_state_locku_end(struct nfs_lock_state *state)
+{
+    struct nfs_lock_owner *lock_owner = state->lock_owner;
+
+    evpl_mutex_lock(&lock_owner->lock);
+    chimera_nfs_abort_if(!state->locku_inflight,
+                         "lock_state locku_end without locku_begin");
+    state->locku_inflight = false;
+    evpl_mutex_unlock(&lock_owner->lock);
+} /* nfs_lock_state_locku_end */
 
 void
 nfs_lock_state_lock_end(struct nfs_lock_state *state)

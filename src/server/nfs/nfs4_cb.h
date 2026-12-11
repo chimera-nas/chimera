@@ -130,3 +130,11 @@ chimera_nfs4_cb_recall_cancel(
 void
 nfs4_cb_revoke_overdue_layouts(
     struct chimera_server_nfs_thread *thread);
+
+/* Run fn(arg) on `target`'s event loop (via its cb_doorbell).  A request's
+ * reply must be sent from the thread that received it. */
+void
+nfs4_thread_run(
+    struct chimera_server_nfs_thread *target,
+    void (                           *fn )(void *arg),
+    void                             *arg);

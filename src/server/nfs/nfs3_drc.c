@@ -1764,7 +1764,8 @@ nfs3_drc_install(
 
     if (!persist) {
         chimera_nfs_info(
-            "NFSv3 DRC: nfs3_drc_persist=false; replies are cached in memory only");
+            "NFSv3 DRC: server.protocols.nfs.versions.3.drc_persist=false; "
+            "replies are cached in memory only");
     } else if (drc->persistence_disabled) {
         chimera_nfs_info(
             "NFSv3 DRC: KV backend '%s' is non-persistent; the duplicate-"

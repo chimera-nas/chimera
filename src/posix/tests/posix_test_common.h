@@ -38,6 +38,7 @@
 #include "common/logging.h"
 #include "common/test_users.h"
 #include "prometheus-c.h"
+#include "common/test_clientid_env.h"
 
 /*
  * Self-dumping watchdog for the forked child of a cross-process test.
@@ -477,9 +478,10 @@ static int posix_test_ro_access_export CHIMERA_UNUSED = 0;
  * export is mounted at; the read-write export sees it as "/share/ro". */
 #define POSIX_TEST_RO_SUBDIR "ro"
 
-/* Explicit export id above the default nfs_max_exports count cap (4096),
- * so tests cover pinned-id file-handle attribution across the whole 16-bit
- * id space rather than only small auto-assigned ids. */
+/* Explicit export id above the default count cap (4096) of
+ * server.protocols.nfs.max_exports, so tests cover pinned-id file-handle
+ * attribution across the whole 16-bit id space rather than only small
+ * auto-assigned ids. */
 #define POSIX_TEST_EXPORT_ID 4242
 
 /* When non-zero (set before posix_test_init), posix_test_start_nfs_server
@@ -679,6 +681,7 @@ posix_test_start_nfs_server(struct posix_test_env *env)
     /* The posix suite only talks NFS; the other protocols stay at their
      * default of disabled. */
     chimera_server_config_set_nfs_enabled(server_config, 1);
+    chimera_test_clientid_env(); /* stand-in supervisor grant */
 
     if (posix_test_is_diskfs(nfs_backend_name)) {
         posix_test_configure_diskfs(env->session_dir,

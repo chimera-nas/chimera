@@ -5296,7 +5296,7 @@ main(
             default:
                 fprintf(stderr,
                         "usage: %s [--trace FILE ...] [--trace-dir DIR] "
-                        "[--backend memfs|diskfs|cairn|linux|io_uring] "
+                        "[--backend memfs|diskfs|cairn|linux|io_uring|ext] "
                         "[--pnfs N] [--pnfs-proxy] [--delegations] [--rdma] "
                         "[--mandatory CAP] [--dry-run] [--verbose]\n",
                         argv[0]);

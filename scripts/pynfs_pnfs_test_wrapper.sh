@@ -4,14 +4,19 @@
 # SPDX-License-Identifier: Unlicense
 
 # Usage: pynfs_pnfs_test_wrapper.sh <chimera_binary> <pynfs_dir> <flag_args...>
+#        PNFS_TEST_SCRIPT=<script.py> pynfs_pnfs_test_wrapper.sh <chimera_binary> <pynfs_dir>
 #
 # Runs the pynfs NFSv4.1 flex-files (pNFS) suite against a chimera pNFS setup:
 #   1. A chimera *data server* (plain memfs, data_server mode) on 127.0.0.1:2050
 #   2. A chimera *metadata server* (pNFS enabled) on 127.0.0.1:2049 that
 #      nfs-mounts the data server and steers file data to it.
-#   3. pynfs testserver.py (minorversion 1) in the netns, with the given flags.
+#   3. pynfs testserver.py (minorversion 1) in the netns, with the given flags,
+#      or, when PNFS_TEST_SCRIPT is set, that standalone pynfs-based script
+#      (run as: <script> --host 127.0.0.1 --port 2049 --export share).
 
 set -u
+
+source "$(dirname "${BASH_SOURCE[0]}")/chimera_clientid_test_env.sh"
 
 SAVED_LD_PRELOAD="${LD_PRELOAD:-}"
 unset LD_PRELOAD
@@ -37,8 +42,11 @@ PYNFS_TIMEOUT="${PYNFS_TIMEOUT:-60}"
 PYNFS_NFS4_LEASE_TIME="${PYNFS_NFS4_LEASE_TIME:-5}"
 PYNFS_NFS4_GRACE_TIME="${PYNFS_NFS4_GRACE_TIME:-10}"
 
+# run_chimera <config> <log> <instance>: each daemon gets its own
+# (Node ID, Instance), as the design requires of a pNFS data server.
 run_chimera() {
-    local cfg="$1" log="$2"
+    local cfg="$1" log="$2" instance="$3"
+    chimera_clientid_test_env "$instance"   # a fresh supervisor grant per start
     if [ -n "${SAVED_LD_PRELOAD}" ]; then
         ip netns exec "${NETNS_NAME}" env LD_PRELOAD="${SAVED_LD_PRELOAD}" \
             "$CHIMERA_BINARY" -c "$cfg" >"$log" 2>&1 &
@@ -67,10 +75,12 @@ trap cleanup EXIT
 cat > "$DS_CONFIG" << EOF
 {
     "common": { "rcu_reclaim_threads": 4 },
-    "server": { "nfs_enabled": true, "threads": 2, "nfs_port": ${DS_PORT}, "data_server": true,
-                "nfs4_lease_time": ${PYNFS_NFS4_LEASE_TIME},
-                "nfs4_grace_time": ${PYNFS_NFS4_GRACE_TIME},
-                "external_portmap": true, "metrics_port": 9001 },
+    "server": { "threads": 2, "metrics_port": 9001,
+                "protocols": { "nfs": { "enabled": true, "port": ${DS_PORT}, "data_server": true,
+                    "versions": {
+                        "3": { "external_portmap": true },
+                        "4": { "lease_time": ${PYNFS_NFS4_LEASE_TIME},
+                               "grace_time": ${PYNFS_NFS4_GRACE_TIME} } } } } },
     "filesystems": { "fs0": { "module": "memfs" } },
     "mounts": { "ds_data": { "module": "memfs", "path": "fs0" } },
     "exports": { "/ds_export": { "path": "/ds_data" } }
@@ -81,12 +91,21 @@ cat > "$MDS_CONFIG" << EOF
 {
     "common": { "rcu_reclaim_threads": 4 },
     "server": {
-        "nfs_enabled": true,
-        "threads": 4, "external_portmap": false,
-        "nfs4_lease_time": ${PYNFS_NFS4_LEASE_TIME},
-        "nfs4_grace_time": ${PYNFS_NFS4_GRACE_TIME},
-        "pnfs": { "enabled": true,
-                  "data_servers": [ { "tcp": "127.0.0.1:${DS_PORT}", "backing_path": "/ds0" } ] }
+        "threads": 4,
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": {
+                        "lease_time": ${PYNFS_NFS4_LEASE_TIME},
+                        "grace_time": ${PYNFS_NFS4_GRACE_TIME},
+                        "pnfs": { "enabled": true,
+                                  "data_servers": [ { "tcp": "127.0.0.1:${DS_PORT}", "backing_path": "/ds0" } ] }
+                    }
+                }
+            }
+        }
     },
     "filesystems": { "fs0": { "module": "memfs" } },
     "mounts": {
@@ -121,14 +140,14 @@ ip netns exec "${NETNS_NAME}" ip link set lo up
 
 # The data server must be fully ready before the metadata server starts, since
 # the MDS nfs-mounts it during its own startup.
-DS_PID=$(run_chimera "$DS_CONFIG" "$DS_LOG")
+DS_PID=$(run_chimera "$DS_CONFIG" "$DS_LOG" 1)
 wait_for_ready "$DS_PORT" "$DS_PID" "$DS_LOG" || exit 1
 echo "=== pNFS data server up on 127.0.0.1:${DS_PORT} ==="
 
 # The MDS logs "backing root resolved" before "Server is ready.", so once it is
 # ready the backing root is guaranteed resolved -- the grep below is then a hard
 # confirmation rather than a racy probe.
-MDS_PID=$(run_chimera "$MDS_CONFIG" "$MDS_LOG")
+MDS_PID=$(run_chimera "$MDS_CONFIG" "$MDS_LOG" 0)
 wait_for_ready "$MDS_PORT" "$MDS_PID" "$MDS_LOG" || exit 1
 grep -q "backing root resolved" "$MDS_LOG" || {
     echo "MDS did not resolve its data-server backing root:" >&2
@@ -138,6 +157,13 @@ echo "=== pNFS metadata server up on 127.0.0.1:${MDS_PORT} ==="
 
 # PYTHONPATH includes pynfs root for shared modules (rpc, xdr).
 export PYTHONPATH="${PYNFS_DIR}:${PYTHONPATH:-}"
+
+if [ -n "${PNFS_TEST_SCRIPT:-}" ]; then
+    timeout --foreground -k 5 "${PYNFS_TIMEOUT}" \
+        ip netns exec "${NETNS_NAME}" env PYNFS_DIR="${PYNFS_DIR}" \
+        python3 "${PNFS_TEST_SCRIPT}" --host 127.0.0.1 --port "${MDS_PORT}" --export share
+    exit $?
+fi
 
 TESTSERVER="${PYNFS_DIR}/nfs4.1/testserver.py"
 PYNFS_DEP_ARGS=(--force)

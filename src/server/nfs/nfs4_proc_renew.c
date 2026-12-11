@@ -60,7 +60,7 @@ chimera_nfs4_renew(
     }
 
     if (session) {
-        nfs4_session_put(session);
+        nfs4_session_put_for(session, NFS4_REF_CALLER);
     }
 
     chimera_nfs4_compound_complete(req, res->status);

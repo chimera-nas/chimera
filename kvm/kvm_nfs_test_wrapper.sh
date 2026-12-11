@@ -14,6 +14,10 @@
 
 set -u
 
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
+
 # Detect architecture for QEMU configuration
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
@@ -192,11 +196,16 @@ generate_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
         $vfs_section
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     $fs_section
     "mounts": {
@@ -240,6 +249,7 @@ fi
 # Let chimera's stderr flow directly to the wrapper's stderr so ctest captures it
 # immediately with no buffering risk on timeout kills.
 CHIMERA_LOG=""
+chimera_clientid_test_env   # a fresh supervisor grant per start
 ip netns exec "${NETNS_NAME}" "$CHIMERA_BINARY" -c "$CONFIG_FILE" &
 CHIMERA_PID=$!
 

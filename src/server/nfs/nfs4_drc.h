@@ -16,7 +16,8 @@ struct nfs4_session;
 struct nfs4_client_principal;
 
 /*
- * Persistent NFSv4.1 reply cache (DRC), gated by server.nfs4_drc.
+ * Persistent NFSv4.1 reply cache (DRC), gated by
+ * server.protocols.nfs.versions.4.drc.
  *
  * Write path (hot, write-only): when a persistent session caches a reply,
  * nfs4_drc_persist_reply write-throughs {sessionid,slot,seqid -> bytes} to the
@@ -79,7 +80,7 @@ nfs4_drc_persist_session(
  * (read-modify-write).  done(ok) reports whether the bit is durable: ok when
  * it was written or already set, and when there is no usable record for a node
  * to rebuild the session from; not ok when the store could not be read or
- * written.  The caller holds a reference on `session` until done runs; a
+ * written.  The write takes its own reference on `session` until done runs; a
  * record rewritten after the session was destroyed is deleted again. */
 void
 nfs4_drc_persist_reclaim_complete(
@@ -90,7 +91,14 @@ nfs4_drc_persist_reclaim_complete(
         void *arg),
     void                      *arg);
 
-/* Delete a session's metadata + all of its reply entries (DESTROY_SESSION). */
+/* Delete only a session's metadata record (fire-and-forget). */
+void
+nfs4_drc_delete_session_record(
+    struct chimera_vfs_thread *vfs_thread,
+    const uint8_t             *sessionid);
+
+/* Delete a session's metadata + all of its reply entries.  Called from the
+ * session cleanup, for every kind of retirement. */
 void
 nfs4_drc_forget_session(
     struct chimera_vfs_thread *vfs_thread,
@@ -127,12 +135,20 @@ nfs4_drc_session_hydrate(
     struct chimera_server_nfs_thread *thread,
     const uint8_t                    *sessionid);
 
-/* True while a hydrate of `sessionid` has not settled.  The session is
- * published before its failover marking and reply slots are in place, so a
- * request that finds it must still be held off with NFS4ERR_DELAY.  A session
- * whose reply scan failed is rescanned on `thread` from here. */
+/* True when a hydrate of this sessionid has started and not yet published the
+* session (scan running, or deferred and waiting for a request to restart it).
+* A caller whose table lookup missed uses it to tell "not yet" from "never":
+* the session may still appear, rebuilt from records that are still stored. */
 bool
-nfs4_drc_session_hydrating(
+nfs4_drc_session_hydrate_pending(
+    struct chimera_server_nfs_shared *shared,
+    const uint8_t                    *sessionid);
+
+/* A request found its session still HYDRATING (the state owns that answer,
+ * NFS4ERR_DELAY).  A session whose reply scan failed is rescanned on `thread`
+ * from here; otherwise this does nothing. */
+void
+nfs4_drc_session_hydrate_resume(
     struct chimera_server_nfs_thread *thread,
     const uint8_t                    *sessionid);
 

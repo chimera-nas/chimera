@@ -1,0 +1,56 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Chimera-NAS Project Contributors
+ * SPDX-License-Identifier: LGPL-2.1-only
+ *
+ * DSSETUP (MS-DSSP, Directory Services Setup) interface, compiled by ndrzcc.
+ * Served on the lsarpc pipe, where clients bind it.  Its one remote call,
+ * DsRolerGetPrimaryDomainInformation, is how a client learns the server's
+ * domain role -- the Windows permission editor's user picker asks it before
+ * it opens.
+ *
+ * The 16-bit wire enums DSROLE_MACHINE_ROLE and DSROLE_SERVER_STATE are
+ * declared uint32, as is the info level that switches the reply's union: the
+ * next item on the wire is 4-aligned, so the value fills its two bytes and the
+ * uint32's high half the two pad bytes NDR puts after it, and the octets are
+ * the same.  The exception is level 3, whose arm is a 16-bit
+ * DSROLE_OPERATION_STATE that follows the switch with no pad: see the union.
+ */
+
+[ uuid(3919286a-b10c-11d0-9ba8-00c04fd92ef5), version(0.0) ]
+interface dssetup {
+
+    /* DSROLER_PRIMARY_DOMAIN_INFO_BASIC (MS-DSSP 2.2.1). */
+    typedef struct {
+        uint32            role;          /* DSROLE_MACHINE_ROLE (16-bit) + pad */
+        uint32            flags;
+        [string] wchar_t *domain;        /* NetBIOS domain or workgroup name */
+        [string] wchar_t *dns_domain;    /* DNS domain name, when in a domain */
+        [string] wchar_t *forest;        /* DNS forest name, when in a domain */
+        uint8             domain_guid[16];
+    } dssetup_DsRolePrimaryDomInfoBasic;
+
+    /* DSROLE_UPGRADE_STATUS_INFO (MS-DSSP 2.2.5). */
+    typedef struct {
+        uint32 upgrading;                /* OperationState, a ULONG */
+        uint32 previous_role;            /* DSROLE_SERVER_STATE (16-bit) + pad */
+    } dssetup_DsRoleUpgradeStatus;
+
+    /* DSROLER_PRIMARY_DOMAIN_INFORMATION (MS-DSSP 2.2.8), switched on the
+     * requested level: the 16-bit switch, then the arm, aligned by that arm
+     * alone (DCE C706 14.3.2).  Levels 1 and 2 are 4-aligned structures, so
+     * two pad bytes come between.  Level 3 is DSROLE_OPERATION_STATE_INFO
+     * (2.2.3), one 16-bit DSROLE_OPERATION_STATE, which follows the switch at
+     * once: its arm is void here, and the state is the high half of the
+     * uint32 switch value. */
+    union dssetup_DsRoleInfo switch(uint32 level) {
+        case 1: dssetup_DsRolePrimaryDomInfoBasic basic;
+        case 2: dssetup_DsRoleUpgradeStatus       upgrade;
+        default: void;
+    };
+
+    /* opnum 0 -- DsRolerGetPrimaryDomainInformation.  The out pointer is
+     * unique: NULL (with an error status) for a level it does not know. */
+    [opnum(0)] uint32 dssetup_DsRoleGetPrimaryDomainInformation(
+        [in]  uint16               level,
+        [out] dssetup_DsRoleInfo **info);
+}

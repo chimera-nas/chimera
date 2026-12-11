@@ -25,10 +25,11 @@ struct chimera_vfs;
  *     it reloads recovery records, so every handle a client receives is V2.
  *   - An empty ring (first start of a fleet, or a recreated store) makes each
  *     node derive a candidate kid=1 from its node key (the configured
- *     nfs_fh_key, else state_dir/nfs_fh.key) and store it with put-if-absent:
- *     exactly one candidate is stored, and every other node reads it back and
- *     adopts it.  Nodes with their own stores and the same configured
- *     nfs_fh_key derive the same kid=1, and a recreated store gets it back.
+ *     server.protocols.nfs.fh_key, else state_dir/nfs_fh.key) and store it
+ *     with put-if-absent: exactly one candidate is stored, and every other
+ *     node reads it back and adopts it.  Nodes with their own stores and the
+ *     same configured server.protocols.nfs.fh_key derive the same kid=1, and
+ *     a recreated store gets it back.
  *   - On a KV backend that does not survive a restart (memkv, diskfs), kid=1
  *     is derived the same way without touching the store, so handles still
  *     survive a restart of that node.

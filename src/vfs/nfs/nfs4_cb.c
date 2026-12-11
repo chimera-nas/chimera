@@ -21,6 +21,7 @@
  */
 
 #include "common/thread.h"
+#include "common/rpc2_drain.h"
 #include "common/thread_name.h"
 #include <errno.h>
 #include <string.h>
@@ -333,7 +334,8 @@ chimera_nfs4_cb_create_session(struct chimera_nfs4_cb_establish *item)
      * `slots=` mount option, default CHIMERA_NFS4_DEFAULT_SESSION_SLOTS).  The
      * client partitions slots one block per evpl thread, so the session needs
      * at least as many slots as there are client threads (e.g. fio numjobs);
-     * the server clamps this to its own nfs4_session_slots. */
+     * the server clamps this to its own
+     * server.protocols.nfs.versions.4.session_slots. */
     cs_args->csa_fore_chan_attrs.ca_maxrequests  = server->requested_session_slots;
     cs_args->csa_fore_chan_attrs.ca_rdma_ird     = NULL;
     cs_args->csa_fore_chan_attrs.num_ca_rdma_ird = 0;
@@ -620,7 +622,7 @@ chimera_nfs4_cb_control_shutdown(
     evpl_remove_doorbell(evpl, &shared->cb_doorbell);
 
     if (shared->cb_rpc2_thread) {
-        evpl_rpc2_thread_destroy(shared->cb_rpc2_thread);
+        evpl_rpc2_thread_destroy(shared->cb_rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
         shared->cb_rpc2_thread = NULL;
     }
     if (shared->cb_nfs_thread) {

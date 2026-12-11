@@ -21,6 +21,10 @@
 
 set -u
 
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
+
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
     QEMU_BIN="qemu-system-aarch64"
@@ -228,12 +232,17 @@ generate_config() {
 {
     "common": { "rcu_reclaim_threads": 4 },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
         ${vfs_section}
-        "nfs_auth": { "kerberos_enabled": true, "kerberos_keytab": "${SERVER_KEYTAB}" },
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "auth": { "kerberos_enabled": true, "kerberos_keytab": "${SERVER_KEYTAB}" },
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     ${fs_section}
     "mounts": { "share": { "module": "$BACKEND", "path": "$mount_path" } },
@@ -271,6 +280,7 @@ for _ in $(seq 1 60); do
 done
 
 # chimera NFS server (Kerberos acceptor via SERVER_KEYTAB)
+chimera_clientid_test_env   # a fresh supervisor grant per start
 ip netns exec "${NETNS_NAME}" env \
     KRB5_CONFIG="${KRB_DIR}/etc/krb5.conf" KRB5_KTNAME="${SERVER_KEYTAB}" \
     "$CHIMERA_BINARY" -c "$CONFIG_FILE" &

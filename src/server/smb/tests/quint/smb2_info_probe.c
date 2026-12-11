@@ -176,7 +176,7 @@ probe_query_sweep(
  * smbtorture never reads it (it opens streams directly), so a wrong word is
  * invisible to the whole conformance suite -- only a real client notices.
  * The word must follow the serving module's capabilities and the
- * smb_named_streams knob, so the probe pins it under both knob settings.
+ * server.named_streams knob, so the probe pins it under both knob settings.
  *
  * MS-FSCC names, spelled with an FSA_ prefix so they cannot collide with the
  * harness's own FILE_* constants. */
@@ -232,8 +232,9 @@ probe_fs_attributes(
           "%s: MaximumComponentNameLength %u (want 255)", what, g32(buf, 4));
 } /* probe_fs_attributes */
 
-/* The knob half of the gate: with smb_named_streams off the same memfs share
- * must drop FILE_NAMED_STREAMS and nothing else.  Needs its own server. */
+/* The knob half of the gate: with server.named_streams off the same memfs
+ * share must drop FILE_NAMED_STREAMS and nothing else.  Needs its own
+ * server. */
 static void
 probe_fs_attributes_streams_off(void)
 {
@@ -252,7 +253,7 @@ probe_fs_attributes_streams_off(void)
     if (st == ST_SUCCESS) {
         probe_fs_attributes(c, file.file_id,
                             FSA_MEMFS_STREAMS_ON & ~FSA_NAMED_STREAMS,
-                            "memfs, smb_named_streams off");
+                            "memfs, named_streams off");
         smb2_close(c, file.file_id);
     } else {
         CHECK(0, "setup: CREATE fsattr.bin -> 0x%08x", st);
@@ -1880,6 +1881,49 @@ probe_query_directory(struct smb2_conn *c)
         smb2_close(c, dir.file_id);
     }
 
+    /* SMB2_INDEX_SPECIFIED continues from the handle's position: FileIndex
+     * is ignored, as Windows servers and smbd ignore it (MS-SMB2 3.3.5.18
+     * makes resuming by index optional).  Read one entry, then continue with
+     * the flag set; the helper sends FileIndex 0, which is also what NTFS
+     * reports for every entry.  The continuation must return the rest of the
+     * directory and not the entry already read.  A server that rewinds and
+     * scans for the entry whose FileIndex matches finds none here and ends
+     * the listing with NO_MORE_FILES; on a backend whose readdir pass is
+     * short, that same scan cut large directories off after one pass. */
+    st = smb2_create_opts(c, "qdir", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                          MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &dir);
+    if (st == ST_SUCCESS) {
+        char first[64] = "";
+
+        count = 0;
+        st    = qdir(c, SMB2_FILE_DIRECTORY_INFO_T,
+                     SMB2_RETURN_SINGLE_ENTRY, dir.file_id,
+                     "*", 8192, buf, sizeof(buf), &len);
+        CHECK(st == ST_SUCCESS, "INDEX_SPECIFIED: first entry -> 0x%08x", st);
+        entries = (st == ST_SUCCESS)
+            ? dir_collect(&dir_classes[0], buf, len, names, 64, &count) : -1;
+        if (entries == 1 && count == 1) {
+            snprintf(first, sizeof(first), "%s", names[0]);
+        }
+
+        count = 0;
+        st    = qdir(c, SMB2_FILE_DIRECTORY_INFO_T,
+                     SMB2_INDEX_SPECIFIED, dir.file_id,
+                     "*", 8192, buf, sizeof(buf), &len);
+        CHECK(st == ST_SUCCESS,
+              "INDEX_SPECIFIED continues from the handle's position "
+              "(0x%08x)", st);
+        entries = (st == ST_SUCCESS)
+            ? dir_collect(&dir_classes[0], buf, len, names, 64, &count) : -1;
+        CHECK(base_count > 1 && entries == base_count - 1,
+              "  ... it returns the %d entries after the first (%d)",
+              base_count - 1, entries);
+        CHECK(st == ST_SUCCESS && first[0] != '\0' &&
+              !names_have(names, count, first),
+              "  ... and not the entry already read ('%s')", first);
+        smb2_close(c, dir.file_id);
+    }
+
     /* A pattern that matches one file selects it. */
     st = smb2_create_opts(c, "qdir", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
                           MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &dir);
@@ -2081,6 +2125,569 @@ probe_create_attributes_not_inherited(struct smb2_conn *c)
           "from an earlier CREATE (%d of 8 did)", leaked);
 } /* probe_create_attributes_not_inherited */
 
+/* ---- FILE_ATTRIBUTE_NOT_CONTENT_INDEXED ---------------------------------- */
+
+#define ATTR_HIDDEN    0x00000002u
+#define ATTR_DIRECTORY 0x00000010u
+#define ATTR_ARCHIVE   0x00000020u
+#define ATTR_NCI       MBT_FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
+
+/* SET FileBasicInformation carrying only FileAttributes: the four times are
+ * 0, which leaves them alone (MS-FSCC 2.4.7). */
+static uint32_t
+set_file_attributes(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16],
+    uint32_t          attrs)
+{
+    uint8_t basic[40];
+
+    memset(basic, 0, sizeof(basic));
+    p32(basic, 32, attrs);
+    return smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_BASIC_INFO_T, file_id,
+                         basic, sizeof(basic));
+} /* set_file_attributes */
+
+/* FileBasicInformation.FileAttributes, or 0 -- which no file or directory
+ * reports -- when the query fails. */
+static uint32_t
+get_file_attributes(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16])
+{
+    uint8_t  out[64];
+    uint32_t len = 0;
+
+    memset(out, 0, sizeof(out));
+    if (smb2_query_info(c, SMB2_INFO_FILE_T, SMB2_FILE_BASIC_INFO_T, file_id, 0,
+                        out, sizeof(out), &len) != ST_SUCCESS || len < 36) {
+        return 0;
+    }
+    /* FILE_BASIC_INFORMATION: 4 timestamps (32) then FileAttributes(4). */
+    return g32(out, 32);
+} /* get_file_attributes */
+
+/* FileAttributes of `name` as its parent directory `dir` lists it in the
+ * given class, or 0 when it cannot be listed.  Every class that carries them
+ * -- all but FileNamesInformation -- has them at offset 56, just ahead of
+ * FileNameLength. */
+static uint32_t
+dir_entry_attributes(
+    struct smb2_conn *c,
+    uint8_t           info_class,
+    const char       *dir,
+    const char       *name)
+{
+    struct smb2_create_out d;
+    uint8_t                buf[512];
+    uint32_t               st, len = 0, attrs = 0;
+
+    st = smb2_create_opts(c, dir, MBT_FILE_OPEN, MBT_FILE_READ_ACCESS,
+                          MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &d);
+    if (st != ST_SUCCESS) {
+        return 0;
+    }
+    st = qdir(c, info_class, SMB2_RESTART_SCANS, d.file_id,
+              name, sizeof(buf), buf, sizeof(buf), &len);
+    if (st == ST_SUCCESS && len >= 64) {
+        attrs = g32(buf, 56);
+    }
+    smb2_close(c, d.file_id);
+    return attrs;
+} /* dir_entry_attributes */
+
+static void
+check_attrs(
+    uint32_t    got,
+    uint32_t    want,
+    const char *what)
+{
+    CHECK(got == want, "%s (0x%08x, want 0x%08x)", what, got, want);
+} /* check_attrs */
+
+/* FileAttributes of the named file, read through a handle of its own; ~0 when
+ * it cannot be opened, which no attribute check accepts. */
+static uint32_t
+reopened_file_attributes(
+    struct smb2_conn *c,
+    const char       *name)
+{
+    struct smb2_create_out a;
+    uint32_t               st, attrs;
+
+    st = smb2_create(c, name, MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &a);
+    CHECK(st == ST_SUCCESS, "reopen %s -> 0x%08x", name, st);
+    if (st != ST_SUCCESS) {
+        return ~0u;
+    }
+    attrs = get_file_attributes(c, a.file_id);
+    smb2_close(c, a.file_id);
+    return attrs;
+} /* reopened_file_attributes */
+
+/* The same for a directory. */
+static uint32_t
+reopened_dir_attributes(
+    struct smb2_conn *c,
+    const char       *name)
+{
+    struct smb2_create_out a;
+    uint32_t               st, attrs;
+
+    st = smb2_create_opts(c, name, MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                          MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &a);
+    CHECK(st == ST_SUCCESS, "reopen directory %s -> 0x%08x", name, st);
+    if (st != ST_SUCCESS) {
+        return ~0u;
+    }
+    attrs = get_file_attributes(c, a.file_id);
+    smb2_close(c, a.file_id);
+    return attrs;
+} /* reopened_dir_attributes */
+
+/* FileBasicInformation sets FILE_ATTRIBUTE_NOT_CONTENT_INDEXED like any other
+ * attribute a client may change (MS-FSA 2.1.5.15.2 ValidSetAttributes): the
+ * bit is stored with the file, so it is there on a later handle and in the
+ * parent's listing, it survives the ARCHIVE a write stamps, and it goes when
+ * a later set leaves it out.  A server that answers the set with SUCCESS and
+ * drops the bit leaves a Windows client unable to keep a file out of the
+ * content index ("attrib +I"), with nothing to tell it so. */
+static void
+probe_not_content_indexed(struct smb2_conn *c)
+{
+    static const uint8_t   payload[16] = { 0 };
+    struct smb2_create_out d, f;
+    uint8_t                basic[40], out[512];
+    uint32_t               st, count = 0;
+    unsigned int           k;
+
+    printf("# --- FILE_ATTRIBUTE_NOT_CONTENT_INDEXED ---\n");
+
+    st = smb2_create_opts(c, "nci", MBT_FILE_OPEN_IF, MBT_FILE_ALL_ACCESS,
+                          MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &d);
+    CHECK(st == ST_SUCCESS, "setup: CREATE nci -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    st = smb2_create(c, "nci\\f.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &f);
+    CHECK(st == ST_SUCCESS, "setup: CREATE nci\\f.bin -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        smb2_close(c, d.file_id);
+        return;
+    }
+
+    /* The set is kept, and every class that carries FileAttributes agrees. */
+    st = set_file_attributes(c, f.file_id, ATTR_ARCHIVE | ATTR_NCI);
+    CHECK(st == ST_SUCCESS, "SET ARCHIVE|NOT_CONTENT_INDEXED -> 0x%08x", st);
+    check_attrs(get_file_attributes(c, f.file_id), ATTR_ARCHIVE | ATTR_NCI,
+                "  ... BasicInformation reports both");
+    if (query_ok(c, SMB2_INFO_FILE_T, SMB2_FILE_NETWORK_OPEN_T, f.file_id,
+                 out, sizeof(out), "NetworkOpenInformation")) {
+        check_attrs(g32(out, 48), ATTR_ARCHIVE | ATTR_NCI,
+                    "  ... NetworkOpenInformation reports both");
+    }
+    if (query_ok(c, SMB2_INFO_FILE_T, SMB2_FILE_ATTRIBUTE_TAG_T, f.file_id,
+                 out, sizeof(out), "AttributeTagInformation")) {
+        check_attrs(g32(out, 0), ATTR_ARCHIVE | ATTR_NCI,
+                    "  ... AttributeTagInformation reports both");
+    }
+    if (query_ok(c, SMB2_INFO_FILE_T, SMB2_FILE_ALL_INFO_T, f.file_id,
+                 out, sizeof(out), "AllInformation")) {
+        check_attrs(g32(out, 32), ATTR_ARCHIVE | ATTR_NCI,
+                    "  ... AllInformation reports both");
+    }
+
+    /* It is the file's, not the handle's: a later open and the parent's
+     * listing see it. */
+    smb2_close(c, f.file_id);
+    st = smb2_create(c, "nci\\f.bin", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &f);
+    CHECK(st == ST_SUCCESS, "reopen nci\\f.bin -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        smb2_close(c, d.file_id);
+        return;
+    }
+    check_attrs(get_file_attributes(c, f.file_id), ATTR_ARCHIVE | ATTR_NCI,
+                "  ... a later handle reports both");
+    for (k = 0; k < sizeof(dir_classes) / sizeof(dir_classes[0]); k++) {
+        uint32_t got;
+
+        if (dir_classes[k].cls == SMB2_FILE_NAMES_INFO_T) {
+            continue;                  /* names only, no FileAttributes */
+        }
+        got = dir_entry_attributes(c, dir_classes[k].cls, "nci", "f.bin");
+        CHECK(got == (ATTR_ARCHIVE | ATTR_NCI),
+              "  ... and so does a %s listing (0x%08x, want 0x%08x)",
+              dir_classes[k].name, got, ATTR_ARCHIVE | ATTR_NCI);
+    }
+
+    /* The ARCHIVE a write stamps is added to it, not written over it. */
+    st = set_file_attributes(c, f.file_id, ATTR_NCI);
+    CHECK(st == ST_SUCCESS, "SET NOT_CONTENT_INDEXED alone -> 0x%08x", st);
+    check_attrs(get_file_attributes(c, f.file_id), ATTR_NCI,
+                "  ... reads back alone");
+    st = smb2_write(c, f.file_id, 0, payload, sizeof(payload), &count);
+    CHECK(st == ST_SUCCESS, "setup: WRITE 16 bytes -> 0x%08x", st);
+    check_attrs(get_file_attributes(c, f.file_id), ATTR_ARCHIVE | ATTR_NCI,
+                "  ... a write adds ARCHIVE and keeps it");
+
+    /* A set replaces the whole settable set: leaving the bit out clears it,
+     * and so does FILE_ATTRIBUTE_NORMAL. */
+    st = set_file_attributes(c, f.file_id, ATTR_HIDDEN);
+    CHECK(st == ST_SUCCESS, "SET HIDDEN alone -> 0x%08x", st);
+    check_attrs(get_file_attributes(c, f.file_id), ATTR_HIDDEN,
+                "  ... clears NOT_CONTENT_INDEXED");
+    st = set_file_attributes(c, f.file_id, ATTR_NCI);
+    CHECK(st == ST_SUCCESS, "SET NOT_CONTENT_INDEXED alone -> 0x%08x", st);
+    st = set_file_attributes(c, f.file_id, MBT_FILE_ATTRIBUTE_NORMAL);
+    CHECK(st == ST_SUCCESS, "SET NORMAL -> 0x%08x", st);
+    check_attrs(get_file_attributes(c, f.file_id), MBT_FILE_ATTRIBUTE_NORMAL,
+                "  ... clears NOT_CONTENT_INDEXED");
+
+    /* FileAttributes 0 means "no change": a set of a time alone keeps it. */
+    st = set_file_attributes(c, f.file_id, ATTR_ARCHIVE | ATTR_NCI);
+    CHECK(st == ST_SUCCESS, "SET ARCHIVE|NOT_CONTENT_INDEXED -> 0x%08x", st);
+    memset(basic, 0, sizeof(basic));
+    p64(basic, 8, 100000000);          /* LastAccessTime: 10s after 1601 */
+    st = smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_BASIC_INFO_T, f.file_id,
+                       basic, sizeof(basic));
+    CHECK(st == ST_SUCCESS, "SET LastAccessTime, FileAttributes 0 -> 0x%08x", st);
+    check_attrs(get_file_attributes(c, f.file_id), ATTR_ARCHIVE | ATTR_NCI,
+                "  ... leaves the attributes as they were");
+    smb2_close(c, f.file_id);
+
+    /* A directory takes it too.  A client names the DIRECTORY bit in the set
+     * ("attrib +I" on a folder); it is not one a set can change. */
+    st = set_file_attributes(c, d.file_id, ATTR_DIRECTORY | ATTR_NCI);
+    CHECK(st == ST_SUCCESS, "SET DIRECTORY|NOT_CONTENT_INDEXED on a directory "
+          "-> 0x%08x", st);
+    check_attrs(get_file_attributes(c, d.file_id), ATTR_DIRECTORY | ATTR_NCI,
+                "  ... reads back on the directory");
+    smb2_close(c, d.file_id);
+} /* probe_not_content_indexed */
+
+/* An overwrite or supersede of a file that has the bit, without and with the
+ * bit in the request's own FileAttributes. */
+struct nci_replace_case {
+    const char *what;
+    uint32_t    disp;
+    uint32_t    attrs;     /* FileAttributes in the request */
+    uint32_t    action;    /* CreateAction the reply must carry */
+};
+
+/* *INDENT-OFF* */
+/* CreateAction (MS-SMB2 2.2.14): FILE_SUPERSEDED 0, FILE_OVERWRITTEN 3. */
+static const struct nci_replace_case nci_replace_cases[] = {
+    { "OVERWRITE_IF",                MBT_FILE_OVERWRITE_IF, MBT_FILE_ATTRIBUTE_NORMAL, 3 },
+    { "OVERWRITE_IF naming the bit", MBT_FILE_OVERWRITE_IF, ATTR_NCI,                  3 },
+    { "SUPERSEDE",                   MBT_FILE_SUPERSEDE,    MBT_FILE_ATTRIBUTE_NORMAL, 0 },
+    { "SUPERSEDE naming the bit",    MBT_FILE_SUPERSEDE,    ATTR_NCI,                  0 },
+};
+/* *INDENT-ON* */
+
+/* What a CREATE does with the bit is not what a set does (MS-FSA 2.1.5.1.1
+ * "Creation of a New File", 2.1.5.1.2 "Open of an Existing File").  A new
+ * file's NOT_CONTENT_INDEXED is its parent directory's, never the request's,
+ * so a create that names the bit in a directory without it makes a file
+ * without it.  And an overwrite or supersede replaces the file's attributes
+ * with the request's after clearing the bit there, so a file that had it
+ * loses it -- where a plain open leaves it alone. */
+static void
+probe_not_content_indexed_create(struct smb2_conn *c)
+{
+    static const uint8_t   payload[16] = { 0 };
+    struct smb2_create_out a;
+    uint32_t               st, attrs, count = 0;
+    unsigned int           k;
+
+    printf("# --- FILE_ATTRIBUTE_NOT_CONTENT_INDEXED on CREATE ---\n");
+
+    attrs = created_file_attributes(c, "nci-create.bin", ATTR_NCI, &st);
+    CHECK(st == ST_SUCCESS, "CREATE with FileAttributes NOT_CONTENT_INDEXED "
+          "-> 0x%08x", st);
+    check_attrs(attrs, ATTR_ARCHIVE, "  ... the new file does not take the bit");
+
+    /* READONLY | HIDDEN | SYSTEM | ARCHIVE | NOT_CONTENT_INDEXED */
+    attrs = created_file_attributes(c, "nci-all.bin", 0x2027, &st);
+    CHECK(st == ST_SUCCESS, "CREATE with every settable attribute -> 0x%08x", st);
+    check_attrs(attrs, 0x27, "  ... the new file takes all but that one");
+
+    st = smb2_create(c, "nci-ow.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &a);
+    CHECK(st == ST_SUCCESS, "setup: CREATE nci-ow.bin -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    st = smb2_write(c, a.file_id, 0, payload, sizeof(payload), &count);
+    CHECK(st == ST_SUCCESS, "setup: WRITE 16 bytes -> 0x%08x", st);
+    st = set_file_attributes(c, a.file_id, ATTR_ARCHIVE | ATTR_NCI);
+    CHECK(st == ST_SUCCESS, "setup: SET ARCHIVE|NOT_CONTENT_INDEXED -> 0x%08x", st);
+    smb2_close(c, a.file_id);
+
+    st = smb2_create(c, "nci-ow.bin", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &a);
+    CHECK(st == ST_SUCCESS, "OPEN of a file that has the bit -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        check_attrs(get_file_attributes(c, a.file_id), ATTR_ARCHIVE | ATTR_NCI,
+                    "  ... keeps it");
+        smb2_close(c, a.file_id);
+    }
+
+    /* The request's own bit changes nothing: it is cleared from the
+     * attributes the replacement applies, so the file loses the bit whether
+     * the overwrite names it or not. */
+    for (k = 0; k < sizeof(nci_replace_cases) / sizeof(nci_replace_cases[0]); k++) {
+        st = smb2_create(c, "nci-ow.bin", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                         MBT_FILE_SHARE_RWD, NULL, &a);
+        CHECK(st == ST_SUCCESS, "setup: OPEN nci-ow.bin -> 0x%08x", st);
+        if (st != ST_SUCCESS) {
+            return;
+        }
+        st = set_file_attributes(c, a.file_id, ATTR_ARCHIVE | ATTR_NCI);
+        CHECK(st == ST_SUCCESS, "setup: SET ARCHIVE|NOT_CONTENT_INDEXED -> 0x%08x",
+              st);
+        check_attrs(get_file_attributes(c, a.file_id), ATTR_ARCHIVE | ATTR_NCI,
+                    "setup: the file has the bit");
+        smb2_close(c, a.file_id);
+
+        st = smb2_create_attrs(c, "nci-ow.bin", nci_replace_cases[k].disp,
+                               MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD,
+                               nci_replace_cases[k].attrs, &a);
+        CHECK(st == ST_SUCCESS, "%s of it -> 0x%08x", nci_replace_cases[k].what, st);
+        if (st != ST_SUCCESS) {
+            return;
+        }
+        CHECK(a.action == nci_replace_cases[k].action,
+              "  ... replaces the file (CreateAction %u, want %u)",
+              a.action, nci_replace_cases[k].action);
+        check_attrs(get_file_attributes(c, a.file_id), ATTR_ARCHIVE,
+                    "  ... and clears the bit");
+        smb2_close(c, a.file_id);
+    }
+} /* probe_not_content_indexed_create */
+
+/* A named stream is added to a file, it does not take the file's place.
+ * Creating one sets ARCHIVE on the file (MS-FSA 2.1.5.1.2, the
+ * stream-not-found arm), and overwriting or superseding one replaces that
+ * stream's contents and none of the file's attributes: the same section
+ * replaces File.FileAttributes only when the stream is the unnamed one.
+ * Neither may take NOT_CONTENT_INDEXED away.  The stream CREATE's own
+ * FileAttributes cannot carry the bit -- no CREATE can -- so a server that
+ * stamps them over the file's attributes takes it from every file that gains
+ * a stream, a downloaded file's Zone.Identifier included.
+ *
+ * The file's own data is not the stream's either: it is seeded here and read
+ * back after each replacement. */
+static void
+probe_not_content_indexed_stream(struct smb2_conn *c)
+{
+    struct smb2_create_out a;
+    uint8_t                rd[16];
+    uint32_t               st, count, rlen;
+    unsigned int           k;
+
+    printf("# --- FILE_ATTRIBUTE_NOT_CONTENT_INDEXED and named streams ---\n");
+
+    st = smb2_create(c, "nci-st.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &a);
+    CHECK(st == ST_SUCCESS, "setup: CREATE nci-st.bin -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    count = 0;
+    st    = smb2_write(c, a.file_id, 0, "unnamed", 7, &count);
+    CHECK(st == ST_SUCCESS && count == 7,
+          "setup: WRITE 7 bytes to the file -> 0x%08x, %u written", st, count);
+    st = set_file_attributes(c, a.file_id, ATTR_NCI);
+    CHECK(st == ST_SUCCESS, "setup: SET NOT_CONTENT_INDEXED alone -> 0x%08x", st);
+    check_attrs(get_file_attributes(c, a.file_id), ATTR_NCI,
+                "setup: the file has it, and not ARCHIVE");
+    smb2_close(c, a.file_id);
+
+    /* CreateAction (MS-SMB2 2.2.14): FILE_CREATED 2. */
+    st = smb2_create(c, "nci-st.bin:meta", MBT_FILE_OPEN_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &a);
+    CHECK(st == ST_SUCCESS && a.action == 2,
+          "CREATE of a named stream on it -> 0x%08x, CreateAction %u (want 2)",
+          st, a.action);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    smb2_close(c, a.file_id);
+    check_attrs(reopened_file_attributes(c, "nci-st.bin"), ATTR_ARCHIVE | ATTR_NCI,
+                "  ... the file gains ARCHIVE and keeps the bit");
+
+    /* Each replacement starts from a stream that holds data, so that a server
+    * which only opened the stream is told apart from one that replaced it. */
+    for (k = 0; k < sizeof(nci_replace_cases) / sizeof(nci_replace_cases[0]); k++) {
+        st = smb2_create(c, "nci-st.bin:meta", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                         MBT_FILE_SHARE_RWD, NULL, &a);
+        CHECK(st == ST_SUCCESS, "setup: OPEN the stream -> 0x%08x", st);
+        if (st != ST_SUCCESS) {
+            return;
+        }
+        count = 0;
+        st    = smb2_write(c, a.file_id, 0, "alternate", 9, &count);
+        CHECK(st == ST_SUCCESS && count == 9,
+              "setup: WRITE 9 bytes to the stream -> 0x%08x, %u written", st, count);
+        rlen = 0;
+        memset(rd, 0, sizeof(rd));
+        st = smb2_read(c, a.file_id, 0, sizeof(rd), rd, &rlen);
+        CHECK(st == ST_SUCCESS && rlen == 9 && memcmp(rd, "alternate", 9) == 0,
+              "setup: READ them back -> 0x%08x, %u bytes (want 9)", st, rlen);
+        smb2_close(c, a.file_id);
+
+        st = smb2_create_attrs(c, "nci-st.bin:meta", nci_replace_cases[k].disp,
+                               MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD,
+                               nci_replace_cases[k].attrs, &a);
+        CHECK(st == ST_SUCCESS, "%s of the stream -> 0x%08x",
+              nci_replace_cases[k].what, st);
+        if (st != ST_SUCCESS) {
+            return;
+        }
+        CHECK(a.action == nci_replace_cases[k].action,
+              "  ... replaces the stream (CreateAction %u, want %u)",
+              a.action, nci_replace_cases[k].action);
+        smb2_close(c, a.file_id);
+
+        st = smb2_create(c, "nci-st.bin:meta", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                         MBT_FILE_SHARE_RWD, NULL, &a);
+        CHECK(st == ST_SUCCESS && a.end_of_file == 0,
+              "  ... which is now empty -> 0x%08x, EndOfFile %llu", st,
+              (unsigned long long) a.end_of_file);
+        if (st == ST_SUCCESS) {
+            /* The size a CREATE reports is not the data: read it. */
+            rlen = 0;
+            st   = smb2_read(c, a.file_id, 0, sizeof(rd), rd, &rlen);
+            CHECK(st == ST_END_OF_FILE && rlen == 0,
+                  "  ... and a READ of it finds nothing -> 0x%08x, %u bytes "
+                  "(want END_OF_FILE)", st, rlen);
+            smb2_close(c, a.file_id);
+        }
+        check_attrs(reopened_file_attributes(c, "nci-st.bin"),
+                    ATTR_ARCHIVE | ATTR_NCI,
+                    "  ... and the file keeps the bit");
+
+        st = smb2_create(c, "nci-st.bin", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                         MBT_FILE_SHARE_RWD, NULL, &a);
+        rlen = 0;
+        memset(rd, 0, sizeof(rd));
+        if (st == ST_SUCCESS) {
+            st = smb2_read(c, a.file_id, 0, sizeof(rd), rd, &rlen);
+            smb2_close(c, a.file_id);
+        }
+        CHECK(st == ST_SUCCESS && rlen == 7 && memcmp(rd, "unnamed", 7) == 0,
+              "  ... and its own data -> 0x%08x, %u bytes (want 7)", st, rlen);
+    }
+} /* probe_not_content_indexed_stream */
+
+/* *INDENT-OFF* */
+struct set_dir_case {
+    const char *what;
+    uint32_t    before;
+    uint32_t    request;
+};
+static const struct set_dir_case set_dir_cases[] = {
+    { "DIRECTORY alone",                    ATTR_HIDDEN | ATTR_ARCHIVE | ATTR_NCI, ATTR_DIRECTORY               },
+    { "DIRECTORY|HIDDEN",                   ATTR_ARCHIVE | ATTR_NCI,               ATTR_DIRECTORY | ATTR_HIDDEN },
+    { "DIRECTORY|NOT_CONTENT_INDEXED",      ATTR_HIDDEN | ATTR_ARCHIVE,            ATTR_DIRECTORY | ATTR_NCI    },
+};
+/* *INDENT-ON* */
+
+/* FILE_ATTRIBUTE_DIRECTORY says what an object is, and a set cannot give it
+ * to a data stream: MS-FSA 2.1.5.15.2 fails a FileBasicInformation set that
+ * carries it on a data-stream open with STATUS_INVALID_PARAMETER, before it
+ * applies anything.  A server that answers SUCCESS drops the bit and applies
+ * the rest of the word, so the request clears every attribute it leaves out
+ * and sets the ones it names, NOT_CONTENT_INDEXED among them.  A named
+ * stream is a data stream too.  A directory open may carry the bit, as a
+ * client that writes back the word it read does. */
+static void
+probe_set_directory_attribute(struct smb2_conn *c)
+{
+    struct smb2_create_out a, s;
+    uint32_t               st;
+    unsigned int           k;
+
+    printf("# --- FILE_ATTRIBUTE_DIRECTORY in a FileBasicInformation set ---\n");
+
+    st = smb2_create(c, "sda.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &a);
+    CHECK(st == ST_SUCCESS, "setup: CREATE sda.bin -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    for (k = 0; k < sizeof(set_dir_cases) / sizeof(set_dir_cases[0]); k++) {
+        st = set_file_attributes(c, a.file_id, set_dir_cases[k].before);
+        CHECK(st == ST_SUCCESS, "setup: SET 0x%08x -> 0x%08x",
+              set_dir_cases[k].before, st);
+        st = set_file_attributes(c, a.file_id, set_dir_cases[k].request);
+        CHECK(st == ST_INVALID_PARAMETER,
+              "SET %s on a file -> INVALID_PARAMETER (0x%08x)",
+              set_dir_cases[k].what, st);
+        check_attrs(get_file_attributes(c, a.file_id), set_dir_cases[k].before,
+                    "  ... and the file's attributes are as they were");
+    }
+
+    /* Through a named stream of the file: a data stream as well. */
+    st = set_file_attributes(c, a.file_id, ATTR_HIDDEN | ATTR_ARCHIVE | ATTR_NCI);
+    CHECK(st == ST_SUCCESS, "setup: SET HIDDEN|ARCHIVE|NOT_CONTENT_INDEXED -> "
+          "0x%08x", st);
+    st = smb2_create(c, "sda.bin:s", MBT_FILE_OPEN_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &s);
+    CHECK(st == ST_SUCCESS, "setup: CREATE sda.bin:s -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        st = set_file_attributes(c, s.file_id, ATTR_DIRECTORY);
+        CHECK(st == ST_INVALID_PARAMETER,
+              "SET DIRECTORY alone through a named stream -> INVALID_PARAMETER "
+              "(0x%08x)", st);
+        smb2_close(c, s.file_id);
+        check_attrs(reopened_file_attributes(c, "sda.bin"),
+                    ATTR_HIDDEN | ATTR_ARCHIVE | ATTR_NCI,
+                    "  ... and the file's attributes are as they were");
+    }
+    smb2_close(c, a.file_id);
+
+    /* A directory is not a data stream: the bit is its own. */
+    st = smb2_create_opts(c, "sda-dir", MBT_FILE_OPEN_IF, MBT_FILE_ALL_ACCESS,
+                          MBT_FILE_SHARE_RWD, MBT_FILE_DIRECTORY_FILE, NULL, &a);
+    CHECK(st == ST_SUCCESS, "setup: CREATE directory sda-dir -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    st = set_file_attributes(c, a.file_id, ATTR_DIRECTORY | ATTR_NCI);
+    CHECK(st == ST_SUCCESS, "SET DIRECTORY|NOT_CONTENT_INDEXED on a directory "
+          "-> 0x%08x", st);
+    check_attrs(get_file_attributes(c, a.file_id), ATTR_DIRECTORY | ATTR_NCI,
+                "  ... and the directory has the bit");
+
+    smb2_close(c, a.file_id);
+
+    /* A named stream of the directory is a data stream again.  Creating it
+     * gives the directory ARCHIVE (MS-FSA 2.1.5.1.2), so what the refused
+     * set must leave alone is read after that, and through a handle of its
+     * own each time: one opened before the stream was made can still report
+     * what the directory held then. */
+    st = smb2_create(c, "sda-dir:s", MBT_FILE_OPEN_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &s);
+    CHECK(st == ST_SUCCESS, "setup: CREATE sda-dir:s -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        check_attrs(reopened_dir_attributes(c, "sda-dir"),
+                    ATTR_DIRECTORY | ATTR_ARCHIVE | ATTR_NCI,
+                    "setup: the directory gained ARCHIVE with the stream");
+        st = set_file_attributes(c, s.file_id, ATTR_DIRECTORY | ATTR_HIDDEN);
+        CHECK(st == ST_INVALID_PARAMETER,
+              "SET DIRECTORY|HIDDEN through a named stream of a directory -> "
+              "INVALID_PARAMETER (0x%08x)", st);
+        smb2_close(c, s.file_id);
+        check_attrs(reopened_dir_attributes(c, "sda-dir"),
+                    ATTR_DIRECTORY | ATTR_ARCHIVE | ATTR_NCI,
+                    "  ... and the directory's attributes are as they were");
+    }
+} /* probe_set_directory_attribute */
+
 static void
 probe_refusals(struct smb2_conn *c)
 {
@@ -2167,7 +2774,7 @@ main(
     if (st == ST_SUCCESS) {
         probe_query_sweep(c, file.file_id, "a file");
         probe_fs_attributes(c, file.file_id, FSA_MEMFS_STREAMS_ON,
-                            "memfs, smb_named_streams on");
+                            "memfs, named_streams on");
         smb2_close(c, file.file_id);
     } else {
         CHECK(0, "setup: CREATE sweep.bin -> 0x%08x", st);
@@ -2194,6 +2801,10 @@ main(
     probe_query_directory(c);
     probe_refusals(c);
     probe_create_attributes_not_inherited(c);
+    probe_not_content_indexed(c);
+    probe_not_content_indexed_create(c);
+    probe_not_content_indexed_stream(c);
+    probe_set_directory_attribute(c);
 
     smb2_env_stop(&env);
 

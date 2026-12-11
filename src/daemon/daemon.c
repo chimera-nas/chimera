@@ -36,9 +36,9 @@
 
 #include "evpl/evpl.h"
 
-#include "server/server.h"
+/* Brings in server/server.h, which has no include guard. */
+#include "daemon/daemon_server_params.h"
 #include "vfs/sdk/vfs_cred.h"
-#include "vfs/vfs_pnfs.h"
 #include "server/server_internal.h"
 #include "server/nfs/nfs.h"
 #include "common/logging.h"
@@ -237,50 +237,6 @@ generate_self_signed_cert(
 } /* generate_self_signed_cert */
 #endif /* ifndef _WIN32 */
 
-/*
- * Translate a human-friendly pNFS data-server address into the RFC 5665
- * universal address the flex-files layout carries on the wire.  Accepts a bare
- * host ("10.0.0.2") or host:port ("10.0.0.2:2050"); when the port is omitted it
- * defaults by transport -- 20049 for "rdma"/"rdma6", else 2049 (the IANA nfs /
- * nfsrdma ports).  The wire form appends the port as two octets,
- * "h.h.h.h.p_hi.p_lo" (port == p_hi*256 + p_lo).  Returns 0 on success.
- */
-static int
-chimera_pnfs_uaddr_from_human(
-    const char *netid,
-    const char *human,
-    char       *out,
-    size_t      out_size)
-{
-    char        host[48];   /* bounds the universal address into out[64] */
-    const char *colon = strchr(human, ':');
-    long        port;
-
-    if (colon) {
-        size_t hlen = (size_t) (colon - human);
-        if (hlen == 0 || hlen >= sizeof(host)) {
-            return -1;
-        }
-        memcpy(host, human, hlen);
-        host[hlen] = '\0';
-        port       = strtol(colon + 1, NULL, 10);
-    } else {
-        if (snprintf(host, sizeof(host), "%s", human) >= (int) sizeof(host)) {
-            return -1;
-        }
-        port = (netid && (strcmp(netid, "rdma") == 0 || strcmp(netid, "rdma6") == 0))
-               ? 20049 : 2049;
-    }
-
-    if (port <= 0 || port > 65535) {
-        return -1;
-    }
-
-    snprintf(out, out_size, "%s.%u.%u", host,
-             (unsigned) ((port >> 8) & 0xff), (unsigned) (port & 0xff));
-    return 0;
-} /* chimera_pnfs_uaddr_from_human */
-
 /* Resolved REST HTTPS identity: the configured cert/key, or (POSIX) an
  * auto-generated self-signed one. */
 struct chimera_rest_tls_config {
@@ -394,9 +350,13 @@ configure_rest_tls(
     memset(tls, 0, sizeof(*tls));
 
     if (server_params) {
+        /* Read as the parameter walk checks it: a value outside the int
+         * range is reported there as out of range and leaves the default. */
         json_t *https_port_value = json_object_get(server_params, "rest_https_port");
-        if (https_port_value && json_is_integer(https_port_value)) {
-            tls->https_port = json_integer_value(https_port_value);
+        if (json_is_integer(https_port_value) &&
+            json_integer_value(https_port_value) >= INT32_MIN &&
+            json_integer_value(https_port_value) <= INT32_MAX) {
+            tls->https_port = (int) json_integer_value(https_port_value);
         }
 
         json_t *ssl_cert_value = json_object_get(server_params, "rest_ssl_cert");
@@ -514,9 +474,12 @@ init_metrics(
     const char *metrics_hostname = NULL;
 
     if (server_params) {
+        /* As for rest_https_port: a value outside the int range leaves the
+         * default. */
         json_t *mp = json_object_get(server_params, "metrics_port");
-        if (json_is_integer(mp)) {
-            metrics_port = json_integer_value(mp);
+        if (json_is_integer(mp) &&
+            json_integer_value(mp) >= INT32_MIN && json_integer_value(mp) <= INT32_MAX) {
+            metrics_port = (int) json_integer_value(mp);
         }
 
         json_t *mh = json_object_get(server_params, "metrics_hostname");
@@ -529,85 +492,29 @@ init_metrics(
                                 chimera_common_tcp_flavor(config));
 } /* init_metrics */
 
+/* The settings derived from the shared "common" section, which the
+ * server section's table does not cover. */
 static void
-apply_core_server_config(
-    json_t                       *server_params,
+apply_common_config(
     json_t                       *config,
     struct chimera_server_config *server_config)
 {
-    json_t *json_value;
-    int     int_value;
+    struct chimera_common_delegation deleg;
 
-    json_value = json_object_get(server_params, "threads");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_core_threads(server_config, int_value);
+    /* The delegation pools are VFS-level; their home is the shared "common"
+     * section. */
+    chimera_common_delegation_config(config, &deleg);
+    if (deleg.sync_delegation >= 0) {
+        chimera_server_config_set_sync_delegation(server_config, deleg.sync_delegation);
     }
-
-    json_value = json_object_get(server_params, "max_open_files");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_max_open_files(server_config, int_value);
+    if (deleg.sync_delegation_threads >= 0) {
+        chimera_server_config_set_sync_delegation_threads(server_config, deleg.sync_delegation_threads);
     }
-
-    /* Concurrent NFS export count cap.  A misconfigured limit silently
-     * ignored would defeat its purpose, so reject bad values outright.  The
-     * cap may not exceed the export id space (ids are unique per export, so
-     * a larger count could never be reached anyway). */
-    json_value = json_object_get(server_params, "nfs_max_exports");
-    if (json_value) {
-        json_int_t v = json_is_integer(json_value) ?
-            json_integer_value(json_value) : -1;
-
-        if (v < 1 || v > CHIMERA_NFS_EXPORT_ID_MAX) {
-            chimera_server_error("Invalid nfs_max_exports (expected integer "
-                                 "1..%u)", CHIMERA_NFS_EXPORT_ID_MAX);
-            startup_validation_fail();
-        }
-        chimera_server_config_set_nfs_max_exports(server_config, (uint32_t) v);
+    if (deleg.async_delegation >= 0) {
+        chimera_server_config_set_async_delegation(server_config, deleg.async_delegation);
     }
-
-    json_value = json_object_get(server_params, "sync_delegation");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_sync_delegation(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "sync_delegation_threads");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_sync_delegation_threads(server_config, int_value);
-    }
-
-    json_value = json_object_get(server_params, "async_delegation");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_async_delegation(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "async_delegation_threads");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_async_delegation_threads(server_config, int_value);
-    }
-
-    /* The delegation pools are VFS-level; their canonical home is the shared
-     * "common" section.  Apply it after the legacy "server" keys above so it
-     * takes precedence. */
-    {
-        struct chimera_common_delegation deleg;
-
-        chimera_common_delegation_config(config, &deleg);
-        if (deleg.sync_delegation >= 0) {
-            chimera_server_config_set_sync_delegation(server_config, deleg.sync_delegation);
-        }
-        if (deleg.sync_delegation_threads >= 0) {
-            chimera_server_config_set_sync_delegation_threads(server_config, deleg.sync_delegation_threads);
-        }
-        if (deleg.async_delegation >= 0) {
-            chimera_server_config_set_async_delegation(server_config, deleg.async_delegation);
-        }
-        if (deleg.async_delegation_threads >= 0) {
-            chimera_server_config_set_async_delegation_threads(server_config, deleg.async_delegation_threads);
-        }
+    if (deleg.async_delegation_threads >= 0) {
+        chimera_server_config_set_async_delegation_threads(server_config, deleg.async_delegation_threads);
     }
 
     /* RCU reclaim worker count is also a VFS-level setting shared with the
@@ -634,626 +541,17 @@ apply_core_server_config(
      * EBUSY (common.umount_timeout_ms); shared with the client. */
     chimera_server_config_set_umount_timeout(server_config,
                                              chimera_common_umount_timeout_ms(config));
-} /* apply_core_server_config */
 
-/* Does any share in the config set encrypt_data?  The server then supports
- * encryption even with smb_encryption off. */
-static int
-config_any_share_encrypts(json_t *config)
-{
-    json_t     *shares = json_object_get(config, "shares");
-    const char *name;
-    json_t     *share;
+    chimera_server_config_set_tcp_flavor(server_config, chimera_common_tcp_flavor(config));
+} /* apply_common_config */
 
-    json_object_foreach(shares, name, share)
-    {
-        if (json_is_true(json_object_get(share, "encrypt_data"))) {
-            return 1;
-        }
-    }
-    return 0;
-} /* config_any_share_encrypts */
-
-/* Returns 0 on success, 1 if a value failed validation (matches main()'s
- * historical behavior of returning 1 directly without startup_validation_fail()). */
-static int
-apply_smb_config(
-    json_t                       *config,
-    json_t                       *server_params,
-    struct chimera_server_config *server_config)
-{
-    json_t *json_value;
-
-    json_value = json_object_get(server_params, "smb_persistent_handles");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_smb_persistent_handles(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "smb_directory_leases");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_smb_directory_leases(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "smb_named_streams");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_smb_named_streams(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "smb_leases");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_smb_leases(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "smb_oplocks");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_smb_oplocks(server_config, json_is_true(json_value));
-    }
-
-    /* smb_min_dialect: lowest SMB2 dialect to advertise ("2.0.2"|"2.1"|"3.0"|
-     * "3.0.2"|"3.1.1").  Defaults to 2.1; lower it to 2.0.2 only where a client
-     * (e.g. a conformance suite) explicitly needs the original SMB2 dialect. */
-    json_value = json_object_get(server_params, "smb_min_dialect");
-    if (json_is_string(json_value)) {
-        const char *d = json_string_value(json_value);
-        uint32_t    min_dialect;
-
-        if (strcmp(d, "2.0.2") == 0) {
-            min_dialect = 0x0202;
-        } else if (strcmp(d, "2.1") == 0) {
-            min_dialect = 0x0210;
-        } else if (strcmp(d, "3.0") == 0) {
-            min_dialect = 0x0300;
-        } else if (strcmp(d, "3.0.2") == 0) {
-            min_dialect = 0x0302;
-        } else if (strcmp(d, "3.1.1") == 0) {
-            min_dialect = 0x0311;
-        } else {
-            chimera_server_error("Invalid smb_min_dialect value '%s' "
-                                 "(expected 2.0.2/2.1/3.0/3.0.2/3.1.1)", d);
-            return 1;
-        }
-        chimera_server_config_set_smb_min_dialect(server_config, min_dialect);
-    }
-
-    /* smb_encryption: "off"|"available"|"enabled"|"required" (or a boolean, or
-     * the integer 0 off, 1 enabled, 2 required; "available" has no integer
-     * form).  "available" offers encryption without forcing it: a client may
-     * encrypt, the others stay in cleartext.  Any other value refuses to
-     * start: a typo in a security setting must not leave encryption off. */
-    json_value = json_object_get(server_params, "smb_encryption");
-    if (json_value) {
-        static const char *const mode_names[] = {
-            [CHIMERA_SMB_ENCRYPTION_OFF]       = "off",
-            [CHIMERA_SMB_ENCRYPTION_ENABLED]   = "enabled",
-            [CHIMERA_SMB_ENCRYPTION_REQUIRED]  = "required",
-            [CHIMERA_SMB_ENCRYPTION_AVAILABLE] = "available",
-        };
-        int                      mode = -1;
-
-        if (json_is_string(json_value)) {
-            const char *enc = json_string_value(json_value);
-
-            if (strcmp(enc, "required") == 0) {
-                mode = CHIMERA_SMB_ENCRYPTION_REQUIRED;
-            } else if (strcmp(enc, "enabled") == 0 || strcmp(enc, "on") == 0) {
-                mode = CHIMERA_SMB_ENCRYPTION_ENABLED;
-            } else if (strcmp(enc, "available") == 0) {
-                mode = CHIMERA_SMB_ENCRYPTION_AVAILABLE;
-            } else if (strcmp(enc, "off") == 0 || strcmp(enc, "disabled") == 0) {
-                mode = CHIMERA_SMB_ENCRYPTION_OFF;
-            }
-        } else if (json_is_integer(json_value)) {
-            json_int_t v = json_integer_value(json_value);
-
-            /* The integer form predates "available" and covers 0-2 only:
-             * 3 used to mean required, so it is refused, not read as
-             * available. */
-            if (v >= CHIMERA_SMB_ENCRYPTION_OFF && v <= CHIMERA_SMB_ENCRYPTION_REQUIRED) {
-                mode = (int) v;
-            }
-        } else if (json_is_boolean(json_value)) {
-            mode = json_is_true(json_value) ? CHIMERA_SMB_ENCRYPTION_ENABLED
-                                             : CHIMERA_SMB_ENCRYPTION_OFF;
-        }
-
-        if (mode < 0) {
-            char *text = json_dumps(json_value, JSON_ENCODE_ANY);
-
-            chimera_server_error("Invalid smb_encryption value %s (expected "
-                                 "\"off\", \"available\", \"enabled\", \"required\", "
-                                 "a boolean, or 0-2)", text ? text : "?");
-            free(text);
-            startup_validation_fail();
-        }
-        chimera_server_config_set_smb_encryption(server_config, mode);
-        chimera_server_info("SMB encryption: %s", mode_names[mode]);
-    }
-
-    /* smb_encryption_ciphers: the ciphers the server may select, as an array
-     * of names, in either case: "AES-128-CCM", "AES-128-GCM", "AES-256-CCM",
-     * "AES-256-GCM".  Default: all four.  Their order does not matter: within
-     * the list the client's preference wins.  An unknown name, a value that is
-     * not such an array, or a list that allows no cipher while encryption is
-     * on refuses to start. */
-    json_value = json_object_get(server_params, "smb_encryption_ciphers");
-    if (json_is_array(json_value)) {
-        static const struct {
-            const char *name;
-            uint32_t    bit;
-        } ciphers[] = {
-            { "AES-128-CCM", CHIMERA_SMB_CIPHER_AES_128_CCM },
-            { "AES-128-GCM", CHIMERA_SMB_CIPHER_AES_128_GCM },
-            { "AES-256-CCM", CHIMERA_SMB_CIPHER_AES_256_CCM },
-            { "AES-256-GCM", CHIMERA_SMB_CIPHER_AES_256_GCM },
-        };
-        uint32_t allowed = 0;
-        size_t   index;
-        json_t  *entry;
-
-        json_array_foreach(json_value, index, entry)
-        {
-            const char *name  = json_string_value(entry);
-            int         found = 0;
-
-            for (unsigned int k = 0; name && k < sizeof(ciphers) / sizeof(ciphers[0]); k++) {
-                if (strcasecmp(name, ciphers[k].name) == 0) {
-                    allowed |= ciphers[k].bit;
-                    found    = 1;
-                    break;
-                }
-            }
-            if (!found) {
-                chimera_server_error("Invalid smb_encryption_ciphers entry '%s' (expected "
-                                     "AES-128-CCM, AES-128-GCM, AES-256-CCM or AES-256-GCM)",
-                                     name ? name : "(not a string)");
-                startup_validation_fail();
-            }
-        }
-        chimera_server_config_set_smb_encryption_ciphers(server_config, allowed);
-    } else if (json_value) {
-        chimera_server_error("Invalid smb_encryption_ciphers: expected an array of cipher names");
-        startup_validation_fail();
-    }
-
-    /* With encryption supported -- any mode but off, or a share marked
-     * encrypt_data -- a list that allows no cipher refuses to start.  SMB 3.0
-     * and 3.0.2 have one cipher, AES-128-CCM (MS-SMB2 3.1.4.3); without it
-     * they still connect, unencrypted, and "required" refuses their sessions,
-     * which is logged. */
-    if (chimera_server_config_get_smb_encryption(server_config) != CHIMERA_SMB_ENCRYPTION_OFF ||
-        config_any_share_encrypts(config)) {
-        uint32_t allowed = chimera_server_config_get_smb_encryption_ciphers(server_config);
-
-        if (allowed == 0) {
-            chimera_server_error("smb_encryption_ciphers allows no cipher: no SMB client can encrypt");
-            startup_validation_fail();
-        } else if (!(allowed & CHIMERA_SMB_CIPHER_AES_128_CCM)) {
-            chimera_server_info("SMB 3.0 and 3.0.2 clients cannot encrypt: smb_encryption_ciphers "
-                                "does not allow AES-128-CCM%s",
-                                chimera_server_config_get_smb_encryption(server_config) ==
-                                CHIMERA_SMB_ENCRYPTION_REQUIRED ?
-                                ", and smb_encryption \"required\" refuses their sessions" : "");
-        }
-    }
-
-    /* smb_compression: boolean (or integer 0/1) enabling SMB3 transport
-     * compression negotiation. */
-    json_value = json_object_get(server_params, "smb_compression");
-    if (json_is_integer(json_value)) {
-        chimera_server_config_set_smb_compression(server_config, (int) json_integer_value(json_value));
-    } else if (json_is_boolean(json_value)) {
-        chimera_server_config_set_smb_compression(server_config, json_is_true(json_value) ? 1 : 0);
-    }
-
-    json_value = json_object_get(server_params, "smb_acl_inherited_canonicalize");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_smb_acl_inherited_canonicalize(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "smb_replay_pending_windows");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_smb_replay_pending_windows(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "smb2_max_async_credits");
-    if (json_is_integer(json_value)) {
-        chimera_server_config_set_smb2_max_async_credits(server_config, json_integer_value(json_value));
-    }
-
-    json_value = json_object_get(server_params, "smb_fs_physical_bytes_per_sector");
-    if (json_is_integer(json_value)) {
-        chimera_server_config_set_smb_fs_physical_bytes_per_sector(server_config, (uint32_t) json_integer_value(
-                                                                       json_value));
-    }
-
-    json_value = json_object_get(server_params, "smb_fs_sector_size_flags");
-    if (json_is_integer(json_value)) {
-        chimera_server_config_set_smb_fs_sector_size_flags(server_config, (uint32_t) json_integer_value(json_value));
-    }
-
-    return 0;
-} /* apply_smb_config */
-
+/* The REST HTTPS port, certificate and key, as configure_rest_tls() resolved
+ * them before evpl_init(). */
 static void
-apply_nfs_config(
-    json_t                       *server_params,
-    struct chimera_server_config *server_config)
-{
-    json_t     *json_value;
-    int         int_value;
-    const char *str_value;
-
-    json_value = json_object_get(server_params, "nfs4_session_slots");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_nfs4_session_slots(server_config, int_value);
-    }
-
-    json_value = json_object_get(server_params, "nfs4_delegations");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_nfs4_delegations(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "nfs4_drc");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_nfs4_drc(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "nfs3_drc");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_nfs3_drc(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "nfs3_nsm_persist");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_nfs3_nsm_persist(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "nfs3_drc_persist");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_nfs3_drc_persist(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "nfs_nsm_name");
-    if (json_is_string(json_value)) {
-        chimera_server_config_set_nfs_nsm_name(server_config, json_string_value(json_value));
-    }
-
-    json_value = json_object_get(server_params, "nfs3_nsm_monitor_expiry");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        if (int_value > 0) {
-            chimera_server_config_set_nfs3_nsm_monitor_expiry(server_config, (uint32_t) int_value);
-        }
-    }
-
-    json_value = json_object_get(server_params, "nfs4_lease_time");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        if (int_value > 0) {
-            chimera_server_config_set_nfs4_lease_time(server_config, (uint32_t) int_value);
-        }
-    }
-
-    json_value = json_object_get(server_params, "nfs4_grace_time");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        if (int_value > 0) {
-            chimera_server_config_set_nfs4_grace_time(server_config, (uint32_t) int_value);
-        }
-    }
-
-    json_value = json_object_get(server_params, "nfs4_node_id");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        if (int_value > 0 && int_value < 0xFFFF) {
-            chimera_server_config_set_nfs4_node_id(server_config, int_value);
-        }
-    }
-
-    json_value = json_object_get(server_params, "nfs4_courtesy_time");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        if (int_value > 0) {
-            chimera_server_config_set_nfs4_courtesy_time(server_config, (uint32_t) int_value);
-        }
-    }
-
-    json_value = json_object_get(server_params, "external_portmap");
-    if (json_is_true(json_value)) {
-        chimera_server_info("Enabling external portmap/rpcbind support");
-        chimera_server_config_set_external_portmap(server_config, 1);
-    }
-
-    json_value = json_object_get(server_params, "portmap_hostname");
-    if (json_is_string(json_value)) {
-        str_value = json_string_value(json_value);
-        chimera_server_info("Setting portmap hostname to %s", str_value);
-        chimera_server_config_set_portmap_hostname(server_config, str_value);
-    }
-
-    json_value = json_object_get(server_params, "kv_module");
-    if (json_is_string(json_value)) {
-        str_value = json_string_value(json_value);
-        chimera_server_config_set_kv_module(server_config, str_value);
-    }
-
-    json_value = json_object_get(server_params, "rdma");
-    if (json_is_true(json_value)) {
-        chimera_server_config_set_nfs_rdma(server_config, 1);
-    }
-
-    json_value = json_object_get(server_params, "rdma_hostname");
-    if (json_is_string(json_value)) {
-        str_value = json_string_value(json_value);
-        chimera_server_config_set_nfs_rdma_hostname(server_config, str_value);
-    }
-
-    json_value = json_object_get(server_params, "rdma_port");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_nfs_rdma_port(server_config, int_value);
-    }
-
-    json_value = json_object_get(server_params, "lockmgr_port");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_nfs_lockmgr_port(server_config, int_value);
-    }
-
-    json_value = json_object_get(server_params, "mount_port");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_nfs_mount_port(server_config, int_value);
-    }
-
-    json_value = json_object_get(server_params, "portmap_port");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_nfs_portmap_port(server_config, int_value);
-    }
-
-    json_value = json_object_get(server_params, "nfs_port");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_nfs_port(server_config, int_value);
-    }
-
-    json_value = json_object_get(server_params, "s3_port");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_s3_port(server_config, int_value);
-    }
-
-    json_value = json_object_get(server_params, "smb_port");
-    if (json_is_integer(json_value)) {
-        int_value = json_integer_value(json_value);
-        chimera_server_config_set_smb_port(server_config, int_value);
-    }
-
-    json_value = json_object_get(server_params, "state_dir");
-    if (json_is_string(json_value)) {
-        chimera_server_config_set_state_dir(server_config, json_string_value(json_value));
-    }
-
-    /* nfs_fh_sign: sign wire file handles (default true).  nfs_fh_key: optional
-     * 32-hex-char (128-bit) node key.  Nodes sharing a KV store share the
-     * signing keyring without it; nodes with separate stores need the same key
-     * to verify each other's handles. */
-    json_value = json_object_get(server_params, "nfs_fh_sign");
-    if (json_value) {
-        chimera_server_config_set_nfs_fh_sign(server_config,
-                                              json_is_true(json_value) ? 1 : 0);
-    }
-    json_value = json_object_get(server_params, "nfs_fh_key");
-    if (json_is_string(json_value)) {
-        chimera_server_config_set_nfs_fh_key(server_config, json_string_value(json_value));
-    }
-} /* apply_nfs_config */
-
-/* Protocols are opt-in: nothing serves until the config enables it, so an
- * instance brought up for one purpose never surprise-binds the other
- * protocols' well-known ports.  The *_port settings in apply_nfs_config()
- * keep their customary defaults and matter only once the protocol is
- * enabled. */
-static void
-apply_protocol_enabled_config(
-    json_t                       *server_params,
-    struct chimera_server_config *server_config)
-{
-    json_t *json_value;
-
-    json_value = json_object_get(server_params, "nfs_enabled");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_nfs_enabled(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "smb_enabled");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_smb_enabled(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "s3_enabled");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_s3_enabled(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "fuse_enabled");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_fuse_enabled(server_config, json_is_true(json_value));
-    }
-
-    json_value = json_object_get(server_params, "fuse_io_uring");
-    if (json_is_boolean(json_value)) {
-        chimera_server_config_set_fuse_io_uring(server_config, json_is_true(json_value));
-    }
-
-    /* NFSv4.1 server identity (EXCHANGE_ID server scope).  Set a distinct value
-     * on independent servers that do not share state -- e.g. a pNFS data server
-     * co-deployed with its MDS -- so v4.1 clients do not coalesce them. */
-    json_value = json_object_get(server_params, "nfs_server_scope");
-    if (json_is_integer(json_value)) {
-        chimera_server_config_set_nfs_server_scope(server_config,
-                                                   (uint64_t) json_integer_value(json_value));
-    }
-
-    /* Data-server mode: bind only the NFSv4 service (no portmap/mount/NLM) so
-     * a pNFS data server can run alongside an MDS on the same host. */
-    json_value = json_object_get(server_params, "data_server");
-    if (json_is_true(json_value)) {
-        chimera_server_config_set_nfs_data_server(server_config, 1);
-    }
-
-    /* NFSv4-only mode: serve NFSv4.x on the NFS port, NFSv3 is disabled -- no
-     * NFSv3 program, no MOUNT/NLM/NSM listeners and no portmap/rpcbind
-     * registration -- so the server neither exposes NFSv3 nor conflicts with
-     * a host rpc.statd/lockd. With the default external_portmap: false,
-     * this also stops the built-in portmapper from binding 111 */
-    json_value = json_object_get(server_params, "nfs3_disabled");
-    if (json_value) {
-        if (!json_is_boolean(json_value)) {
-            chimera_server_error("\"nfs3_disabled\" must be a boolean");
-            startup_validation_fail();
-        }
-
-        if (json_is_true(json_value)) {
-            chimera_server_info("NFSv3 disabled: portmap/rpcbind, MOUNT, NLM and NSM settings are ignored");
-            chimera_server_config_set_nfs3_disabled(server_config, 1);
-        }
-    }
-} /* apply_protocol_enabled_config */
-
-/* pNFS layout configuration (disabled unless "enabled": true). */
-static void
-apply_pnfs_config(
-    json_t                       *server_params,
-    struct chimera_server_config *server_config)
-{
-    json_t *pnfs = json_object_get(server_params, "pnfs");
-
-    if (!(pnfs && json_is_object(pnfs))) {
-        return;
-    }
-
-    json_t *pnfs_enabled = json_object_get(pnfs, "enabled");
-    if (json_is_true(pnfs_enabled)) {
-        chimera_server_config_set_pnfs_enabled(server_config, 1);
-    }
-
-    json_t *data_servers = json_object_get(pnfs, "data_servers");
-    if (json_is_array(data_servers)) {
-        size_t  ds_i;
-        json_t *ds_entry;
-        json_array_foreach(data_servers, ds_i, ds_entry)
-        {
-            const char *tcp_str     = json_string_value(json_object_get(ds_entry, "tcp"));
-            const char *rdma_str    = json_string_value(json_object_get(ds_entry, "rdma"));
-            const char *backing_str = json_string_value(json_object_get(ds_entry, "backing_path"));
-            json_t     *version_val = json_object_get(ds_entry, "version");
-            char        wire_tcp[64];
-            char        wire_rdma[64];
-            char       *wire_rdma_p = NULL;
-
-            /* "tcp" (required): the DS's TCP address handed to clients,
-             * given human-friendly as "host" or "host:port" (port defaults
-             * to 2049) and advertised as the "tcp" netaddr.
-             * "rdma" (optional): an additional RDMA address (port defaults
-             * to 20049) advertised as a preferred "rdma" netaddr alongside
-             * tcp, so RDMA-capable clients use RDMA and others fall back to
-             * tcp.  backing_path: the chimera path where this DS export is
-             * mounted via the nfs module, under which the MDS creates
-             * backing files. */
-            if (!tcp_str || !backing_str) {
-                chimera_server_error(
-                    "pNFS data_server[%zu] requires \"tcp\" and \"backing_path\"; skipping",
-                    ds_i);
-                continue;
-            }
-
-            /* "version": which NFS version the client uses to reach the DS,
-             * advertised in ff_device_addr4.ffda_versions.  Accepts an
-             * integer (3 / 4) or a string ("3", "4.0", "4.1").  NFSv4
-             * defaults to minor version 1 (pNFS).  Default: NFSv3. */
-            int ds_version = 3, ds_minor = 0;
-            if (json_is_string(version_val)) {
-                const char *vs  = json_string_value(version_val);
-                const char *dot = strchr(vs, '.');
-                ds_version = atoi(vs);
-                ds_minor   = dot ? atoi(dot + 1) : (ds_version >= 4 ? 1 : 0);
-            } else if (json_is_integer(version_val)) {
-                ds_version = (int) json_integer_value(version_val);
-                ds_minor   = ds_version >= 4 ? 1 : 0;
-            }
-
-            if (ds_version != 3 && ds_version != 4) {
-                chimera_server_error(
-                    "pNFS data_server[%zu] version %d unsupported (use 3 or 4); skipping",
-                    ds_i, ds_version);
-                continue;
-            }
-
-            if (chimera_pnfs_uaddr_from_human("tcp", tcp_str,
-                                              wire_tcp, sizeof(wire_tcp)) != 0) {
-                chimera_server_error(
-                    "pNFS data_server[%zu] invalid tcp address \"%s\"; skipping",
-                    ds_i, tcp_str);
-                continue;
-            }
-
-            if (rdma_str) {
-                if (chimera_pnfs_uaddr_from_human("rdma", rdma_str,
-                                                  wire_rdma, sizeof(wire_rdma)) != 0) {
-                    chimera_server_error(
-                        "pNFS data_server[%zu] invalid rdma address \"%s\"; skipping RDMA advert",
-                        ds_i, rdma_str);
-                } else {
-                    wire_rdma_p = wire_rdma;
-                }
-            }
-
-            chimera_server_config_add_pnfs_ds(server_config, "tcp", wire_tcp,
-                                              wire_rdma_p, backing_str, ds_version, ds_minor);
-        }
-    }
-} /* apply_pnfs_config */
-
-static void
-apply_rest_config(
-    json_t                               *server_params,
+apply_rest_tls_config(
     struct chimera_server_config         *server_config,
     const struct chimera_rest_tls_config *tls)
 {
-    json_t *rest_http_port_value = json_object_get(server_params, "rest_http_port");
-
-    if (rest_http_port_value && json_is_integer(rest_http_port_value)) {
-        int rest_http_port = json_integer_value(rest_http_port_value);
-        chimera_server_config_set_rest_http_port(server_config, rest_http_port);
-    }
-
-    /* Address the REST listeners bind to; default all interfaces. */
-    json_t *rest_hostname_value = json_object_get(server_params, "rest_hostname");
-
-    if (rest_hostname_value && json_is_string(rest_hostname_value)) {
-        chimera_server_config_set_rest_hostname(server_config,
-                                                json_string_value(rest_hostname_value));
-    }
-
-    /* Test-only: enable the /api/v1/debug/fsop endpoint that performs
-     * server-side filesystem mutations (used to drive delegation recalls in
-     * the pynfs DELEG16-20 tests). Default off; never enable in production. */
-    json_t *rest_debug_fsops_value = json_object_get(server_params, "rest_debug_fsops");
-    if (json_is_true(rest_debug_fsops_value)) {
-        chimera_server_config_set_rest_debug_fsops(server_config, 1);
-    }
-
-    /* REST API authentication is enabled by default; it can be turned off
-     * explicitly with "rest_auth_enabled": false. */
-    json_t *rest_auth_enabled_value = json_object_get(server_params, "rest_auth_enabled");
-    if (rest_auth_enabled_value && json_is_boolean(rest_auth_enabled_value)) {
-        chimera_server_config_set_rest_auth_enabled(server_config,
-                                                    json_is_true(rest_auth_enabled_value) ? 1 : 0);
-    }
-
     if (tls->https_port != 0) {
         chimera_server_config_set_rest_https_port(server_config, tls->https_port);
         if (tls->ssl_cert) {
@@ -1263,224 +561,17 @@ apply_rest_config(
             chimera_server_config_set_rest_ssl_key(server_config, tls->ssl_key);
         }
     }
-} /* apply_rest_config */
+} /* apply_rest_tls_config */
 
+/* Log one parameter problem the walker or a custom row reported. */
 static void
-apply_misc_config(
-    json_t                       *config,
-    json_t                       *server_params,
-    struct chimera_server_config *server_config)
+daemon_config_report(
+    void       *arg,
+    const char *message)
 {
-    json_t *json_value = json_object_get(server_params, "soft_fail_bad_req");
-
-    if (json_is_true(json_value)) {
-        chimera_server_config_set_soft_fail_bad_req(server_config, 1);
-    }
-
-    chimera_server_config_set_tcp_flavor(server_config, chimera_common_tcp_flavor(config));
-} /* apply_misc_config */
-
-static void
-apply_auth_config(
-    json_t                       *server_params,
-    struct chimera_server_config *server_config)
-{
-    // Parse SMB auth configuration
-    json_t *smb_auth = json_object_get(server_params, "smb_auth");
-
-    if (smb_auth && json_is_object(smb_auth)) {
-        json_t *winbind_enabled = json_object_get(smb_auth, "winbind_enabled");
-        if (winbind_enabled && json_is_true(winbind_enabled)) {
-            chimera_server_config_set_smb_winbind_enabled(server_config, 1);
-        }
-
-        json_t *winbind_domain = json_object_get(smb_auth, "winbind_domain");
-        if (winbind_domain && json_is_string(winbind_domain)) {
-            chimera_server_config_set_smb_winbind_domain(server_config,
-                                                         json_string_value(winbind_domain));
-        }
-
-        json_t *kerberos_enabled = json_object_get(smb_auth, "kerberos_enabled");
-        if (kerberos_enabled && json_is_true(kerberos_enabled)) {
-            chimera_server_config_set_smb_kerberos_enabled(server_config, 1);
-        }
-
-        json_t *kerberos_keytab = json_object_get(smb_auth, "kerberos_keytab");
-        if (kerberos_keytab && json_is_string(kerberos_keytab)) {
-            chimera_server_config_set_smb_kerberos_keytab(server_config,
-                                                          json_string_value(kerberos_keytab));
-        }
-
-        json_t *kerberos_realm = json_object_get(smb_auth, "kerberos_realm");
-        if (kerberos_realm && json_is_string(kerberos_realm)) {
-            chimera_server_config_set_smb_kerberos_realm(server_config,
-                                                         json_string_value(kerberos_realm));
-        }
-
-        json_t *kerberos_anonymous_fallback = json_object_get(smb_auth, "kerberos_anonymous_fallback");
-        if (kerberos_anonymous_fallback && json_is_true(kerberos_anonymous_fallback)) {
-            chimera_server_config_set_smb_kerberos_anonymous_fallback(server_config, 1);
-        }
-    }
-
-    // Parse NFS auth configuration (RPCSEC_GSS / Kerberos)
-    json_t *nfs_auth = json_object_get(server_params, "nfs_auth");
-    if (nfs_auth && json_is_object(nfs_auth)) {
-        json_t *kerberos_enabled = json_object_get(nfs_auth, "kerberos_enabled");
-        if (kerberos_enabled && json_is_true(kerberos_enabled)) {
-            chimera_server_config_set_nfs_kerberos_enabled(server_config, 1);
-        }
-
-        json_t *kerberos_keytab = json_object_get(nfs_auth, "kerberos_keytab");
-        if (kerberos_keytab && json_is_string(kerberos_keytab)) {
-            chimera_server_config_set_nfs_kerberos_keytab(server_config,
-                                                          json_string_value(kerberos_keytab));
-        }
-    }
-} /* apply_auth_config */
-
-static void
-apply_smb_multichannel_config(
-    json_t                               *server_params,
-    struct chimera_server_config         *server_config,
-    struct chimera_server_config_smb_nic *smb_nic_info,
-    size_t                                smb_nic_info_max)
-{
-    json_t *smb_multichannel = json_object_get(server_params, "smb_multichannel");
-    size_t  i;
-
-    if (smb_multichannel && !json_is_array(smb_multichannel)) {
-        chimera_server_error(
-            "SMB Multichannel: smb_multichannel must be an array of interface objects");
-        startup_validation_fail();
-    }
-
-    if (!json_is_array(smb_multichannel)) {
-        return;
-    }
-
-    json_t *smb_nic_info_json;
-
-    if (json_array_size(smb_multichannel) > smb_nic_info_max) {
-        chimera_server_error("SMB Multichannel: at most %d interfaces are supported",
-                             (int) smb_nic_info_max);
-        startup_validation_fail();
-    }
-
-    json_array_foreach(smb_multichannel, i, smb_nic_info_json)
-    {
-        const char *smb_nic_info_name;
-        json_t     *smb_nic_info_speed_json;
-        json_t     *smb_nic_info_rdma_json;
-        json_t     *smb_nic_info_rss_json;
-        json_int_t  smb_nic_info_speed;
-
-        if (!json_is_object(smb_nic_info_json)) {
-            chimera_server_error("SMB Multichannel: interface %d is not an object", (int) i);
-            startup_validation_fail();
-        }
-
-        smb_nic_info_name       = json_string_value(json_object_get(smb_nic_info_json, "address"));
-        smb_nic_info_speed_json = json_object_get(smb_nic_info_json, "speed");
-        smb_nic_info_rdma_json  = json_object_get(smb_nic_info_json, "rdma");
-        smb_nic_info_rss_json   = json_object_get(smb_nic_info_json, "rss");
-
-        if (!smb_nic_info_name) {
-            chimera_server_error("SMB Multichannel: address on interface %d must be a string", (int) i);
-            startup_validation_fail();
-        }
-
-        /* speed is the link speed in Gbps; the SMB server scales it by
-         * 10^9 for the 64-bit LinkSpeed field.  1000000 is a sanity cap,
-         * far inside that field, that refuses a value typed in bps
-         * rather than advertising it. */
-        smb_nic_info_speed = json_is_integer(smb_nic_info_speed_json) ?
-            json_integer_value(smb_nic_info_speed_json) : 0;
-
-        if (smb_nic_info_speed < 1 || smb_nic_info_speed > 1000000) {
-            chimera_server_error(
-                "SMB Multichannel: speed on interface %d must be an integer in Gbps, 1..1000000",
-                (int) i);
-            startup_validation_fail();
-        }
-
-        /* The configuration reference used to give speed in Mbps
-         * (10000 for 10 GbE).  Such a value passes the cap above and
-         * advertises 1000 times the link rate, so flag it without
-         * refusing the configuration. */
-        if (smb_nic_info_speed > 1600) {
-            chimera_server_info(
-                "SMB Multichannel: interface %d speed %lld Gbps is above any current link rate; speed is in Gbps, not Mbps",
-                (int) i, (long long) smb_nic_info_speed);
-        }
-
-        if ((smb_nic_info_rdma_json && !json_is_boolean(smb_nic_info_rdma_json)) ||
-            (smb_nic_info_rss_json && !json_is_boolean(smb_nic_info_rss_json))) {
-            chimera_server_error("SMB Multichannel: rss and rdma on interface %d must be booleans", (int) i);
-            startup_validation_fail();
-        }
-
-        memset(&smb_nic_info[i], 0, sizeof(smb_nic_info[i]));
-        strncpy(smb_nic_info[i].address, smb_nic_info_name,
-                sizeof(smb_nic_info[i].address) - 1);
-        smb_nic_info[i].speed = smb_nic_info_speed;
-        smb_nic_info[i].rdma  = json_is_true(smb_nic_info_rdma_json);
-        smb_nic_info[i].rss   = json_is_true(smb_nic_info_rss_json);
-    }
-
-    chimera_server_config_set_smb_nic_info(server_config, json_array_size(smb_multichannel), smb_nic_info);
-} /* apply_smb_multichannel_config */
-
-static void
-apply_vfs_modules_config(
-    json_t                       *server_params,
-    struct chimera_server_config *server_config)
-{
-    json_t     *vfs_modules = json_object_get(server_params, "vfs");
-
-    if (!json_is_object(vfs_modules)) {
-        return;
-    }
-
-    const char *module_name;
-    json_t     *module_cfg;
-    json_object_foreach(vfs_modules, module_name, module_cfg)
-    {
-        const char *mod_path   = json_string_value(json_object_get(module_cfg, "path"));
-        json_t     *config_obj = json_object_get(module_cfg, "config");
-        char       *config_str = NULL;
-
-        if (json_is_object(config_obj)) {
-            config_str = json_dumps(config_obj, JSON_COMPACT);
-        } else if (config_obj) {
-            chimera_server_error("VFS module config for module %s is not an object, skipping", module_name);
-        }
-
-        chimera_server_config_add_module(server_config, module_name, mod_path,
-                                         config_str ? config_str : "");
-        free(config_str);
-    }
-} /* apply_vfs_modules_config */
-
-static void
-apply_s3_anon_config(
-    json_t                       *config,
-    struct chimera_server_config *server_config)
-{
-    json_t *s3_anon = json_object_get(config, "s3_anon");
-
-    if (!(s3_anon && json_is_object(s3_anon))) {
-        return;
-    }
-
-    json_t *anon_uid = json_object_get(s3_anon, "uid");
-    json_t *anon_gid = json_object_get(s3_anon, "gid");
-
-    chimera_server_config_set_s3_anon_ids(
-        server_config,
-        anon_uid ? (uint32_t) json_integer_value(anon_uid) : CHIMERA_S3_ANON_UID,
-        anon_gid ? (uint32_t) json_integer_value(anon_gid) : CHIMERA_S3_ANON_GID);
-} /* apply_s3_anon_config */
+    (void) arg;
+    chimera_server_error("%s", message);
+} /* daemon_config_report */
 
 static void
 load_users(
@@ -1710,7 +801,7 @@ create_smb_shares(
 
     if (shares && json_object_size(shares) > 0 &&
         !chimera_server_config_get_smb_enabled(server_config)) {
-        chimera_server_error("Config declares SMB shares but smb_enabled is false");
+        chimera_server_error("Config declares SMB shares but server.protocols.smb.enabled is false");
         startup_validation_fail();
     }
 
@@ -1779,6 +870,37 @@ seed_smb_test_fixtures(struct chimera_server *server)
     }
 } /* seed_smb_test_fixtures */
 
+/* Check the keys of every "exports" entry and return the number of problems
+ * reported.  An unknown key refuses to start, like a bad access or squash
+ * value: ignoring an old "options" or "root_squash" key would serve the
+ * export more openly than written.  The values are checked by
+ * create_nfs_exports(). */
+static int
+check_export_keys(
+    json_t                       *config,
+    struct chimera_server_config *server_config)
+{
+    json_t                *exports = json_object_get(config, "exports");
+    const char            *name;
+    json_t                *export;
+    struct chimera_cfg_ctx ctx;
+
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.server_config = server_config;
+    ctx.root          = config;
+    ctx.report        = daemon_config_report;
+
+    json_object_foreach(exports, name, export)
+    {
+        char path[CHIMERA_CFG_PATH_MAX];
+
+        chimera_cfg_child_path(path, sizeof(path), "exports", name);
+        chimera_cfg_walk(&ctx, chimera_daemon_export_params, export, path);
+    }
+
+    return ctx.invalid;
+} /* check_export_keys */
+
 /* Two passes over the exports object: entries pinning an explicit export_id
  * are created first so auto-assignment for the remaining entries cannot
  * take an id a later entry pins; with a single pass, whether startup
@@ -1795,7 +917,7 @@ create_nfs_exports(
 
     if (exports && json_object_size(exports) > 0 &&
         !chimera_server_config_get_nfs_enabled(server_config)) {
-        chimera_server_error("Config declares NFS exports but nfs_enabled is false");
+        chimera_server_error("Config declares NFS exports but server.protocols.nfs.enabled is false");
         startup_validation_fail();
     }
 
@@ -1810,9 +932,6 @@ create_nfs_exports(
 
             json_t     *access_j  = json_object_get(export, "access");
             json_t     *squash_j  = json_object_get(export, "squash");
-            json_t     *rsq_j     = json_object_get(export, "root_squash");
-            json_t     *norsq_j   = json_object_get(export, "no_root_squash");
-            json_t     *allsq_j   = json_object_get(export, "all_squash");
             json_t     *anonuid_j = json_object_get(export, "anonuid");
             json_t     *anongid_j = json_object_get(export, "anongid");
             uint32_t    export_id = 0;
@@ -1835,16 +954,6 @@ create_nfs_exports(
                 startup_validation_fail();
             }
 
-            /* The access mode key was renamed from "options" to "access".
-             * Ignoring the old key would silently turn an "options": "ro"
-             * export read-write, so reject it outright. */
-            if (json_object_get(export, "options")) {
-                chimera_server_error("Export '%s': \"options\" has been "
-                                     "renamed to \"access\"; update the config",
-                                     name);
-                startup_validation_fail();
-            }
-
             /* Access mode: "ro" | "rw" (default rw).  A value that doesn't
              * parse is fatal: booting anyway would silently turn a requested
              * read-only export read-write. */
@@ -1861,52 +970,21 @@ create_nfs_exports(
                 }
             }
 
-            /* Squash policy.  Default is no squashing.  An explicit "squash"
-             * string takes precedence; otherwise the all_squash / root_squash /
-             * no_root_squash booleans act as aliases. */
+            /* Squash policy: "none" | "root" | "all" (default none).  A value
+             * that doesn't parse is fatal: booting anyway would leave a
+             * requested squash unapplied. */
             if (squash_j) {
-                if (squash_s && (strcasecmp(squash_s, "none") == 0 ||
-                                 strcasecmp(squash_s, "no_root_squash") == 0)) {
+                if (squash_s && strcasecmp(squash_s, "none") == 0) {
                     squash = CHIMERA_NFS_SQUASH_NONE;
-                } else if (squash_s && (strcasecmp(squash_s, "root") == 0 ||
-                                        strcasecmp(squash_s, "root_squash") == 0)) {
+                } else if (squash_s && strcasecmp(squash_s, "root") == 0) {
                     squash = CHIMERA_NFS_SQUASH_ROOT;
-                } else if (squash_s && (strcasecmp(squash_s, "all") == 0 ||
-                                        strcasecmp(squash_s, "all_squash") == 0)) {
+                } else if (squash_s && strcasecmp(squash_s, "all") == 0) {
                     squash = CHIMERA_NFS_SQUASH_ALL;
                 } else {
                     chimera_server_error("Invalid export '%s' squash value '%s' "
                                          "(expected none/root/all)", name,
                                          squash_s ? squash_s : "(not a string)");
                     startup_validation_fail();
-                }
-            } else {
-                /* The aliases must actually be booleans: a value like
-                 * "root_squash": "true" (a string) or "all_squash": 1
-                 * silently ignored would leave the export unsquashed -- the
-                 * same silent-permissive fallback the string form above
-                 * rejects. */
-                if (allsq_j && !json_is_boolean(allsq_j)) {
-                    chimera_server_error("Export '%s': \"all_squash\" must be "
-                                         "a boolean", name);
-                    startup_validation_fail();
-                }
-                if (rsq_j && !json_is_boolean(rsq_j)) {
-                    chimera_server_error("Export '%s': \"root_squash\" must be "
-                                         "a boolean", name);
-                    startup_validation_fail();
-                }
-                if (norsq_j && !json_is_boolean(norsq_j)) {
-                    chimera_server_error("Export '%s': \"no_root_squash\" must "
-                                         "be a boolean", name);
-                    startup_validation_fail();
-                }
-                if (allsq_j && json_is_true(allsq_j)) {
-                    squash = CHIMERA_NFS_SQUASH_ALL;
-                } else if (rsq_j && json_is_true(rsq_j)) {
-                    squash = CHIMERA_NFS_SQUASH_ROOT;
-                } else if (norsq_j && json_is_true(norsq_j)) {
-                    squash = CHIMERA_NFS_SQUASH_NONE;
                 }
             }
 
@@ -2007,9 +1085,9 @@ create_nfs_exports(
             chimera_server_info("Adding NFS export %s -> %s (%s, %s, export_id %s)",
                                 name, path,
                                 access & CHIMERA_NFS_EXPORT_ACCESS_RO ? "ro" : "rw",
-                                squash == CHIMERA_NFS_SQUASH_ALL ? "all_squash" :
-                                squash == CHIMERA_NFS_SQUASH_NONE ? "no_root_squash" :
-                                "root_squash",
+                                squash == CHIMERA_NFS_SQUASH_ALL ? "squash all" :
+                                squash == CHIMERA_NFS_SQUASH_NONE ? "squash none" :
+                                "squash root",
                                 export_id_str);
             /* All validated settings are applied atomically at creation, so
              * the export is never live with permissive defaults while a
@@ -2054,7 +1132,7 @@ create_s3_buckets(
 
     if (buckets && json_object_size(buckets) > 0 &&
         !chimera_server_config_get_s3_enabled(server_config)) {
-        chimera_server_error("Config declares S3 buckets but s3_enabled is false");
+        chimera_server_error("Config declares S3 buckets but server.protocols.s3.enabled is false");
         startup_validation_fail();
     }
 
@@ -2087,7 +1165,7 @@ create_fuse_mounts(
 
     if (fuse_mounts && json_object_size(fuse_mounts) > 0 &&
         !chimera_server_config_get_fuse_enabled(server_config)) {
-        chimera_server_error("Config declares FUSE mounts but fuse_enabled is false");
+        chimera_server_error("Config declares FUSE mounts but server.protocols.fuse.enabled is false");
         startup_validation_fail();
     }
 
@@ -2123,17 +1201,18 @@ create_fuse_mounts(
 } /* create_fuse_mounts */
 
 /* The VFS path under which runtime CreateBucket requests materialize new
- * bucket directories. Explicit "s3_bucket_root" wins; otherwise default to
- * the first configured mount ("/<mount-name>"). Leave unset (runtime bucket
- * creation disabled) if neither is available. */
+ * bucket directories. Explicit server.protocols.s3.bucket_root wins;
+ * otherwise default to the first configured mount ("/<mount-name>"). Leave
+ * unset (runtime bucket creation disabled) if neither is available. */
 static void
 configure_s3_bucket_root(
     json_t                *config,
     struct chimera_server *server,
     json_t                *mounts)
 {
-    const char *bucket_root = json_string_value(
-        json_object_get(config, "s3_bucket_root"));
+    json_t     *s3 = json_object_get(json_object_get(json_object_get(config, "server"),
+                                                     "protocols"), "s3");
+    const char *bucket_root = json_string_value(json_object_get(s3, "bucket_root"));
     char        default_root[256];
 
     if (!bucket_root && mounts) {
@@ -2153,6 +1232,21 @@ configure_s3_bucket_root(
         chimera_server_set_s3_bucket_root(server, bucket_root);
     }
 } /* configure_s3_bucket_root */
+
+/* A configuration may enable no protocol at all, as one in the old flat
+ * form does: say so once rather than start a server that serves nothing
+ * without a word. */
+static void
+report_no_protocol(const struct chimera_server_config *server_config)
+{
+    if (!chimera_server_config_get_nfs_enabled(server_config) &&
+        !chimera_server_config_get_smb_enabled(server_config) &&
+        !chimera_server_config_get_s3_enabled(server_config) &&
+        !chimera_server_config_get_fuse_enabled(server_config)) {
+        chimera_server_info("No protocol is enabled: "
+                            "set server.protocols.<nfs|smb|s3|fuse>.enabled to serve");
+    }
+} /* report_no_protocol */
 
 static void
 install_signal_handlers(void)
@@ -2216,18 +1310,19 @@ main(
     int    argc,
     char **argv)
 {
-    const char                          *config_path = CONFIG_PATH;
-    json_t                              *config;
-    json_t                              *server_params;
-    json_t                              *mounts;
-    struct chimera_server               *server;
-    struct chimera_server_config        *server_config;
-    struct evpl_global_config           *evpl_global_config;
-    struct chimera_metrics              *metrics;
-    struct chimera_rest_tls_config       tls;
-    struct chimera_server_config_smb_nic smb_nic_info[16];
-    const char                          *log_path = NULL;
-    int                                  cli_rc;
+    const char                    *config_path = CONFIG_PATH;
+    json_t                        *config;
+    json_t                        *server_params;
+    json_t                        *mounts;
+    struct chimera_server         *server;
+    struct chimera_server_config  *server_config;
+    struct evpl_global_config     *evpl_global_config;
+    struct chimera_metrics        *metrics;
+    struct chimera_rest_tls_config tls;
+    struct chimera_cfg_ctx         ctx;
+    const char                    *log_path = NULL;
+    int                            cli_rc;
+    int                            export_problems;
 
     /* Options come first: the log thread picks its output stream when
      * chimera_log_init() starts it, so -l must be known by then. */
@@ -2293,23 +1388,29 @@ main(
 
     server_config = chimera_server_config_init();
 
-    apply_core_server_config(server_params, config, server_config);
+    /* The section names, the whole server section and the keys of every
+     * export are checked before a fatal problem among them stops the daemon,
+     * so one run reports them all.  In the server section any other problem
+     * is logged and leaves that setting at its default, except an unknown key
+     * under server.protocols, which is fatal like an unknown export key.  The
+     * export values, and the other sections, are checked below as they are
+     * applied. */
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.server_config = server_config;
+    ctx.root          = config;
+    ctx.report        = daemon_config_report;
+    chimera_daemon_apply_config(&ctx);
+    export_problems = check_export_keys(config, server_config);
 
-    if (apply_smb_config(config, server_params, server_config) != 0) {
+    apply_common_config(config, server_config);
+    apply_rest_tls_config(server_config, &tls);
+
+    if (ctx.fatal || export_problems) {
         json_decref(config);
-        return 1;
+        startup_validation_fail();
     }
 
-    apply_nfs_config(server_params, server_config);
-    apply_protocol_enabled_config(server_params, server_config);
-    apply_pnfs_config(server_params, server_config);
-    apply_rest_config(server_params, server_config, &tls);
-    apply_misc_config(config, server_params, server_config);
-    apply_auth_config(server_params, server_config);
-    apply_smb_multichannel_config(server_params, server_config, smb_nic_info,
-                                  sizeof(smb_nic_info) / sizeof(smb_nic_info[0]));
-    apply_vfs_modules_config(server_params, server_config);
-    apply_s3_anon_config(config, server_config);
+    report_no_protocol(server_config);
 
     server = chimera_server_init(server_config, chimera_metrics_get(metrics));
 

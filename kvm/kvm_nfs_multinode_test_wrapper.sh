@@ -6,10 +6,10 @@
 # Usage: kvm_nfs_multinode_test_wrapper.sh <vmlinuz> <rootfs.qcow2> <chimera_binary>
 #
 # Shared-store multi-instance semantics test.  Two chimera instances with
-# distinct server.nfs4_node_id values drive ONE shared cairn store (a stand-in
-# for the out-of-tree shared FS+KV the product targets).  cairn is single-writer
-# RocksDB, so the instances run one at a time (sequentially) -- which is exactly
-# enough to prove the on-store NAMESPACING is right:
+# distinct server.protocols.nfs.node_id values drive ONE shared cairn store (a
+# stand-in for the out-of-tree shared FS+KV the product targets).  cairn is
+# single-writer RocksDB, so the instances run one at a time (sequentially) --
+# which is exactly enough to prove the on-store NAMESPACING is right:
 #
 #   1. node_id=1 (initialize=true): mount NFSv4.1, create /mnt/from_node1 + write
 #      state (=> a confirmed client => a recovery record under node 1's prefix).
@@ -28,6 +28,10 @@
 # is shared, and each instance reloads exactly its own records.
 
 set -u
+
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
 
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
@@ -119,19 +123,23 @@ generate_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
         "kv_module": "cairn",
-        "nfs4_drc": true,
-        "nfs4_node_id": ${node_id},
-        "nfs4_grace_time": 2,
         "vfs": {
             "cairn": {
                 "config": {"initialize":${init},"path":"$CAIRN_DIR"}
             }
         },
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "node_id": ${node_id},
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "drc": true, "grace_time": 2 }
+                }
+            }
+        }
     },
     "filesystems": {
         "fs0": {
@@ -157,6 +165,7 @@ BOOT_N=0
 start_chimera() {
     BOOT_N=$((BOOT_N + 1))
     CHIMERA_LOG="${SESSION_DIR}/chimera_${BOOT_N}.log"
+    chimera_clientid_test_env   # a fresh supervisor grant per boot
     ip netns exec "${NETNS_NAME}" "$CHIMERA_BINARY" -c "$CONFIG_FILE" \
         > "$CHIMERA_LOG" 2>&1 &
     CHIMERA_PID=$!

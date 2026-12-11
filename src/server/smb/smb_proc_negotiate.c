@@ -161,11 +161,12 @@ chimera_smb_negotiate(struct chimera_smb_request *request)
      * server echoes the capability only when the CLIENT also advertised it: per
      * §3.3.5.4 SMB2_GLOBAL_CAP_ENCRYPTION is set in the response only if it was
      * set in the request (SMB2Model Encryption ClientNotSupportsEncryption).
-     * The server supports encryption (IsEncryptionSupported) when smb_encryption
-     * is on or any share is marked encrypt_data, the same rule as the 3.1.1
-     * cipher selection: with the mode off, a 3.0 client must still learn it
-     * can encrypt, or it can never reach an encrypt_data share.  These dialects
-     * have one cipher, AES-128-CCM (§3.1.4.3), so smb_encryption_ciphers must
+     * The server supports encryption (IsEncryptionSupported) when
+     * server.protocols.smb.encryption is on or any share is marked
+     * encrypt_data, the same rule as the 3.1.1 cipher selection: with the mode
+     * off, a 3.0 client must still learn it can encrypt, or it can never reach
+     * an encrypt_data share.  These dialects have one cipher, AES-128-CCM
+     * (MS-SMB2 3.1.4.3), so server.protocols.smb.encryption_ciphers must
      * allow it. */
     if (dialect >= 0x300 && dialect < 0x311 &&
         (shared->config.encryption != CHIMERA_SMB_ENCRYPTION_OFF ||
@@ -971,19 +972,20 @@ chimera_smb_select_negotiated_algorithms(
 
     /* SMB 3.1.1: select a cipher from the client's ENCRYPTION_CAPABILITIES
      * context only when this server supports encryption at all -- any
-     * smb_encryption mode but off, or a share with encrypt_data.  MS-SMB2
-     * 3.3.5.4: "If IsEncryptionSupported is FALSE, the server MUST ignore the
-     * context", and the response then carries none, which is how the client
-     * learns that the server does not encrypt.
+     * server.protocols.smb.encryption mode but off, or a share with
+     * encrypt_data.  MS-SMB2 3.3.5.4: "If IsEncryptionSupported is FALSE, the
+     * server MUST ignore the context", and the response then carries none,
+     * which is how the client learns that the server does not encrypt.
      *
      * Whether a session is encrypt-all is decided separately at SESSION_SETUP
      * (enabled and required force it; available leaves it to the client).
      *
      * The cipher is the first one in the client's list, which runs most
-     * preferred first (MS-SMB2 2.2.3.1.2), that smb_encryption_ciphers
-     * allows.  The setting is the security control; within it the client,
-     * which knows its own hardware, chooses.  With none in common the
-     * cipher stays 0 and the response context carries it. */
+     * preferred first (MS-SMB2 2.2.3.1.2), that
+     * server.protocols.smb.encryption_ciphers allows.  The setting is the
+     * security control; within it the client, which knows its own hardware,
+     * chooses.  With none in common the cipher stays 0 and the response
+     * context carries it. */
     if (conn->dialect == SMB2_DIALECT_3_1_1 &&
         (request->negotiate.ctx_present_mask & CHIMERA_SMB_NEGOTIATE_CTX_ENCRYPTION)) {
         if (conn->thread->shared->config.encryption != CHIMERA_SMB_ENCRYPTION_OFF ||
@@ -1013,8 +1015,9 @@ chimera_smb_select_negotiated_algorithms(
                 ? (request->negotiate.capabilities & SMB2_GLOBAL_CAP_ENCRYPTION)
                 : conn->thread->shared->any_share_encrypt)) {
         /* SMB 3.0/3.0.2 has no encryption-capabilities context; the only cipher
-         * is AES-128-CCM (MS-SMB2 §3.1.4.3), so a smb_encryption_ciphers that
-         * leaves it out leaves these dialects unencrypted (logged at startup).
+         * is AES-128-CCM (MS-SMB2 3.1.4.3), so a
+         * server.protocols.smb.encryption_ciphers that leaves it out leaves
+         * these dialects unencrypted (logged at startup).
          * Set it so SESSION_SETUP can derive
          * keys when encryption is enabled globally OR a per-share-encrypted tree
          * may be reached on this connection.  Under GLOBAL (whole-session)

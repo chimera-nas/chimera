@@ -4,6 +4,7 @@
 
 #include "smb_samr.h"
 #include "smb_dcerpc.h"
+#include "smb_rpc_handles.h"
 #include "samr_ndr.h"
 
 /* SAMR interface 12345778-1234-abcd-ef00-0123456789ac v1.0 (note the trailing
@@ -25,83 +26,6 @@ static const dce_if_uuid_t SAMR_INTERFACE = {
 #define SAMR_STATUS_NO_SUCH_DOMAIN 0xC00000DF
 
 #define SAMR_RPC_STUB_MAX          (65535 - (int) (sizeof(dce_common_t) + sizeof(dce_co_response_t)))
-
-/* ---- per-connection context (policy) handles ----
- * The same fixed per-connection set the LSARPC service uses (conn->rpc_handles):
- * a 16-byte all-zero slot is free; a handle not in the set faults
- * CONTEXT_MISMATCH. */
-static int
-chimera_smb_samr_handle_set(const uint8_t uuid[16])
-{
-    for (int i = 0; i < 16; i++) {
-        if (uuid[i]) {
-            return 1;
-        }
-    }
-    return 0;
-} /* chimera_smb_samr_handle_set */
-
-static int
-chimera_smb_samr_handle_open(
-    struct chimera_smb_conn *conn,
-    struct samr_handle      *h)
-{
-    for (int i = 0; i < CHIMERA_SMB_RPC_MAX_HANDLES; i++) {
-        uint64_t a, b;
-
-        if (chimera_smb_samr_handle_set(conn->rpc_handles[i])) {
-            continue;
-        }
-        a = chimera_rand64();
-        b = chimera_rand64();
-        memcpy(conn->rpc_handles[i], &a, 8);
-        memcpy(conn->rpc_handles[i] + 8, &b, 8);
-        conn->rpc_handles[i][0] |= 1;
-
-        h->handle_type = 0;
-        memcpy(h->uuid, conn->rpc_handles[i], 16);
-        return 0;
-    }
-    return -1;
-} /* chimera_smb_samr_handle_open */
-
-static int
-chimera_smb_samr_handle_slot(
-    struct chimera_smb_conn  *conn,
-    const struct samr_handle *h)
-{
-    if (!chimera_smb_samr_handle_set(h->uuid)) {
-        return -1;
-    }
-    for (int i = 0; i < CHIMERA_SMB_RPC_MAX_HANDLES; i++) {
-        if (memcmp(conn->rpc_handles[i], h->uuid, 16) == 0) {
-            return i;
-        }
-    }
-    return -1;
-} /* chimera_smb_samr_handle_slot */
-
-static int
-chimera_smb_samr_handle_valid(
-    struct chimera_smb_conn  *conn,
-    const struct samr_handle *h)
-{
-    return chimera_smb_samr_handle_slot(conn, h) >= 0;
-} /* chimera_smb_samr_handle_valid */
-
-static int
-chimera_smb_samr_handle_close(
-    struct chimera_smb_conn  *conn,
-    const struct samr_handle *h)
-{
-    int slot = chimera_smb_samr_handle_slot(conn, h);
-
-    if (slot < 0) {
-        return 0;
-    }
-    memset(conn->rpc_handles[slot], 0, 16);
-    return 1;
-} /* chimera_smb_samr_handle_close */
 
 /* ---- helpers ---- */
 static void
@@ -144,9 +68,10 @@ chimera_smb_samr_account_sid(
 /*
  * Business logic for the generated SAMR ops.  Read-only foundation: connect,
  * enumerate the server's two domains (the account domain named after the
- * server, and BUILTIN), and resolve a domain name to its SID.  Returns 0, or
- * DCE_RC_FAULT_CONTEXT_MISMATCH when handed a handle this connection did not
- * issue.
+ * server, and BUILTIN), and resolve a domain name to its SID.  Returns 0,
+ * DCE_RC_FAULT_CONTEXT_MISMATCH when handed a handle the session does not hold
+ * (smb_rpc_handles.h, the set the LSARPC service uses too), or
+ * DCE_RC_FAULT_NO_MEMORY when the reply could not be built.
  */
 static int
 chimera_smb_samr_impl(
@@ -154,7 +79,7 @@ chimera_smb_samr_impl(
     const void                             *in,
     void                                   *out,
     struct ndr_dbuf                        *dbuf,
-    struct chimera_smb_conn                *conn,
+    struct chimera_smb_session             *session,
     const struct chimera_server_smb_shared *shared)
 {
     const char *account_domain = shared->config.identity;
@@ -164,31 +89,34 @@ chimera_smb_samr_impl(
     switch (opnum) {
         case SAMR_OP_CONNECT: {
             struct samr_Connect_out *o = out;
-            if (chimera_smb_samr_handle_open(conn, &o->connect_handle) != 0) {
+            if (chimera_smb_rpc_handle_open(session, o->connect_handle.uuid) != 0) {
                 memset(&o->connect_handle, 0, sizeof(o->connect_handle));
                 o->status = SAMR_STATUS_NO_SUCH_DOMAIN;
             } else {
-                o->status = 0;
+                o->connect_handle.handle_type = 0;
+                o->status                     = 0;
             }
             break;
         }
         case SAMR_OP_CONNECT2: {
             struct samr_Connect2_out *o = out;
-            if (chimera_smb_samr_handle_open(conn, &o->connect_handle) != 0) {
+            if (chimera_smb_rpc_handle_open(session, o->connect_handle.uuid) != 0) {
                 memset(&o->connect_handle, 0, sizeof(o->connect_handle));
                 o->status = SAMR_STATUS_NO_SUCH_DOMAIN;
             } else {
-                o->status = 0;
+                o->connect_handle.handle_type = 0;
+                o->status                     = 0;
             }
             break;
         }
         case SAMR_OP_CONNECT5: {
             struct samr_Connect5_out *o = out;
-            if (chimera_smb_samr_handle_open(conn, &o->connect_handle) != 0) {
+            if (chimera_smb_rpc_handle_open(session, o->connect_handle.uuid) != 0) {
                 memset(&o->connect_handle, 0, sizeof(o->connect_handle));
                 o->status = SAMR_STATUS_NO_SUCH_DOMAIN;
                 break;
             }
+            o->connect_handle.handle_type = 0;
             /* Echo a level-1 revision info (the version the client negotiated). */
             o->level_out                         = 1;
             o->info_out.level                    = 1;
@@ -200,7 +128,7 @@ chimera_smb_samr_impl(
         case SAMR_OP_CLOSE: {
             const struct samr_Close_in *li = in;
             struct samr_Close_out      *o  = out;
-            if (!chimera_smb_samr_handle_close(conn, &li->handle)) {
+            if (!chimera_smb_rpc_handle_close(session, li->handle.uuid)) {
                 return DCE_RC_FAULT_CONTEXT_MISMATCH;
             }
             o->handle.handle_type = 0;
@@ -214,8 +142,12 @@ chimera_smb_samr_impl(
             struct samr_SamArray             *sam = ndr_dbuf_alloc(dbuf, sizeof(*sam));
             struct samr_SamEntry             *e   = ndr_dbuf_alloc(dbuf, 2 * sizeof(*e));
 
-            if (!chimera_smb_samr_handle_valid(conn, &li->connect_handle)) {
+            if (!chimera_smb_rpc_handle_valid(session, li->connect_handle.uuid)) {
                 return DCE_RC_FAULT_CONTEXT_MISMATCH;
+            }
+
+            if (!sam || !e) {
+                return DCE_RC_FAULT_NO_MEMORY;
             }
 
             e[0].idx = 0;
@@ -237,7 +169,7 @@ chimera_smb_samr_impl(
             const char                        *dom = li->domain_name.buffer;
             struct ndr_sid                    *sid;
 
-            if (!chimera_smb_samr_handle_valid(conn, &li->connect_handle)) {
+            if (!chimera_smb_rpc_handle_valid(session, li->connect_handle.uuid)) {
                 return DCE_RC_FAULT_CONTEXT_MISMATCH;
             }
 
@@ -249,6 +181,10 @@ chimera_smb_samr_impl(
             }
 
             sid = ndr_dbuf_alloc(dbuf, sizeof(*sid));
+            if (!sid) {
+                return DCE_RC_FAULT_NO_MEMORY;
+            }
+
             if (strcasecmp(dom, "Builtin") == 0) {
                 chimera_smb_samr_builtin_sid(sid);
                 o->sid.sid = sid;
@@ -297,9 +233,16 @@ chimera_smb_samr_handler(
     in  = ndr_dbuf_alloc(&dbuf, op->in_size);
     out = ndr_dbuf_alloc(&dbuf, op->out_size);
 
+    /* Out of memory: there is no reply structure to fill, so the call fails
+     * and the client gets a fault. */
+    if (!in || !out) {
+        ndr_dbuf_destroy(&dbuf);
+        return DCE_RC_FAULT_NO_MEMORY;
+    }
+
     op->pull_in(&c, in, &dbuf);
     n = chimera_smb_samr_impl(op->opnum, in, out, &dbuf,
-                              request->compound->conn, shared);
+                              request->session_handle->session, shared);
 
     if (n < 0) {
         ndr_dbuf_destroy(&dbuf);
@@ -320,10 +263,11 @@ chimera_smb_samr_transceive(
     int                         input_niov,
     struct evpl_iovec          *output_iov)
 {
-    int status;
+    const dce_rpc_iface_t iface = { &SAMR_INTERFACE, chimera_smb_samr_handler, request };
+    int                   status;
 
-    status = dce_rpc(&SAMR_INTERFACE, input_iov, input_niov, output_iov,
-                     chimera_smb_samr_handler, request);
+    status = dce_rpc(&iface, 1, &request->pipe.open_file->rpc_assoc,
+                     input_iov, input_niov, output_iov);
 
     if (status != 0) {
         chimera_smb_error("SAMR RPC transceive failed");

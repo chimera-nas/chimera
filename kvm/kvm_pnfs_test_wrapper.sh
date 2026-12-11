@@ -28,6 +28,10 @@
 
 set -u
 
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
+
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
     QEMU_BIN="qemu-system-aarch64"
@@ -191,9 +195,10 @@ trap cleanup EXIT
 # statelessly by file handle, which is exactly what the client's direct pNFS
 # I/O needs.
 #
-# nfs_server_scope is distinct from the MDS's (default 42): for a v4.1 DS the
-# client keys server identity on EXCHANGE_ID scope, and an identical scope makes
-# it coalesce the DS with the MDS and misroute the data path.  Harmless for v3.
+# server.protocols.nfs.server_scope is distinct from the MDS's (default 42):
+# for a v4.1 DS the client keys server identity on EXCHANGE_ID scope, and an
+# identical scope makes it coalesce the DS with the MDS and misroute the data
+# path.  Harmless for v3.
 generate_ds_config() {
     cat > "$DS_CONFIG" << EOF
 {
@@ -201,13 +206,19 @@ generate_ds_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 2,
-        "nfs_port": ${DS_PORT},
-        "data_server": true,
-        "external_portmap": true,
-        "nfs_server_scope": 43,
-        "metrics_port": 9001
+        "metrics_port": 9001,
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "port": ${DS_PORT},
+                "server_scope": 43,
+                "data_server": true,
+                "versions": {
+                    "3": { "external_portmap": true }
+                }
+            }
+        }
     },
     "filesystems": { "fs0": { "module": "memfs" } },
     "mounts": { "ds_data": { "module": "memfs", "path": "fs0" } },
@@ -218,7 +229,8 @@ EOF
 
 # The metadata server runs the namespace on the requested backend, nfs-mounts
 # the data server's export at /ds0 (control path, over NFSv4 so no portmap is
-# needed), and steers file data to it via server.pnfs (backing_path "/ds0").
+# needed), and steers file data to it via server.protocols.nfs.versions.4.pnfs
+# (backing_path "/ds0").
 #
 # In flex-files mode the MDS holds only namespace + the opaque pNFS blob per
 # file (data lives on the DS), so a diskfs MDS needs only a small metadata
@@ -251,15 +263,23 @@ generate_mds_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "external_portmap": false,
         ${vfs_section}
-        "pnfs": {
-            "enabled": true,
-            "data_servers": [
-                { "tcp": "${DS_IP}:${DS_PORT}", "version": "${DS_VERSION}", "backing_path": "/ds0" }
-            ]
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": {
+                        "pnfs": {
+                            "enabled": true,
+                            "data_servers": [
+                                { "tcp": "${DS_IP}:${DS_PORT}", "version": "${DS_VERSION}", "backing_path": "/ds0" }
+                            ]
+                        }
+                    }
+                }
+            }
         }
     },
     "filesystems": { "fs0": { "module": "${module}" } },
@@ -305,15 +325,23 @@ generate_combined_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "external_portmap": false,
         ${vfs_section}
-        "pnfs": {
-            "enabled": true,
-            "data_servers": [
-                { "tcp": "${MDS_IP}:${MDS_PORT}", "version": "3", "backing_path": "/share" }
-            ]
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": {
+                        "pnfs": {
+                            "enabled": true,
+                            "data_servers": [
+                                { "tcp": "${MDS_IP}:${MDS_PORT}", "version": "3", "backing_path": "/share" }
+                            ]
+                        }
+                    }
+                }
+            }
         }
     },
     "filesystems": { "fs0": { "module": "${module}" } },
@@ -371,6 +399,7 @@ ip netns exec "${NETNS_NAME}" ip link set "${TAP_NAME}" up
 if [ "$TOPOLOGY" = "split" ]; then
     # 1. Start the data server (must be up before the MDS, which mounts it at boot).
     generate_ds_config
+    chimera_clientid_test_env 1   # the data server: its own (Node ID, Instance)
     ip netns exec "${NETNS_NAME}" "$CHIMERA_BINARY" -c "$DS_CONFIG" > "$DS_LOG" 2>&1 &
     DS_PID=$!
     wait_for_ready "$DS_IP" "$DS_PORT" "$DS_PID" "$DS_LOG" || exit 1
@@ -382,6 +411,7 @@ else
     # Combined: a single daemon is both MDS and its own (local-backed) DS.
     generate_combined_config
 fi
+chimera_clientid_test_env 0   # the metadata server
 ip netns exec "${NETNS_NAME}" "$CHIMERA_BINARY" -c "$MDS_CONFIG" > "$MDS_LOG" 2>&1 &
 MDS_PID=$!
 wait_for_ready "$MDS_IP" "$MDS_PORT" "$MDS_PID" "$MDS_LOG" || exit 1

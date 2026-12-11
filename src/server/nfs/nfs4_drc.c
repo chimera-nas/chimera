@@ -9,6 +9,7 @@
 
 #include "prometheus-c.h"
 #include "nfs4_drc.h"
+#include "clientid_format.h"
 #include "nfs4_lease.h"
 #include "nfs4_session.h"
 #include "nfs4_state.h"
@@ -46,7 +47,13 @@ nfs4_drc_kv_done(
 {
     struct nfs4_drc_kv_ctx *ctx = private_data;
 
-    (void) error_code;
+    /* A delete that failed leaves its record in the store; report it (an
+     * absent key is what a delete is after). */
+    if (!ctx->value && error_code != CHIMERA_VFS_OK &&
+        error_code != CHIMERA_VFS_ENOENT) {
+        chimera_nfs_error("NFS4.1 DRC: delete of a record failed (error %d)",
+                          error_code);
+    }
     free(ctx->value);
     free(ctx);
 } /* nfs4_drc_kv_done */
@@ -320,6 +327,7 @@ nfs4_drc_rc_finish(
     bool                    ok)
 {
     ctx->done(ok, ctx->arg);
+    nfs4_session_put_for(ctx->session, NFS4_REF_RC_CTX);
     free(ctx->value);
     free(ctx);
 } /* nfs4_drc_rc_finish */
@@ -343,8 +351,7 @@ nfs4_drc_rc_put_done(
     if (error_code != CHIMERA_VFS_OK) {
         chimera_nfs_error("NFS4.1 DRC: cannot record RECLAIM_COMPLETE on the "
                           "session record (error %d)", error_code);
-    } else if (atomic_load_explicit(&ctx->session->destroyed,
-                                    memory_order_acquire)) {
+    } else if (nfs4_session_is_retired(ctx->session)) {
         /* DESTROY_SESSION marks the session before deleting its record, so a
          * write that landed after that delete is seen here: remove it again. */
         chimera_vfs_delete_key(ctx->vfs_thread, ctx->key, ctx->key_len,
@@ -429,9 +436,10 @@ nfs4_drc_persist_reclaim_complete(
     }
     ctx->vfs_thread = vfs_thread;
     ctx->session    = session;
-    ctx->key_len    = nfs_kv_session_key(ctx->key, session->nfs4_session_id);
-    ctx->done       = done;
-    ctx->arg        = arg;
+    nfs4_session_get_for(session, NFS4_REF_RC_CTX);
+    ctx->key_len = nfs_kv_session_key(ctx->key, session->nfs4_session_id);
+    ctx->done    = done;
+    ctx->arg     = arg;
     chimera_vfs_get_key(vfs_thread, ctx->key, ctx->key_len,
                         nfs4_drc_rc_get_cb, ctx);
 } /* nfs4_drc_persist_reclaim_complete */
@@ -505,7 +513,7 @@ nfs4_drc_forget_complete(
 } /* nfs4_drc_forget_complete */
 
 /* Delete a session's metadata record (fire-and-forget). */
-static void
+void
 nfs4_drc_delete_session_record(
     struct chimera_vfs_thread *vfs_thread,
     const uint8_t             *sessionid)
@@ -581,6 +589,21 @@ nfs4_drc_ensure_client(
     HASH_FIND(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id,
               &client_id, sizeof(client_id), client);
     if (client) {
+        /* Opacity-preserving collision check: the ID is already in use here.
+         * Attach only if it is the same client; a different owner under the
+         * same ID must never inherit this record (the session's client then
+         * sees NFS4ERR_BADSESSION and re-establishes). */
+        if (client->nfs4_client_owner_len != owner_len ||
+            memcmp(client->nfs4_client_owner, owner, owner_len) != 0) {
+            char idbuf[160];
+
+            clientid_format(client_id, idbuf, sizeof(idbuf));
+            chimera_nfs_error("NFS4 hydrate: client ID %s is held by a different "
+                              "owner; refusing to attach the persisted session",
+                              idbuf);
+            evpl_mutex_unlock(&table->nfs4_ct_lock);
+            return NULL;
+        }
         if (client->unified && !client->nfs4_client_fenced_ns &&
             !nfs_client_lease_cancelled(client->unified)) {
             unified = nfs_client_get(client->unified);
@@ -662,18 +685,14 @@ nfs4_drc_ensure_client(
     HASH_ADD(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id,
              nfs4_client_id, sizeof(client->nfs4_client_id), client);
 
-    /* Keep the id allocator ahead of every restored clientid.  The low 48 bits
-     * are the per-instance counter (the high 16 are this node's node_id), and
-     * next_client_id holds just that counter -- so compare/advance on the low
-     * bits, not the whole 64-bit value. */
-    {
-        uint64_t counter = client_id & NFS4_CLIENTID_COUNTER_MASK;
-
-        if (table->nfs4_ct_next_client_id <= counter) {
-            table->nfs4_ct_next_client_id = counter + 1;
-        }
-    }
-
+    /* The restored client ID is stored and used verbatim; nothing here reads
+     * its bits, and nothing here advances the allocator: a decoded Sequence
+     * would describe the namespace that minted the ID (another node, instance
+     * or generation), not this run's.  This run's namespace does not contain
+     * it (a fresh supervisor Generation; a pre-allocator ID decodes as
+     * Generation 0, which Type 1 never issues, while its counter is below
+     * 2^24), and the commit-time collision check guards new registrations
+     * regardless. */
     unified = nfs_client_get(client->unified);
 
     evpl_mutex_unlock(&table->nfs4_ct_lock);
@@ -730,7 +749,7 @@ nfs4_drc_reconstruct_session(
     session->nfs4_session_cb_program = rec->cb_program;
 
     /* Drop the +1 caller ref; the hash holds the session. */
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
     return unified;
 } /* nfs4_drc_reconstruct_session */
 
@@ -757,16 +776,15 @@ nfs4_drc_repopulate_slot(
     }
 
     slot      = &session->replay_slots[slotid];
-    hydrating = atomic_load_explicit(&session->replay_hydrating,
-                                     memory_order_acquire);
+    hydrating = nfs4_session_is_hydrating(session);
 
     /*
      * A slot leaves RESYNC exactly once, through the CAS below or through the
      * one in nfs4_replay_slot_acquire, whichever runs first.  The session is
      * in the table before the reply scan starts, but acquire leaves a RESYNC
-     * slot alone until the scan has finished (replay_hydrating), and SEQUENCE
+     * slot alone until the scan has finished (session HYDRATING), and SEQUENCE
      * holds the session's requests off until its hydrate settles
-     * (nfs4_drc_session_hydrating), so while replay_hydrating is set only the
+     * (the session state), so while the session is HYDRATING only the
      * scan moves a slot.  Holding IN_PROGRESS while the bytes are copied keeps
      * any other reader off cached_buf.
      *
@@ -957,7 +975,7 @@ struct nfs4_drc_hydrate_ctx {
  * Leave the hydrate for the client's next request to pick up again (it is held
  * off with NFS4ERR_DELAY meanwhile), unless *since shows it has been failing
  * for two leases.  `state` is RETRY while nothing is published, REPLY_RETRY
- * once the session is: that keeps it gated (nfs4_drc_session_hydrating).
+ * once the session is: that keeps it gated (nfs4_drc_session_hydrate_resume).
  * Returns true when deferred, having freed ctx.
  */
 static bool
@@ -1113,7 +1131,7 @@ nfs4_drc_hydrate_reply_cb(
                              (int64_t) bytes_before);
     }
 
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
     return 0;
 } /* nfs4_drc_hydrate_reply_cb */
 
@@ -1151,7 +1169,7 @@ nfs4_drc_hydrate_reply_complete(
                                       ctx->sessionid);
         if (session) {
             nfs4_session_hydrate_done(session);
-            nfs4_session_put(session);
+            nfs4_session_put_for(session, NFS4_REF_CALLER);
         }
     }
 
@@ -1358,6 +1376,13 @@ nfs4_drc_session_hydrate(
         return NFS4_DRC_HYDRATE_ABSENT;
     }
 
+    /* A session that is retired but not yet cleaned up still has its records
+     * in the store: rebuilding it from them would resurrect it, and its
+     * cleanup would then delete the rebuilt session's records. */
+    if (nfs4_session_is_draining(&shared->nfs4_shared_clients, sessionid)) {
+        return NFS4_DRC_HYDRATE_ABSENT;
+    }
+
     /* Out of memory: change nothing, and let the client retry on DELAY. */
     ctx = calloc(1, sizeof(*ctx));
     if (!ctx) {
@@ -1412,23 +1437,48 @@ nfs4_drc_session_hydrate(
 } /* nfs4_drc_session_hydrate */
 
 bool
-nfs4_drc_session_hydrating(
+nfs4_drc_session_hydrate_pending(
+    struct chimera_server_nfs_shared *shared,
+    const uint8_t                    *sessionid)
+{
+    struct nfs4_drc_hydra *h;
+    bool                   pending;
+
+    /* Same condition as nfs4_drc_session_hydrate: nothing is hydrated then. */
+    if (!shared->nfs4_recovery.nfs4_drc ||
+        shared->nfs4_recovery.persistence_disabled) {
+        return false;
+    }
+
+    /* INFLIGHT: a scan is running and will publish the session.  RETRY: a
+     * scan found nothing published yet and stays owed until a request restarts
+     * it.  DONE is settled (no session), and REPLY_RETRY only exists for a
+     * session that was published, which a table lookup would have found. */
+    evpl_mutex_lock(&shared->nfs4_drc_hydra_lock);
+    HASH_FIND(hh, shared->nfs4_drc_hydra, sessionid, NFS4_SESSIONID_SIZE, h);
+    pending = h && (h->state == NFS4_DRC_HYDRA_INFLIGHT ||
+                    h->state == NFS4_DRC_HYDRA_RETRY);
+    evpl_mutex_unlock(&shared->nfs4_drc_hydra_lock);
+
+    return pending;
+} /* nfs4_drc_session_hydrate_pending */
+
+void
+nfs4_drc_session_hydrate_resume(
     struct chimera_server_nfs_thread *thread,
     const uint8_t                    *sessionid)
 {
     struct chimera_server_nfs_shared *shared = thread->shared;
     struct nfs4_drc_hydra            *h;
     struct nfs4_drc_hydrate_ctx      *ctx = NULL;
-    bool                              hydrating;
 
     if (atomic_load_explicit(&shared->nfs4_drc_hydrating,
                              memory_order_acquire) == 0) {
-        return false;
+        return;
     }
 
     evpl_mutex_lock(&shared->nfs4_drc_hydra_lock);
     HASH_FIND(hh, shared->nfs4_drc_hydra, sessionid, NFS4_SESSIONID_SIZE, h);
-    hydrating = h && h->state != NFS4_DRC_HYDRA_DONE;
     if (h && h->state == NFS4_DRC_HYDRA_REPLY_RETRY) {
         ctx = calloc(1, sizeof(*ctx));
         if (ctx) {
@@ -1445,5 +1495,4 @@ nfs4_drc_session_hydrating(
         memcpy(ctx->sessionid, sessionid, NFS4_SESSIONID_SIZE);
         nfs4_drc_hydrate_replies(ctx);
     }
-    return hydrating;
-} /* nfs4_drc_session_hydrating */
+} /* nfs4_drc_session_hydrate_resume */

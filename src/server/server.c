@@ -1191,6 +1191,22 @@ chimera_server_create_export(
                                   opts);
 } /* chimera_server_create_export */
 
+/* Per-session state report; see chimera_nfs_session_dump_lookup. */
+SYMBOL_EXPORT int
+chimera_nfs4_session_dump_lookup(
+    struct chimera_server *server,
+    const uint8_t         *sessionid,
+    const char           **state,
+    uint32_t              *admitted)
+{
+    if (!server->nfs_shared) {
+        return -1;
+    }
+
+    return chimera_nfs_session_dump_lookup(server->nfs_shared, sessionid,
+                                           state, admitted);
+} /* chimera_nfs4_session_dump_lookup */
+
 SYMBOL_EXPORT int
 chimera_server_export_set_options(
     struct chimera_server *server,

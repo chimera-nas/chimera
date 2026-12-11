@@ -847,6 +847,54 @@ probe_retrieval_pointers(struct smb2_conn *c)
     smb2_close(c, co.file_id);
 } /* probe_retrieval_pointers */
 
+#define FSCTL_PIPE_TRANSCEIVE 0x0011C017u
+
+/* FSCTL_PIPE_TRANSCEIVE with no input buffer on a request the server recycled
+ * from one that carried input.  The request pool keeps the per-command union
+ * across uses, so a parse that sets the input vector count only when there is
+ * input leaves the previous request's count behind, and the handler releases
+ * vectors this request never took: a double release the debug build's iovec
+ * tracing aborts on.  The two transceives go back to back so the second takes
+ * the first's request off the free list. */
+static void
+probe_pipe_transceive_empty(struct smb2_conn *c)
+{
+    struct smb2_create_out po;
+    uint8_t                junk[16];
+    uint32_t               share_tree = c->tree_id;
+    uint32_t               st;
+
+    printf("# --- named-pipe transceive with no input ---\n");
+
+    st = smb2_tree_connect(c, "\\\\server\\IPC$");
+    CHECK(st == ST_SUCCESS, "setup: TREE_CONNECT IPC$ -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        c->tree_id = share_tree;
+        return;
+    }
+
+    st = smb2_create_opts(c, "srvsvc", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                          MBT_FILE_SHARE_RWD, 0, NULL, &po);
+    CHECK(st == ST_SUCCESS, "setup: CREATE srvsvc pipe -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        /* Not a DCE/RPC PDU: the pipe fails it, but the parse still moved
+         * the bytes into the request's input vectors and the handler
+         * released them. */
+        memset(junk, 0xA5, sizeof(junk));
+        st = smb2_ioctl(c, FSCTL_PIPE_TRANSCEIVE, po.file_id, junk, sizeof(junk));
+        CHECK(st != ST_SUCCESS, "TRANSCEIVE of 16 junk bytes -> refused (0x%08x)", st);
+
+        st = smb2_ioctl(c, FSCTL_PIPE_TRANSCEIVE, po.file_id, NULL, 0);
+        CHECK(st != ST_SUCCESS, "TRANSCEIVE with no input -> refused, server "
+              "still up (0x%08x)", st);
+
+        smb2_close(c, po.file_id);
+    }
+
+    smb2_tree_disconnect(c);
+    c->tree_id = share_tree;
+} /* probe_pipe_transceive_empty */
+
 int
 main(
     int   argc,
@@ -871,6 +919,7 @@ main(
     probe_reparse(c);
     probe_object_id(c);
     probe_retrieval_pointers(c);
+    probe_pipe_transceive_empty(c);
 
     smb2_env_stop(&env);
 

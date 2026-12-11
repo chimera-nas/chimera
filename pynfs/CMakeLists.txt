@@ -92,10 +92,10 @@ set(PYNFS_SKIP_BACKENDS_EID50  ${PYNFS_BACKENDS})
 
 # SEC7 (st_secinfo.testRPCSEC_GSS) requires SECINFO to list an RPCSEC_GSS
 # triple.  Chimera advertises krb5 only when the Kerberos acceptor is actually
-# installed (server.nfs_kerberos_enabled, off by default and off in this
-# harness): RFC 7530 3.2.1.1 / 16.31 require SECINFO to report flavors the
-# server will accept, and an RPCSEC_GSS client would otherwise be refused at the
-# RPC layer.  The test asserts the advertisement unconditionally, so it cannot
+# installed (server.protocols.nfs.auth.kerberos_enabled, off by default and off
+# in this harness): RFC 7530 3.2.1.1 / 16.31 require SECINFO to report flavors
+# the server will accept, and an RPCSEC_GSS client would otherwise be refused at
+# the RPC layer.  The test asserts the advertisement unconditionally, so it cannot
 # pass against a server with GSS disabled -- the same shape as EID50 above, a
 # test of a feature this configuration does not offer.  Scoped to 4.0, which is
 # where it runs; an unknown no<CODE> token aborts the 4.1/4.2 testserver.
@@ -449,5 +449,20 @@ if(CAIRN_ENABLED)
     set_tests_properties(chimera/pynfs/cold_restart/cairn_nfs4.1 PROPERTIES
         LABELS "pynfs;pynfs_cold_restart;cairn;nfs4.1"
         TIMEOUT 240
+        ENVIRONMENT "PYTHONUNBUFFERED=1")
+
+    # NFSv4.0 reclaim across a crash (#1919): a CLAIM_PREVIOUS OPEN must not
+    # require OPEN_CONFIRM (RFC 7530 section 9.1.11), its reclaim LOCK must
+    # succeed without one and hold against another client, and a new
+    # open-owner's first OPEN must still be asked to confirm.  Two daemon boots
+    # over one cairn store; driven by a pynfs nfs4.0 client.
+    set(V40_RECLAIM_WRAPPER ${CMAKE_SOURCE_DIR}/scripts/nfs4_v40_reclaim_test_wrapper.sh)
+    set(V40_RECLAIM_CLIENT ${CMAKE_SOURCE_DIR}/src/server/nfs/tests/nfs4_v40_reclaim.py)
+    add_test(NAME chimera/pynfs/cold_restart/v40_reclaim_cairn_nfs4.0
+        COMMAND bash ${V40_RECLAIM_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${V40_RECLAIM_CLIENT})
+    set_tests_properties(chimera/pynfs/cold_restart/v40_reclaim_cairn_nfs4.0 PROPERTIES
+        LABELS "pynfs;pynfs_cold_restart;cairn;nfs4.0"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 180
         ENVIRONMENT "PYTHONUNBUFFERED=1")
 endif()

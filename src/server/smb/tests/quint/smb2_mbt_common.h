@@ -210,6 +210,7 @@
 #define MBT_DELETE                              0x00010000u
 #define MBT_FILE_ATTRIBUTE_NORMAL               0x00000080u
 #define MBT_FILE_ATTRIBUTE_READONLY             0x00000001u
+#define MBT_FILE_ATTRIBUTE_NOT_CONTENT_INDEXED  0x00002000u
 #define MBT_FILE_DIRECTORY_FILE                 0x00000001u
 #define MBT_FILE_DELETE_ON_CLOSE                0x00001000u
 #define MBT_FILE_NON_DIRECTORY_FILE             0x00000040u
@@ -288,12 +289,13 @@
 /* SMB Direct (MS-SMBD) framing, for a connection opened with
  * smb2_conn_open_direct.  Every data-transfer message starts with a 20-byte
  * header that the server pads to 24, so DataOffset is 24 both ways.  The
- * fragment bound is how many messages one reassembled SMB2 message may span:
- * enough for a 64 KiB READ reply even at the 128-byte MS-SMBD minimum
- * MaxReceiveSize (about 630 fragments of 104 bytes), and a reply that needs
- * more stops the harness rather than overrunning the record.  The port is the
- * IANA smbdirect port, which is also what names the server's in-process SMB
- * Direct endpoint. */
+ * fragment bound is how many messages one reassembled SMB2 message may span
+ * on the receive side: enough for a 64 KiB READ reply even at the 128-byte
+ * MS-SMBD minimum MaxReceiveSize (about 630 fragments of 104 bytes), and a
+ * reply that needs more stops the harness rather than overrunning the
+ * record.  Requests are fragmented on the way out to the size the test sets
+ * (direct_send_size).  The port is the IANA smbdirect port, which is also
+ * what names the server's in-process SMB Direct endpoint. */
 #define SMB2C_DIRECT_HDR                        24
 #define SMB2C_DIRECT_MAX_FRAGS                  1024
 #define SMB2C_DIRECT_PORT                       5445
@@ -381,7 +383,8 @@ smb2_env_opts_eq(
            a->memfs_block_size == b->memfs_block_size;
 } /* smb2_env_opts_eq */
 
-/* smb2_wire_profile.server_encryption: the server's smb_encryption mode. */
+/* smb2_wire_profile.server_encryption: the server's encryption mode
+ * (server.protocols.smb.encryption). */
 #define SMB2W_SERVER_ENC_DEFAULT   0  /* required if the profile encrypts, else off */
 #define SMB2W_SERVER_ENC_OFF       1
 #define SMB2W_SERVER_ENC_AVAILABLE 2
@@ -409,8 +412,9 @@ struct smb2_wire_profile {
     int         ntlmv2;
     int         sign;
     int         encrypt;
-    /* The server's smb_encryption mode, as SMB2W_SERVER_ENC_*.  The default
-     * (0) is "required" when the profile encrypts, off otherwise.  The other values set the mode explicitly, so a
+    /* The server's encryption mode (server.protocols.smb.encryption), as
+     * SMB2W_SERVER_ENC_*.  The default (0) is "required" when the profile
+     * encrypts, off otherwise.  The other values set the mode explicitly, so a
      * probe can pair a client that encrypts on its own with a server that only
      * offers encryption, or with one that does not offer it at all. */
     int         server_encryption;
@@ -438,8 +442,8 @@ struct smb2_wire_profile {
      * first (MS-SMB2 2.2.3.1.2).  ncipher 0 offers `cipher` alone. */
     uint16_t    ciphers[4];
     int         ncipher;
-    /* The server's smb_encryption_ciphers, as CHIMERA_SMB_CIPHER_* bits.  0
-     * keeps the server default (all four). */
+    /* The server's server.protocols.smb.encryption_ciphers, as
+     * CHIMERA_SMB_CIPHER_* bits.  0 keeps the server default (all four). */
     uint32_t    server_ciphers;
     /* Authenticate through winbind against this NetBIOS domain instead of as
      * the registered local account: the server gets winbind enabled for the
@@ -451,6 +455,12 @@ struct smb2_wire_profile {
      * key itself: what a client that follows the server's flags does, since
      * the server does not offer KEY_EXCH. */
     int         no_key_exch;
+    /* Enable Kerberos on the SERVER.  No keytab is configured, so only what
+     * the server decides before it would hand a token to GSSAPI is testable:
+     * what NEGOTIATE advertises and how SESSION_SETUP routes a first leg.
+     * Needs a build with a GSSAPI provider (CHIMERA_HAVE_GSSAPI); the server
+     * aborts at startup otherwise. */
+    int         server_kerberos;
 };
 
 /* Look up a wire profile by name, so a ctest command line can select one
@@ -573,6 +583,17 @@ struct smb2_notify_msg {
     struct smb2_notify_rec rec[SMB2C_MAX_NOTIFY_RECS];
 };
 
+/* smb2_conn.compound_armed: how the next request is sent compounded. */
+#define SMB2C_COMPOUND_LOGOFF_BEHIND    1
+#define SMB2C_COMPOUND_LOGOFF_AHEAD     2
+#define SMB2C_COMPOUND_BAD_SETUP_BEHIND 3
+#define SMB2C_COMPOUND_BAD_SETUP_AHEAD  4
+#define SMB2C_COMPOUND_BEHIND           5   /* smb2c_set_next_behind */
+
+/* A probe's hook on each final reply of a connection (smb2_conn.on_reply). */
+typedef void (*smb2_reply_hook_t)(
+    struct smb2_conn *c);
+
 struct smb2_conn {
     struct smb2_env                *env;
     int                             conn_index; /* stable per-env index (ClientGuid seed) */
@@ -597,6 +618,10 @@ struct smb2_conn {
     /* SESSION_SETUP's PreviousSessionId: a reconnect names the session it
      * replaces (MS-SMB2 2.2.5).  0 for an ordinary logon. */
     uint64_t                        prev_session_id;
+    /* Set while smb2_session_bind_as runs: each SESSION_SETUP leg carries
+     * SMB2_SESSION_FLAG_BINDING, asking the server to add this connection as
+     * a channel of the session its header names (MS-SMB2 3.3.5.5.3). */
+    int                             ss_binding;
     uint32_t                        tree_id;
     uint64_t                        msg_id;
     uint16_t                        dialect;
@@ -627,6 +652,12 @@ struct smb2_conn {
      * "did anything of mine complete?" without having to subtract the
      * barrier's own traffic. */
     int                             nreply_app;
+    /* Optional: called with each final reply right after it is promoted into
+     * rbuf.  rbuf holds only the latest reply, and replies to requests a probe
+     * keeps in flight together can land in the same pump, so a probe that needs
+     * every one of them reads each here.  NULL (the default) for none. */
+    smb2_reply_hook_t               on_reply;
+    void                           *on_reply_arg;
 
     /* Async interim (STATUS_PENDING) accounting.  An interim tells the caller
      * the request PARKED server-side (smb_async_interim.c: the interim is sent
@@ -646,6 +677,17 @@ struct smb2_conn {
     int                             next_flags_armed;
     uint16_t                        next_cs;     /* header offset 8: ChannelSequence */
     int                             next_cs_armed;
+    int                             compound_armed; /* SMB2C_COMPOUND_*: send it compounded */
+    /* SMB2C_COMPOUND_BEHIND: the element sent behind the request -- its
+     * command and body, and the session, tree and signing key it goes out
+     * with (the request's own unless smb2c_set_next_behind_as named others). */
+    uint16_t                        behind_command;
+    uint64_t                        behind_session_id;
+    uint32_t                        behind_tree_id;
+    int                             behind_as;
+    uint8_t                         behind_key[16];
+    uint8_t                         behind_body[256];
+    int                             behind_len;
     uint64_t                        pin_msg_id;  /* send with THIS MessageId ... */
     int                             pin_armed;   /* ... and do not advance msg_id */
     uint64_t                        last_msg_id; /* MessageId actually stamped */
@@ -693,6 +735,11 @@ struct smb2_conn {
      * session for preauth-hash purposes. */
     int                             ss_in_progress;
     int                             signing_on;    /* sign requests */
+    /* Sign TREE_CONNECT even when signing_on is clear: set on an authenticated
+     * 3.1.1 session that does not encrypt, where MS-SMB2 3.3.5.7 has the
+     * server disconnect an unsigned one.  What a 3.1.1 client does whether or
+     * not it signs anything else (MS-SMB2 3.2.4.2.4). */
+    int                             sign_tree_connect;
     /* Also check the signature on every signed reply (smb2c_check_signatures).
      * Opt-in for now: the signed base replay draws a signed
      * STATUS_USER_SESSION_DELETED reply whose signature this check rejects,
@@ -741,8 +788,9 @@ struct smb2_conn {
      *
      * A direct connection carries each SMB2 message in one or more MS-SMBD
      * data-transfer messages over a datagram bind instead of behind a NetBIOS
-     * header on a stream.  Requests always go out as one message (the probes
-     * keep them under the server's MaxReceiveSize); replies are reassembled
+     * header on a stream.  Requests are split into messages of at most
+     * direct_send_size bytes (the server's MaxReceiveSize by default), each
+     * carrying DataOffset 24; replies are reassembled
      * into xbuf and handed to the stream path with a synthesized NetBIOS
      * header, so everything above the transport is unchanged for traffic that
      * is a response to a request.  Server-initiated messages (oplock and
@@ -751,34 +799,49 @@ struct smb2_conn {
      * triggers one over SMB Direct stops with a stream desync.  dbuf, unused
      * otherwise because a direct connection refuses encryption and
      * compression, is the scratch each datagram is gathered into. */
-    int                             direct;
-    int                             direct_negotiated;  /* negotiate reply, status 0 */
-    uint32_t                        direct_peer_max_recv; /* server's MaxReceiveSize */
-    uint32_t                        direct_peer_pref_send; /* server's PreferredSendSize */
+    int      direct;
+    int      direct_negotiated;                         /* negotiate reply, status 0 */
+    uint32_t direct_peer_max_recv;                      /* server's MaxReceiveSize */
+    uint32_t direct_peer_pref_send;                     /* server's PreferredSendSize */
     /* The largest message this side accepts: the MaxReceiveSize it offered,
      * cut to the server's PreferredSendSize once negotiated. */
-    uint32_t                        direct_my_max_recv;
+    uint32_t direct_my_max_recv;
     /* Reassembly of the message in flight: bytes so far, the total its first
      * fragment announced, fragments so far, and each one's DataLength. */
-    uint32_t                        direct_rx_len;
-    uint32_t                        direct_rx_total;
-    int                             direct_rx_nfrag;
-    uint32_t                        direct_rx_frag_len[SMB2C_DIRECT_MAX_FRAGS];
+    uint32_t direct_rx_len;
+    uint32_t direct_rx_total;
+    int      direct_rx_nfrag;
+    uint32_t direct_rx_frag_len[SMB2C_DIRECT_MAX_FRAGS];
     /* The fragmentation of the last fully reassembled message: how many
      * fragments, and each one's DataLength.  Copied out of the in-flight
      * record only when a message completes, so a later message's fragments
      * never overwrite it before that message is complete. */
-    int                             direct_nfrag;
-    uint32_t                        direct_frag_len[SMB2C_DIRECT_MAX_FRAGS];
+    int      direct_nfrag;
+    uint32_t direct_frag_len[SMB2C_DIRECT_MAX_FRAGS];
     /* Messages received with no payload (keepalive answers, credit grants):
      * how many, and the header of the last one. */
-    int                             direct_nempty;
-    uint16_t                        direct_empty_credits_granted;
-    uint16_t                        direct_empty_flags;
-    uint32_t                        direct_empty_data_offset;
-    int                             direct_empty_len;
+    int      direct_nempty;
+    uint16_t direct_empty_credits_granted;
+    uint16_t direct_empty_flags;
+    uint32_t direct_empty_data_offset;
+    int      direct_empty_len;
     /* One-shot Flags for the next request's data-transfer header. */
-    uint16_t                        direct_next_flags;
+    uint16_t direct_next_flags;
+    /* The server's MaxFragmentedSize: the most one request may span. */
+    uint32_t direct_peer_max_frag;
+    /* The largest message sent, header included; 0 means the server's
+     * MaxReceiveSize. */
+    uint32_t direct_send_size;
+    /* One-shot: after this many fragments of the next request, and only if
+     * more follow, send a keepalive request, then clear.  0 means none. */
+    int      direct_keepalive_after;
+    /* How the last request went out: fragments, and payload bytes in the
+     * last one. */
+    int      direct_last_tx_nfrag;
+    uint32_t direct_last_tx_last;
+    /* Requests sent so far: in more than one fragment, and whole. */
+    int      direct_tx_nsplit;
+    int      direct_tx_nwhole;
 };
 
 
@@ -1222,6 +1285,9 @@ smb2c_deliver(
             c->nreply_app++;
         }
     }
+    if (c->on_reply) {
+        c->on_reply(c);
+    }
 } /* smb2c_deliver */
 
 /* A malformed or inconsistent SMB Direct message.  The harness cannot resync a
@@ -1281,6 +1347,7 @@ smb2c_direct_recv(
         status                   = g32(dg, 12);
         c->direct_peer_pref_send = g32(dg, 20);
         c->direct_peer_max_recv  = g32(dg, 24);
+        c->direct_peer_max_frag  = g32(dg, 28);
         if (status == 0 && c->direct_peer_pref_send <= c->direct_my_max_recv) {
             c->direct_negotiated  = 1;
             c->direct_my_max_recv = c->direct_peer_pref_send > 128 ?
@@ -1473,6 +1540,9 @@ smb2_env_open_wire(
         chimera_server_config_set_smb_signing_required(config, 1);
     } else {
         chimera_server_config_set_smb_signing_required(config, 0);
+    }
+    if (env->wire && env->wire->server_kerberos) {
+        chimera_server_config_set_smb_kerberos_enabled(config, 1);
     }
     if (env->wire) {
         switch (env->wire->server_encryption) {
@@ -1940,54 +2010,6 @@ smb2c_begin(
     return 4 + SMB2_HDR_SIZE;
 } /* smb2c_begin */
 
-/* Put one framed message on the wire.  `framed` starts with the 4-byte
- * NetBIOS header, which a stream connection sends as is.  A direct connection
- * replaces it with an SMB Direct data-transfer header (MS-SMBD 2.2.3) and
- * sends the message as a single datagram: the probes keep every request under
- * the server's MaxReceiveSize, so request fragmentation is not implemented and
- * a request that would need it stops the harness instead of going out
- * malformed. */
-static void
-smb2c_xmit(
-    struct smb2_conn *c,
-    const uint8_t    *framed,
-    int               len)
-{
-    struct evpl_iovec iov;
-    uint8_t          *dt;
-    uint32_t          n;
-
-    if (!c->direct) {
-        evpl_send(c->env->evpl, c->bind, framed, len);
-        return;
-    }
-
-    n = (uint32_t) (len - 4);
-    if (SMB2C_DIRECT_HDR + n > c->direct_peer_max_recv) {
-        fprintf(stderr, "smb2 harness: a %u-byte request does not fit one SMB "
-                "Direct message (server MaxReceiveSize %u); request "
-                "fragmentation is not implemented in the harness\n",
-                n, c->direct_peer_max_recv);
-        smb2c_exit(1);
-    }
-
-    evpl_iovec_alloc(c->env->evpl, SMB2C_DIRECT_HDR + n, 8, 1, 0, &iov);
-    dt = evpl_iovec_data(&iov);
-    p16(dt, 0, 255);                  /* CreditsRequested */
-    p16(dt, 2, 255);                  /* CreditsGranted */
-    p16(dt, 4, c->direct_next_flags); /* Flags */
-    p16(dt, 6, 0);                    /* Reserved */
-    p32(dt, 8, 0);                    /* RemainingDataLength */
-    p32(dt, 12, SMB2C_DIRECT_HDR);    /* DataOffset */
-    p32(dt, 16, n);                   /* DataLength */
-    p32(dt, 20, 0);                   /* Padding */
-    memcpy(dt + SMB2C_DIRECT_HDR, framed + 4, n);
-    c->direct_next_flags = 0;
-    evpl_iovec_set_length(&iov, SMB2C_DIRECT_HDR + n);
-    evpl_sendv(c->env->evpl, c->bind, &iov, 1, SMB2C_DIRECT_HDR + n,
-               EVPL_SEND_FLAG_TAKE_REF);
-} /* smb2c_xmit */
-
 /* Send an empty data-transfer message (MS-SMBD 3.1.5.4) on a direct
  * connection: the bare 20-byte header with no payload, DataOffset and
  * DataLength 0.  With SMB2C_DIRECT_RESPONSE_REQUESTED in `flags` this is the
@@ -2015,6 +2037,120 @@ smb2_direct_send_empty(
     evpl_sendv(c->env->evpl, c->bind, &iov, 1, 20, EVPL_SEND_FLAG_TAKE_REF);
 } /* smb2_direct_send_empty */
 
+/* Put one framed message on the wire.  `framed` starts with the 4-byte
+ * NetBIOS header, which a stream connection sends as is.  A direct connection
+ * replaces it with SMB Direct data-transfer headers (MS-SMBD 2.2.3) and sends
+ * the message as one datagram per direct_send_size - 24 bytes, each with
+ * DataOffset 24 and RemainingDataLength counting the bytes still to follow.
+ * A message the server could not take stops the harness instead of going out
+ * malformed. */
+static void
+smb2c_xmit(
+    struct smb2_conn *c,
+    const uint8_t    *framed,
+    int               len)
+{
+    struct evpl_iovec iov;
+    uint8_t          *dt;
+    uint32_t          n, size, chunk = 0, sent = 0;
+    int               nfrag = 0;
+
+    if (!c->direct) {
+        evpl_send(c->env->evpl, c->bind, framed, len);
+        return;
+    }
+
+    n    = (uint32_t) (len - 4);
+    size = c->direct_send_size ? c->direct_send_size : c->direct_peer_max_recv;
+    if (size <= SMB2C_DIRECT_HDR || size > c->direct_peer_max_recv) {
+        fprintf(stderr, "smb2 harness: SMB Direct send size %u is not above "
+                "%d or is over the server MaxReceiveSize %u\n",
+                size, SMB2C_DIRECT_HDR, c->direct_peer_max_recv);
+        smb2c_exit(1);
+    }
+    if (n > c->direct_peer_max_frag) {
+        fprintf(stderr, "smb2 harness: a %u-byte request is over the server "
+                "MaxFragmentedSize %u\n", n, c->direct_peer_max_frag);
+        smb2c_exit(1);
+    }
+
+    while (sent < n) {
+        chunk = n - sent;
+        if (chunk > size - SMB2C_DIRECT_HDR) {
+            chunk = size - SMB2C_DIRECT_HDR;
+        }
+        evpl_iovec_alloc(c->env->evpl, SMB2C_DIRECT_HDR + chunk, 8, 1, 0, &iov);
+        dt = evpl_iovec_data(&iov);
+        p16(dt, 0, 255);                  /* CreditsRequested */
+        p16(dt, 2, 255);                  /* CreditsGranted */
+        p16(dt, 4, nfrag == 0 ? c->direct_next_flags : 0); /* Flags */
+        p16(dt, 6, 0);                    /* Reserved */
+        p32(dt, 8, n - sent - chunk);     /* RemainingDataLength */
+        p32(dt, 12, SMB2C_DIRECT_HDR);    /* DataOffset */
+        p32(dt, 16, chunk);               /* DataLength */
+        p32(dt, 20, 0);                   /* Padding */
+        memcpy(dt + SMB2C_DIRECT_HDR, framed + 4 + sent, chunk);
+        evpl_iovec_set_length(&iov, SMB2C_DIRECT_HDR + chunk);
+        evpl_sendv(c->env->evpl, c->bind, &iov, 1, SMB2C_DIRECT_HDR + chunk,
+                   EVPL_SEND_FLAG_TAKE_REF);
+        sent += chunk;
+        nfrag++;
+        if (c->direct_keepalive_after && nfrag == c->direct_keepalive_after &&
+            sent < n) {
+            smb2_direct_send_empty(c, SMB2C_DIRECT_RESPONSE_REQUESTED);
+            c->direct_keepalive_after = 0;
+        }
+    }
+    c->direct_next_flags      = 0;
+    c->direct_keepalive_after = 0;
+    c->direct_last_tx_nfrag   = nfrag;
+    c->direct_last_tx_last    = chunk;
+    if (nfrag > 1) {
+        c->direct_tx_nsplit++;
+    } else {
+        c->direct_tx_nwhole++;
+    }
+} /* smb2c_xmit */
+
+/* A data-transfer message with exactly the header fields given, for the
+ * malformed-message cases.  The payload goes at max(20, data_offset) and the
+ * wire length is that plus payload_len; nothing is checked or corrected. */
+struct smb2_direct_raw {
+    uint16_t credits_requested;
+    uint32_t remaining;
+    uint32_t data_offset;
+    uint32_t data_length;
+};
+
+static inline void
+smb2_direct_send_raw(
+    struct smb2_conn             *c,
+    const struct smb2_direct_raw *m,
+    const void                   *payload,
+    uint32_t                      payload_len)
+{
+    struct evpl_iovec iov;
+    uint8_t          *dt;
+    uint32_t          off   = m->data_offset > 20 ? m->data_offset : 20;
+    uint32_t          total = off + payload_len;
+
+    evpl_iovec_alloc(c->env->evpl, total, 8, 1, 0, &iov);
+    dt = evpl_iovec_data(&iov);
+    memset(dt, 0, total);
+    p16(dt, 0, m->credits_requested);
+    p16(dt, 2, 255);                  /* CreditsGranted */
+    p16(dt, 4, 0);                    /* Flags */
+    p16(dt, 6, 0);                    /* Reserved */
+    p32(dt, 8, m->remaining);
+    p32(dt, 12, m->data_offset);
+    p32(dt, 16, m->data_length);
+    if (payload_len) {
+        memcpy(dt + off, payload, payload_len);
+    }
+    evpl_iovec_set_length(&iov, total);
+    evpl_sendv(c->env->evpl, c->bind, &iov, 1, total, EVPL_SEND_FLAG_TAKE_REF);
+} /* smb2_direct_send_raw */
+
 /* Post a request (non-blocking): frame body_len bytes, send, clear the
  * reply flag.  The MessageId advances so the next request is fresh. */
 static inline void
@@ -2023,6 +2159,7 @@ smb2c_send(
     int               body_len)
 {
     uint32_t payload = SMB2_HDR_SIZE + body_len;
+    uint32_t first   = 0;    /* length of a compound's first element */
     uint8_t *h       = c->sbuf + 4;
 
     /* Apply the one-shot header modifiers.  They patch the header AFTER the
@@ -2045,6 +2182,74 @@ smb2c_send(
     }
     c->last_msg_id = g64(h, 24);
 
+    /* smb2c_set_next_logoff / _logoff_ahead / _bad_setup / _bad_setup_ahead:
+     * the request becomes one element of a compound of two unrelated requests
+     * on its session, with consecutive MessageIds.  The other element is a
+     * LOGOFF or a SESSION_SETUP whose security buffer holds no token of any
+     * mechanism, behind the request or ahead of it.  smb2c_set_next_behind
+     * puts a request of the caller's making behind it instead. */
+    if (c->compound_armed == SMB2C_COMPOUND_LOGOFF_AHEAD ||
+        c->compound_armed == SMB2C_COMPOUND_BAD_SETUP_AHEAD) {
+        uint8_t *h2, *body1 = h + SMB2_HDR_SIZE;
+
+        /* A LOGOFF padded to 8 bytes, or a SESSION_SETUP and its 8-byte
+         * security buffer. */
+        first = SMB2_HDR_SIZE +
+            (c->compound_armed == SMB2C_COMPOUND_LOGOFF_AHEAD ? 8 : 24 + 8);
+        h2 = h + first;
+        memmove(h2, h, payload);
+        memcpy(h, h2, SMB2_HDR_SIZE);
+        memset(body1, 0, first - SMB2_HDR_SIZE);
+        p32(h, 20, first);                /* NextCommand */
+        if (c->compound_armed == SMB2C_COMPOUND_LOGOFF_AHEAD) {
+            p16(h, 12, SMB2_LOGOFF);
+            p16(body1, 0, 4);             /* StructureSize */
+        } else {
+            p16(h, 12, SMB2_SESSION_SETUP);
+            p16(body1, 0, 25);            /* StructureSize */
+            body1[3] = 1;                 /* SecurityMode = SIGNING_ENABLED */
+            p16(body1, 12, SMB2_HDR_SIZE + 24); /* SecurityBufferOffset */
+            p16(body1, 14, 8);            /* SecurityBufferLength */
+            memcpy(body1 + 24, "no token", 8);
+        }
+        p64(h2, 24, g64(h, 24) + 1);      /* MessageId */
+        payload += first;
+    } else if (c->compound_armed) {
+        uint8_t *h2, *body2;
+
+        first = (payload + 7) & ~7u;
+        memset(h + payload, 0, first - payload);
+        p32(h, 20, first);                /* NextCommand */
+        h2    = h + first;
+        body2 = h2 + SMB2_HDR_SIZE;
+        memcpy(h2, h, SMB2_HDR_SIZE);
+        p32(h2, 20, 0);                   /* NextCommand */
+        p64(h2, 24, g64(h, 24) + 1);      /* MessageId */
+        if (c->compound_armed == SMB2C_COMPOUND_LOGOFF_BEHIND) {
+            p16(h2, 12, SMB2_LOGOFF);
+            p16(body2, 0, 4);             /* StructureSize */
+            p16(body2, 2, 0);             /* Reserved */
+            payload = first + SMB2_HDR_SIZE + 4;
+        } else if (c->compound_armed == SMB2C_COMPOUND_BEHIND) {
+            p16(h2, 12, c->behind_command);
+            if (c->behind_as) {
+                p32(h2, 36, c->behind_tree_id);
+                p64(h2, 40, c->behind_session_id);
+            }
+            memcpy(body2, c->behind_body, c->behind_len);
+            payload = first + SMB2_HDR_SIZE + c->behind_len;
+        } else {
+            memset(body2, 0, 24);
+            p16(h2, 12, SMB2_SESSION_SETUP);
+            p16(body2, 0, 25);            /* StructureSize */
+            body2[3] = 1;                 /* SecurityMode = SIGNING_ENABLED */
+            p16(body2, 12, SMB2_HDR_SIZE + 24); /* SecurityBufferOffset */
+            p16(body2, 14, 8);            /* SecurityBufferLength */
+            memcpy(body2 + 24, "no token", 8);
+            payload = first + SMB2_HDR_SIZE + 24 + 8;
+        }
+    }
+
     c->sbuf[0] = 0;
     c->sbuf[1] = (uint8_t) (payload >> 16);
     c->sbuf[2] = (uint8_t) (payload >> 8);
@@ -2062,11 +2267,24 @@ smb2c_send(
     if (c->signing_on) {
         uint8_t sig[16];
 
+        /* Each element of a compound is signed on its own, the first up to
+         * its NextCommand (MS-SMB2 3.2.4.1.1). */
         p32(h, 16, g32(h, 16) | SMB2_FLAGS_SIGNED);
         memset(h + 48, 0, 16);
         smb2w_sign(c->dialect, c->signing_alg, c->signing_key,
-                   h, (int) payload, sig);
+                   h, (int) (first ? first : payload), sig);
         memcpy(h + 48, sig, 16);
+        if (first) {
+            uint8_t *h2 = h + first;
+
+            p32(h2, 16, g32(h2, 16) | SMB2_FLAGS_SIGNED);
+            memset(h2 + 48, 0, 16);
+            smb2w_sign(c->dialect, c->signing_alg,
+                       c->compound_armed == SMB2C_COMPOUND_BEHIND &&
+                       c->behind_as ? c->behind_key : c->signing_key,
+                       h2, (int) (payload - first), sig);
+            memcpy(h2 + 48, sig, 16);
+        }
     }
 
     /* SMB 3.1.1 preauth-integrity: fold NEGOTIATE and SESSION_SETUP into the
@@ -2127,8 +2345,9 @@ smb2c_send(
     }
 
     if (!c->pin_armed) {
-        c->msg_id++;
+        c->msg_id += first ? 2 : 1;
     }
+    c->compound_armed   = 0;
     c->next_flags       = 0;
     c->next_flags_armed = 0;
     c->next_cs          = 0;
@@ -2172,6 +2391,77 @@ smb2c_set_next_flags(
     c->next_flags       = flags;
     c->next_flags_armed = 1;
 } /* smb2c_set_next_flags */
+
+/* Send the next request with a LOGOFF of its session compounded behind it,
+ * as a second, unrelated element of the same message. */
+static inline void
+smb2c_set_next_logoff(struct smb2_conn *c)
+{
+    c->compound_armed = SMB2C_COMPOUND_LOGOFF_BEHIND;
+} /* smb2c_set_next_logoff */
+
+/* Send the next request compounded behind a LOGOFF of its session: the LOGOFF
+ * is the first element of the message, the request its unrelated second. */
+static inline void
+smb2c_set_next_logoff_ahead(struct smb2_conn *c)
+{
+    c->compound_armed = SMB2C_COMPOUND_LOGOFF_AHEAD;
+} /* smb2c_set_next_logoff_ahead */
+
+/* Send the next request with a SESSION_SETUP for its session compounded
+* behind it, as a second, unrelated element: a re-authentication that cannot
+* succeed, since its security buffer holds no token of any mechanism. */
+static inline void
+smb2c_set_next_bad_setup(struct smb2_conn *c)
+{
+    c->compound_armed = SMB2C_COMPOUND_BAD_SETUP_BEHIND;
+} /* smb2c_set_next_bad_setup */
+
+/* Send the next request compounded behind such a SESSION_SETUP for its
+ * session: the re-authentication is the first element of the message, the
+ * request its unrelated second. */
+static inline void
+smb2c_set_next_bad_setup_ahead(struct smb2_conn *c)
+{
+    c->compound_armed = SMB2C_COMPOUND_BAD_SETUP_AHEAD;
+} /* smb2c_set_next_bad_setup_ahead */
+
+/* Send the next request with a request of the caller's making compounded
+ * behind it, as a second, unrelated element: `command` with the `len`-byte
+ * body `body`, on the request's session and tree. */
+static inline void
+smb2c_set_next_behind(
+    struct smb2_conn *c,
+    uint16_t          command,
+    const uint8_t    *body,
+    int               len)
+{
+    if (len < 0 || len > (int) sizeof(c->behind_body)) {
+        fprintf(stderr, "smb2c_set_next_behind: a %d-byte body does not fit\n",
+                len);
+        abort();
+    }
+    c->behind_command = command;
+    memcpy(c->behind_body, body, len);
+    c->behind_len     = len;
+    c->behind_as      = 0;
+    c->compound_armed = SMB2C_COMPOUND_BEHIND;
+} /* smb2c_set_next_behind */
+
+/* After smb2c_set_next_behind: send that element on another session of the
+ * connection, `session_id` on tree `tree_id`, signed with `key`. */
+static inline void
+smb2c_set_next_behind_as(
+    struct smb2_conn *c,
+    uint64_t          session_id,
+    uint32_t          tree_id,
+    const uint8_t     key[16])
+{
+    c->behind_session_id = session_id;
+    c->behind_tree_id    = tree_id;
+    memcpy(c->behind_key, key, sizeof(c->behind_key));
+    c->behind_as = 1;
+} /* smb2c_set_next_behind_as */
 
 /* Stamp the next request's ChannelSequence (MS-SMB2 3.3.5.2.10). */
 static inline void
@@ -2880,6 +3170,7 @@ smb2c_session_setup_leg_capture(
     int      sec_off = SMB2_HDR_SIZE + 24;
 
     p16(body, 0, 25);                 /* StructureSize */
+    body[2] = c->ss_binding ? 0x01 : 0; /* Flags: SMB2_SESSION_FLAG_BINDING */
     body[3] = 1;                      /* SecurityMode = SIGNING_ENABLED */
     p16(body, 12, sec_off);           /* SecurityBufferOffset */
     p16(body, 14, (uint16_t) blob_len); /* SecurityBufferLength */
@@ -2914,8 +3205,17 @@ smb2c_arm_protection(
     const uint8_t    *preauth_at_auth)
 {
     const struct smb2_wire_profile *w = c->wire;
+    int                             tcon_only;
 
-    if (!w || (!w->sign && !w->encrypt)) {
+    if (!w) {
+        return;
+    }
+
+    /* An authenticated 3.1.1 session signs its TREE_CONNECTs even when the
+     * profile signs nothing else, so it needs the signing key regardless. */
+    tcon_only = !w->sign && !w->encrypt && w->ntlmv2 && c->dialect == 0x0311;
+
+    if (!w->sign && !w->encrypt && !tcon_only) {
         return;
     }
 
@@ -2931,17 +3231,21 @@ smb2c_arm_protection(
     /* An encrypted request is not additionally signed (MS-SMB2 3.1.4.3: the
      * AEAD tag is the integrity check), which is also what the server expects
      * -- it strips SMB2_FLAGS_SIGNED off anything it decrypted. */
-    c->signing_on    = w->sign && !w->encrypt;
-    c->encrypt_on    = w->encrypt;
-    c->nonce_counter = 1;
+    c->signing_on        = w->sign && !w->encrypt;
+    c->encrypt_on        = w->encrypt;
+    c->sign_tree_connect = tcon_only;
+    c->nonce_counter     = 1;
 } /* smb2c_arm_protection */
 
-/* SESSION_SETUP as a NAMED account.  The probes that care about identity (who
- * owns what a CREATE just made) need more than one logon against one server,
- * so the credentials are a parameter rather than the harness-wide pair. */
+/* SESSION_SETUP as a NAMED account of `domain`, or, when `domain` is NULL,
+ * of the profile's winbind domain (SMB2W_DOMAIN without one).  The probes
+ * that care about identity (who owns what a CREATE just made) need more than
+ * one logon against one server, so the credentials are a parameter rather
+ * than the harness-wide pair. */
 static inline uint32_t
-smb2_session_setup_as(
+smb2_session_setup_in(
     struct smb2_conn *c,
+    const char       *domain,
     const char       *user,
     const char       *password)
 {
@@ -2950,6 +3254,11 @@ smb2_session_setup_as(
     uint8_t                         preauth_at_auth[SMB2W_PREAUTH_HASH_SIZE];
     int                             n;
     uint32_t                        st;
+
+    /* Set again by smb2c_arm_protection if this logon arms it.  A logon that
+     * does not (an anonymous one, or one whose profile signs nothing) must not
+     * inherit it from the session set up before it on this connection. */
+    c->sign_tree_connect = 0;
 
     n  = w ? smb2w_ntlm_negotiate(blob, !w->ntlmv2, !w->no_key_exch) : ntlm_type1(blob);
     st = smb2c_session_setup_leg(c, blob, n);
@@ -2972,8 +3281,10 @@ smb2_session_setup_as(
         uint16_t       slen  = g16(rbody, 6);
         const uint8_t *chal  = c->rbuf + 4 + soff;
 
-        n = smb2w_ntlm_auth_ntlmv2(chal, slen, user, password,
-                                   w->winbind_domain ? w->winbind_domain : SMB2W_DOMAIN,
+        if (!domain) {
+            domain = w->winbind_domain ? w->winbind_domain : SMB2W_DOMAIN;
+        }
+        n = smb2w_ntlm_auth_ntlmv2(chal, slen, user, password, domain,
                                    !w->no_key_exch, blob, c->session_key);
     }
 
@@ -2987,6 +3298,15 @@ smb2_session_setup_as(
         smb2c_arm_protection(c, preauth_at_auth);
     }
     return st;
+} /* smb2_session_setup_in */
+
+static inline uint32_t
+smb2_session_setup_as(
+    struct smb2_conn *c,
+    const char       *user,
+    const char       *password)
+{
+    return smb2_session_setup_in(c, NULL, user, password);
 } /* smb2_session_setup_as */
 
 static inline uint32_t
@@ -2995,6 +3315,50 @@ smb2_session_setup(struct smb2_conn *c)
     return smb2_session_setup_as(c, SMB2W_USER, SMB2W_PASSWORD);
 } /* smb2_session_setup */
 
+/* Bind `chan` to the session `primary` holds, as a second channel of it
+ * (multichannel, MS-SMB2 3.3.5.5.3).  `chan` is a connection of the SAME
+ * client -- open it with smb2_conn_reopen_raw(env, primary) -- already through
+ * NEGOTIATE with primary's profile, and the session is one a real account
+ * logged on with signing (a null session has no key to bind with).
+ *
+ * The bind is a SESSION_SETUP that names the session in its header, carries
+ * SMB2_SESSION_FLAG_BINDING and is signed with the SESSION's signing key --
+ * the one derived on the primary -- while the logon it carries yields this
+ * channel's own session key, from which the channel's signing key is derived
+ * exactly as a session's is.  On SUCCESS `chan` signs with that channel key
+ * and shares primary's session and tree ids, so a FileId opened on either
+ * connection can be used on the other.  Returns the final status.
+ *
+ * For a profile that signs only.  An encrypting profile would re-derive the
+ * session's encryption keys from the channel's key here, and a connection
+ * that checks reply signatures would check the final bind response with the
+ * channel key where the server uses the session's. */
+static inline uint32_t
+smb2_session_bind_as(
+    struct smb2_conn       *chan,
+    const struct smb2_conn *primary,
+    const char             *user,
+    const char             *password)
+{
+    uint32_t st;
+
+    chan->session_id = primary->session_id;
+    memcpy(chan->signing_key, primary->signing_key, sizeof(chan->signing_key));
+    chan->signing_on = 1;
+    chan->ss_binding = 1;
+
+    st = smb2_session_setup_as(chan, user, password);
+
+    chan->ss_binding = 0;
+    if (st == ST_SUCCESS) {
+        chan->tree_id = primary->tree_id;
+    } else {
+        chan->signing_on = 0;
+        chan->session_id = 0;
+    }
+    return st;
+} /* smb2_session_bind_as */
+
 /* ---- TREE_CONNECT ------------------------------------------------------- */
 
 static inline uint32_t
@@ -3002,17 +3366,22 @@ smb2_tree_connect(
     struct smb2_conn *c,
     const char       *unc)
 {
-    int      b        = smb2c_begin(c, SMB2_TREE_CONNECT, 0);
-    uint8_t *body     = c->sbuf + b;
-    int      path_off = SMB2_HDR_SIZE + 8;
-    int      plen     = utf16le(unc, body + 8);
+    int      b          = smb2c_begin(c, SMB2_TREE_CONNECT, 0);
+    uint8_t *body       = c->sbuf + b;
+    int      path_off   = SMB2_HDR_SIZE + 8;
+    int      plen       = utf16le(unc, body + 8);
+    int      signing_on = c->signing_on;
     uint32_t st;
 
     p16(body, 0, 9);                  /* StructureSize */
     p16(body, 4, path_off);           /* PathOffset */
     p16(body, 6, plen);               /* PathLength */
 
-    st = smb2c_xfer(c, 8 + plen);
+    if (c->sign_tree_connect && !c->encrypt_on) {
+        c->signing_on = 1;
+    }
+    st            = smb2c_xfer(c, 8 + plen);
+    c->signing_on = signing_on;
     if (st == ST_SUCCESS) {
         c->tree_id = g32(c->rbuf + 4, 36);
     }
@@ -3891,7 +4260,7 @@ smb2_query_info(
  * because the string is what every other layer of the server logs. */
 
 #define SMB2_SID_STR_MAX      128   /* S-1-<auth>-<15 sub-authorities>   */
-#define SMB2_SD_MAX_ACES      32
+#define SMB2_SD_MAX_ACES      64
 
 #define SMB2_SEC_OWNER        0x00000001u
 #define SMB2_SEC_GROUP        0x00000002u

@@ -166,6 +166,17 @@ chimera_smb_read_send(struct chimera_smb_request *request)
     if (chimera_smb_channel_is_rdma(request->read.channel) &&
         request->read.num_rdma_elements > 0) {
 
+        /* The VFS read ran asynchronously, so the client may have gone since
+         * the request arrived.  libevpl aborts on an RDMA Write against a
+         * disconnected bind; end the request instead and let the reply path
+         * drop the compound.  The caller already released the open. */
+        if (unlikely(chimera_smb_compound_conn_gone(request->compound))) {
+            evpl_iovecs_release(evpl, iov, niov);
+            chimera_smb_complete_request(request,
+                                         SMB2_STATUS_CONNECTION_DISCONNECTED);
+            return;
+        }
+
         request->read.pending_rdma_writes = 0;
         request->read.r_rdma_status       = 0;
 
@@ -237,7 +248,7 @@ chimera_smb_read_send(struct chimera_smb_request *request)
 
 /*
  * DCE/RPC over a named pipe (ncacn_np), SMB2 READ leg: drain the response PDU a
- * prior SMB2 WRITE stashed via chimera_smb_pipe_write.  Serves up to the
+ * prior SMB2 WRITE stashed (chimera_smb_pipe_write_done).  Serves up to the
  * requested length, advancing an offset so a client may read the response in
  * several chunks; the stash is freed once fully drained.
  *
@@ -273,6 +284,11 @@ chimera_smb_pipe_read(struct chimera_smb_request *request)
             return;
         }
 
+        /* Only a CANCEL or teardown ends this park: nothing wakes it when a
+         * reply is stashed later.  So a READ that arrives while the WRITE
+         * whose reply it would fetch is still parked on an LSARPC lookup
+         * waits here until cancelled -- see chimera_smb_pipe_write_done for
+         * why clients are not expected to hit that. */
         conn->async_outstanding++;
         request->async.pipe_read = 1;
         chimera_smb_async_interim_begin(request);
@@ -354,6 +370,21 @@ chimera_smb_read(struct chimera_smb_request *request)
         chimera_smb_max_rw_size(request->compound->conn)) {
         chimera_smb_open_file_release(request, request->read.open_file);
         chimera_smb_complete_request(request, SMB2_STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    /* The connection's disconnect may have begun (disconnecting) while an
+     * earlier request in the compound ran asynchronously, or its bind may be
+     * closing before DISCONNECTED arrives.  A freed or recycled conn never
+     * gets here: chimera_smb_compound_advance stops it on the generation.
+     * For a closing bind libevpl does not abort (it aborts only on
+     * DISCONNECTING or CLOSED); a queued RDMA operation completes with
+     * ECONNRESET into the error branch of chimera_smb_rdma_read_callback.
+     * The read below would only be dropped, so end the request first. */
+    if (chimera_smb_channel_is_rdma(request->read.channel) &&
+        chimera_smb_compound_conn_gone(request->compound)) {
+        chimera_smb_open_file_release(request, request->read.open_file);
+        chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
         return;
     }
 

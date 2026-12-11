@@ -34,6 +34,7 @@
 #include "smb_internal.h"
 #include "smb_async_interim.h"
 #include "smb_wbclient.h"
+#include "smb_account_cache.h"
 #include "smb_procs.h"
 #include "smb_notify.h"
 #include "smb_dump.h"
@@ -249,6 +250,12 @@ chimera_smb_server_init(
          * the default NSS handler. */
         chimera_vfs_identity_register_handler(vfs, smb_wbclient_identity_handler,
                                               NULL);
+
+        /* Winbind's answers to the LSARPC account lookups, kept by SID and by
+         * name so repeated lookups do not go back to winbind. */
+        shared->account_cache = chimera_smb_account_cache_create(
+            CHIMERA_SMB_ACCOUNT_CACHE_ENTRIES, CHIMERA_SMB_ACCOUNT_CACHE_TTL);
+        chimera_smb_abort_if(!shared->account_cache, "failed to create the LSARPC account cache");
     }
     if (shared->config.auth.kerberos_enabled) {
 #ifndef CHIMERA_HAVE_GSSAPI
@@ -421,6 +428,8 @@ chimera_smb_server_destroy(void *data)
     chimera_smb_abort_if(shared->sessions, "active sessions exist at server shutdown")
 
     chimera_smb_durable_table_destroy(&shared->durable);
+
+    chimera_smb_account_cache_destroy(shared->account_cache);  /* NULL-safe */
 
     while (shared->free_sessions) {
         session = shared->free_sessions;
@@ -653,10 +662,7 @@ chimera_smb_compound_reply(struct chimera_smb_compound *compound)
      * would silently free exactly the reply that close was meant to deliver,
      * leaving the client a bare FIN.  conn->finishing marks that case; the
      * peer-initiated flags still drop. */
-    if (unlikely(conn->generation != compound->conn_generation ||
-                 conn->disconnecting ||
-                 !conn->bind ||
-                 (evpl_bind_is_closing(conn->bind) && !conn->finishing))) {
+    if (unlikely(chimera_smb_compound_conn_gone(compound))) {
         chimera_smb_compound_free(thread, compound);
         return;
     }
@@ -1251,6 +1257,32 @@ chimera_smb_complete_request(
     chimera_smb_compound_advance(compound);
 } /* chimera_smb_complete_request */
 
+/* Give back the buffers parsing a request took and its handler would have
+ * released, for a request that is answered without being run. */
+static void
+chimera_smb_request_release_input(struct chimera_smb_request *request)
+{
+    struct evpl *evpl = request->compound->thread->evpl;
+
+    switch (request->smb2_hdr.command) {
+        case SMB2_WRITE:
+            evpl_iovecs_release(evpl, request->write.iov, request->write.niov);
+            break;
+        case SMB2_IOCTL:
+            if (request->ioctl.ctl_code == SMB2_FSCTL_TRANSCEIVE_PIPE) {
+                evpl_iovecs_release(evpl, request->ioctl.input_iov,
+                                    request->ioctl.input_niov);
+            }
+            break;
+        case SMB2_SESSION_SETUP:
+            evpl_iovecs_release(evpl, request->session_setup.input_iov,
+                                request->session_setup.input_niov);
+            break;
+        default:
+            break;
+    } /* switch */
+} /* chimera_smb_request_release_input */
+
 static inline void
 chimera_smb_compound_advance(struct chimera_smb_compound *compound)
 {
@@ -1275,6 +1307,26 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
     /* Open a span for this request (child of the aggregate span) and re-point
      * the VFS parent at it so the request's VFS work nests under it. */
     smb_trace_op_begin(compound, request);
+
+    /* The connection went away while an earlier request of this compound
+     * waited, on the identity resolver or on the VFS.  The session handle and
+     * the tree this request resolved when the compound was parsed were given
+     * back when the connection was freed, and may serve another client by
+     * now, so the request is not run: it would work on them, and a
+     * SESSION_SETUP or a LOGOFF would take down a session that is already
+     * gone.  It is finished without them instead.  The status is never sent:
+     * chimera_smb_compound_reply drops the reply of such a compound.  A
+     * request the parser rejected took no input: what its fields hold was
+     * left by an earlier request, and is not released again. */
+    if (unlikely(compound->conn->generation != compound->conn_generation)) {
+        if (!(request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED)) {
+            chimera_smb_request_release_input(request);
+        }
+        request->session_handle = NULL;
+        request->tree           = NULL;
+        chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
+        return;
+    }
 
     if (request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS) {
         /* A related request inherits the session and tree from the preceding
@@ -1337,6 +1389,34 @@ chimera_smb_compound_advance(struct chimera_smb_compound *compound)
      * deferred status; complete it here, in order, rather than dispatching. */
     if (unlikely(request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED)) {
         chimera_smb_complete_request(request, request->status);
+        return;
+    }
+
+    /* The request resolved its session when the compound was parsed, and the
+     * session has left the connection since: an earlier element of this
+     * compound was its LOGOFF, or this compound waited, behind a parked
+     * request or on the VFS, while a LOGOFF or a failed re-authentication
+     * ended it.  The handle is marked closing until it goes back to the
+     * thread's pool.  Another logon, on any connection of the thread, may
+     * take it from there before this request's turn comes: the handle is then
+     * that logon's, and carries its session id instead of the one this
+     * request named.  Running the request would start work on a session
+     * that is going away, or on someone else's -- work that can outlive it,
+     * or that tears it down a second time.  It is answered as a request
+     * naming a session the connection no longer has (MS-SMB2 3.3.5.2.9), and
+     * like that one without the session: the handle is not kept, since the
+     * reply may be built after the session is released, so the reply is not
+     * signed and does not claim to be. */
+    if (unlikely(request->session_handle &&
+                 (request->session_handle->closing ||
+                  request->session_handle->session_id !=
+                  ((request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS) ?
+                   compound->saved_session_id : request->smb2_hdr.session_id)))) {
+        chimera_smb_request_release_input(request);
+        request->session_handle  = NULL;
+        request->flags          &= ~CHIMERA_SMB_REQUEST_FLAG_SIGN;
+        request->smb2_hdr.flags &= ~SMB2_FLAGS_SIGNED;
+        chimera_smb_complete_request(request, SMB2_STATUS_USER_SESSION_DELETED);
         return;
     }
 
@@ -1540,7 +1620,7 @@ chimera_smb_direct_negotiate(
     reply->max_readwrite_size  = 8 * 1024 * 1024;
     reply->preferred_send_size = max_send;
     reply->max_receive_size    = SMB_DIRECT_MAX_SEND_SIZE;
-    reply->max_fragmented_size = 1 * 1024 * 1024;
+    reply->max_fragmented_size = SMB_DIRECT_MAX_FRAGMENTED_SIZE;
 
     evpl_iovec_set_length(&reply_iov, sizeof(*reply));
 
@@ -1548,6 +1628,126 @@ chimera_smb_direct_negotiate(
 
     conn->flags |= CHIMERA_SMB_CONN_FLAG_SMB_DIRECT_NEGOTIATED;
 } /* chimera_smb_direct_negotiate */
+
+/* Release the buffers that the parse took for the requests already in the
+ * compound: a WRITE's data, a SESSION_SETUP's security blob, a TRANSCEIVE_PIPE
+ * IOCTL's input, a SET_INFO's FileFullEaInformation buffer.  Each command's
+ * handler releases them when it runs.  The parse-time disconnect for MS-SMB2
+ * 3.3.5.7 frees the compound without running any of it.  A request marked
+ * PARSE_FAILED is skipped: the parse may have failed it before it set these
+ * fields, which then still hold an earlier use's values. */
+static inline void
+chimera_smb_compound_release_parsed(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_compound      *compound)
+{
+    struct chimera_smb_request *request;
+    int                         i;
+
+    for (i = 0; i < compound->num_requests; i++) {
+        request = compound->requests[i];
+
+        if (request->flags & CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED) {
+            continue;
+        }
+
+        switch (request->smb2_hdr.command) {
+            case SMB2_WRITE:
+                evpl_iovecs_release(thread->evpl, request->write.iov, request->write.niov);
+                break;
+            case SMB2_SESSION_SETUP:
+                evpl_iovecs_release(thread->evpl, request->session_setup.input_iov,
+                                    request->session_setup.input_niov);
+                break;
+            case SMB2_IOCTL:
+                if (request->ioctl.ctl_code == SMB2_FSCTL_TRANSCEIVE_PIPE) {
+                    evpl_iovecs_release(thread->evpl, request->ioctl.input_iov,
+                                        request->ioctl.input_niov);
+                }
+                break;
+            case SMB2_SET_INFO:
+                free(request->set_info.ea_buf);
+                request->set_info.ea_buf = NULL;
+                break;
+            default:
+                break;
+        } /* switch */
+    }
+} /* chimera_smb_compound_release_parsed */
+
+enum chimera_smb_tcon_protection {
+    CHIMERA_SMB_TCON_PASS,          /* left to the checks that follow */
+    CHIMERA_SMB_TCON_DISCONNECT,
+    CHIMERA_SMB_TCON_DENY,
+};
+
+/* What MS-SMB2 3.3.5.7's disconnect rule does with an unsigned, unencrypted
+ * TREE_CONNECT on a 3.1.1 connection.  The rule covers an established session
+ * that is not a null session.
+ *
+ * A compound related operation inherits its session from the request before
+ * it (MS-SMB2 3.3.5.2.7.2), which the parse has not resolved for it: it is the
+ * session of the last unrelated request already in the compound, as that
+ * session stands before any of the compound has run.  A SESSION_SETUP between
+ * that request and the TREE_CONNECT, or as that request, can change the
+ * session by the time the TREE_CONNECT runs (it may complete the
+ * authentication), so such a TREE_CONNECT is disconnected.  Clients do not
+ * compound a TREE_CONNECT after a SESSION_SETUP.
+ *
+ * A session still in SESSION_SETUP, or one a reconnect closed out, is answered
+ * by the session checks of MS-SMB2 3.3.5.2.9 instead.
+ *
+ * MS-SMB2 3.3.5.2.4 and 3.3.5.2.9 come before 3.3.5.7, and fail the request
+ * with STATUS_ACCESS_DENIED on a connection that requires signing or a session
+ * that requires encryption.  For an unrelated request the ACCESS_DENIED branch
+ * after this one gives that answer.  That branch skips related requests, so
+ * for a related TREE_CONNECT this returns DENY and the caller gives it. */
+static inline enum chimera_smb_tcon_protection
+chimera_smb_tree_connect_protection(
+    struct chimera_smb_conn     *conn,
+    struct chimera_smb_compound *compound,
+    struct chimera_smb_request  *request)
+{
+    struct chimera_smb_session_handle *session_handle = request->session_handle;
+    struct chimera_smb_request        *prior;
+    int related;
+    uint32_t flags;
+    int i;
+
+    related = !!(request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS);
+
+    if (related) {
+        session_handle = NULL;
+        for (i = compound->num_requests - 1; i >= 0; i--) {
+            prior = compound->requests[i];
+            if (prior->smb2_hdr.command == SMB2_SESSION_SETUP) {
+                return CHIMERA_SMB_TCON_DISCONNECT;
+            }
+            if (!(prior->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS)) {
+                session_handle = prior->session_handle;
+                break;
+            }
+        }
+    }
+
+    if (!session_handle || !session_handle->session) {
+        return CHIMERA_SMB_TCON_PASS;
+    }
+
+    flags = session_handle->session->flags;
+
+    if (!(flags & CHIMERA_SMB_SESSION_AUTHORIZED) ||
+        (flags & (CHIMERA_SMB_SESSION_DELETED | CHIMERA_SMB_SESSION_NULL))) {
+        return CHIMERA_SMB_TCON_PASS;
+    }
+
+    if ((conn->flags & CHIMERA_SMB_CONN_FLAG_SIGNING_REQUIRED) ||
+        (flags & CHIMERA_SMB_SESSION_ENCRYPT_DATA)) {
+        return related ? CHIMERA_SMB_TCON_DENY : CHIMERA_SMB_TCON_PASS;
+    }
+
+    return CHIMERA_SMB_TCON_DISCONNECT;
+} /* chimera_smb_tree_connect_protection */
 
 static void
 chimera_smb_server_handle_smb2(
@@ -1566,6 +1766,7 @@ chimera_smb_server_handle_smb2(
     /* Snapshot of the cursor at the SMB2 message start, for the 3.1.1
      * preauth-integrity hash (covers the whole received message). */
     struct evpl_iovec_cursor           preauth_cursor = *request_cursor;
+    enum chimera_smb_tcon_protection   tcon_protection;
     int                                more_requests, rc, left = length, payload_length;
 
     compound = chimera_smb_compound_alloc(thread);
@@ -2001,6 +2202,39 @@ chimera_smb_server_handle_smb2(
             }
         } else if (!received_encrypted &&
                    !(request->smb2_hdr.flags & SMB2_FLAGS_SIGNED) &&
+                   request->smb2_hdr.command == SMB2_TREE_CONNECT &&
+                   conn->dialect == SMB2_DIALECT_3_1_1 &&
+                   (tcon_protection = chimera_smb_tree_connect_protection(conn, compound, request)) !=
+                   CHIMERA_SMB_TCON_PASS) {
+            /* MS-SMB2 3.3.5.7: "If Connection.Dialect is "3.1.1" and
+            * Session.IsAnonymous and Session.IsGuest are set to FALSE and the
+            * request is not signed or not encrypted, then the server MUST
+            * disconnect the connection."  Where signing is required, or the
+            * session requires encryption, MS-SMB2 3.3.5.2.4 and 3.3.5.2.9
+            * fail the request with STATUS_ACCESS_DENIED first.  The
+            * ACCESS_DENIED branch below does that for an unrelated request;
+            * it skips related ones, so a related TREE_CONNECT is answered
+            * here (DENY).  The disconnect covers the rest: a 3.1.1 connection
+            * that does not require signing, where an unsigned TREE_CONNECT on
+            * an authenticated session was otherwise served.  Chimera's guest
+            * logons are null sessions, which the rule leaves out. */
+            if (tcon_protection == CHIMERA_SMB_TCON_DENY) {
+                chimera_smb_error("Unsigned, unencrypted related TREE_CONNECT on a "
+                                  "protected 3.1.1 session");
+                request->status                              = SMB2_STATUS_ACCESS_DENIED;
+                request->flags                              |= CHIMERA_SMB_REQUEST_FLAG_PARSE_FAILED;
+                compound->requests[compound->num_requests++] = request;
+                goto next_compound_request;
+            }
+            chimera_smb_error("Unsigned, unencrypted TREE_CONNECT on an authenticated "
+                              "3.1.1 session, disconnecting");
+            chimera_smb_compound_release_parsed(thread, compound);
+            chimera_smb_request_free(thread, request);
+            chimera_smb_compound_free(thread, compound);
+            evpl_close(evpl, conn->bind);
+            return;
+        } else if (!received_encrypted &&
+                   !(request->smb2_hdr.flags & SMB2_FLAGS_SIGNED) &&
                    !(request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS) &&
                    request->smb2_hdr.command != SMB2_NEGOTIATE &&
                    request->smb2_hdr.command != SMB2_SESSION_SETUP &&
@@ -2012,7 +2246,7 @@ chimera_smb_server_handle_smb2(
                     (request->session_handle && request->session_handle->session &&
                      (request->session_handle->session->flags &
                       CHIMERA_SMB_SESSION_ENCRYPT_DATA)))) {
-            /* MS-SMB2 §3.3.5.2.9 / §3.3.5.7: once a session requires protection —
+            /* MS-SMB2 §3.3.5.2.9: once a session requires protection —
              * because signing is required, or because global encryption marked
              * the session encrypt-all (Session.EncryptData) — every
              * post-authentication request must be either signed or encrypted.
@@ -2486,6 +2720,94 @@ chimera_smb_server_handle_smb1(
 
 } /* chimera_smb_server_handle_smb1 */
 
+/* The receiver's checks on a data-transfer message (MS-SMBD 3.1.5.8) that
+ * need nothing but the message itself.  Returns NULL when it passes them, or
+ * a short reason for the log; the caller closes the connection on any
+ * failure, as the specification requires.  The caller has made sure the
+ * message holds the whole 20-byte header. */
+static const char *
+chimera_smb_direct_check(
+    const struct smb_direct_hdr *hdr,
+    int                          length)
+{
+    if (hdr->credits_requested == 0) {
+        return "CreditsRequested is 0";
+    }
+
+    if (hdr->data_offset % 8 != 0) {
+        return "DataOffset is not 8-byte aligned";
+    }
+
+    if (hdr->data_length && hdr->data_offset < sizeof(*hdr)) {
+        return "payload overlaps the header";
+    }
+
+    if ((uint64_t) hdr->data_offset + hdr->data_length > (uint64_t) length) {
+        return "DataOffset + DataLength runs past the end of the message";
+    }
+
+    if ((uint64_t) hdr->data_length + hdr->remaining_length >
+        SMB_DIRECT_MAX_FRAGMENTED_SIZE) {
+        return "DataLength + RemainingDataLength exceeds MaxFragmentedSize";
+    }
+
+    return NULL;
+} /* chimera_smb_direct_check */
+
+/* Whether a session was established on this connection, or bound to it: a
+ * SESSION_SETUP succeeded here.  Until then a fragmented request is held to
+ * SMB_DIRECT_MAX_PRESESSION_SIZE. */
+static int
+chimera_smb_direct_has_session(struct chimera_smb_conn *conn)
+{
+    struct chimera_smb_session_handle *session_handle, *tmp;
+
+    HASH_ITER(hh, conn->session_handles, session_handle, tmp)
+    {
+        if (session_handle->is_channel) {
+            return 1;
+        }
+    }
+
+    return 0;
+} /* chimera_smb_direct_has_session */
+
+/* Copy len bytes into the connection's reassembly buffer at byte offset
+ * rdma_reasm_length, across as many of its iovecs as they span, and advance
+ * rdma_reasm_length.  The caller has checked that they fit. */
+static void
+chimera_smb_direct_reasm_copy(
+    struct chimera_smb_conn *conn,
+    const uint8_t           *data,
+    uint32_t                 len)
+{
+    uint32_t skip = conn->rdma_reasm_length;
+    uint32_t iov_len, chunk;
+
+    conn->rdma_reasm_length += len;
+
+    for (int i = 0; i < conn->rdma_reasm_niov && len; i++) {
+        iov_len = evpl_iovec_length(&conn->rdma_reasm_iov[i]);
+
+        if (skip >= iov_len) {
+            skip -= iov_len;
+            continue;
+        }
+
+        chunk = iov_len - skip;
+
+        if (chunk > len) {
+            chunk = len;
+        }
+
+        memcpy((uint8_t *) evpl_iovec_data(&conn->rdma_reasm_iov[i]) + skip, data, chunk);
+
+        data += chunk;
+        len  -= chunk;
+        skip  = 0;
+    }
+} /* chimera_smb_direct_reasm_copy */
+
 static void
 chimera_smb_server_handle_rdma(
     struct evpl                      *evpl,
@@ -2495,9 +2817,14 @@ chimera_smb_server_handle_rdma(
     int                               niov,
     int                               length)
 {
-    struct evpl_iovec_cursor request_cursor;
-    struct smb_direct_hdr   *direct_hdr;
-    struct evpl_iovec       *segment_iov;
+    struct evpl_iovec_cursor     request_cursor;
+    struct evpl_iovec            request_iov[SMB_DIRECT_REASSEMBLY_MAX_IOV];
+    const struct smb_direct_hdr *direct_hdr = NULL;
+    const uint8_t               *data;
+    const char                  *why;
+    char                         progress[64];
+    uint32_t                     total;
+    int                          n;
 
     if (unlikely(!(conn->flags & CHIMERA_SMB_CONN_FLAG_SMB_DIRECT_NEGOTIATED))) {
         /* There will be a one-time smb-direct specific negotiation per connection */
@@ -2507,26 +2834,17 @@ chimera_smb_server_handle_rdma(
 
     chimera_smb_abort_if(niov != 1, "Received SMB2 message over RDMA with multiple iovecs");
 
-    if (unlikely(length < sizeof(*direct_hdr))) {
-        chimera_smb_error("Received SMB2 message over RDMA that is too short for header");
-        evpl_close(evpl, conn->bind);
-        return;
+    if (unlikely(length < (int) sizeof(*direct_hdr))) {
+        why = "message shorter than the 20-byte header";
+        goto fail;
     }
 
-    direct_hdr = (struct smb_direct_hdr *) evpl_iovec_data(&iov[0]);
+    direct_hdr = (const struct smb_direct_hdr *) evpl_iovec_data(&iov[0]);
 
-    if (unlikely(direct_hdr->data_length &&
-                 direct_hdr->data_offset < sizeof(*direct_hdr))) {
-        chimera_smb_error("Received SMB2 message over RDMA that has data offset that is too small");
-        evpl_close(evpl, conn->bind);
-        return;
-    }
+    why = chimera_smb_direct_check(direct_hdr, length);
 
-    if (unlikely(direct_hdr->data_length &&
-                 direct_hdr->data_length < sizeof(struct smb2_header))) {
-        chimera_smb_error("Received SMB2 message over RDMA that has data length that is too small");
-        evpl_close(evpl, conn->bind);
-        return;
+    if (unlikely(why)) {
+        goto fail;
     }
 
     /* The peer wants a prompt answer (MS-SMBD 3.1.5.8): its idle timer sent
@@ -2540,27 +2858,115 @@ chimera_smb_server_handle_rdma(
     }
 
     /* No payload: a keepalive or a bare credit grant, never part of an SMB2
-     * message.  Dispatching it would run an empty compound. */
+     * message.  Dispatching it would run an empty compound.  It may also
+     * arrive between two fragments of a request -- a peer's idle timer does
+     * not wait for a request to finish going out -- so it must leave the
+     * reassembly in progress alone: its RemainingDataLength speaks for no
+     * request, and is not compared against the size the first fragment
+     * announced. */
     if (direct_hdr->data_length == 0) {
         return;
     }
 
-    segment_iov = &conn->rdma_iov[conn->rdma_niov++];
+    data = (const uint8_t *) direct_hdr + direct_hdr->data_offset;
 
-    *segment_iov = iov[0];
+    if (conn->rdma_reasm_niov == 0) {
+        if (direct_hdr->remaining_length == 0) {
+            /* The whole request in one message, which is every request of
+             * at most the peer's send size less 24 bytes (the data-transfer
+             * header and its padding): dispatch it where it lies.
+             * No reference is taken, because the caller holds iov[0] until
+             * this returns and the SMB2 layer takes its own on what it
+             * keeps. */
+            request_iov[0]      = iov[0];
+            request_iov[0].data = (void *) data;
+            evpl_iovec_set_length(&request_iov[0], direct_hdr->data_length);
+            evpl_iovec_cursor_init(&request_cursor, request_iov, 1);
+            chimera_smb_server_handle_smb2(evpl, thread, conn, &request_cursor,
+                                           direct_hdr->data_length, 0);
+            return;
+        }
 
-    segment_iov->data = (char *) segment_iov->data + direct_hdr->data_offset;
-    evpl_iovec_set_length(segment_iov, direct_hdr->data_length);
+        /* The first fragment of several.  The checks above keep the total
+         * within SMB_DIRECT_MAX_FRAGMENTED_SIZE. */
+        total = direct_hdr->data_length + direct_hdr->remaining_length;
 
-    conn->rdma_length += direct_hdr->data_length;
+        if (unlikely(total > SMB_DIRECT_MAX_PRESESSION_SIZE &&
+                     !chimera_smb_direct_has_session(conn))) {
+            why = "request over 68 KiB before a session is established";
+            goto fail;
+        }
 
-    if (direct_hdr->remaining_length == 0) {
-        evpl_iovec_cursor_init(&request_cursor, conn->rdma_iov, conn->rdma_niov);
-        chimera_smb_server_handle_smb2(evpl, thread, conn, &request_cursor, conn->rdma_length, 0);
-        conn->rdma_niov   = 0;
-        conn->rdma_length = 0;
+        n = evpl_iovec_alloc(evpl, total, 8, SMB_DIRECT_REASSEMBLY_MAX_IOV, 0, conn->rdma_reasm_iov);
+
+        if (unlikely(n < 1)) {
+            why = "cannot allocate the reassembly buffer";
+            goto fail;
+        }
+
+        conn->rdma_reasm_niov   = n;
+        conn->rdma_reasm_total  = total;
+        conn->rdma_reasm_length = 0;
+    } else if ((uint64_t) conn->rdma_reasm_length + direct_hdr->data_length +
+               direct_hdr->remaining_length != conn->rdma_reasm_total) {
+        /* A later fragment: the bytes so far, this one's and those it says
+         * are still to come must add up to what the first announced.  This
+         * is also what keeps the copy below inside the buffer. */
+        why = "fragment disagrees with the size its first fragment announced";
+        goto fail;
     }
 
+    chimera_smb_direct_reasm_copy(conn, data, direct_hdr->data_length);
+
+    if (direct_hdr->remaining_length) {
+        return;
+    }
+
+    /* The last fragment.  Detach the buffer from the connection before
+     * dispatching, since the dispatch may close the bind, and release it
+     * afterwards: the SMB2 layer took its own references on what it keeps. */
+    n     = conn->rdma_reasm_niov;
+    total = conn->rdma_reasm_total;
+
+    for (int i = 0; i < n; i++) {
+        evpl_iovec_move(&request_iov[i], &conn->rdma_reasm_iov[i]);
+    }
+
+    conn->rdma_reasm_niov   = 0;
+    conn->rdma_reasm_length = 0;
+    conn->rdma_reasm_total  = 0;
+
+    evpl_iovec_cursor_init(&request_cursor, request_iov, n);
+    chimera_smb_server_handle_smb2(evpl, thread, conn, &request_cursor, total, 0);
+
+    for (int i = 0; i < n; i++) {
+        evpl_iovec_release(evpl, &request_iov[i]);
+    }
+
+    return;
+
+ fail:
+    /* How far a reassembly in progress had got, read before the reset below
+     * clears it: what a fragment that disagrees was measured against. */
+    progress[0] = '\0';
+
+    if (conn->rdma_reasm_niov) {
+        snprintf(progress, sizeof(progress), ", %u of %u bytes reassembled",
+                 conn->rdma_reasm_length, conn->rdma_reasm_total);
+    }
+
+    if (direct_hdr) {
+        chimera_smb_error("SMB Direct: %s (DataOffset %u, DataLength %u, RemainingDataLength %u, "
+                          "%d-byte message%s); closing the connection",
+                          why, direct_hdr->data_offset, direct_hdr->data_length,
+                          direct_hdr->remaining_length, length, progress);
+    } else {
+        chimera_smb_error("SMB Direct: %s (%d-byte message%s); closing the connection",
+                          why, length, progress);
+    }
+
+    chimera_smb_direct_reasm_reset(evpl, conn);
+    evpl_close(evpl, conn->bind);
 } /* chimera_smb_server_handle_rdma */
 
 
@@ -2941,8 +3347,9 @@ chimera_smb_server_accept(
     memset(conn->preauth_hash, 0, sizeof(conn->preauth_hash));
     memset(conn->negotiate_preauth_hash, 0, sizeof(conn->negotiate_preauth_hash));
     conn->session_setup_in_progress = 0;
-    conn->rdma_niov                 = 0;
-    conn->rdma_length               = 0;
+    conn->rdma_reasm_niov           = 0;
+    conn->rdma_reasm_length         = 0;
+    conn->rdma_reasm_total          = 0;
     /* Conns are pooled; clear per-connection negotiate state so the
     * "NEGOTIATE after NEGOTIATE" guard (MS-SMB2 3.3.5.4) does not trip on
     * a dialect inherited from a previously torn-down connection. */
@@ -2950,6 +3357,8 @@ chimera_smb_server_accept(
     conn->flags              = 0;
     conn->requests_completed = 0;
     conn->async_outstanding  = 0;
+    conn->lsarpc_parked      = 0;
+    conn->lsarpc_pending     = NULL;
     conn->credits_balance    = 0;
     /* Connection.CommandSequenceWindow starts holding exactly MessageId 0 -- the
      * one implicit credit a client may use for its first request (NEGOTIATE)

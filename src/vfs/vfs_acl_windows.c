@@ -211,8 +211,6 @@ acl_windows_set_attr_slot(struct chimera_vfs_request *request)
             return &request->symlink_at.set_attr;
         case CHIMERA_VFS_OP_CREATE_UNLINKED:
             return &request->create_unlinked.set_attr;
-        case CHIMERA_VFS_OP_OPEN_STREAM:
-            return &request->open_stream.set_attr;
         default:
             return NULL;
     } /* switch */
@@ -626,11 +624,6 @@ acl_windows_normalize_slot(struct chimera_vfs_request *request)
             break;
         case CHIMERA_VFS_OP_OPEN_AT:
             if (!(request->open_at.flags & store)) {
-                return NULL;
-            }
-            break;
-        case CHIMERA_VFS_OP_OPEN_STREAM:
-            if (!(request->open_stream.flags & store)) {
                 return NULL;
             }
             break;

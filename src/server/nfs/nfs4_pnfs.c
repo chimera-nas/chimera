@@ -592,7 +592,6 @@ static struct nfs_layout_state *
 lg_layout_create(
     struct ff_layoutget_ctx *ctx,
     struct nfs_client       *client,
-    uint32_t                 client_short_id,
     struct nfs_state_table  *table,
     nfsstat4                *status)
 {
@@ -602,7 +601,7 @@ lg_layout_create(
     struct nfs_layout_state *layout;
 
     layout = nfs_layout_state_create(client, req->fh, req->fhlen, req->export_id, args->loga_iomode,
-                                     client_short_id, table,
+                                     table,
                                      &req->thread->shared->nfs4_layout_table,
                                      &res->logr_resok4.logr_stateid,
                                      req->thread->vfs_thread, &ctx->mds_handle, status);
@@ -623,7 +622,7 @@ ff_lg_emit(struct ff_layoutget_ctx *ctx)
     struct nfs_layout_state *layout;
     nfsstat4                 status;
     const uint8_t           *deviceid, *backing_fh, *native_fh;
-    uint32_t                 backing_fh_len, native_fh_len, client_short_id;
+    uint32_t                 backing_fh_len, native_fh_len;
     uint8_t                 *body;
     uint32_t                 body_len;
     struct layout4          *lo;
@@ -667,8 +666,8 @@ ff_lg_emit(struct ff_layoutget_ctx *ctx)
          * DS's on-wire handle (signed by the DS itself), so strip the proxy's
          * mount wrapper and pass it through unchanged.  Re-wrapping here would
          * double-wrap it and the DS would fail to decode.  (A split-DS cluster
-         * must share one nfs_fh_key so the DS-minted handle verifies after the
-         * round-trip through the client.) */
+         * must share one server.protocols.nfs.fh_key so the DS-minted handle
+         * verifies after the round-trip through the client.) */
         native_fh     = backing_fh + FF_BLOB_FH_SKIP;
         native_fh_len = backing_fh_len - FF_BLOB_FH_SKIP;
     }
@@ -685,8 +684,6 @@ ff_lg_emit(struct ff_layoutget_ctx *ctx)
         ff_lg_fail(ctx, NFS4ERR_TOOSMALL);
         return;
     }
-
-    client_short_id = (uint32_t) client->client_id;
 
     if (chimera_nfs_pnfs_test_hooks.layoutget_before_register) {
         chimera_nfs_pnfs_test_hooks.layoutget_before_register(
@@ -707,14 +704,14 @@ ff_lg_emit(struct ff_layoutget_ctx *ctx)
          * second one -- otherwise the RW access the client just acquired is
          * invisible to LAYOUTCOMMIT, which requires it.  The layout already
          * holds its reference on the file; this open is released below. */
-        status = nfs_layout_state_bump(layout, client_short_id,
+        status = nfs_layout_state_bump(layout,
                                        &res->logr_resok4.logr_stateid);
         if (status == NFS4_OK && args->loga_iomode == LAYOUTIOMODE4_RW) {
             layout->iomode = LAYOUTIOMODE4_RW;
         }
     } else {
         lg_before_recallable(ctx);
-        layout = lg_layout_create(ctx, client, client_short_id, table, &status);
+        layout = lg_layout_create(ctx, client, table, &status);
     }
 
     if (status != NFS4_OK) {
@@ -1000,7 +997,7 @@ lg_sourced_cb(
     struct nfs_client       *client = req->session ? req->session->client_unified : NULL;
     struct nfs_layout_state *layout;
     nfsstat4                 status;
-    uint32_t                 client_short_id, i, loc_type;
+    uint32_t                 i, loc_type;
     uint32_t                 layouts_len = 0;
 
     if (error_code != CHIMERA_VFS_OK) {
@@ -1104,8 +1101,6 @@ lg_sourced_cb(
         return;
     }
 
-    client_short_id = (uint32_t) client->client_id;
-
     if (chimera_nfs_pnfs_test_hooks.layoutget_before_register) {
         chimera_nfs_pnfs_test_hooks.layoutget_before_register(
             req->thread, req->fh, (uint16_t) req->fhlen,
@@ -1116,14 +1111,14 @@ lg_sourced_cb(
     layout = nfs_layout_state_find(client, req->fh, req->fhlen);
     if (layout) {
         /* See ff_lg_emit(): widen an existing READ layout to RW. */
-        status = nfs_layout_state_bump(layout, client_short_id,
+        status = nfs_layout_state_bump(layout,
                                        &res->logr_resok4.logr_stateid);
         if (status == NFS4_OK && args->loga_iomode == LAYOUTIOMODE4_RW) {
             layout->iomode = LAYOUTIOMODE4_RW;
         }
     } else {
         lg_before_recallable(ctx);
-        layout = lg_layout_create(ctx, client, client_short_id, table, &status);
+        layout = lg_layout_create(ctx, client, table, &status);
     }
 
     if (status != NFS4_OK) {

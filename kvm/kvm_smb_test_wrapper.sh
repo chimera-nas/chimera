@@ -199,12 +199,19 @@ generate_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "smb_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
         $vfs_section
-        "smb_min_dialect": "$DIALECT",
-        "external_portmap": false
+        "protocols": {
+            "smb": {
+                "enabled": true,
+                "min_dialect": "$DIALECT"
+            },
+            "nfs": {
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     $fs_section
     "mounts": {

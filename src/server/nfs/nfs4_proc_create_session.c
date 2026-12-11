@@ -91,8 +91,9 @@ chimera_nfs4_create_session(
     }
 
     /* RFC 8881 §18.36.3: echo CREATE_SESSION4_FLAG_PERSIST only if the server
-     * will honor it.  We do when nfs4_drc is enabled (the per-slot reply cache
-     * is written through to the KV store and reloaded across a restart). */
+     * will honor it.  We do when server.protocols.nfs.versions.4.drc is
+     * enabled (the per-slot reply cache is written through to the KV store
+     * and reloaded across a restart). */
     if ((args->csa_flags & CREATE_SESSION4_FLAG_PERSIST) &&
         chimera_server_config_get_nfs4_drc(shared->config)) {
         flags |= CREATE_SESSION4_FLAG_PERSIST;
@@ -229,8 +230,8 @@ chimera_nfs4_create_session(
         }
     }
 
-    nfs4_session_bind_conn(conn, session);
-    req->session = session;
+    nfs4_session_bind_conn(thread, conn, session);
+    nfs4_request_set_session(req, session);
 
     /* Persist this session's metadata so a restart can reconstruct it with the
      * same sessionid (and its owning client), letting a persistent client's
@@ -317,7 +318,7 @@ chimera_nfs4_create_session(
 
     /* Drop the +1 ref returned by nfs4_create_session; the conn now holds
      * its own ref via bind_conn, and the hash holds the other ref. */
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
 
     chimera_nfs4_compound_complete(req, NFS4_OK);
 } /* chimera_nfs4_setclientid */

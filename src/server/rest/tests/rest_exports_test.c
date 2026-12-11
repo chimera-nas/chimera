@@ -21,11 +21,12 @@
  *      and creates nothing
  *  10. The access mode round-trips; the legacy "options" key and invalid
  *      access/squash/anonuid/anongid values are rejected with 400 rather
- *      than silently ignored; squash aliases are accepted
+ *      than silently ignored; only none, root and all are valid squash
+ *      values (matched case-insensitively), the old synonyms are rejected
  *  11. A sec restriction round-trips; no/empty restriction omits the field;
  *      malformed sec shapes are rejected with 400
- *  12. Creating past the configured nfs_max_exports cap returns 409 and a
- *      delete frees a slot under the cap again
+ *  12. Creating past the configured server.protocols.nfs.max_exports cap
+ *      returns 409 and a delete frees a slot under the cap again
  */
 
 #include "common/logging.h"
@@ -41,10 +42,12 @@
 #else  /* ifdef _WIN32 */
 #include <unistd.h>
 #endif /* ifdef _WIN32 */
+#include "common/test_clientid_env.h"
 
 #define REST_PORT        18082
 
-/* Concurrent-export cap configured for this test (nfs_max_exports). */
+/* Concurrent-export cap configured for this test
+ * (server.protocols.nfs.max_exports). */
 #define TEST_MAX_EXPORTS 8
 
 static int tests_passed = 0;
@@ -210,13 +213,15 @@ main(
     /* The export table these endpoints manipulate is owned by the NFS
      * protocol, so it must be enabled for exports to exist at all. */
     chimera_server_config_set_nfs_enabled(config, 1);
+    chimera_test_clientid_env(); /* stand-in supervisor grant */
     chimera_server_config_set_rest_http_port(config, REST_PORT);
     /* Disable auth so the export endpoints can be exercised directly,
      * mirroring the admin pytest setup. */
     chimera_server_config_set_rest_auth_enabled(config, 0);
-    /* Small concurrent-export cap so the nfs_max_exports enforcement can be
-     * exercised without thousands of creates; test 11 queries the live
-     * export count and fills the remaining slots up to this cap. */
+    /* Small concurrent-export cap so the server.protocols.nfs.max_exports
+     * enforcement can be exercised without thousands of creates; test 11
+     * queries the live export count and fills the remaining slots up to this
+     * cap. */
     chimera_server_config_set_nfs_max_exports(config, TEST_MAX_EXPORTS);
 
     server = chimera_server_init(config, metrics);
@@ -470,10 +475,29 @@ main(
     check_code("Rejected export expbad does not exist (404)",
                "GET", "/api/v1/exports/expbad", NULL, 404, &failures);
 
-    /* Squash aliases parse to the canonical value. */
-    check_code("POST export with squash=root_squash returns 201",
+    /* The old squash synonyms are no longer accepted. */
+    check_body_contains("POST export with squash=root_squash returns 400",
+                        "POST", "/api/v1/exports",
+                        "{\"name\":\"expsq\",\"path\":\"/share\",\"squash\":\"root_squash\"}",
+                        400, "squash must be", 1, &failures);
+
+    check_body_contains("POST export with squash=no_root_squash returns 400",
+                        "POST", "/api/v1/exports",
+                        "{\"name\":\"expsq\",\"path\":\"/share\",\"squash\":\"no_root_squash\"}",
+                        400, "squash must be", 1, &failures);
+
+    check_body_contains("POST export with squash=all_squash returns 400",
+                        "POST", "/api/v1/exports",
+                        "{\"name\":\"expsq\",\"path\":\"/share\",\"squash\":\"all_squash\"}",
+                        400, "squash must be", 1, &failures);
+
+    check_code("Rejected export expsq does not exist (404)",
+               "GET", "/api/v1/exports/expsq", NULL, 404, &failures);
+
+    /* The squash value is matched case-insensitively. */
+    check_code("POST export with squash=ROOT returns 201",
                "POST", "/api/v1/exports",
-               "{\"name\":\"expsq\",\"path\":\"/share\",\"squash\":\"root_squash\",\"anonuid\":1000}",
+               "{\"name\":\"expsq\",\"path\":\"/share\",\"squash\":\"ROOT\",\"anonuid\":1000}",
                201, &failures);
 
     check_body_contains("GET echoes canonical squash=root",
@@ -484,7 +508,7 @@ main(
                         "GET", "/api/v1/exports/expsq", NULL,
                         200, "\"anonuid\":1000,", 1, &failures);
 
-    check_code("DELETE squash alias export returns 204",
+    check_code("DELETE squash=ROOT export returns 204",
                "DELETE", "/api/v1/exports/expsq", NULL, 204, &failures);
 
     /* ===== Test 11: sec restriction round-trip and validation ===== */
@@ -538,12 +562,12 @@ main(
     check_code("DELETE empty-sec export returns 204",
                "DELETE", "/api/v1/exports/expsece", NULL, 204, &failures);
 
-    /* ===== Test 12: nfs_max_exports count cap =====
+    /* ===== Test 12: server.protocols.nfs.max_exports count cap =====
      * Fill from the live export count (queried, so inserting a create in an
      * earlier test cannot break the arithmetic here) up to the configured
      * cap of 8; the next create is rejected, and deleting one frees a slot
      * under the cap again. */
-    fprintf(stderr, "\n  Test: nfs_max_exports cap enforcement...\n");
+    fprintf(stderr, "\n  Test: server.protocols.nfs.max_exports cap enforcement...\n");
     {
         long live = count_exports();
 

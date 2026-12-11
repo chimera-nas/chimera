@@ -359,12 +359,14 @@ chimera_nfs4_slot_table_init(
     /* Claim the per-thread floor.  Requires the session to have at least as many
      * usable slots as live client threads; if a thread cannot get even one slot,
      * that invariant is violated -- abort loudly (parked requests would have no
-     * in-flight slot to wake them).  Raise `slots=` / server.nfs4_session_slots
-     * above the client thread count. */
+     * in-flight slot to wake them).  Raise `slots=` /
+     * server.protocols.nfs.versions.4.session_slots above the client thread
+     * count. */
     chimera_nfsclient_abort_if(session->free_count == 0,
                                "NFS4 session fore-channel slots exhausted: max_slots=%u but the "
                                "client has %d threads -- every thread needs at least one slot.  "
-                               "Raise the `slots=` mount option and/or server.nfs4_session_slots "
+                               "Raise the `slots=` mount option and/or "
+                               "server.protocols.nfs.versions.4.session_slots "
                                "above the client thread count.",
                                session->max_slots, live);
 

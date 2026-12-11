@@ -12,6 +12,7 @@
 #include "smb_wbclient.h"
 #include "smb_kerberos_identity.h"
 #include "vfs/vfs.h"
+#include "smb_lsarpc.h"
 
 // Process NTLM authentication
 /*
@@ -715,9 +716,10 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
          * session key.
          *
          * Keys are derived whenever encryption is possible at all -- either the
-         * global smb_encryption knob OR any per-share encrypt_data share --
-         * because a client may tree-connect to a per-share-encrypted share even
-         * when global encryption is off.  The global knob alone decides whether
+         * global server.protocols.smb.encryption knob OR any per-share
+         * encrypt_data share -- because a client may tree-connect to a
+         * per-share-encrypted share even when global encryption is off.  The
+         * global knob alone decides whether
          * the whole session is marked encrypt-all (CHIMERA_SMB_SESSION_ENCRYPT_
          * DATA): enabled and required mark it, available does not; per-share
          * encryption leaves the flag clear and encrypts per tree (see the
@@ -775,8 +777,9 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
             }
         }
 
-        /* smb_encryption "required" REQUIRES encryption ("enabled" merely
-         * turns it on for clients that can).  A client that never advertised
+        /* server.protocols.smb.encryption "required" REQUIRES encryption
+         * ("enabled" merely turns it on for clients that can).  A client that
+         * never advertised
          * an encryption capability negotiates cipher_id 0, so the block above
          * derives no keys and the session is never marked encrypt-all; this
          * check refuses that session rather than serving it in cleartext.
@@ -861,16 +864,34 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
             chimera_smb_session_invalidate_previous(thread, shared,
                                                     request->session_setup.prev_session_id,
                                                     session, conn->dialect)) {
-            chimera_smb_complete_request(request, SMB2_STATUS_USER_SESSION_DELETED);
+            struct chimera_smb_session_handle *ending = request->session_handle;
 
-            HASH_DEL(conn->session_handles, request->session_handle);
-            chimera_smb_session_release(thread, shared, session, false);
-            chimera_smb_session_handle_free(thread, request->session_handle);
-            request->session_handle   = NULL;
-            conn->last_session_handle = NULL;
+            /* Off the connection before the reply: completing this request
+             * gives the rest of its compound its turn, and a request there
+             * that names this session, or inherits it as a related one, must
+             * not start work on it.  The handle itself stays until the reply
+             * is built. */
+            chimera_smb_conn_remove_session_handle(conn, ending);
+
+            /* The token was read at the start.  Its buffers go back before
+             * the reply: completing the request can run other requests, of
+             * this compound and, below, of others, and what follows reads
+             * nothing of the request. */
             evpl_iovecs_release(thread->evpl,
                                 request->session_setup.input_iov,
                                 request->session_setup.input_niov);
+
+            chimera_smb_complete_request(request, SMB2_STATUS_USER_SESSION_DELETED);
+
+            /* A re-authentication reaches here on a session already in use:
+             * fail its lookups still waiting on the identity resolver. */
+            chimera_smb_lsarpc_session_closing(conn, ending);
+            chimera_smb_session_release(thread, shared, session, false);
+            chimera_smb_session_handle_free(thread, ending);
+            /* A compound whose reply is still to be built must not sign it
+             * with the handle just freed. */
+            request->session_handle   = NULL;
+            conn->last_session_handle = NULL;
             return;
         }
 
@@ -880,18 +901,38 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
         chimera_smb_complete_request(request, SMB2_STATUS_MORE_PROCESSING_REQUIRED);
     } else {
         // Authentication failed
+        /* A failed channel-bind (SMB2_SESSION_FLAG_BINDING) must NOT tear the
+         * existing session down -- the established channel(s) survive.  Only a
+         * failed initial auth (never-authorized session) or a failed non-binding
+         * REAUTH invalidates the session. */
+        struct chimera_smb_session_handle *ending = request->session_handle &&
+            !((request->session_handle->session->flags &
+               CHIMERA_SMB_SESSION_AUTHORIZED) && is_binding) ?
+            request->session_handle : NULL;
+
         chimera_smb_error("Authentication failed (mechanism: %s)", smb_auth_mech_name(mech));
+
+        /* Off the connection before the reply: completing this request gives
+         * the rest of its compound its turn, and a request there that names
+         * this session, or inherits it as a related one, must not start work
+         * on it or take it down a second time.  The handle itself stays until
+         * the reply is built. */
+        if (ending) {
+            chimera_smb_conn_remove_session_handle(conn, ending);
+        }
+
+        /* The token was read at the start.  Its buffers go back before the
+         * reply: completing the request can run other requests, of this
+         * compound and, below, of others, and what follows reads nothing of
+         * the request. */
+        evpl_iovecs_release(thread->evpl, request->session_setup.input_iov,
+                            request->session_setup.input_niov);
+
         chimera_smb_complete_request(request,
                                      bad_token ? SMB2_STATUS_INVALID_PARAMETER :
                                      SMB2_STATUS_LOGON_FAILURE);
 
-        /* A failed channel-bind (SMB2_SESSION_FLAG_BINDING) must NOT tear the
-         * existing session down — the established channel(s) survive.  Only a
-         * failed initial auth (never-authorized session) or a failed non-binding
-         * REAUTH invalidates the session. */
-        if (request->session_handle &&
-            !((request->session_handle->session->flags &
-               CHIMERA_SMB_SESSION_AUTHORIZED) && is_binding)) {
+        if (ending) {
             /* The handle was registered in conn->session_handles when the
              * session was allocated (possibly on an earlier interim leg), so
              * remove it there before freeing — otherwise connection teardown
@@ -908,7 +949,14 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
              *     (smb2.notify.invalid-reauth) and makes the SessionId
              *     invalid for subsequent requests.  A failed auth holds no
              *     preservable durable opens, so nothing to preserve. */
-            struct chimera_smb_session *failed_session = request->session_handle->session;
+            struct chimera_smb_session *failed_session = ending->session;
+
+            /* The session's lookups still waiting on the identity resolver
+             * are failed now, while it can sign the replies.  That can run
+             * other requests of this session, parsed in a compound before
+             * this point; the handle is off the connection already, so none
+             * of them is run. */
+            chimera_smb_lsarpc_session_closing(conn, ending);
 
             /* A failed REAUTH invalidates the whole session, not just this
              * connection's handle: remove it from the global table and mark it
@@ -927,12 +975,13 @@ chimera_smb_session_setup(struct chimera_smb_request *request)
             }
             evpl_mutex_unlock(&shared->sessions_lock);
 
-            HASH_DEL(conn->session_handles, request->session_handle);
             chimera_smb_session_release(thread, shared, failed_session, false);
-            chimera_smb_session_handle_free(thread, request->session_handle);
-            request->session_handle   = NULL;
-            conn->last_session_handle = NULL;
+            chimera_smb_session_handle_free(thread, ending);
+            /* A compound whose reply is still to be built must not sign it
+             * with the handle just freed. */
+            request->session_handle = NULL;
         }
+        return;
     }
 
     evpl_iovecs_release(thread->evpl, request->session_setup.input_iov, request->session_setup.input_niov);

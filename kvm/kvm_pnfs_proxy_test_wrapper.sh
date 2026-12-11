@@ -32,6 +32,10 @@
 
 set -u
 
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
+
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
     QEMU_BIN="qemu-system-aarch64"
@@ -162,13 +166,19 @@ generate_ds_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 2,
-        "nfs_port": ${DS_PORT},
-        "data_server": true,
-        "external_portmap": true,
-        "nfs_server_scope": 43,
-        "metrics_port": 9001
+        "metrics_port": 9001,
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "port": ${DS_PORT},
+                "server_scope": 43,
+                "data_server": true,
+                "versions": {
+                    "3": { "external_portmap": true }
+                }
+            }
+        }
     },
     "filesystems": { "fs0": { "module": "memfs" } },
     "mounts": { "ds_data": { "module": "memfs", "path": "fs0" } },
@@ -178,7 +188,8 @@ EOF
 }
 
 # Metadata server: the namespace on the requested backend, nfs-mounts the DS at
-# /ds0 (control path), and steers file data to it via server.pnfs (v3 data path).
+# /ds0 (control path), and steers file data to it via
+# server.protocols.nfs.versions.4.pnfs (v3 data path).
 generate_mds_config() {
     local module="$BACKEND"
     local vfs_section=""
@@ -207,15 +218,23 @@ generate_mds_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "external_portmap": false,
         ${vfs_section}
-        "pnfs": {
-            "enabled": true,
-            "data_servers": [
-                { "tcp": "${BE_IP}:${DS_PORT}", "rdma": "${BE_IP}:20050", "version": "3", "backing_path": "/ds0" }
-            ]
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": {
+                        "pnfs": {
+                            "enabled": true,
+                            "data_servers": [
+                                { "tcp": "${BE_IP}:${DS_PORT}", "rdma": "${BE_IP}:20050", "version": "3", "backing_path": "/ds0" }
+                            ]
+                        }
+                    }
+                }
+            }
         }
     },
     "filesystems": { "fs0": { "module": "${module}" } },
@@ -238,11 +257,17 @@ generate_proxy_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "nfs_port": ${PROXY_PORT},
-        "external_portmap": false,
-        "metrics_port": 9002
+        "metrics_port": 9002,
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "port": ${PROXY_PORT},
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     "mounts": {
         "pshare": { "module": "nfs", "path": "${BE_IP}:/share", "options": "vers=4,pnfs,port=${MDS_PORT}" }
@@ -302,6 +327,7 @@ ip netns exec "${FE_NS}" ip link set "${TAP_NAME}" up
 
 # 1. Data server (must be up before the MDS, which mounts it at boot).
 generate_ds_config
+chimera_clientid_test_env 1   # the data server: its own (Node ID, Instance)
 ip netns exec "${BE_NS}" "$CHIMERA_BINARY" -c "$DS_CONFIG" > "$DS_LOG" 2>&1 &
 DS_PID=$!
 wait_for_ready "${BE_NS}" "$BE_IP" "$DS_PORT" "$DS_PID" "$DS_LOG" || exit 1
@@ -309,6 +335,7 @@ echo "=== pNFS data server up on ${BE_IP}:${DS_PORT} (be) ==="
 
 # 2. Metadata server (nfs-mounts the DS at boot).
 generate_mds_config
+chimera_clientid_test_env 0   # the metadata server
 ip netns exec "${BE_NS}" "$CHIMERA_BINARY" -c "$MDS_CONFIG" > "$MDS_LOG" 2>&1 &
 MDS_PID=$!
 wait_for_ready "${BE_NS}" "$BE_IP" "$MDS_PORT" "$MDS_PID" "$MDS_LOG" || exit 1
@@ -321,6 +348,7 @@ grep -q "backing root resolved" "$MDS_LOG" || {
 
 # 3. Proxy (the pNFS client under test): mounts the MDS with pNFS at boot.
 generate_proxy_config
+chimera_clientid_test_env 2   # the proxy is a Chimera process too
 ip netns exec "${FE_NS}" "$CHIMERA_BINARY" -c "$PROXY_CONFIG" > "$PROXY_LOG" 2>&1 &
 PROXY_PID=$!
 wait_for_ready "${FE_NS}" "$PROXY_IP" "$PROXY_PORT" "$PROXY_PID" "$PROXY_LOG" || exit 1

@@ -14,6 +14,8 @@
 
 set -u
 
+source "$(dirname "${BASH_SOURCE[0]}")/chimera_clientid_test_env.sh"
+
 # Save and clear LD_PRELOAD immediately to avoid ASAN interference with system
 # binaries (ip, sysctl, ...) which exit non-zero under ASAN.  Restored only for
 # the chimera daemon.
@@ -62,10 +64,15 @@ cat > "$CONFIG_FILE" << EOF
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": { "external_portmap": false }
+                }
+            }
+        }
     },
     "filesystems": {
         "fs0": {
@@ -91,6 +98,7 @@ ip netns exec "${NETNS_NAME}" ip link set lo up
 
 ulimit -l unlimited
 
+chimera_clientid_test_env   # a fresh supervisor grant per start
 if [ -n "${SAVED_LD_PRELOAD}" ]; then
     ip netns exec "${NETNS_NAME}" env LD_PRELOAD="${SAVED_LD_PRELOAD}" \
         "$CHIMERA_BINARY" -c "$CONFIG_FILE" > "$CHIMERA_LOG" 2>&1 &

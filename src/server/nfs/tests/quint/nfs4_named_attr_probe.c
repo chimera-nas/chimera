@@ -21,7 +21,7 @@
  *   - READDIR the attr directory and LOOKUP the attribute by name;
  *   - REMOVE the attribute and confirm FATTR4_NAMED_ATTR is FALSE again and the
  *     attr directory is empty.
- * OPENATTR is gated on the shared smb_named_streams knob, enabled here.
+ * OPENATTR is gated on the shared server.named_streams knob, enabled here.
  */
 
 #include <stdio.h>

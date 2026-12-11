@@ -1467,10 +1467,11 @@ chimera_smb_create_after_share(
 
         if (request->create.ctx_present_mask & CHIMERA_SMB_CREATE_CTX_RQLS) {
             via_rqls = true;
-            /* SMB2 leases are opt-in (smb_leases).  When disabled, grant no
-             * caching bits: via_rqls stays set so the open still reports a lease
-             * with state NONE (the existing bare-RqLs path), but nothing is
-             * cached, so no lease break can ever stall a conflicting open. */
+            /* SMB2 leases are opt-in (server.protocols.smb.leases).  When
+             * disabled, grant no caching bits: via_rqls stays set so the open
+             * still reports a lease with state NONE (the existing bare-RqLs
+             * path), but nothing is cached, so no lease break can ever stall a
+             * conflicting open. */
             req_smb = thread->shared->config.leases
                 ? (uint8_t) (request->create.rqls.state & 0x07) : 0;
             /* MS-SMB2 3.3.5.9.8 / smb2.lease.request: WRITE- and HANDLE-caching
@@ -1481,8 +1482,9 @@ chimera_smb_create_after_share(
                 req_smb = 0;
             }
         } else if (thread->shared->config.oplocks) {
-            /* Legacy SMB oplocks are opt-in (smb_oplocks); when disabled no
-             * oplock is granted (req_smb stays 0 -> reply OPLOCK_LEVEL_NONE). */
+            /* Legacy SMB oplocks are opt-in (server.protocols.smb.oplocks);
+             * when disabled no oplock is granted (req_smb stays 0 -> reply
+             * OPLOCK_LEVEL_NONE). */
             switch (request->create.requested_oplock_level) {
                 case SMB2_OPLOCK_LEVEL_II:
                     req_smb = SMB2_LEASE_READ_CACHING;
@@ -2039,8 +2041,12 @@ chimera_smb_create_release_parent(struct chimera_smb_request *request)
 } /* chimera_smb_create_release_parent */
 
 /* True when the connection this CREATE arrived on has gone away while its VFS
- * open was in flight -- the same test chimera_smb_compound_reply uses to drop a
- * reply.  An in-flight CREATE holds no tree reference, so the disconnect has
+ * open was in flight: the generation and disconnecting parts of
+ * chimera_smb_compound_conn_gone.  It ignores a closing bind on purpose: until
+ * the disconnect callback runs, the tree and its opens are still there, and
+ * the callback sweeps an open hashed in the meantime, so only the callback
+ * itself (disconnecting) or a freed (possibly recycled) conn makes hashing
+ * unsafe.  An in-flight CREATE holds no tree reference, so the disconnect has
  * already torn the session's trees down and swept their opens; hashing a new
  * open into that tree would leave its VFS handle referenced forever (and the
  * tree may already be back in the free pool).  The client never saw a reply,
@@ -2424,11 +2430,11 @@ chimera_smb_create_mkdir_open_callback(
      * under LEASE1 and expects STATUS_INVALID_PARAMETER). */
     /* Gated on leasing actually being advertised: MS-SMB2 3.3.5.9.8 conditions
      * RqLs processing -- and with it the lease-key binding -- on the server
-     * supporting leases.  With smb_leases off the context is answered with a
-     * bare, cacheless RqLs reply and binds nothing, so enforcing the binding
-     * would refuse an open no lease was ever granted for.  (Found by replaying
-     * the spec corpus: the model made the same mistake, and Samba with
-     * `leases = no` ignores the context outright.) */
+     * supporting leases.  With server.protocols.smb.leases off the context is
+     * answered with a bare, cacheless RqLs reply and binds nothing, so
+     * enforcing the binding would refuse an open no lease was ever granted
+     * for.  (Found by replaying the spec corpus: the model made the same
+     * mistake, and Samba with `leases = no` ignores the context outright.) */
     if (request->compound->thread->shared->config.leases &&
         (request->create.ctx_present_mask & CHIMERA_SMB_CREATE_CTX_RQLS) &&
         chimera_smb_session_lease_key_conflict(request->session_handle->session,
@@ -3025,14 +3031,25 @@ chimera_smb_create_open_stream_chain(
 
     request->create.base_oh = base_oh;
 
-    /* The base is open and, if this create brought it into existence, already
-     * carries the creator's SID companions from the base open.  The stream
-     * open applies the create's set_attr to the BASE again, through the open
-     * path where no chown gate runs, so the companions must not ride along:
-     * on a base another user made they would hand that user's ownership --
-     * the SID half of it -- to whoever creates a stream on it. */
-    chimera_vfs_attrs_drop_owner_sid(&request->create.set_attr);
-    chimera_vfs_attrs_drop_group_sid(&request->create.set_attr);
+    /* The base file exists by now.  If this CREATE's disposition could make
+     * it and did, the base open stamped it then with the create's attributes,
+     * its security descriptor and its owner.  What is left for the stream open
+     * is what MS-FSA 2.1.5.1.2 does to a file that gains a stream: set
+     * FILE_ATTRIBUTE_ARCHIVE and change nothing else.  So the stream open is
+     * handed ARCHIVE alone, which the backend adds to the attributes the file
+     * holds, under the lock that creates the stream.
+     *
+     * The create's own set_attr must not travel with it.  Its FileAttributes
+     * describe a file being created: stored on a file that exists they take
+     * its READONLY, HIDDEN and SYSTEM for the create's, and clear what no
+     * CREATE can carry (SPARSE_FILE, REPARSE_POINT).  Its security descriptor
+     * and owner would land on the file through the open path, where no
+     * WRITE_DAC or WRITE_OWNER check runs, and hand another user's file to
+     * whoever can add a stream to it. */
+    memset(&request->create.stream_set_attr, 0, sizeof(request->create.stream_set_attr));
+    request->create.stream_set_attr.va_dos_attributes = SMB2_FILE_ATTRIBUTE_ARCHIVE;
+    request->create.stream_set_attr.va_req_mask       = CHIMERA_VFS_ATTR_DOS_ATTRIBUTES;
+    request->create.stream_set_attr.va_set_mask       = CHIMERA_VFS_ATTR_DOS_ATTRIBUTES;
 
     chimera_vfs_open_stream(
         vfs_thread,
@@ -3041,11 +3058,7 @@ chimera_smb_create_open_stream_chain(
         request->create.stream_name,
         request->create.stream_name_len,
         sflags,
-        /* The create's FileAttributes (e.g. HIDDEN|ARCHIVE) live on the base
-         * file, shared by all its streams.  Stamp them when the stream open
-         * creates or overwrites the stream so a stream create reflects the
-         * requested attributes on the base (smb2.streams.attributes2). */
-        &request->create.set_attr,
+        &request->create.stream_set_attr,
         CHIMERA_VFS_ATTR_MASK_STAT | CHIMERA_VFS_ATTR_BTIME | CHIMERA_VFS_ATTR_ACL,
         chimera_smb_create_open_stream_callback,
         request);
@@ -3453,11 +3466,11 @@ chimera_smb_create_open_at_callback(
      * key coalesces and is not a conflict. */
     /* Gated on leasing actually being advertised: MS-SMB2 3.3.5.9.8 conditions
      * RqLs processing -- and with it the lease-key binding -- on the server
-     * supporting leases.  With smb_leases off the context is answered with a
-     * bare, cacheless RqLs reply and binds nothing, so enforcing the binding
-     * would refuse an open no lease was ever granted for.  (Found by replaying
-     * the spec corpus: the model made the same mistake, and Samba with
-     * `leases = no` ignores the context outright.) */
+     * supporting leases.  With server.protocols.smb.leases off the context is
+     * answered with a bare, cacheless RqLs reply and binds nothing, so
+     * enforcing the binding would refuse an open no lease was ever granted
+     * for.  (Found by replaying the spec corpus: the model made the same
+     * mistake, and Samba with `leases = no` ignores the context outright.) */
     if (request->compound->thread->shared->config.leases &&
         (request->create.ctx_present_mask & CHIMERA_SMB_CREATE_CTX_RQLS) &&
         chimera_smb_session_lease_key_conflict(request->session_handle->session,
@@ -4993,11 +5006,9 @@ chimera_smb_create_issue_open(struct chimera_smb_request *request)
      * That holds for the base open of a named-stream create too: it carries
      * OPEN_CREATE when the disposition can create, and stamps the base only
      * if this open is what brings it into existence -- an ordinary create
-     * that happens to open a stream next.  It is the STREAM open that must
-     * not carry the companions, because the backends apply a stream create's
-     * set_attr to the BASE file through the open path, where no chown gate
-     * runs, and an existing base belongs to whoever made it.
-     * chimera_smb_create_open_stream_chain strips them before that open.
+     * that happens to open a stream next.  The STREAM open carries none of
+     * this: an existing base belongs to whoever made it, and
+     * chimera_smb_create_open_stream_chain hands that open ARCHIVE alone.
      *
      * Never a resolve: the SIDs were captured on the session at logon, so the
      * seed is two struct copies and a create never waits on the identity
@@ -7368,7 +7379,7 @@ chimera_smb_parse_create(
      *
      * va_dos_attributes is cleared for the same reason: the create path ORs
      * FILE_ATTRIBUTE_ARCHIVE into it, and it is only assigned when the client's
-     * FileAttributes carry a settable bit.  A plain create (FILE_ATTRIBUTE_NORMAL)
+     * FileAttributes carry a creatable bit.  A plain create (FILE_ATTRIBUTE_NORMAL)
      * therefore stamped the new file with whatever the slot last held -- a new
      * file came out READONLY (0x21) after an earlier request on the same slot
      * carried 0x21, and every later write open of it was refused. */
@@ -7393,10 +7404,10 @@ chimera_smb_parse_create(
     memset(request->create.app_instance_id, 0,
            sizeof(request->create.app_instance_id));
 
-    /* Persist any settable DOS attribute bits supplied at create time. */
-    if (request->create.file_attributes & SMB_DOS_ATTR_SETTABLE) {
+    /* Persist the DOS attribute bits a create may supply. */
+    if (request->create.file_attributes & SMB_DOS_ATTR_CREATABLE) {
         request->create.set_attr.va_dos_attributes =
-            request->create.file_attributes & SMB_DOS_ATTR_SETTABLE;
+            request->create.file_attributes & SMB_DOS_ATTR_CREATABLE;
         request->create.set_attr.va_req_mask |= CHIMERA_VFS_ATTR_DOS_ATTRIBUTES;
         request->create.set_attr.va_set_mask |= CHIMERA_VFS_ATTR_DOS_ATTRIBUTES;
     }

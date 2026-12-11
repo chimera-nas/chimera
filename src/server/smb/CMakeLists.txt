@@ -8,12 +8,12 @@ add_library(chimera_smb ${CHIMERA_LIBRARY_TYPE}
     smb_proc_set_info.c smb_proc_tree_disconnect.c smb_proc_logoff.c
     smb_proc_write.c smb_proc_read.c smb_proc_query_info.c
     smb_proc_query_directory.c smb_proc_ioctl.c smb_proc_flush.c smb_proc_echo.c
-    smb_lsarpc.c smb_srvsvc.c smb_samr.c smb_wkssvc.c smb_sign_request.c smb_secure_send.c smb_proc_set_info_rename.c smb_proc_security.c
+    smb_lsarpc.c smb_dssetup.c smb_srvsvc.c smb_samr.c smb_wkssvc.c smb_sign_request.c smb_secure_send.c smb_proc_set_info_rename.c smb_proc_security.c
     smb_proc_reparse.c smb_proc_object_id.c smb_proc_change_notify.c smb_proc_cancel.c
     smb_proc_sparse.c smb_proc_copychunk.c smb_proc_copyoffload.c
     smb_proc_lock.c smb_proc_oplock_break.c
-    smb_notify.c smb_async_interim.c smb_sharemode.c smb_ntlm.c smb_durable.c
-    smb_wbclient.c smb_auth.c ${CHIMERA_SMB_GSS_SOURCE} smb_kerberos_identity.c
+    smb_notify.c smb_async_interim.c smb_pipe.c smb_sharemode.c smb_ntlm.c smb_durable.c
+    smb_wbclient.c smb_account_cache.c smb_lsarpc_names.c smb_auth.c ${CHIMERA_SMB_GSS_SOURCE} smb_kerberos_identity.c
 )
 
 # Generate NDR marshalling for the named-pipe RPC interfaces from their .idl
@@ -22,7 +22,7 @@ set(NDR_IDL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/idl)
 set(NDR_GEN_DIR ${CMAKE_CURRENT_BINARY_DIR}/idl)
 file(MAKE_DIRECTORY ${NDR_GEN_DIR})
 
-foreach(iface lsarpc srvsvc samr wkssvc)
+foreach(iface lsarpc dssetup srvsvc samr wkssvc)
     add_custom_command(
         OUTPUT  ${NDR_GEN_DIR}/${iface}_ndr.c ${NDR_GEN_DIR}/${iface}_ndr.h
         COMMAND ${NDRZCC} ${NDR_IDL_DIR}/${iface}.idl
@@ -65,6 +65,27 @@ if (NOT DISABLE_TESTS)
     add_dependencies(smb_lsarpc_test ndrzcc)
     add_test(NAME chimera/server/smb/lsarpc COMMAND smb_lsarpc_test)
     set_tests_properties(chimera/server/smb/lsarpc PROPERTIES LABELS "smb")
+
+    # Unit test for the SMB account cache; compiles the cache directly.
+    add_executable(smb_account_cache_test tests/smb_account_cache_test.c smb_account_cache.c)
+    target_include_directories(smb_account_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(smb_account_cache_test chimera_vfs evpl)
+    add_test(NAME chimera/server/smb/account_cache COMMAND smb_account_cache_test)
+    set_tests_properties(chimera/server/smb/account_cache PROPERTIES LABELS "smb")
+
+    # Unit test for the RPC handle set a session holds; header-only.
+    add_executable(smb_rpc_handles_test tests/smb_rpc_handles_test.c)
+    target_include_directories(smb_rpc_handles_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(smb_rpc_handles_test chimera_vfs evpl)
+    add_test(NAME chimera/server/smb/rpc_handles COMMAND smb_rpc_handles_test)
+    set_tests_properties(chimera/server/smb/rpc_handles PROPERTIES LABELS "smb")
+
+    # Unit test for the LSARPC naming rules; compiles the module directly.
+    add_executable(smb_lsarpc_names_test tests/smb_lsarpc_names_test.c smb_lsarpc_names.c smb_account_cache.c)
+    target_include_directories(smb_lsarpc_names_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(smb_lsarpc_names_test chimera_vfs evpl)
+    add_test(NAME chimera/server/smb/lsarpc_names COMMAND smb_lsarpc_names_test)
+    set_tests_properties(chimera/server/smb/lsarpc_names PROPERTIES LABELS "smb")
 
     add_subdirectory(tests)
 endif()

@@ -4,6 +4,7 @@
 
 #include "smb_internal.h"
 #include "smb_procs.h"
+#include "smb_pipe.h"
 #include "smb_string.h"
 #include "smb_common/smb2.h"
 #include "common/misc.h"
@@ -59,6 +60,25 @@ chimera_smb_validate_negotiate_info_ok(
     return true;
 } /* chimera_smb_validate_negotiate_info_ok */
 
+/* FSCTL_PIPE_TRANSCEIVE: the pipe call is over (inline or after it parked);
+ * the reply PDU, if any, is in request->ioctl.output_iov. */
+static void
+chimera_smb_ioctl_pipe_done(
+    struct chimera_smb_request *request,
+    int                         status)
+{
+    chimera_smb_open_file_release(request, request->pipe.open_file);
+
+    if (status != 0) {
+        evpl_iovec_release(request->compound->thread->evpl,
+                           &request->ioctl.output_iov);
+        chimera_smb_complete_request(request, SMB2_STATUS_INTERNAL_ERROR);
+        return;
+    }
+
+    chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+} /* chimera_smb_ioctl_pipe_done */
+
 void
 chimera_smb_ioctl(struct chimera_smb_request *request)
 {
@@ -66,7 +86,6 @@ chimera_smb_ioctl(struct chimera_smb_request *request)
     struct chimera_server_smb_thread *thread = request->compound->thread;
     struct chimera_server_smb_shared *shared = thread->shared;
     struct chimera_smb_open_file     *open_file;
-    int                               status;
 
     /* MS-SMB2 §3.3.5.2.10: the state-modifying FSCTLs belong to the same
      * channel-sequence-checked set as WRITE/SET_INFO.  A stale, post-failover
@@ -167,22 +186,10 @@ chimera_smb_ioctl(struct chimera_smb_request *request)
                 1,
                 0, &request->ioctl.output_iov);
 
-            status = open_file->pipe_transceive(request,
-                                                request->ioctl.input_iov,
-                                                request->ioctl.input_niov,
-                                                &request->ioctl.output_iov);
-
-            chimera_smb_open_file_release(request, open_file);
-
-            evpl_iovecs_release(thread->evpl, request->ioctl.input_iov, request->ioctl.input_niov);
-
-            if (status != 0) {
-                evpl_iovec_release(thread->evpl, &request->ioctl.output_iov);
-                chimera_smb_complete_request(request, SMB2_STATUS_INTERNAL_ERROR);
-                return;
-            }
-
-            chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+            chimera_smb_pipe_call(request, open_file, request->ioctl.input_iov,
+                                  request->ioctl.input_niov,
+                                  &request->ioctl.output_iov,
+                                  chimera_smb_ioctl_pipe_done);
             break;
 
         case SMB2_FSCTL_QUERY_NETWORK_INTERFACE_INFO:
@@ -548,8 +555,8 @@ chimera_smb_ioctl_reply(
 
                 /* MS-SMB2 2.2.32.5 Capability: RSS_CAPABLE (0x1) and
                  * RDMA_CAPABLE (0x2) are independent and each follows its own
-                 * per-interface knob (smb_multichannel[].rss / .rdma).  The
-                 * spec leaves the client's choice of interfaces
+                 * per-interface knob (server.protocols.smb.multichannel[].rss
+                 * / .rdma).  The spec leaves the client's choice of interfaces
                  * implementation-specific (3.2.5.14.11); Windows clients
                  * prefer RDMA-capable pairs, then RSS-capable ones, and open
                  * several channels to an address only when it reports one of
@@ -717,6 +724,12 @@ chimera_smb_parse_ioctl(
     /* Default: no COPYCHUNK limit body on the error reply (set only when an
      * over-limit COPYCHUNK is rejected). */
     request->ioctl.cc_limit_response = 0;
+
+    /* No input vectors until a TRANSCEIVE_PIPE input moves some in.  The
+     * TRANSCEIVE_PIPE handler and the compound teardown release
+     * input_iov[0..input_niov) unconditionally, and a recycled request still
+     * carries the previous command's union bytes here. */
+    request->ioctl.input_niov = 0;
 
     /* Parse IOCTL-specific input data if present */
     if (request->ioctl.input_count > 0) {

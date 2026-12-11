@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: LGPL-2.1-only
 
 #include "common/thread.h"
+#include "common/rpc2_drain.h"
 #include "server/server_inspect.h"
 #include <utlist.h>
 #include <fcntl.h>
@@ -34,6 +35,10 @@
 #include "nfs_common.h"
 #include "nfs_internal.h"
 #include "nfs4_session.h"
+#include "clientid_allocator.h"
+#include "clientid_format.h"
+#include <jansson.h>
+#include <stdlib.h>
 #include "nfs4_lease.h"
 #include "nfs4_v40_drc.h"
 #include "nfs4_drc.h"
@@ -81,13 +86,14 @@ chimera_nfs_init_metrics(
 /*
  * Initialize the node's file-handle key.
  *
- * Honors the nfs_fh_sign config flag and resolves the 128-bit key in priority
- * order: an explicit 32-hex-char config key, then a key persisted under
- * state_dir, otherwise a freshly generated key that is persisted for next
- * time.  The key verifies V1 handles and seeds kid=1 of the fleet keyring,
- * which signs new handles: nodes sharing a KV store need no configured key,
- * and nodes with separate stores agree on kid=1 only if they share
- * nfs_fh_key.  Signing degrades to off if no key can be obtained.
+ * Honors the server.protocols.nfs.fh_sign config flag and resolves the
+ * 128-bit key in priority order: an explicit 32-hex-char config key, then a
+ * key persisted under state_dir, otherwise a freshly generated key that is
+ * persisted for next time.  The key verifies V1 handles and seeds kid=1 of
+ * the fleet keyring, which signs new handles: nodes sharing a KV store need
+ * no configured key, and nodes with separate stores agree on kid=1 only if
+ * they share server.protocols.nfs.fh_key.  Signing degrades to off if no key
+ * can be obtained.
  */
 static void
 nfs_fh_key_init(
@@ -112,7 +118,7 @@ nfs_fh_key_init(
          * fail verification on another.  Fail the same way a bad hex digit
          * does, loudly and with signing off. */
         if (strlen(hexkey) != 32) {
-            chimera_nfs_error("nfs_fh_key must be 32 hex chars (128-bit key), "
+            chimera_nfs_error("server.protocols.nfs.fh_key must be 32 hex chars (128-bit key), "
                               "got %zu; disabling FH signing",
                               strlen(hexkey));
             shared->fh_sign = 0;
@@ -122,7 +128,7 @@ nfs_fh_key_init(
         for (i = 0; i < 16; i++) {
             unsigned int byte;
             if (sscanf(hexkey + i * 2, "%2x", &byte) != 1) {
-                chimera_nfs_error("Invalid nfs_fh_key hex; disabling FH signing");
+                chimera_nfs_error("Invalid server.protocols.nfs.fh_key hex; disabling FH signing");
                 shared->fh_sign = 0;
                 return;
             }
@@ -166,6 +172,225 @@ nfs_fh_key_init(
                           "survive restart", path, strerror(errno));
     }
 } /* nfs_fh_key_init */
+
+/* Strict decimal parse of a supervisor-provided environment value. */
+static int
+nfs_clientid_env_uint(
+    const char *name,
+    uint64_t   *out)
+{
+    const char *v = getenv(name);
+    char       *end;
+
+    if (!v || !*v || *v < '0' || *v > '9') {
+        return -1;
+    }
+    errno = 0;
+    *out  = strtoull(v, &end, 10);
+    return (errno || *end) ? -1 : 0;
+} /* nfs_clientid_env_uint */
+
+/*
+ * Resolve the NFSv4 client ID allocator configuration (clientid_allocator.h).
+ * The allocator never reads the environment; startup does, here:
+ *
+ *   1. server.protocols.nfs.versions.4.clientid_allocator, if configured, is
+ *      used as given.  A JSON file holds a fixed Generation, so it is meant for
+ *      tests, or for a supervisor that rewrites the file on every start;
+ *   2. otherwise CHIMERA_NODE_ID / CHIMERA_INSTANCE / CHIMERA_GENERATION
+ *      select local Type 1 (supervisor grant): all three must be present and
+ *      decimal.  A unique Node ID and a fresh Generation on every start are
+ *      the supervisor's responsibility;
+ *   3. otherwise there is no client ID namespace.
+ *
+ * Configuring both is an error: with the file winning, a supervisor's fresh
+ * Generation would be dropped and every restart would reissue the same IDs
+ * (issue #1377).  A grant that was configured, either way, but is rejected (a
+ * typo'd key, Node ID 0, a non-decimal or partial set of variables) is fatal
+ * too: a typo must never be ignored.  Only when nothing was configured does
+ * this return NULL (logged), and the caller then does not offer NFSv4 at all
+ * (fail closed), rather than minting IDs nobody granted.
+ */
+static json_t *
+nfs_clientid_resolve_config(struct chimera_server_nfs_shared *shared)
+{
+    const char                      *text = chimera_server_config_get_nfs4_clientid_allocator(shared->config);
+    int                              have_env;
+    json_t                          *cfg = NULL;
+    json_error_t                     err;
+    struct clientid_allocator_config acfg;
+    int                              rc;
+
+    have_env = getenv("CHIMERA_NODE_ID") || getenv("CHIMERA_INSTANCE") ||
+        getenv("CHIMERA_GENERATION");
+
+    if (text) {
+        if (have_env) {
+            chimera_nfs_fatal("server.protocols.nfs.versions.4.clientid_allocator and CHIMERA_NODE_ID/"
+                              "INSTANCE/GENERATION are both set; configure one.  The "
+                              "file's Generation is fixed, so it would reissue the "
+                              "same client IDs on every restart");
+        }
+        cfg = json_loads(text, 0, &err);
+        if (!cfg) {
+            chimera_nfs_fatal("server.protocols.nfs.versions.4.clientid_allocator is not valid JSON: %s",
+                              err.text);
+        }
+    } else if (have_env) {
+        uint64_t node, instance, generation;
+
+        if (nfs_clientid_env_uint("CHIMERA_NODE_ID", &node) ||
+            nfs_clientid_env_uint("CHIMERA_INSTANCE", &instance) ||
+            nfs_clientid_env_uint("CHIMERA_GENERATION", &generation)) {
+            chimera_nfs_fatal("CHIMERA_NODE_ID, CHIMERA_INSTANCE and "
+                              "CHIMERA_GENERATION must all be set to decimal "
+                              "integers to use the supervisor-grant client ID "
+                              "allocator (Type 1)");
+        }
+        cfg = json_pack("{s:i, s:s, s:i, s:{s:i, s:I, s:I, s:I}}",
+                        "schema", 1, "backend", "local", "type", CLIENTID_TYPE_SUPERVISOR,
+                        "kwargs", "version", 0, "node_id", (json_int_t) node,
+                        "instance", (json_int_t) instance,
+                        "generation", (json_int_t) generation);
+    } else {
+        chimera_nfs_error("No NFSv4 client ID namespace: set CHIMERA_NODE_ID, "
+                          "CHIMERA_INSTANCE and CHIMERA_GENERATION (supervisor grant) "
+                          "or configure server.protocols.nfs.versions.4.clientid_allocator");
+        return NULL;
+    }
+    chimera_nfs_fatal_if(!cfg, "NFSv4 client ID allocator: out of memory");
+
+    /* The "test" backend (delayed completion from a worker thread) is built
+     * into every build that carries the tests.  Configuration alone must not
+     * select it: the test harness opts in with CHIMERA_CLIENTID_TEST_BACKEND=1. */
+    {
+        const char *backend = json_string_value(json_object_get(cfg, "backend"));
+        const char *optin   = getenv("CHIMERA_CLIENTID_TEST_BACKEND");
+
+        if (backend && strcmp(backend, "test") == 0 &&
+            !(optin && strcmp(optin, "1") == 0)) {
+            chimera_nfs_fatal("server.protocols.nfs.versions.4.clientid_allocator: the \"test\" backend is for "
+                              "the test suite only (it needs "
+                              "CHIMERA_CLIENTID_TEST_BACKEND=1)");
+        }
+    }
+
+    acfg.json = cfg;
+    rc        = clientid_allocator_supported(&acfg);
+    if (rc) {
+        chimera_nfs_fatal("NFSv4 client ID allocator configuration rejected (%s); "
+                          "refusing to start rather than run without NFSv4",
+                          rc == ENOTSUP ? "not supported by this build" : "invalid");
+    }
+    return cfg;
+} /* nfs_clientid_resolve_config */
+
+/* ------------------------------------------------------------------ *
+*  client ID allocator metrics                                       *
+* ------------------------------------------------------------------ */
+
+#define NFS4_CLIENTID_PLAIN_STATS 5
+_Static_assert(NFS4_CLIENTID_METRIC_COUNT ==
+               NFS4_CLIENTID_PLAIN_STATS + 2 * CLIENTID_STATUS_COUNT,
+               "NFS4_CLIENTID_METRIC_COUNT out of step with the status set");
+
+static const char *
+nfs_clientid_metric_label(
+    int    i,
+    char  *buf,
+    size_t len)
+{
+    static const char *const plain[NFS4_CLIENTID_PLAIN_STATS] = {
+        "issued", "remaining", "pending", "failed", "unknown_status"
+    };
+
+    if (i < NFS4_CLIENTID_PLAIN_STATS) {
+        return plain[i];
+    }
+    i -= NFS4_CLIENTID_PLAIN_STATS;
+    snprintf(buf, len, "%s_%s", i < CLIENTID_STATUS_COUNT ? "rejected" : "failed",
+             clientid_allocator_status_index_name(i % CLIENTID_STATUS_COUNT));
+    return buf;
+} /* nfs_clientid_metric_label */
+
+static void
+nfs_clientid_metrics_init(struct chimera_server_nfs_shared *shared)
+{
+    struct nfs4_clientid_metrics *cm = &shared->clientid_metrics;
+    char                          buf[64];
+
+    if (!shared->metrics) {
+        return;
+    }
+
+    /* 0 tells a supervisor its grant was rejected without parsing the log. */
+    cm->offered_gauge = prometheus_metrics_create_gauge(
+        shared->metrics, "chimera_nfs4_offered",
+        "1 if NFSv4 is offered, 0 if no usable client ID allocator was configured");
+    cm->offered_series = prometheus_gauge_create_series(cm->offered_gauge, NULL, NULL, 0);
+    cm->offered        = prometheus_gauge_series_create_instance(cm->offered_series);
+    prometheus_gauge_set(cm->offered, shared->nfs4_offered ? 1 : 0);
+
+    if (!shared->nfs4_offered) {
+        return;
+    }
+
+    cm->alloc_gauge = prometheus_metrics_create_gauge(
+        shared->metrics, "chimera_nfs4_clientid_allocator",
+        "NFSv4 client ID allocator: IDs issued and remaining, requests pending, and "
+        "cumulative failures and rejections by status");
+    for (int i = 0; i < NFS4_CLIENTID_METRIC_COUNT; i++) {
+        const char *label = nfs_clientid_metric_label(i, buf, sizeof(buf));
+
+        cm->alloc_series[i] = prometheus_gauge_create_series(
+            cm->alloc_gauge, (const char *[]) { "stat" }, (const char *[]) { label }, 1);
+        cm->alloc[i] = prometheus_gauge_series_create_instance(cm->alloc_series[i]);
+    }
+} /* nfs_clientid_metrics_init */
+
+static void
+nfs_clientid_metrics_update(struct chimera_server_nfs_shared *shared)
+{
+    struct nfs4_clientid_metrics   *cm = &shared->clientid_metrics;
+    struct clientid_allocator_stats st;
+    uint64_t                        v[NFS4_CLIENTID_METRIC_COUNT];
+
+    if (!cm->alloc_gauge || !shared->clientid_alloc) {
+        return;
+    }
+    clientid_allocator_get_stats(shared->clientid_alloc, &st);
+    v[0] = st.issued;
+    v[1] = st.remaining;
+    v[2] = st.pending;
+    v[3] = st.failed;
+    v[4] = st.unknown_status;
+    for (int i = 0; i < CLIENTID_STATUS_COUNT; i++) {
+        v[NFS4_CLIENTID_PLAIN_STATS + i]                         = st.rejected[i];
+        v[NFS4_CLIENTID_PLAIN_STATS + CLIENTID_STATUS_COUNT + i] = st.failed_by_status[i];
+    }
+    for (int i = 0; i < NFS4_CLIENTID_METRIC_COUNT; i++) {
+        prometheus_gauge_set(cm->alloc[i], (int64_t) v[i]);
+    }
+} /* nfs_clientid_metrics_update */
+
+static void
+nfs_clientid_metrics_destroy(struct chimera_server_nfs_shared *shared)
+{
+    struct nfs4_clientid_metrics *cm = &shared->clientid_metrics;
+
+    if (cm->alloc_gauge) {
+        for (int i = 0; i < NFS4_CLIENTID_METRIC_COUNT; i++) {
+            prometheus_gauge_series_destroy_instance(cm->alloc_series[i], cm->alloc[i]);
+            prometheus_gauge_destroy_series(cm->alloc_gauge, cm->alloc_series[i]);
+        }
+        prometheus_gauge_destroy(shared->metrics, cm->alloc_gauge);
+    }
+    if (cm->offered_gauge) {
+        prometheus_gauge_series_destroy_instance(cm->offered_series, cm->offered);
+        prometheus_gauge_destroy_series(cm->offered_gauge, cm->offered_series);
+        prometheus_gauge_destroy(shared->metrics, cm->offered_gauge);
+    }
+} /* nfs_clientid_metrics_destroy */
 
 static void *
 nfs_server_init(
@@ -243,8 +468,8 @@ nfs_server_init(
     shared->portmap_hostname[0] = '\0';
     if (portmap_hostname) {
         if (external_portmap) {
-            chimera_nfs_info("portmap_hostname '%s' is ignored because "
-                             "external_portmap is enabled",
+            chimera_nfs_info("server.protocols.nfs.versions.3.portmap_hostname '%s' is ignored "
+                             "because server.protocols.nfs.versions.3.external_portmap is enabled",
                              portmap_hostname);
         } else {
             if (!data_server && !nfs3_disabled) {
@@ -259,11 +484,14 @@ nfs_server_init(
 
     shared->vfs = vfs;
 
-    /* Resolve this instance's node_id: explicit server.nfs4_node_id wins; else
-     * derive a stable id from the machine name (hostname + /etc/machine-id),
-     * folded into 1..0xFFFE.  This namespaces every persisted KV record plus the
-     * clientid and stateid epoch, so N instances sharing one backing store never
-     * collide and each reloads only its own state. */
+    /* Resolve this instance's node_id: explicit server.protocols.nfs.node_id
+     * wins; else derive a stable id from the machine name (hostname +
+     * /etc/machine-id), folded into 1..0xFFFE.  This namespaces every
+     * persisted KV record and the stateid epoch, so N instances sharing one
+     * backing store never collide and each reloads only its own state.  It
+     * does not namespace client IDs: those come from the client ID
+     * allocator's grant, whose Type 1 CHIMERA_NODE_ID (1..1023) is unrelated
+     * to this node_id despite the name. */
     {
         int cfg_node = chimera_server_config_get_nfs4_node_id(config);
 
@@ -350,6 +578,20 @@ nfs_server_init(
         tm->sessions_series = prometheus_gauge_create_series(
             tm->sessions_gauge, NULL, NULL, 0);
         tm->sessions = prometheus_gauge_series_create_instance(tm->sessions_series);
+
+        tm->by_state_gauge = prometheus_metrics_create_gauge(
+            metrics, "chimera_nfs4_sessions_by_state",
+            "NFSv4.1 sessions by lifecycle state, including retired sessions "
+            "still referenced");
+        for (int i = 0; i < NFS4_SESSION_NSTATES; i++) {
+            const char *name = nfs4_session_state_label(i);
+
+            tm->by_state_series[i] = prometheus_gauge_create_series(
+                tm->by_state_gauge, (const char *[]) { "state" },
+                (const char *[]) { name }, 1);
+            tm->by_state[i] = prometheus_gauge_series_create_instance(
+                tm->by_state_series[i]);
+        }
     }
 
     nfs4_layout_metrics_init(shared);
@@ -448,7 +690,16 @@ nfs_server_init(
     shared->nsm_v1.recv_call_SM_SIMU_CRASH = chimera_nfs_sm_simu_crash;
     shared->nsm_v1.recv_call_SM_NOTIFY     = chimera_nfs_sm_notify;
 
-    nfs4_client_table_init(&shared->nfs4_shared_clients, shared->node_id);
+    nfs4_client_table_init(&shared->nfs4_shared_clients);
+
+    shared->clientid_config = nfs_clientid_resolve_config(shared);
+    shared->nfs4_offered    = shared->clientid_config != NULL;
+    if (!shared->nfs4_offered) {
+        chimera_nfs_error("NFSv4 is NOT offered: no usable client ID allocator "
+                          "(NFSv3 is unaffected)");
+    }
+    nfs_clientid_metrics_init(shared);
+    shared->clientid_metrics_update = nfs_clientid_metrics_update;
     nfs_state_table_init(&shared->nfs4_state_table, shared->node_id);
     nfs_layout_table_init(&shared->nfs4_layout_table);
     nfs3_drc_init(&shared->nfs3_drc, CHIMERA_KV_TYPE_NFS3_REPLY);
@@ -464,11 +715,13 @@ nfs_server_init(
     /* The NFSv4.0 reply cache is always installed.  It is keyed per connection,
      * so it is bounded by the connections that are open and there is nothing to
      * opt out of; a server without it would answer a retransmitted CREATE with
-     * NFS4ERR_EXIST.  server.nfs4_drc gates NFSv4.1 reply-cache persistence and
-     * has no bearing here. */
+     * NFS4ERR_EXIST.  server.protocols.nfs.versions.4.drc gates NFSv4.1
+     * reply-cache persistence and has no bearing here. */
     nfs4_v40_drc_install(shared);
     evpl_mutex_init(&shared->nfs4_pnfs_devcache.lock, NULL);
     shared->nfs4_pnfs_devcache.count = 0;
+    evpl_mutex_init(&shared->cb_threads_lock, NULL);
+    shared->cb_threads = NULL;
 
     /* Phase 3: lease defaults.  Per RFC 7530 §10.2.3, the lease_time
      * attribute reported via FATTR4_LEASE_TIME governs how often 4.0 clients
@@ -504,7 +757,7 @@ nfs_server_init(
 
         if (cfg_node <= 0 || cfg_node >= 0xFFFF) {
             chimera_nfs_info("NFSv4 client recovery is persisted with a derived "
-                             "node_id: pin nfs4_node_id, or clients lose "
+                             "node_id: pin server.protocols.nfs.node_id, or clients lose "
                              "reclaim across an upgrade or a hostname change");
         }
     }
@@ -533,7 +786,7 @@ nfs_server_init(
         if (cfg_node <= 0 || cfg_node >= 0xFFFF) {
             chimera_nfs_info("NSM persistence is on with a derived node_id: "
                              "NLM lock reclaim across a restart needs a stable "
-                             "id, so pin nfs4_node_id if the hostname, "
+                             "id, so pin server.protocols.nfs.node_id if the hostname, "
                              "machine-id or chimera version can change between "
                              "restarts (an upgrade changes the version)");
         }
@@ -598,6 +851,7 @@ nfs_server_init(
             programs[1]              = &shared->portmap_v3.rpc2;
             programs[2]              = &shared->portmap_v4.rpc2;
             shared->portmap_server   = evpl_rpc2_server_init(programs, 3);
+            portmap_set_nfs4_offered(shared->nfs4_offered);
             portmap_set_nlm_port(nfs_lockmgr_port);
             portmap_set_nsm_port(nfs_nsm_port);
         }
@@ -612,8 +866,20 @@ nfs_server_init(
     if (!nfs3_disabled) {
         programs[nprogs++] = &shared->nfs_v3.rpc2;
     }
-    programs[nprogs++] = &shared->nfs_v4.rpc2;
-    programs[nprogs++] = &shared->nfs_v4_cb.rpc2;
+    /* Without a usable client ID allocator NFSv4 cannot register clients, so
+     * it is not offered at all: clients see a version mismatch and fall back
+     * to NFSv3, rather than mounting and failing every registration. */
+    if (shared->nfs4_offered) {
+        programs[nprogs++] = &shared->nfs_v4.rpc2;
+        programs[nprogs++] = &shared->nfs_v4_cb.rpc2;
+    }
+
+    /* nfs3_disabled asks for NFSv4 only; with NFSv4 unavailable too there is
+    * nothing to serve, so refuse to start rather than listen for nothing. */
+    chimera_nfs_fatal_if(nprogs == 0,
+                         "NFSv3 is disabled (server.protocols.nfs.versions.3.enabled is false) "
+                         "and NFSv4 is not offered "
+                         "(no client ID namespace was granted): nothing to serve");
 
     shared->nfs_server = evpl_rpc2_server_init(programs, nprogs);
 
@@ -636,8 +902,9 @@ nfs_server_init(
      * persistent: on a non-persistent KV backend the NSM monitor list is lost
      * across a restart, so there is nothing to reclaim and no notifies are sent
      * -- skip grace to avoid pointlessly blocking fresh locks for 90s.  The
-     * nfs3_nsm_persist switch sets persistence_disabled the same way, so grace
-     * is skipped when NSM state is held in memory on a persistent store too.
+     * server.protocols.nfs.versions.3.nsm_persist switch sets
+     * persistence_disabled the same way, so grace is skipped when NSM state is
+     * held in memory on a persistent store too.
      * Phase 2 holds this window open until the cold-start monitor scan
      * completes and ends it early when the scan finds no monitors.  It also
      * ends NLM_GRACE_SETTLE_SECS after every reloaded host answered the
@@ -653,6 +920,7 @@ nfs_server_init(
     evpl_mutex_init(&shared->mount_entries_lock, NULL);
     return shared;
 } /* nfs_server_init */
+
 
 
 /* See nfs_common.h: cached because the callback paths have no config to
@@ -683,6 +951,21 @@ nfs_server_start(void *arg)
      * single connection can be accepted: the first EXCHANGE_ID after a restart
      * must find the load finished, not race it. */
     nfs_recovery_cold_start(&shared->nfs4_recovery);
+
+    /* The boot epoch is final now: fold it into every setclientid_confirm
+     * verifier (client IDs come from the allocator), still before any client
+     * can register. */
+    nfs4_client_table_set_boot(&shared->nfs4_shared_clients,
+                               shared->nfs4_recovery.current_boot_id);
+
+    /* The client ID allocator, likewise before any listener. */
+    if (shared->nfs4_offered) {
+        struct clientid_allocator_config acfg;
+
+        acfg.json = shared->clientid_config;
+        rc        = clientid_allocator_create(&acfg, &shared->clientid_alloc);
+        chimera_nfs_abort_if(rc, "failed to create the NFSv4 client ID allocator: %d", rc);
+    }
 
     /* Likewise no handle may be minted or verified before the fleet FH keyring
      * is loaded (or the fleet's first key minted). */
@@ -755,6 +1038,11 @@ nfs_server_stop(void *arg)
      * ahead of the thread-pool teardown that closes every accepted connection,
      * and the DISCONNECTED path reads the flag to keep NSM monitor records. */
     atomic_store(&shared->stopping, 1);
+
+    /* Admit no new client ID allocations; those already accepted still
+     * complete, and each NFS thread drains its own before it goes
+     * (nfs_server_thread_destroy). */
+    clientid_allocator_shutdown(shared->clientid_alloc);
 
     if (shared->mount_server) {
         evpl_rpc2_server_stop(shared->mount_server);
@@ -849,6 +1137,7 @@ nfs_server_destroy(void *data)
     nfs_state_table_free(&shared->nfs4_state_table, NULL);
     nfs_layout_table_destroy(&shared->nfs4_layout_table);
     evpl_mutex_destroy(&shared->nfs4_pnfs_devcache.lock);
+    evpl_mutex_destroy(&shared->cb_threads_lock);
 
     nfs_recovery_free(&shared->nfs4_recovery);
     nfs_fh_keyring_free(&shared->nfs_fh_keyring);
@@ -858,6 +1147,8 @@ nfs_server_destroy(void *data)
     if (shared->op_histogram) {
         prometheus_histogram_destroy(shared->metrics, shared->op_histogram);
     }
+
+    nfs_clientid_metrics_destroy(shared);
 
     {
         struct nfs4_table_metrics *tm = &shared->table_metrics;
@@ -879,6 +1170,17 @@ nfs_server_destroy(void *data)
         }
         if (tm->sessions_gauge) {
             prometheus_gauge_destroy(shared->metrics, tm->sessions_gauge);
+        }
+        for (int i = 0; i < NFS4_SESSION_NSTATES; i++) {
+            if (tm->by_state[i]) {
+                prometheus_gauge_series_destroy_instance(tm->by_state_series[i], tm->by_state[i]);
+            }
+            if (tm->by_state_series[i]) {
+                prometheus_gauge_destroy_series(tm->by_state_gauge, tm->by_state_series[i]);
+            }
+        }
+        if (tm->by_state_gauge) {
+            prometheus_gauge_destroy(shared->metrics, tm->by_state_gauge);
         }
     }
 
@@ -979,6 +1281,12 @@ nfs_server_destroy(void *data)
     nfs3_drc_destroy(&shared->nfs3_drc);
     nfs4_drc_hydra_destroy(shared);
 
+    /* Every NFS thread detached its allocator home loop before it went. */
+    clientid_allocator_destroy(shared->clientid_alloc);
+    if (shared->clientid_config) {
+        json_decref(shared->clientid_config);
+    }
+
     free(shared);
 } /* nfs_server_destroy */
 
@@ -1070,7 +1378,7 @@ chimera_nfs_server_notify(
                     }
                 }
             } else if (magic == NFS4_SESSION_MAGIC) {
-                nfs4_session_unbind_conn(&shared->nfs4_shared_clients, conn);
+                nfs4_session_unbind_conn(thread, &shared->nfs4_shared_clients, conn);
             } else if (magic == NFS4_CB_CLIENT_MAGIC) {
                 /* A 4.0 outbound delegation callback connection dropped;
                  * invalidate the channel so recalls stop using a freed conn. */
@@ -1152,8 +1460,6 @@ nfs_server_thread_destroy(void *data)
         thread->lease_sweeper = NULL;
     }
 
-    nfs4_cb_layout_retries_destroy(thread);
-    nfs4_cb_thread_destroy(thread);
     chimera_nfs_nlm4_thread_destroy(thread);
 
     if (thread->shared->mount_server) {
@@ -1170,19 +1476,41 @@ nfs_server_thread_destroy(void *data)
         evpl_rpc2_server_detach(thread->rpc2_thread, thread->shared->portmap_server);
     }
 
-    /* Drain all in-flight NFS requests before destroying RPC2 thread.
-     * This prevents use-after-free when request callbacks try to free
-     * to the RPC2 thread's free list after it has been destroyed. */
+    /* Test only: a COMPOUND parked by the test gate is an active request the
+     * drain below would wait on forever; release it unrun. */
+    nfs4_compound_gate_thread_destroy(thread);
+
+    /* Let the in-flight NFS requests finish before destroying the RPC2
+     * thread.  The destroy closes the connections first, so the replies to
+     * requests still running would be dropped; waiting here sends them.  NLM
+     * requests never allocate an nfs_request, so active_requests does not
+     * count them.  evpl_rpc2_thread_destroy's drain waits for them, aborting
+     * at the deadline, and their replies are dropped. */
     while (thread->active_requests > 0) {
         evpl_continue(thread->evpl);
     }
+
+    /* Every client ID allocation accepted on this loop is called back before
+     * the loop goes; then its delivery state is retired on this thread. */
+    clientid_allocator_detach(thread->shared->clientid_alloc, thread->evpl);
 
     /* Held NFSv3 retransmits are rpc2 requests too, but not nfs_requests, so
      * the drain above does not wait for them: answer or release them before
      * their rpc2 thread goes. */
     nfs3_drc_thread_destroy(thread);
 
-    evpl_rpc2_thread_destroy(thread->rpc2_thread);
+    evpl_rpc2_thread_destroy(thread->rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
+
+    /* After the request drain and the rpc2 teardown: a CB_LAYOUTRECALL failed
+     * there (CONN_LOST) re-arms a retry, and nothing can complete one after
+     * this.  Before nfs4_cb_thread_destroy, which it does not depend on. */
+    nfs4_cb_layout_retries_destroy(thread);
+
+    /* After the connections are gone (see nfs4_cb_thread_destroy).  This also
+     * retires the cross-thread run queue (nfs4_thread_run), which must outlive
+     * the request drain above: a coalesced SETCLIENTID / EXCHANGE_ID waiter is
+     * answered from the thread whose allocation completed. */
+    nfs4_cb_thread_destroy(thread);
 
     while (thread->free_requests) {
         req = thread->free_requests;
@@ -1323,8 +1651,9 @@ chimera_nfs_add_export(
         }
     }
 
-    /* Enforce the configured concurrent-export count cap (nfs_max_exports)
-     * before either id path, so explicitly-pinned ids are bounded too. */
+    /* Enforce the configured concurrent-export count cap
+     * (server.protocols.nfs.max_exports) before either id path, so
+     * explicitly-pinned ids are bounded too. */
     if ((uint32_t) shared->num_exports >= shared->max_exports) {
         evpl_mutex_unlock(&shared->exports_lock);
         chimera_nfs_error("Export limit reached (%u); cannot create export '%s'",

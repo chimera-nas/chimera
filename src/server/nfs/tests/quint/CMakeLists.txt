@@ -178,6 +178,13 @@ target_link_libraries(nfs4_session_binding_probe
     chimera_server chimera_nfs_common chimera_metrics jansson)
 mbt_add_krb5(nfs4_session_binding_probe)
 
+add_executable(nfs4_session_lifetime_probe nfs4_session_lifetime_probe.c)
+target_include_directories(nfs4_session_lifetime_probe PRIVATE
+    ${CMAKE_BINARY_DIR}/src/nfs_common)
+target_link_libraries(nfs4_session_lifetime_probe
+    chimera_server chimera_nfs_common chimera_metrics jansson)
+mbt_add_krb5(nfs4_session_lifetime_probe)
+
 add_executable(nfs4_cb_path_probe nfs4_cb_path_probe.c)
 target_include_directories(nfs4_cb_path_probe PRIVATE
     ${CMAKE_BINARY_DIR}/src/nfs_common)
@@ -212,6 +219,13 @@ target_include_directories(nfs4_owner_probe PRIVATE
 target_link_libraries(nfs4_owner_probe
     chimera_server chimera_nfs_common chimera_metrics jansson)
 mbt_add_krb5(nfs4_owner_probe)
+
+add_executable(nfs4_clientid_restart_probe nfs4_clientid_restart_probe.c)
+target_include_directories(nfs4_clientid_restart_probe PRIVATE
+    ${CMAKE_BINARY_DIR}/src/nfs_common)
+target_link_libraries(nfs4_clientid_restart_probe
+    chimera_server chimera_nfs_common chimera_metrics jansson)
+mbt_add_krb5(nfs4_clientid_restart_probe)
 
 add_executable(nfs4_excl_create_probe nfs4_excl_create_probe.c)
 target_include_directories(nfs4_excl_create_probe PRIVATE
@@ -420,6 +434,19 @@ foreach(_ipmode hold_expiry ceiling shutdown rdma)
         TIMEOUT 120)
 endforeach()
 
+# What a COMPOUND parked after its SEQUENCE does when its connection is closed or
+# its session is destroyed or replaced under it, and the replay of a COMPOUND that
+# carries CREATE_SESSION (see nfs4_session_lifetime_probe.c).  Needs no corpus.
+foreach(slcheck close rebind destroy replay badsession bind race admitted dump refs cbcleanup cbshutdown)
+    add_test(NAME chimera/server/nfs/mbt4/session_lifetime_probe_${slcheck}_memfs
+        COMMAND $<TARGET_FILE:nfs4_session_lifetime_probe> --check ${slcheck})
+    set_tests_properties(chimera/server/nfs/mbt4/session_lifetime_probe_${slcheck}_memfs PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_session_lifetime_probe_${slcheck}_memfs"
+        LABELS "functional;probe;nfs4_mbt;memfs"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 90)
+endforeach()
+
 # Delegation policy probe: pins the deterministic grant/recall behavior the
 # delegation-enabled instances encode (see nfs4_deleg_probe.c).  Needs no corpus.
 add_test(NAME chimera/server/nfs/mbt4/deleg_probe_memfs
@@ -561,17 +588,37 @@ set_tests_properties(chimera/server/nfs/mbt4/owner_probe_memfs PROPERTIES
     ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_owner_probe_memfs"
     LABELS "quint;nfs4_mbt;multiproto;memfs"
     TIMEOUT 90)
+# Issue #1377 under the merge-queue gate: an NFSv4.0 client ID issued before
+# an in-process server restart is not issued again after it, and presenting
+# it afterwards is NFS4ERR_STALE_CLIENTID (the extended-tier
+# chimera/server/nfs/v40_stale_clientid does the same against a real daemon).
+add_test(NAME chimera/server/nfs/mbt4/clientid_restart_probe_memfs
+    COMMAND $<TARGET_FILE:nfs4_clientid_restart_probe>)
+set_tests_properties(chimera/server/nfs/mbt4/clientid_restart_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_clientid_restart_probe_memfs"
+    LABELS "quint;nfs4_mbt;memfs"
+    TIMEOUT 90)
 # Byte-range re-lock probe: a LOCK by a lock-owner over bytes it already holds
 # replaces its coverage there (RFC 7530 section 9.3 downgrade/upgrade, the
 # fcntl semantics OPEN4_RESULT_LOCKTYPE_POSIX promises), so other lock-owners
 # see the new mode while the parts of the old lock outside the range keep
 # standing.  pynfs LOCKCHGD/LOCKCHGU only check the re-lock's own status.
-# NFSv4 byte-range claims never project to a backend, so memfs is enough.
+# NFSv4 byte-range claims project to the backend (memfs arbitrates them in
+# process), so this probe runs against memfs alone.
 # Needs no corpus.
 add_test(NAME chimera/server/nfs/mbt4/lock_relock_probe_memfs
     COMMAND $<TARGET_FILE:nfs4_lock_relock_probe>)
 set_tests_properties(chimera/server/nfs/mbt4/lock_relock_probe_memfs PROPERTIES
     ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_lock_relock_probe_memfs"
+    LABELS "quint;nfs4_mbt;multiproto;memfs"
+    TIMEOUT 90)
+# NFSv4 LOCK on a backend that refuses every range grant: DENIED, not OK.
+# A revert of the RANGE projection for NFSv4 grants these locks locally and
+# fails this test.
+add_test(NAME chimera/server/nfs/mbt4/lock_backend_refused_memfs
+    COMMAND $<TARGET_FILE:nfs4_lock_relock_probe> deny)
+set_tests_properties(chimera/server/nfs/mbt4/lock_backend_refused_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_lock_backend_refused_memfs"
     LABELS "quint;nfs4_mbt;multiproto;memfs"
     TIMEOUT 90)
 # ---------------------------------------------------------------------------
@@ -1443,3 +1490,31 @@ if(Python3_FOUND)
     set_tests_properties(chimera/server/nfs/mbt/coverage_nfs4 PROPERTIES
         LABELS "quint;model_coverage" TIMEOUT 120)
 endif()
+
+# The session lifetime model: one NFSv4.1 session and two requests, replayed
+# against the real session code (test_session_lifetime_trace, built in the
+# parent directory).  The corpus is the eight seeded walks and the six named
+# scenarios of configs/session_ref.json, one ctest per trace.  Like every cell
+# here it exists only when the specs corpus can be generated.
+specs_corpus(NAME    nfssession/ref
+             FAMILY  nfssession
+             CONFIG  ${CMAKE_CURRENT_SOURCE_DIR}/configs/session_ref.json
+             OUT_DIR SESSION_LIFETIME_TRACES)
+
+set(SESSION_LIFETIME_TRACE_NAMES)
+foreach(seed RANGE 1 8)
+    list(APPEND SESSION_LIFETIME_TRACE_NAMES nfssessionRef_step_16_0x${seed}_0)
+endforeach()
+foreach(scenario hydratingRefusesTest retireWaitsForAdmittedTest
+                 retireWaitsForBothTest retireBetweenHalvesTest
+                 backOutLeavesAdmittedTest lateRequestRefusedTest)
+    list(APPEND SESSION_LIFETIME_TRACE_NAMES
+         nfssessionRef_step_scenario_${scenario}_0)
+endforeach()
+foreach(trace ${SESSION_LIFETIME_TRACE_NAMES})
+    add_test(NAME chimera/server/nfs/session_lifetime_trace/${trace}
+        COMMAND $<TARGET_FILE:test_session_lifetime_trace>
+                ${SESSION_LIFETIME_TRACES}/${trace}.itf.json)
+    set_tests_properties(chimera/server/nfs/session_lifetime_trace/${trace}
+        PROPERTIES LABELS "quint;nfs4_mbt" TIMEOUT 60)
+endforeach()

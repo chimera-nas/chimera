@@ -2,20 +2,61 @@
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
+#include "common/platform.h"
 #include "common/thread.h"
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
+#include "common/misc.h"
 #include "common/uuid.h"
 #include <xxhash.h>
 #include "prometheus-c.h"
 #include "nfs4_session.h"
+#include "nfs4_session_internal.h"
+#include "clientid_allocator.h"
+#include "clientid_format.h"
 #include "nfs4_state.h"
 #include "nfs4_callback.h"
 #include "nfs4_drc.h"
+#include "nfs4_lease.h"
 #include "nfs_drc_reply.h"
 #include "nfs_internal.h"
 #include "nfs_nlm_state.h"
 #include "nfs_common.h"
+
+/* An in-flight SETCLIENTID / EXCHANGE_ID waiting for the client ID allocator
+ * (see nfs4_client_reg_begin). */
+/* Bytes of r_netid / r_addr kept to recognise an identical retransmission
+ * (RFC 5665 forms are far shorter).  Longer strings are accepted, as on main:
+ * the full length and this prefix are compared. */
+#define NFS4_REG_STR_MAX 128
+
+struct nfs4_pending_exchange {
+    UT_hash_handle         hh;
+    uint8_t                owner[NFS4_OPAQUE_LIMIT];
+    int                    owner_len;
+    uint64_t               token;
+    enum nfs4_reg_kind     kind;
+    uint64_t               verifier;
+    uint32_t               princ_flavor;
+    uint32_t               princ_uid;
+    uint32_t               princ_gid;
+    uint8_t                princ_mach[NFS4_OPAQUE_LIMIT];
+    int                    princ_mach_len;
+    uint8_t                minorversion;
+    bool                   update;
+    uint32_t               eia_flags;
+    uint32_t               spa_how;
+    uint32_t               cb_program;
+    uint32_t               cb_ident;
+    char                   cb_netid[NFS4_REG_STR_MAX];
+    int                    cb_netid_len;
+    char                   cb_addr[NFS4_REG_STR_MAX];
+    int                    cb_addr_len;
+    int                    collisions;
+    int                    nwaiters;
+    struct nfs4_reg_waiter waiters[1 + NFS4_REG_MAX_WAITERS];
+};
 #include "evpl/evpl_rpc2.h"
 #include "vfs/vfs_release.h"
 #include "vfs/vfs_claim.h"
@@ -79,23 +120,83 @@ replay_field_retry_uncached(struct nfs4_replay_metrics *rm)
     return rm->retry_uncached;
 } /* replay_field_retry_uncached */
 
-void
-nfs4_client_table_init(
+/* Stamp the per-boot part of setclientid_confirm verifiers.  The boot epoch is
+ * nanoseconds of wall clock (or strictly past the previous boot's, when the KV
+ * store is persistent), so fold all of it rather than keep the slowly-moving
+ * high bits.  Client IDs themselves come from the client ID allocator. */
+static void
+nfs4_client_table_stamp_boot(
     struct nfs4_client_table *table,
-    uint16_t                  node_id)
+    uint64_t                  boot_id)
 {
+    table->nfs4_ct_confirm_boot = (uint32_t) (boot_id ^ (boot_id >> 32));
+} /* nfs4_client_table_stamp_boot */
+
+void
+nfs4_client_table_init(struct nfs4_client_table *table)
+{
+    struct timespec ts;
+
     table->nfs4_ct_clients_by_owner = NULL;
     table->nfs4_ct_clients_by_id    = NULL;
     table->nfs4_ct_sessions         = NULL;
-    table->nfs4_ct_next_client_id   = 1;
-    table->nfs4_ct_node_id          = node_id;
-    table->nfs4_ct_next_confirm     = 1;
-    table->nfs4_ct_forget           = NULL;
-    table->nfs4_ct_forget_count     = 0;
-    table->nfs4_ct_forget_capacity  = 0;
+    table->nfs4_ct_pending          = NULL;
+    table->nfs4_ct_pending_token    = 0;
+    table->nfs4_ct_reclaim          = NULL;
+    table->nfs4_ct_retiring         = NULL;
+    for (int i = 0; i < NFS4_SESSION_NSTATES; i++) {
+        atomic_init(&table->nfs4_ct_state_count[i], 0);
+    }
+
+    /* RFC 7530 §16.33.5: setclientid_confirm verifiers must be "extremely
+     * unlikely to ever be regenerated" -- across restarts too.  A per-boot
+     * high half (provisional here, from the clock; final in
+     * nfs4_client_table_set_boot) and a random starting low half keep this
+     * boot's values apart from every earlier boot's. */
+    clock_gettime(CLOCK_REALTIME, &ts);
+    nfs4_client_table_stamp_boot(table,
+                                 (uint64_t) ts.tv_sec * 1000000000ULL +
+                                 (uint64_t) ts.tv_nsec);
+    table->nfs4_ct_next_confirm = chimera_rand64() & NFS4_CONFIRM_SEQ_MASK;
 
     evpl_mutex_init(&table->nfs4_ct_lock, NULL);
 } /* nfs4_client_table_init */
+
+/* Shutdown check for one session about to lose the table's reference (the
+ * server threads are gone, so nothing else moves its counts).  Abort on an
+ * admission leak (admitted work that never finished).  Any other reference
+ * still held is some other holder's leak: report it with the count and carry
+ * on, so a stop does not crash on it.  The debug check that every reference is
+ * classified and the table's is still held applies here as at any retire. */
+static void
+nfs4_session_shutdown_check(struct nfs4_session *session)
+{
+    uint32_t admitted = atomic_load(&session->admitted);
+    uint32_t refs     = atomic_load(&session->refcount);
+
+    nfs4_session_refs_check(session, "nfs4_client_table_free");
+
+    chimera_nfs_abort_if(admitted != 0,
+                         "nfs4_client_table_free: session %p still has %u "
+                         "admitted compound(s) at shutdown (a missed unadmit "
+                         "or back-out)", (void *) session, admitted);
+
+    if (refs > 1) {
+        chimera_nfs_error("nfs4_client_table_free: session %p still holds %u "
+                          "reference(s) besides the table's at shutdown",
+                          (void *) session, refs - 1);
+    }
+} /* nfs4_session_shutdown_check */
+
+void
+nfs4_client_table_set_boot(
+    struct nfs4_client_table *table,
+    uint64_t                  boot_id)
+{
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+    nfs4_client_table_stamp_boot(table, boot_id);
+    evpl_mutex_unlock(&table->nfs4_ct_lock);
+} /* nfs4_client_table_set_boot */
 
 void
 nfs4_client_table_free(struct nfs4_client_table *table)
@@ -133,26 +234,55 @@ nfs4_client_table_free(struct nfs4_client_table *table)
     HASH_ITER(nfs4_session_hh, table->nfs4_ct_sessions, sess, sesstmp)
     {
         HASH_DELETE(nfs4_session_hh, table->nfs4_ct_sessions, sess);
-        atomic_store_explicit(&sess->destroyed, true, memory_order_release);
+        nfs4_session_retire(sess);
+        nfs4_session_shutdown_check(sess);
         /* Drop the table's ref.  By this point in shutdown evpl_destroy()
          * has already drained all conns and fired NOTIFY_DISCONNECTED for
-         * each, so no conns hold refs and refcount is exactly 1 -- the
-         * session is freed here. */
-        nfs4_session_put(sess);
+         * each, so normally no other reference is left and the session is
+         * freed here. */
+        nfs4_session_put_for(sess, NFS4_REF_TABLE);
     }
 
-#endif /* ifndef __clang_analyzer__ */
+    /* Retired sessions that never got their cleanup run (no sweep or destroy
+     * came after them): the server threads are gone, so the KV deletion and
+     * the callback cleanup are skipped; only the table's reference is
+     * dropped. */
+    {
+        struct nfs4_session *list = nfs4_client_take_reclaimable_locked(table);
 
-    free(table->nfs4_ct_forget);
-    table->nfs4_ct_forget          = NULL;
-    table->nfs4_ct_forget_count    = 0;
-    table->nfs4_ct_forget_capacity = 0;
+        for (sess = list; sess; sess = sess->nfs4_session_reclaim_next) {
+            nfs4_session_shutdown_check(sess);
+        }
+        nfs4_session_reclaim_run(NULL, list);
+    }
+
+    /* A session still waiting for admitted work to finish is an admission
+     * leak: nothing is running any more to unadmit it. */
+    chimera_nfs_abort_if(table->nfs4_ct_retiring != NULL,
+                         "nfs4_client_table_free: session %p still has %u "
+                         "admitted compound(s) at shutdown (a missed unadmit "
+                         "or back-out)", (void *) table->nfs4_ct_retiring,
+                         atomic_load(&table->nfs4_ct_retiring->admitted));
+
+    {
+        struct nfs4_pending_exchange *p, *ptmp;
+
+        /* Registrations still waiting for the allocator at teardown are
+         * abandoned: their requests die with their connections. */
+        HASH_ITER(hh, table->nfs4_ct_pending, p, ptmp)
+        {
+            HASH_DEL(table->nfs4_ct_pending, p);
+            free(p);
+        }
+    }
+#endif /* ifndef __clang_analyzer__ */
 
 } /* nfs4_client_table_free */
 
 uint64_t
 nfs4_client_register(
     struct nfs4_client_table *table,
+    uint64_t                  clientid,
     const void               *owner,
     int                       owner_len,
     uint64_t                  verifier,
@@ -176,8 +306,7 @@ nfs4_client_register(
     } else {
         client = calloc(1, sizeof(*client));
 
-        client->nfs4_client_id = nfs4_make_clientid(table->nfs4_ct_node_id,
-                                                    table->nfs4_ct_next_client_id++);
+        client->nfs4_client_id = clientid;
 
         memcpy(client->nfs4_client_owner, owner, owner_len);
         client->nfs4_client_owner_len = owner_len;
@@ -315,12 +444,13 @@ nfs4_client_hash_owner_locked(
     c->nfs4_client_in_owner_table = 1;
 } /* nfs4_client_hash_owner_locked */
 
-/* Caller must hold table->nfs4_ct_lock.  Allocates a fresh (unconfirmed)
- * client record, brings up its unified state hierarchy, and inserts it into
- * both hash tables. */
+/* Caller must hold table->nfs4_ct_lock.  Creates a fresh (unconfirmed)
+* client record under `clientid` (from the client ID allocator), brings up
+* its unified state hierarchy, and inserts it into both hash tables. */
 static struct nfs4_client *
 nfs4_client_new_locked(
     struct nfs4_client_table           *table,
+    uint64_t                            clientid,
     const void                         *owner,
     int                                 owner_len,
     uint64_t                            verifier,
@@ -330,8 +460,7 @@ nfs4_client_new_locked(
 {
     struct nfs4_client *c = calloc(1, sizeof(*c));
 
-    c->nfs4_client_id = nfs4_make_clientid(table->nfs4_ct_node_id,
-                                           table->nfs4_ct_next_client_id++);
+    c->nfs4_client_id            = clientid;
     c->nfs4_client_owner_len     = owner_len;
     c->nfs4_client_verifier      = verifier;
     c->nfs4_client_refcnt        = 1;
@@ -440,49 +569,24 @@ nfs4_client_remove_byid_locked(
     struct nfs4_client_table *table,
     struct nfs4_client       *c);
 
-/* Caller must hold table->nfs4_ct_lock.  Queue a persistent session's KV
- * records to be deleted once the lock is dropped. */
+struct nfs4_session *
+nfs4_client_take_reclaimable_locked(struct nfs4_client_table *table)
+{
+    struct nfs4_session *list = table->nfs4_ct_reclaim;
+
+    table->nfs4_ct_reclaim = NULL;
+    return list;
+} /* nfs4_client_take_reclaimable_locked */
+
 static void
-nfs4_client_queue_forget_locked(
+nfs4_session_retire_locked(
     struct nfs4_client_table *table,
-    const uint8_t            *sessionid)
-{
-    if (table->nfs4_ct_forget_count == table->nfs4_ct_forget_capacity) {
-        uint32_t               new_capacity = table->nfs4_ct_forget_capacity ?
-            table->nfs4_ct_forget_capacity * 2 : 8;
-        struct nfs4_sessionid *new_ids;
+    struct nfs4_session      *session);
 
-        new_ids = realloc(table->nfs4_ct_forget,
-                          new_capacity * sizeof(*new_ids));
-        chimera_nfs_abort_if(new_ids == NULL,
-                             "session forget queue realloc failed");
-        table->nfs4_ct_forget          = new_ids;
-        table->nfs4_ct_forget_capacity = new_capacity;
-    }
-
-    memcpy(table->nfs4_ct_forget[table->nfs4_ct_forget_count++].id, sessionid,
-           NFS4_SESSIONID_SIZE);
-} /* nfs4_client_queue_forget_locked */
-
-uint32_t
-nfs4_client_take_forgets_locked(
-    struct nfs4_client_table *table,
-    struct nfs4_sessionid   **ids)
-{
-    uint32_t count = table->nfs4_ct_forget_count;
-
-    *ids                           = table->nfs4_ct_forget;
-    table->nfs4_ct_forget          = NULL;
-    table->nfs4_ct_forget_count    = 0;
-    table->nfs4_ct_forget_capacity = 0;
-
-    return count;
-} /* nfs4_client_take_forgets_locked */
-
-/* Caller must hold table->nfs4_ct_lock.  Remove the client's sessions, mark
- * them destroyed, and drop the table's reference.  With include_implicit
- * false, implicit v4.0 sessions stay.  A persistent session's KV records are
- * queued for deletion: the client is gone, so a hydrate must not rebuild it. */
+/* Caller must hold table->nfs4_ct_lock.  Retire the client's sessions (see
+ * nfs4_session_retire_locked).  With include_implicit false, implicit v4.0
+ * sessions stay.  A persistent session's KV records are deleted by its
+ * cleanup: the client is gone, so a hydrate must not rebuild it. */
 static void
 nfs4_client_remove_sessions_locked(
     struct nfs4_client_table *table,
@@ -498,13 +602,7 @@ nfs4_client_remove_sessions_locked(
             continue;
         }
 
-        if (s->nfs4_session_persist) {
-            nfs4_client_queue_forget_locked(table, s->nfs4_session_id);
-        }
-
-        HASH_DELETE(nfs4_session_hh, table->nfs4_ct_sessions, s);
-        atomic_store_explicit(&s->destroyed, true, memory_order_release);
-        nfs4_session_put(s);
+        nfs4_session_retire_locked(table, s);
     }
 } /* nfs4_client_remove_sessions_locked */
 
@@ -525,8 +623,13 @@ nfs4_client_has_session_locked(
     return 0;
 } /* nfs4_client_has_session_locked */
 
-void
-nfs4_client_exchange_id(
+/* Caller holds table->nfs4_ct_lock.  RFC 8881 §18.35.4.  Every branch that
+ * needs a fresh client ID checks for `candidate` before changing anything, so
+ * a call without one leaves the table as it found it (apart from fencing a
+ * record whose lease is already cancelled, which is idempotent and always
+ * correct) and reports need_id. */
+static void
+nfs4_client_exchange_id_locked(
     struct nfs4_client_table           *table,
     const void                         *owner,
     int                                 owner_len,
@@ -534,6 +637,7 @@ nfs4_client_exchange_id(
     const struct nfs4_client_principal *principal,
     bool                                update,
     uint8_t                             minorversion,
+    uint64_t                            candidate,
     struct nfs4_exchange_id_result     *out)
 {
     struct nfs4_client *existing, *nc, *pending;
@@ -544,8 +648,7 @@ nfs4_client_exchange_id(
     out->sequenceid       = 1;
     out->destroy_unified  = NULL;
     out->destroy_unified2 = NULL;
-
-    evpl_mutex_lock(&table->nfs4_ct_lock);
+    out->need_id          = false;
 
     HASH_FIND(nfs4_client_hh_by_owner, table->nfs4_ct_clients_by_owner,
               owner, owner_len, existing);
@@ -560,7 +663,7 @@ nfs4_client_exchange_id(
 
     if (update) {
         /* EXCHGID4_FLAG_UPD_CONFIRMED_REC_A: an update targets an existing
-         * *confirmed* record (RFC 8881 §18.35.4 cases 6/8/9). */
+         * *confirmed* record (RFC 8881 §18.35.4 cases 6/8/9).  Never mints. */
         if (!existing || !existing->nfs4_client_confirmed) {
             out->status = NFS4ERR_NOENT;
         } else if (!nfs4_principal_matches(existing, principal)) {
@@ -572,25 +675,31 @@ nfs4_client_exchange_id(
             out->confirmed  = 1;
             out->sequenceid = existing->nfs4_client_cs_seqid + 1;
         }
-        goto out_unlock;
+        return;
     }
 
     if (!existing) {
         /* Case 1: brand-new owner. */
-        nc = nfs4_client_new_locked(table, owner, owner_len,
+        if (!candidate) {
+            goto need_id;
+        }
+        nc = nfs4_client_new_locked(table, candidate, owner, owner_len,
                                     verifier, principal, minorversion, true);
         out->clientid = nc->nfs4_client_id;
-        goto out_unlock;
+        return;
     }
 
     if (!existing->nfs4_client_confirmed) {
         /* Case 4: an unconfirmed record is always replaced -- the client
          * never proved ownership of its clientid, so a fresh one is issued. */
+        if (!candidate) {
+            goto need_id;
+        }
         out->destroy_unified = nfs4_client_remove_locked(table, existing);
-        nc                   = nfs4_client_new_locked(table, owner, owner_len,
+        nc                   = nfs4_client_new_locked(table, candidate, owner, owner_len,
                                                       verifier, principal, minorversion, true);
         out->clientid = nc->nfs4_client_id;
-        goto out_unlock;
+        return;
     }
 
     /* Confirmed record below.  It keeps the by-owner slot (and stays fully
@@ -608,7 +717,7 @@ nfs4_client_exchange_id(
             out->clientid   = existing->nfs4_client_id;
             out->confirmed  = 1;
             out->sequenceid = existing->nfs4_client_cs_seqid + 1;
-            goto out_unlock;
+            return;
         }
 
         /* Case 5: same principal, new boot verifier -- the client rebooted.
@@ -616,17 +725,20 @@ nfs4_client_exchange_id(
          * unconfirmed record is by-id-only and the confirmed record (and
          * its sessions) stay live until CREATE_SESSION confirms the new
          * one. */
+        if (!candidate) {
+            goto need_id;
+        }
         pending = nfs4_client_take_pending_locked(table, existing);
         if (pending) {
             out->destroy_unified =
                 nfs4_client_remove_byid_locked(table, pending);
         }
-        nc = nfs4_client_new_locked(table, owner, owner_len, verifier,
+        nc = nfs4_client_new_locked(table, candidate, owner, owner_len, verifier,
                                     principal, minorversion, false);
         nc->nfs4_client_supersedes_id         = existing->nfs4_client_id;
         existing->nfs4_client_scid_pending_id = nc->nfs4_client_id;
         out->clientid                         = nc->nfs4_client_id;
-        goto out_unlock;
+        return;
     }
 
     /* Confirmed record owned by a different principal (RFC 8881 §18.35.4
@@ -635,20 +747,43 @@ nfs4_client_exchange_id(
      * in-flight superseding record it carries -- is replaced. */
     if (nfs4_client_has_session_locked(table, existing->nfs4_client_id)) {
         out->status = NFS4ERR_CLID_INUSE;
-        goto out_unlock;
+        return;
     }
 
+    if (!candidate) {
+        goto need_id;
+    }
     pending = nfs4_client_take_pending_locked(table, existing);
     if (pending) {
         out->destroy_unified2 =
             nfs4_client_remove_byid_locked(table, pending);
     }
     out->destroy_unified = nfs4_client_remove_locked(table, existing);
-    nc                   = nfs4_client_new_locked(table, owner, owner_len,
+    nc                   = nfs4_client_new_locked(table, candidate, owner, owner_len,
                                                   verifier, principal, minorversion, true);
     out->clientid = nc->nfs4_client_id;
+    return;
 
- out_unlock:
+ need_id:
+    out->status  = NFS4ERR_DELAY;
+    out->need_id = true;
+} /* nfs4_client_exchange_id_locked */
+
+void
+nfs4_client_exchange_id(
+    struct nfs4_client_table           *table,
+    const void                         *owner,
+    int                                 owner_len,
+    uint64_t                            verifier,
+    const struct nfs4_client_principal *principal,
+    bool                                update,
+    uint8_t                             minorversion,
+    uint64_t                            candidate,
+    struct nfs4_exchange_id_result     *out)
+{
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+    nfs4_client_exchange_id_locked(table, owner, owner_len, verifier, principal,
+                                   update, minorversion, candidate, out);
     evpl_mutex_unlock(&table->nfs4_ct_lock);
 } /* nfs4_client_exchange_id */
 
@@ -669,13 +804,16 @@ nfs4_client_remove_byid_locked(
 } /* nfs4_client_remove_byid_locked */
 
 /* Caller holds the table lock.  Stamp a fresh, unique setclientid_confirm
- * verifier onto a record and mark a confirm pending. */
+ * verifier onto a record and mark a confirm pending.  The high half is this
+ * boot's, so a confirm retransmitted from before a restart never matches a
+ * record of the new boot (RFC 7530 §16.33.5). */
 static void
 nfs4_scid_set_confirm(
     struct nfs4_client_table *table,
     struct nfs4_client       *c)
 {
-    uint64_t v = table->nfs4_ct_next_confirm++;
+    uint64_t v = ((uint64_t) table->nfs4_ct_confirm_boot << 32) |
+        (table->nfs4_ct_next_confirm++ & NFS4_CONFIRM_SEQ_MASK);
 
     memcpy(c->nfs4_client_scid_confirm, &v, NFS4_VERIFIER_SIZE);
     c->nfs4_client_scid_confirm_valid = 1;
@@ -796,14 +934,18 @@ nfs4_client_retire_locked(
     return nfs4_client_remove_locked(table, c);
 } /* nfs4_client_retire_locked */
 
-void
-nfs4_client_setclientid(
+/* Caller holds table->nfs4_ct_lock.  RFC 7530 §16.33.5.  As for
+ * nfs4_client_exchange_id_locked, a branch that needs a fresh client ID checks
+ * for `candidate` before changing anything. */
+static void
+nfs4_client_setclientid_locked(
     struct nfs4_client_table           *table,
     const void                         *owner,
     int                                 owner_len,
     uint64_t                            verifier,
     const struct nfs4_client_principal *principal,
     uint8_t                             minorversion,
+    uint64_t                            candidate,
     struct nfs4_setclientid_result     *out)
 {
     struct nfs4_client *existing, *nc, *pending;
@@ -811,9 +953,8 @@ nfs4_client_setclientid(
     out->status          = NFS4_OK;
     out->clientid        = 0;
     out->destroy_unified = NULL;
+    out->need_id         = false;
     memset(out->confirm, 0, NFS4_VERIFIER_SIZE);
-
-    evpl_mutex_lock(&table->nfs4_ct_lock);
 
     HASH_FIND(nfs4_client_hh_by_owner, table->nfs4_ct_clients_by_owner,
               owner, owner_len, existing);
@@ -830,26 +971,32 @@ nfs4_client_setclientid(
 
     if (!existing) {
         /* No record for this owner: create an unconfirmed one. */
-        nc = nfs4_client_new_locked(table, owner, owner_len, verifier,
+        if (!candidate) {
+            goto need_id;
+        }
+        nc = nfs4_client_new_locked(table, candidate, owner, owner_len, verifier,
                                     principal, minorversion, true);
         nfs4_scid_set_confirm(table, nc);
         out->clientid = nc->nfs4_client_id;
         memcpy(out->confirm, nc->nfs4_client_scid_confirm, NFS4_VERIFIER_SIZE);
-        goto out_unlock;
+        return;
     }
 
     if (!existing->nfs4_client_confirmed) {
         /* The by-owner record is itself unconfirmed (no confirmed record for
          * this owner yet) -- RFC 7530 §16.33.5: any unconfirmed record is
          * replaced by a fresh one with a new clientid. */
+        if (!candidate) {
+            goto need_id;
+        }
         out->destroy_unified = nfs4_client_remove_locked(table, existing);
-        nc                   = nfs4_client_new_locked(table, owner, owner_len,
+        nc                   = nfs4_client_new_locked(table, candidate, owner, owner_len,
                                                       verifier, principal,
                                                       minorversion, true);
         nfs4_scid_set_confirm(table, nc);
         out->clientid = nc->nfs4_client_id;
         memcpy(out->confirm, nc->nfs4_client_scid_confirm, NFS4_VERIFIER_SIZE);
-        goto out_unlock;
+        return;
     }
 
     /* A confirmed record exists for this owner. */
@@ -859,7 +1006,14 @@ nfs4_client_setclientid(
     if (!nfs4_principal_matches(existing, principal) &&
         nfs4_client_has_state(existing)) {
         out->status = NFS4ERR_CLID_INUSE;
-        goto out_unlock;
+        return;
+    }
+
+    /* Only a different verifier (client reboot) or a different principal with
+     * no state issues a new clientid; check before touching anything. */
+    if (!(nfs4_principal_matches(existing, principal) &&
+          existing->nfs4_client_verifier == verifier) && !candidate) {
+        goto need_id;
     }
 
     /* A new SETCLIENTID supersedes any earlier in-flight unconfirmed record
@@ -878,24 +1032,328 @@ nfs4_client_setclientid(
         out->clientid = existing->nfs4_client_id;
         memcpy(out->confirm, existing->nfs4_client_scid_confirm,
                NFS4_VERIFIER_SIZE);
-        goto out_unlock;
+        return;
     }
 
     /* Different verifier (client reboot) or different principal with no state:
      * issue a new clientid via a superseding unconfirmed record kept in the
      * by-id table only.  The confirmed record remains live and usable until
      * this one is confirmed. */
-    nc = nfs4_client_new_locked(table, owner, owner_len, verifier,
+    nc = nfs4_client_new_locked(table, candidate, owner, owner_len, verifier,
                                 principal, minorversion, false);
     nc->nfs4_client_supersedes_id = existing->nfs4_client_id;
     nfs4_scid_set_confirm(table, nc);
     existing->nfs4_client_scid_pending_id = nc->nfs4_client_id;
     out->clientid                         = nc->nfs4_client_id;
     memcpy(out->confirm, nc->nfs4_client_scid_confirm, NFS4_VERIFIER_SIZE);
+    return;
+
+ need_id:
+    out->status  = NFS4ERR_DELAY;
+    out->need_id = true;
+} /* nfs4_client_setclientid_locked */
+
+void
+nfs4_client_setclientid(
+    struct nfs4_client_table           *table,
+    const void                         *owner,
+    int                                 owner_len,
+    uint64_t                            verifier,
+    const struct nfs4_client_principal *principal,
+    uint8_t                             minorversion,
+    uint64_t                            candidate,
+    struct nfs4_setclientid_result     *out)
+{
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+    nfs4_client_setclientid_locked(table, owner, owner_len, verifier, principal,
+                                   minorversion, candidate, out);
+    evpl_mutex_unlock(&table->nfs4_ct_lock);
+} /* nfs4_client_setclientid */
+
+/* ------------------------------------------------------------------ *
+*  asynchronous registration                                         *
+* ------------------------------------------------------------------ */
+
+
+SYMBOL_EXPORT nfsstat4
+nfs4_clientid_alloc_status_to_nfs(int status)
+{
+    return clientid_allocator_status_is_transient(status) ?
+           NFS4ERR_DELAY : NFS4ERR_SERVERFAULT;
+} /* nfs4_clientid_alloc_status_to_nfs */
+
+static inline int
+nfs4_reg_str_kept(int len)
+{
+    return len > NFS4_REG_STR_MAX ? NFS4_REG_STR_MAX : len;
+} /* nfs4_reg_str_kept */
+
+/* Does `a` describe exactly the request the reservation was made for?  Only
+ * then may it be coalesced; a request that differs in any argument that
+ * affects the outcome is a different attempt. */
+static bool
+nfs4_reg_identical(
+    const struct nfs4_pending_exchange *p,
+    const struct nfs4_reg_args         *a)
+{
+    int mach_len = a->principal.machinename_len > NFS4_OPAQUE_LIMIT ?
+        NFS4_OPAQUE_LIMIT : a->principal.machinename_len;
+
+    if (p->kind != a->kind || p->verifier != a->verifier ||
+        p->minorversion != a->minorversion ||
+        p->princ_flavor != a->principal.flavor ||
+        p->princ_uid != a->principal.uid || p->princ_gid != a->principal.gid ||
+        p->princ_mach_len != mach_len ||
+        (mach_len && memcmp(p->princ_mach, a->principal.machinename, mach_len))) {
+        return false;
+    }
+    if (a->kind == NFS4_REG_EXCHANGE_ID) {
+        return p->update == a->update && p->eia_flags == a->eia_flags &&
+               p->spa_how == a->spa_how;
+    }
+    return p->cb_program == a->cb_program && p->cb_ident == a->cb_ident &&
+           p->cb_netid_len == a->cb_netid_len && p->cb_addr_len == a->cb_addr_len &&
+           memcmp(p->cb_netid, a->cb_netid, nfs4_reg_str_kept(a->cb_netid_len)) == 0 &&
+           memcmp(p->cb_addr, a->cb_addr, nfs4_reg_str_kept(a->cb_addr_len)) == 0;
+} /* nfs4_reg_identical */
+
+static void
+nfs4_reg_principal(
+    const struct nfs4_pending_exchange *p,
+    struct nfs4_client_principal       *out)
+{
+    out->flavor          = p->princ_flavor;
+    out->uid             = p->princ_uid;
+    out->gid             = p->princ_gid;
+    out->machinename     = (const char *) p->princ_mach;
+    out->machinename_len = p->princ_mach_len;
+} /* nfs4_reg_principal */
+
+/* Caller holds the table lock.  Classify the reservation's request with
+ * `candidate` (0 = none available). */
+static void
+nfs4_reg_classify_locked(
+    struct nfs4_client_table           *table,
+    const struct nfs4_pending_exchange *p,
+    uint64_t                            candidate,
+    struct nfs4_reg_outcome            *out)
+{
+    struct nfs4_client_principal principal;
+
+    nfs4_reg_principal(p, &principal);
+    if (p->kind == NFS4_REG_SETCLIENTID) {
+        nfs4_client_setclientid_locked(table, p->owner, p->owner_len, p->verifier,
+                                       &principal, p->minorversion, candidate,
+                                       &out->scid);
+    } else {
+        nfs4_client_exchange_id_locked(table, p->owner, p->owner_len, p->verifier,
+                                       &principal, p->update, p->minorversion,
+                                       candidate, &out->eid);
+    }
+} /* nfs4_reg_classify_locked */
+
+static void
+nfs4_reg_set_status(
+    enum nfs4_reg_kind       kind,
+    struct nfs4_reg_outcome *out,
+    nfsstat4                 status)
+{
+    if (kind == NFS4_REG_SETCLIENTID) {
+        memset(&out->scid, 0, sizeof(out->scid));
+        out->scid.status = status;
+    } else {
+        memset(&out->eid, 0, sizeof(out->eid));
+        out->eid.status = status;
+    }
+} /* nfs4_reg_set_status */
+
+SYMBOL_EXPORT enum nfs4_reg_begin
+nfs4_client_reg_begin(
+    struct nfs4_client_table     *table,
+    const struct nfs4_reg_args   *a,
+    const struct nfs4_reg_waiter *self,
+    struct nfs4_reg_outcome      *out,
+    uint64_t                     *token)
+{
+    struct nfs4_pending_exchange *p;
+    enum nfs4_reg_begin           rc = NFS4_REG_DONE;
+    bool need_id;
+
+    memset(out, 0, sizeof(*out));
+
+    if (a->owner_len < 0 || a->owner_len > NFS4_OPAQUE_LIMIT ||
+        a->cb_netid_len < 0 || a->cb_addr_len < 0) {
+        nfs4_reg_set_status(a->kind, out, NFS4ERR_INVAL);
+        return NFS4_REG_DONE;
+    }
+
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+
+    HASH_FIND(hh, table->nfs4_ct_pending, a->owner, a->owner_len, p);
+    if (p) {
+        if (nfs4_reg_identical(p, a) && p->nwaiters < 1 + NFS4_REG_MAX_WAITERS) {
+            /* Same request again while the first is still being served
+             * (a retransmission, possibly over a new connection): answer it
+             * with the original's result. */
+            p->waiters[p->nwaiters++] = *self;
+            rc                        = NFS4_REG_WAITING;
+        } else {
+            nfs4_reg_set_status(a->kind, out, NFS4ERR_DELAY);
+        }
+        evpl_mutex_unlock(&table->nfs4_ct_lock);
+        return rc;
+    }
+
+    if (a->kind == NFS4_REG_SETCLIENTID) {
+        nfs4_client_setclientid_locked(table, a->owner, a->owner_len, a->verifier,
+                                       &a->principal, a->minorversion, 0, &out->scid);
+        need_id = out->scid.need_id;
+    } else {
+        nfs4_client_exchange_id_locked(table, a->owner, a->owner_len, a->verifier,
+                                       &a->principal, a->update, a->minorversion, 0,
+                                       &out->eid);
+        need_id = out->eid.need_id;
+    }
+
+    if (need_id) {
+        p = calloc(1, sizeof(*p));
+        if (!p) {
+            nfs4_reg_set_status(a->kind, out, NFS4ERR_DELAY);
+            evpl_mutex_unlock(&table->nfs4_ct_lock);
+            return NFS4_REG_DONE;
+        }
+        memcpy(p->owner, a->owner, a->owner_len);
+        p->owner_len      = a->owner_len;
+        p->token          = ++table->nfs4_ct_pending_token;
+        p->kind           = a->kind;
+        p->verifier       = a->verifier;
+        p->princ_flavor   = a->principal.flavor;
+        p->princ_uid      = a->principal.uid;
+        p->princ_gid      = a->principal.gid;
+        p->princ_mach_len = a->principal.machinename_len > NFS4_OPAQUE_LIMIT ?
+            NFS4_OPAQUE_LIMIT : a->principal.machinename_len;
+        if (p->princ_mach_len) {
+            memcpy(p->princ_mach, a->principal.machinename, p->princ_mach_len);
+        }
+        p->minorversion = a->minorversion;
+        p->update       = a->update;
+        p->eia_flags    = a->eia_flags;
+        p->spa_how      = a->spa_how;
+        p->cb_program   = a->cb_program;
+        p->cb_ident     = a->cb_ident;
+        p->cb_netid_len = a->cb_netid_len;
+        p->cb_addr_len  = a->cb_addr_len;
+        if (a->cb_netid_len) {
+            memcpy(p->cb_netid, a->cb_netid, nfs4_reg_str_kept(a->cb_netid_len));
+        }
+        if (a->cb_addr_len) {
+            memcpy(p->cb_addr, a->cb_addr, nfs4_reg_str_kept(a->cb_addr_len));
+        }
+        p->waiters[0] = *self;
+        p->nwaiters   = 1;
+        HASH_ADD(hh, table->nfs4_ct_pending, owner, p->owner_len, p);
+        *token = p->token;
+        rc     = NFS4_REG_ALLOCATE;
+    }
+
+    evpl_mutex_unlock(&table->nfs4_ct_lock);
+    return rc;
+} /* nfs4_client_reg_begin */
+
+SYMBOL_EXPORT enum nfs4_reg_commit
+nfs4_client_reg_commit(
+    struct nfs4_client_table *table,
+    const void               *owner,
+    int                       owner_len,
+    uint64_t                  token,
+    int                       alloc_status,
+    uint64_t                  candidate,
+    struct nfs4_reg_outcome  *out)
+{
+    struct nfs4_pending_exchange *p;
+    struct nfs4_client           *dup;
+    enum nfs4_reg_commit          rc = NFS4_REG_COMMITTED;
+    bool need_id;
+    char idbuf[160];
+
+    memset(out, 0, sizeof(*out));
+
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+
+    HASH_FIND(hh, table->nfs4_ct_pending, owner, owner_len, p);
+    if (!p || p->token != token) {
+        evpl_mutex_unlock(&table->nfs4_ct_lock);
+        return NFS4_REG_STALE;
+    }
+
+    /* Classify again first, without a candidate (which changes nothing but
+     * the idempotent fence): the client may have been confirmed, fenced or
+     * superseded while the allocation was in flight.  If the request no
+     * longer needs a fresh ID it is answered from that classification and
+     * any candidate is simply abandoned, whatever the allocator said. */
+    nfs4_reg_classify_locked(table, p, 0, out);
+    need_id = p->kind == NFS4_REG_SETCLIENTID ? out->scid.need_id : out->eid.need_id;
+    if (!need_id) {
+        goto out_unlock;
+    }
+
+    if (alloc_status) {
+        nfs4_reg_set_status(p->kind, out, nfs4_clientid_alloc_status_to_nfs(alloc_status));
+        goto out_unlock;
+    }
+
+    /* Opacity-preserving collision check: compare the whole ID with every
+     * client this node knows, never decode it.  A hit means an allocator bug
+     * or an older-format ID that happens to be equal; discard it (never
+     * reuse) and try another. */
+    HASH_FIND(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id,
+              &candidate, sizeof(candidate), dup);
+    if (dup) {
+        clientid_format(candidate, idbuf, sizeof(idbuf));
+        chimera_nfs_error("NFS4 client ID allocator returned %s, which is already in "
+                          "use; discarding it (attempt %d of %d)", idbuf,
+                          p->collisions + 1, NFS4_REG_MAX_COLLISIONS);
+        if (++p->collisions < NFS4_REG_MAX_COLLISIONS) {
+            rc = NFS4_REG_RETRY;
+            memset(out, 0, sizeof(*out));
+        } else {
+            nfs4_reg_set_status(p->kind, out, NFS4ERR_SERVERFAULT);
+        }
+        goto out_unlock;
+    }
+
+    /* Commit: the same classification, now with the checked candidate. */
+    memset(out, 0, sizeof(*out));
+    nfs4_reg_classify_locked(table, p, candidate, out);
 
  out_unlock:
     evpl_mutex_unlock(&table->nfs4_ct_lock);
-} /* nfs4_client_setclientid */
+    return rc;
+} /* nfs4_client_reg_commit */
+
+SYMBOL_EXPORT int
+nfs4_client_reg_finish(
+    struct nfs4_client_table *table,
+    const void               *owner,
+    int                       owner_len,
+    uint64_t                  token,
+    struct nfs4_reg_waiter   *waiters,
+    int                       max_waiters)
+{
+    struct nfs4_pending_exchange *p;
+    int                           n = 0;
+
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+    HASH_FIND(hh, table->nfs4_ct_pending, owner, owner_len, p);
+    if (p && p->token == token) {
+        HASH_DEL(table->nfs4_ct_pending, p);
+        n = p->nwaiters < max_waiters ? p->nwaiters : max_waiters;
+        memcpy(waiters, p->waiters, n * sizeof(*waiters));
+        free(p);
+    }
+    evpl_mutex_unlock(&table->nfs4_ct_lock);
+    return n;
+} /* nfs4_client_reg_finish */
 
 nfsstat4
 nfs4_client_setclientid_confirm(
@@ -1518,11 +1976,16 @@ nfs4_create_session(
     }
 
     session->magic = NFS4_SESSION_MAGIC;
-    /* refcount: 1 for the hash table, 1 for the caller (so the session
+    /* refcount: 1 for the hash table (class TABLE), 1 for the caller (CALLER) (so the session
      * cannot be destroyed by another thread before the caller binds it
      * to a conn). */
     atomic_init(&session->refcount, 2);
-    atomic_init(&session->destroyed, false);
+#ifndef NDEBUG
+    session->refs_by_kind[NFS4_REF_TABLE]  = 1;
+    session->refs_by_kind[NFS4_REF_CALLER] = 1;
+#endif /* ifndef NDEBUG */
+    atomic_init(&session->state, NFS4_SESSION_ACTIVE);
+    atomic_init(&session->admitted, 0);
 
     /* Lazy hydrate reconstructs a session with its original id so a
      * persistent client's retransmit on the old sessionid still resolves
@@ -1569,10 +2032,13 @@ nfs4_create_session(
             }
         }
     }
-    /* A restored session's reply scan has not run yet; the flag holds its
-     * RESYNC slots off until nfs4_session_hydrate_done.  Set before the
-     * session is hashed, like the persist flag above. */
-    atomic_init(&session->replay_hydrating, restore_sessionid != NULL);
+    /* A restored session's reply scan has not run yet; the HYDRATING state
+     * holds its RESYNC slots off until nfs4_session_hydrate_done.  Set before
+     * the session is hashed, like the persist flag above. */
+    if (restore_sessionid) {
+        atomic_store_explicit(&session->state, NFS4_SESSION_HYDRATING,
+                              memory_order_relaxed);
+    }
 
     if (fore_attrs) {
         session->nfs4_session_fore_attrs = *fore_attrs;
@@ -1601,8 +2067,13 @@ nfs4_create_session(
 
     session->client_unified = nfs_client_get(client->unified);
 
+    session->nfs4_session_table = table;
     HASH_ADD(nfs4_session_hh, table->nfs4_ct_sessions,
              nfs4_session_id, NFS4_SESSIONID_SIZE, session);
+    atomic_fetch_add_explicit(
+        &table->nfs4_ct_state_count[atomic_load_explicit(&session->state,
+                                                         memory_order_relaxed)],
+        1, memory_order_relaxed);
 
  out:
     evpl_mutex_unlock(&table->nfs4_ct_lock);
@@ -1624,12 +2095,12 @@ nfs4_create_session(
 void
 nfs4_session_hydrate_done(struct nfs4_session *session)
 {
-    /* Pairs with the acquire load in the RESYNC branch of
+    /* Pairs with the state load in the RESYNC branch of
      * nfs4_replay_slot_acquire: every slot word the scan stored happens before
-     * this store, so a request that reads the flag clear then finds those
-     * slots installed (its CAS from RESYNC fails and it re-reads). */
-    atomic_store_explicit(&session->replay_hydrating, false,
-                          memory_order_release);
+     * this transition, so a request that reads the state past HYDRATING then
+     * finds those slots installed (its CAS from RESYNC fails and it
+     * re-reads).  A session retired meanwhile stays retired. */
+    nfs4_session_set_active(session);
 } /* nfs4_session_hydrate_done */
 
 struct nfs4_session *
@@ -1647,8 +2118,7 @@ nfs4_session_lookup(
     if (session) {
         /* take a +1 ref for the caller while holding the table lock so a
          * concurrent nfs4_destroy_session cannot race the free. */
-        atomic_fetch_add_explicit(&session->refcount, 1,
-                                  memory_order_acq_rel);
+        nfs4_session_get_for(session, NFS4_REF_CALLER);
     }
 
     evpl_mutex_unlock(&table->nfs4_ct_lock);
@@ -1676,8 +2146,7 @@ nfs4_session_find_by_clientid(
 
     if (session) {
         /* take a +1 ref for the caller while holding the table lock. */
-        atomic_fetch_add_explicit(&session->refcount, 1,
-                                  memory_order_acq_rel);
+        nfs4_session_get_for(session, NFS4_REF_CALLER);
     }
 
     evpl_mutex_unlock(&table->nfs4_ct_lock);
@@ -1703,20 +2172,16 @@ nfs4_destroy_session(
               NFS4_SESSIONID_SIZE, session);
 
     if (session) {
-        HASH_DELETE(nfs4_session_hh, table->nfs4_ct_sessions, session);
-        atomic_store_explicit(&session->destroyed, true,
-                              memory_order_release);
+        nfs4_session_retire_locked(table, session);
     }
 
     evpl_mutex_unlock(&table->nfs4_ct_lock);
 
-    if (session) {
-        /* Drop the hash table's ref.  The session is freed only when the
-         * last conn that still caches it in private_data also drops its
-         * ref (in the disconnect notify). */
-        nfs4_session_put(session);
-    }
-
+    /* Nothing more here: the table's ref is dropped by the session's cleanup
+     * (here via the reclaim list when nothing was admitted, else by the last
+     * unadmit).  The session is freed only when the last conn that still
+     * caches it in private_data and the last request that holds it have also
+     * dropped their refs. */
 } /* nfs4_destroy_session */
 
 void
@@ -1742,16 +2207,131 @@ nfs4_client_table_destroy_unified(
 #endif /* ifndef __clang_analyzer__ */
 } /* nfs4_client_table_destroy_unified */
 
-void
-nfs4_session_get(struct nfs4_session *session)
+#ifndef NDEBUG
+
+/* Debug build only: the per-class counts move under refs_lock together with
+ * refcount, so nfs4_session_refs_check (which takes the same lock) always sees
+ * a state in which every get and put is either entirely done or not started.
+ * Without the lock the two atomics could be read between a get's two stores,
+ * and equality could only be asserted off by the number of in-flight calls.
+ * Lock order: table lock, then refs_lock; refs_lock is never held while taking
+ * any other lock. */
+static inline void
+nfs4_session_refs_lock(struct nfs4_session *session)
 {
-    atomic_fetch_add_explicit(&session->refcount, 1, memory_order_acq_rel);
-} /* nfs4_session_get */
+    while (atomic_exchange_explicit(&session->refs_lock, 1,
+                                    memory_order_acquire)) {
+    }
+} /* nfs4_session_refs_lock */
+
+static inline void
+nfs4_session_refs_unlock(struct nfs4_session *session)
+{
+    atomic_store_explicit(&session->refs_lock, 0, memory_order_release);
+} /* nfs4_session_refs_unlock */
+
+static int64_t
+nfs4_session_refs_sum(const struct nfs4_session *session)
+{
+    int64_t sum = 0;
+    int     k;
+
+    for (k = 0; k < NFS4_REF_NKINDS; k++) {
+        sum += session->refs_by_kind[k];
+    }
+    return sum;
+} /* nfs4_session_refs_sum */
+
+/* What is asserted, and why that much:
+ *
+ *   refcount == sum of the class counts           (exact, not off-by-N)
+ *   class TABLE == 1
+ *
+ * Both hold at any instant outside refs_lock, for any thread, so the callers
+ * (retire_locked entry, the RECLAIMABLE cleanup) need no quiescence.  The
+ * TABLE count is 1 from create until the reclaim cleanup (or shutdown) puts it,
+ * and both callers run before that put.
+ *
+ * NOT asserted: any other class's count (they legitimately vary with load), and
+ * that a leaked ref is ever dropped -- a get and put that are both skipped
+ * leave refcount and the counts equal; that is a leak, found by LeakSanitizer
+ * or by the session never being freed, not by this check. */
+void
+nfs4_session_refs_check(
+    const struct nfs4_session *session,
+    const char                *where)
+{
+    struct nfs4_session *s = (struct nfs4_session *) session;
+    uint32_t             rc;
+    int64_t              sum;
+    int32_t              table;
+
+    nfs4_session_refs_lock(s);
+    rc    = atomic_load_explicit(&s->refcount, memory_order_acquire);
+    sum   = nfs4_session_refs_sum(s);
+    table = s->refs_by_kind[NFS4_REF_TABLE];
+    nfs4_session_refs_unlock(s);
+
+    chimera_nfs_abort_if((int64_t) rc != sum,
+                         "%s: session %p refcount %u != sum of holder classes "
+                         "%lld (table %d conn %d req_session %d req_replay %d "
+                         "req_admitted %d caller %d cb_chan %d cb_queue %d "
+                         "rc_ctx %d): an unclassified or misclassified "
+                         "get/put", where, (void *) s, rc, (long long) sum,
+                         s->refs_by_kind[NFS4_REF_TABLE],
+                         s->refs_by_kind[NFS4_REF_CONN],
+                         s->refs_by_kind[NFS4_REF_REQ_SESSION],
+                         s->refs_by_kind[NFS4_REF_REQ_REPLAY],
+                         s->refs_by_kind[NFS4_REF_REQ_ADMITTED],
+                         s->refs_by_kind[NFS4_REF_CALLER],
+                         s->refs_by_kind[NFS4_REF_CB_CHAN],
+                         s->refs_by_kind[NFS4_REF_CB_QUEUE],
+                         s->refs_by_kind[NFS4_REF_RC_CTX]);
+    chimera_nfs_abort_if(table != 1,
+                         "%s: session %p table refs %d, expected 1",
+                         where, (void *) s, table);
+} /* nfs4_session_refs_check */
+
+#endif /* ifndef NDEBUG */
 
 void
-nfs4_session_put(struct nfs4_session *session)
+nfs4_session_get_for(
+    struct nfs4_session       *session,
+    enum nfs4_session_ref_kind kind)
+{
+#ifndef NDEBUG
+    chimera_nfs_abort_if((unsigned) kind >= NFS4_REF_NKINDS,
+                         "nfs4_session_get_for: bad ref kind %d", (int) kind);
+    nfs4_session_refs_lock(session);
+    session->refs_by_kind[kind]++;
+#else  /* ifndef NDEBUG */
+    (void) kind;
+#endif /* ifndef NDEBUG */
+    atomic_fetch_add_explicit(&session->refcount, 1, memory_order_acq_rel);
+#ifndef NDEBUG
+    nfs4_session_refs_unlock(session);
+#endif /* ifndef NDEBUG */
+} /* nfs4_session_get_for */
+
+void
+nfs4_session_put_for(
+    struct nfs4_session       *session,
+    enum nfs4_session_ref_kind kind)
 {
     uint32_t prev;
+
+#ifndef NDEBUG
+    chimera_nfs_abort_if((unsigned) kind >= NFS4_REF_NKINDS,
+                         "nfs4_session_put_for: bad ref kind %d", (int) kind);
+    nfs4_session_refs_lock(session);
+    chimera_nfs_abort_if(session->refs_by_kind[kind] <= 0,
+                         "nfs4_session_put_for: session %p holds no ref of "
+                         "class %d (misclassified put)", (void *) session,
+                         (int) kind);
+    session->refs_by_kind[kind]--;
+#else  /* ifndef NDEBUG */
+    (void) kind;
+#endif /* ifndef NDEBUG */
 
     prev = atomic_fetch_sub_explicit(&session->refcount, 1,
                                      memory_order_acq_rel);
@@ -1759,6 +2339,16 @@ nfs4_session_put(struct nfs4_session *session)
     chimera_nfs_abort_if(prev == 0,
                          "nfs4_session_put: refcount underflow on session %p",
                          session);
+
+#ifndef NDEBUG
+    /* The free point: asserted exactly here because nothing else can reach
+     * the session now.  The last put leaves no class holding a ref. */
+    chimera_nfs_abort_if(prev == 1 && nfs4_session_refs_sum(session) != 0,
+                         "nfs4_session_put_for: session %p freed with %lld "
+                         "classified ref(s) outstanding", (void *) session,
+                         (long long) nfs4_session_refs_sum(session));
+    nfs4_session_refs_unlock(session);
+#endif /* ifndef NDEBUG */
 
     if (prev == 1) {
         /* Last ref -- safe to tear down. */
@@ -1771,18 +2361,565 @@ nfs4_session_put(struct nfs4_session *session)
             session->replay_slots = NULL;
         }
         nfs_client_put(session->client_unified);
+        if (session->nfs4_session_table) {
+            atomic_fetch_sub_explicit(
+                &session->nfs4_session_table->nfs4_ct_state_count[
+                    atomic_load_explicit(&session->state,
+                                         memory_order_relaxed)],
+                1, memory_order_relaxed);
+        }
         session->magic = 0;
         free(session);
     }
-} /* nfs4_session_put */
+} /* nfs4_session_put_for */
+
+void
+nfs4_request_set_session(
+    struct nfs_request  *req,
+    struct nfs4_session *session)
+{
+    struct nfs4_session *old = req->session;
+
+    if (session == old) {
+        return;
+    }
+
+    /* Get before put so a session is never briefly unreferenced. */
+    if (session) {
+        nfs4_session_get_for(session, NFS4_REF_REQ_SESSION);
+    }
+
+    req->session = session;
+
+    if (old) {
+        nfs4_session_put_for(old, NFS4_REF_REQ_SESSION);
+    }
+
+    chimera_nfs_abort_if(session && atomic_load_explicit(&session->refcount,
+                                                         memory_order_relaxed) < 1,
+                         "nfs4_request_set_session: session %p has no refs",
+                         session);
+} /* nfs4_request_set_session */
+
+/* Session cleanup: runs once per session, outside every lock, after which no
+ * compound is admitted and none can be (admitted == 0 and state is past
+ * RETIRING).  The thread that wins the RETIRING->RECLAIMABLE CAS decides who
+ * runs it: the last unadmit (or back-out) runs it directly; a retirer that wins
+ * only parks the session on nfs4_ct_reclaim, and the cleanup then runs on
+ * whichever thread drains that list (DESTROY_SESSION, the lease sweep, or
+ * shutdown with a NULL thread).  It does three things:
+ *
+ *   1. Deletes a persistent session's KV record and reply entries.  Only
+ *      writes issued before the retire can still be in flight, because
+ *      nfs4_session_may_cache refuses new ones once the session leaves ACTIVE;
+ *      the delete is issued after them, but those writes are asynchronous, so
+ *      one may still land after the delete and leaves an orphaned reply key in
+ *      the store.
+ *   2. Queues the callback cleanup to the backchannel owner thread.
+ *   3. Drops the table's reference.  The cleanup holds that reference until
+ *      now, so the session cannot be freed under it.
+ *
+ * thread is the calling server thread; NULL only for unit tests and shutdown,
+ * where there is no VFS thread or callback thread to use, and 1 and 2 are
+ * skipped. */
+static void
+nfs4_session_reclaim_cleanup(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *session)
+{
+    /* RECLAIMABLE: the table's reference is still held and no admission can
+     * add one; see nfs4_session_refs_check for what is compared. */
+    nfs4_session_refs_check(session, "nfs4_session_reclaim_cleanup");
+
+    if (thread) {
+        struct chimera_server_nfs_shared *shared = thread->shared;
+
+        if (session->nfs4_session_persist && shared->nfs4_recovery.nfs4_drc) {
+            nfs4_drc_forget_session(thread->vfs_thread,
+                                    session->nfs4_session_id);
+        }
+
+        nfs4_cb_session_retired(thread, session);
+    }
+
+    nfs4_session_put_for(session, NFS4_REF_TABLE);
+} /* nfs4_session_reclaim_cleanup */
+
+void
+nfs4_session_reclaim_run(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *list)
+{
+    while (list) {
+        struct nfs4_session *s = list;
+
+        list                         = s->nfs4_session_reclaim_next;
+        s->nfs4_session_reclaim_next = NULL;
+        nfs4_session_reclaim_cleanup(thread, s);
+    }
+} /* nfs4_session_reclaim_run */
+
+/* Bookkeeping for a state move that this thread just made (per-state counts). */
+static void
+nfs4_session_state_moved(
+    struct nfs4_session *session,
+    uint32_t             from,
+    uint32_t             to)
+{
+    struct nfs4_client_table *table = session->nfs4_session_table;
+
+    if (!table) {
+        return;
+    }
+
+    atomic_fetch_sub_explicit(&table->nfs4_ct_state_count[from], 1,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&table->nfs4_ct_state_count[to], 1,
+                              memory_order_relaxed);
+} /* nfs4_session_state_moved */
+
+bool
+nfs4_session_edge_legal(
+    uint32_t from,
+    uint32_t to)
+{
+    return (from == NFS4_SESSION_HYDRATING && to == NFS4_SESSION_ACTIVE) ||
+           (from == NFS4_SESSION_HYDRATING && to == NFS4_SESSION_RETIRING) ||
+           (from == NFS4_SESSION_ACTIVE && to == NFS4_SESSION_RETIRING) ||
+           (from == NFS4_SESSION_RETIRING && to == NFS4_SESSION_RECLAIMABLE);
+} /* nfs4_session_edge_legal */
+
+bool
+nfs4_session_transition(
+    struct nfs4_session *session,
+    uint32_t             to)
+{
+    uint32_t cur = atomic_load_explicit(&session->state, memory_order_seq_cst);
+
+    for (;;) {
+        if (cur >= to) {
+            /* Already there or beyond: a repeat is a no-op. */
+            return false;
+        }
+        chimera_nfs_abort_if(!nfs4_session_edge_legal(cur, to),
+                             "nfs4 session illegal state edge %u->%u",
+                             cur, to);
+        if (atomic_compare_exchange_strong_explicit(&session->state, &cur, to,
+                                                    memory_order_seq_cst,
+                                                    memory_order_seq_cst)) {
+            nfs4_session_state_moved(session, cur, to);
+            return true;
+        }
+    }
+} /* nfs4_session_transition */
+
+void
+nfs4_session_set_active(struct nfs4_session *session)
+{
+    nfs4_session_transition(session, NFS4_SESSION_ACTIVE);
+} /* nfs4_session_set_active */
+
+bool
+nfs4_session_retire(struct nfs4_session *session)
+{
+    return nfs4_session_transition(session, NFS4_SESSION_RETIRING);
+} /* nfs4_session_retire */
+
+bool
+nfs4_session_set_reclaimable(struct nfs4_session *session)
+{
+    return nfs4_session_transition(session, NFS4_SESSION_RECLAIMABLE);
+} /* nfs4_session_set_reclaimable */
+
+/* Caller holds table->nfs4_ct_lock. */
+static void
+nfs4_session_retiring_link_locked(
+    struct nfs4_client_table *table,
+    struct nfs4_session      *session)
+{
+    session->nfs4_session_retiring_prev = NULL;
+    session->nfs4_session_retiring_next = table->nfs4_ct_retiring;
+    if (table->nfs4_ct_retiring) {
+        table->nfs4_ct_retiring->nfs4_session_retiring_prev = session;
+    }
+    table->nfs4_ct_retiring                 = session;
+    session->nfs4_session_retiring_listed   = true;
+    session->nfs4_session_retiring_since_ns = nfs_lease_now_ns();
+    session->nfs4_session_retiring_warned   = false;
+} /* nfs4_session_retiring_link_locked */
+
+/* Caller holds table->nfs4_ct_lock.  No-op if not linked. */
+static void
+nfs4_session_retiring_unlink_locked(
+    struct nfs4_client_table *table,
+    struct nfs4_session      *session)
+{
+    if (!session->nfs4_session_retiring_listed) {
+        return;
+    }
+    if (session->nfs4_session_retiring_prev) {
+        session->nfs4_session_retiring_prev->nfs4_session_retiring_next =
+            session->nfs4_session_retiring_next;
+    } else {
+        table->nfs4_ct_retiring = session->nfs4_session_retiring_next;
+    }
+    if (session->nfs4_session_retiring_next) {
+        session->nfs4_session_retiring_next->nfs4_session_retiring_prev =
+            session->nfs4_session_retiring_prev;
+    }
+    session->nfs4_session_retiring_prev   = NULL;
+    session->nfs4_session_retiring_next   = NULL;
+    session->nfs4_session_retiring_listed = false;
+} /* nfs4_session_retiring_unlink_locked */
+
+/* The one table of state names: the state report reads the name, the by-state
+ * gauge the label (lower case, like every other metric label). */
+static const struct {
+    const char *name;
+    const char *label;
+} nfs4_session_state_names[NFS4_SESSION_NSTATES] = {
+    [NFS4_SESSION_HYDRATING] =   {
+        "HYDRATING", "hydrating"
+    },
+    [NFS4_SESSION_ACTIVE] =      {
+        "ACTIVE", "active"
+    },
+    [NFS4_SESSION_RETIRING] =    {
+        "RETIRING", "retiring"
+    },
+    [NFS4_SESSION_RECLAIMABLE] = {
+        "RECLAIMABLE", "reclaimable"
+    },
+};
+
+const char *
+nfs4_session_state_name(uint32_t state)
+{
+    if (state >= NFS4_SESSION_NSTATES) {
+        return "UNKNOWN";
+    }
+    return nfs4_session_state_names[state].name;
+} /* nfs4_session_state_name */
+
+const char *
+nfs4_session_state_label(uint32_t state)
+{
+    if (state >= NFS4_SESSION_NSTATES) {
+        return "unknown";
+    }
+    return nfs4_session_state_names[state].label;
+} /* nfs4_session_state_label */
+
+int
+nfs4_session_retiring_stuck_check_locked(
+    struct nfs4_client_table *table,
+    uint64_t                  now_ns,
+    uint64_t                  limit_ns)
+{
+    struct nfs4_session *cur;
+    int                  n = 0;
+
+    for (cur = table->nfs4_ct_retiring; cur;
+         cur = cur->nfs4_session_retiring_next) {
+        if (!cur->nfs4_session_retiring_warned &&
+            now_ns > cur->nfs4_session_retiring_since_ns &&
+            now_ns - cur->nfs4_session_retiring_since_ns > limit_ns) {
+            char id[80];
+
+            cur->nfs4_session_retiring_warned = true;
+            chimera_uuid_unparse(cur->nfs4_session_id, id);
+            chimera_nfs_error("NFS4 session %s has been RETIRING for %llu s "
+                              "with %u admitted compound(s): it pins its "
+                              "records and the table's reference until they "
+                              "finish", id,
+                              (unsigned long long) ((now_ns -
+                                                     cur->nfs4_session_retiring_since_ns) /
+                                                    1000000000ULL),
+                              atomic_load_explicit(&cur->admitted,
+                                                   memory_order_relaxed));
+            n++;
+        }
+    }
+
+    return n;
+} /* nfs4_session_retiring_stuck_check_locked */
+
+bool
+nfs4_session_is_draining(
+    struct nfs4_client_table *table,
+    const uint8_t            *sessionid)
+{
+    struct nfs4_session *cur;
+    bool                 found = false;
+
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+
+    for (cur = table->nfs4_ct_retiring; cur && !found;
+         cur = cur->nfs4_session_retiring_next) {
+        found = memcmp(cur->nfs4_session_id, sessionid,
+                       NFS4_SESSIONID_SIZE) == 0;
+    }
+
+    for (cur = table->nfs4_ct_reclaim; cur && !found;
+         cur = cur->nfs4_session_reclaim_next) {
+        found = memcmp(cur->nfs4_session_id, sessionid,
+                       NFS4_SESSIONID_SIZE) == 0;
+    }
+
+    evpl_mutex_unlock(&table->nfs4_ct_lock);
+
+    return found;
+} /* nfs4_session_is_draining */
+
+int
+nfs4_session_report_lookup(
+    struct nfs4_client_table *table,
+    const uint8_t            *sessionid,
+    const char              **state,
+    uint32_t                 *admitted)
+{
+    struct nfs4_session *session = NULL, *cur;
+    int                  rc = -1;
+
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+
+    HASH_FIND(nfs4_session_hh, table->nfs4_ct_sessions,
+              sessionid, NFS4_SESSIONID_SIZE, session);
+
+    if (!session) {
+        for (cur = table->nfs4_ct_retiring; cur;
+             cur = cur->nfs4_session_retiring_next) {
+            if (memcmp(cur->nfs4_session_id, sessionid,
+                       NFS4_SESSIONID_SIZE) == 0) {
+                session = cur;
+                break;
+            }
+        }
+    }
+
+    if (session) {
+        *state    = nfs4_session_state_name(nfs4_session_state(session));
+        *admitted = atomic_load_explicit(&session->admitted,
+                                         memory_order_relaxed);
+        rc = 0;
+    }
+
+    evpl_mutex_unlock(&table->nfs4_ct_lock);
+
+    return rc;
+} /* nfs4_session_report_lookup */
+
+/* The admitted count has just reached zero.  If the session is RETIRING, move
+ * it to RECLAIMABLE; the winner of the CAS owns the cleanup.  seq_cst load
+ * pairs with the retirer's seq_cst CAS (see nfs4_session.h).  Runs on a
+ * request or SEQUENCE thread, never under the table lock. */
+static void
+nfs4_session_admitted_zero(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *session)
+{
+    if (nfs4_session_state(session) == NFS4_SESSION_RETIRING &&
+        nfs4_session_set_reclaimable(session)) {
+        struct nfs4_client_table *table = session->nfs4_session_table;
+
+        /* Off the retiring list before the cleanup drops the table's
+         * reference.  The retirer holds the table lock from its state switch
+         * to its link, so the link is there to find. */
+        if (table) {
+            evpl_mutex_lock(&table->nfs4_ct_lock);
+            nfs4_session_retiring_unlink_locked(table, session);
+            evpl_mutex_unlock(&table->nfs4_ct_lock);
+        }
+
+        nfs4_session_reclaim_cleanup(thread, session);
+    }
+} /* nfs4_session_admitted_zero */
+
+/* Caller holds table->nfs4_ct_lock.  Retirement (DESTROY_SESSION, lease expiry,
+ * client fence, supersede, reap).  Under the lock this only: unhashes, moves
+ * the state to RETIRING (CAS: a second retire of the same session cannot get
+ * here, it is no longer hashed), and, when nothing is admitted, moves it on to
+ * RECLAIMABLE and parks it on the reclaim list for its cleanup.  Nothing that
+ * can block runs here, and nothing waits for admitted work: with work admitted
+ * the last unadmit moves it and cleans up.
+ *
+ * Retire/last-unadmit race: the state CAS comes first, then the seq_cst read of
+ * admitted.  Either that read sees the admitted compound (the unadmit will see
+ * RETIRING and own the move) or it sees zero.  If both this thread and a
+ * concurrent unadmit/back-out reach the RECLAIMABLE CAS, exactly one wins; the
+ * winner here parks the session, the winner there runs the cleanup directly.
+ * The table's reference travels with whichever one wins. */
+static void
+nfs4_session_retire_locked(
+    struct nfs4_client_table *table,
+    struct nfs4_session      *session)
+{
+    uint32_t admitted;
+    uint8_t  session_id[NFS4_SESSIONID_SIZE];
+
+    /* The session is still hashed, so the table's ref is held; the check takes
+     * the session's get/put lock, so it is exact against concurrent request,
+     * conn and callback gets and puts (see nfs4_session_refs_check). */
+    nfs4_session_refs_check(session, "nfs4_session_retire_locked");
+
+    /* Copy the id first: once admitted is read as nonzero the table reference
+     * belongs to whichever thread reaches zero and frees the session, and this
+     * thread may hold no reference of its own.  Linking it below is still
+     * safe: whoever reaches zero must take the table lock, which this thread
+     * holds, to unlink before it drops the table reference. */
+    memcpy(session_id, session->nfs4_session_id, sizeof(session_id));
+
+    chimera_nfs_abort_if(!table->nfs4_ct_sessions,
+                         "nfs4_session_retire_locked: session %p is hashed "
+                         "but the session table is empty", session);
+
+    HASH_DELETE(nfs4_session_hh, table->nfs4_ct_sessions, session);
+
+    chimera_nfs_abort_if(!nfs4_session_retire(session),
+                         "nfs4_session_retire_locked: hashed session %p "
+                         "was already retired", session);
+
+    admitted = atomic_load_explicit(&session->admitted, memory_order_seq_cst);
+
+    if (admitted > 0) {
+        char session_id_str[80];
+
+        nfs4_session_retiring_link_locked(table, session);
+
+        chimera_uuid_unparse(session_id, session_id_str);
+        chimera_nfs_info("NFS4 Retiring session %s with %u admitted compounds",
+                         session_id_str, admitted);
+        return;
+    }
+
+    if (nfs4_session_set_reclaimable(session)) {
+        nfs4_session_retiring_unlink_locked(table, session);
+        session->nfs4_session_reclaim_next = table->nfs4_ct_reclaim;
+        table->nfs4_ct_reclaim             = session;
+    }
+} /* nfs4_session_retire_locked */
+
+nfsstat4
+nfs4_session_admit(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *session)
+{
+    uint32_t state;
+
+    /* Increment first, then look at state: see the contract in nfs4_session.h.
+     * Swapping these two (check, then increment) lets a retire slip between
+     * them. */
+    atomic_fetch_add_explicit(&session->admitted, 1, memory_order_seq_cst);
+    state = atomic_load_explicit(&session->state, memory_order_seq_cst);
+
+    if (state == NFS4_SESSION_ACTIVE) {
+        return NFS4_OK;
+    }
+
+    /* Back out.  This may be the decrement that brings a RETIRING session to
+     * zero admitted work, in which case it owns the RECLAIMABLE move. */
+    if (atomic_fetch_sub_explicit(&session->admitted, 1,
+                                  memory_order_seq_cst) == 1) {
+        nfs4_session_admitted_zero(thread, session);
+    }
+
+    return state == NFS4_SESSION_HYDRATING ? NFS4ERR_DELAY : NFS4ERR_BADSESSION;
+} /* nfs4_session_admit */
+
+void
+nfs4_session_unadmit(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *session)
+{
+    uint32_t prev;
+
+    prev = atomic_fetch_sub_explicit(&session->admitted, 1,
+                                     memory_order_seq_cst);
+    chimera_nfs_abort_if(prev == 0,
+                         "nfs4_session_unadmit: admitted underflow on %p",
+                         session);
+
+    if (prev == 1) {
+        nfs4_session_admitted_zero(thread, session);
+    }
+} /* nfs4_session_unadmit */
+
+nfsstat4
+nfs4_request_admit(
+    struct nfs_request  *req,
+    struct nfs4_session *session)
+{
+    nfsstat4 status;
+
+    chimera_nfs_abort_if(req->admitted_session,
+                         "nfs4_request_admit: request already admitted");
+
+    status = nfs4_session_admit(req->thread, session);
+
+    if (status == NFS4_OK) {
+        /* The request's own reference keeps the session valid until the
+         * matching unadmit, which runs before this reference is dropped. */
+        nfs4_session_get_for(session, NFS4_REF_REQ_ADMITTED);
+        req->admitted_session = session;
+    }
+
+    return status;
+} /* nfs4_request_admit */
+
+void
+nfs4_request_release_sessions(struct nfs_request *req)
+{
+    struct nfs4_session              *session        = req->session;
+    struct nfs4_session              *replay_session = req->replay_session;
+    struct nfs4_session              *admitted       = req->admitted_session;
+    struct chimera_server_nfs_thread *thread         = req->thread;
+
+    req->session          = NULL;
+    req->replay_session   = NULL;
+    req->admitted_session = NULL;
+
+    /* Unadmit first, while the references (the request's own on the admitted
+     * session included) are still held.  This is the single point every
+     * request exit reaches (normal completion, early frees, replay from the
+     * cache, shutdown release of a parked compound), so each admission is
+     * undone exactly once.  Runs on the request's connection thread; the
+     * count it drops may reach zero here, which is the last-unadmit path of
+     * a RETIRING session. */
+    if (admitted) {
+        nfs4_session_unadmit(thread, admitted);
+        nfs4_session_put_for(admitted, NFS4_REF_REQ_ADMITTED);
+    }
+
+    if (session) {
+        nfs4_session_put_for(session, NFS4_REF_REQ_SESSION);
+    }
+
+    if (replay_session) {
+        nfs4_session_put_for(replay_session, NFS4_REF_REQ_REPLAY);
+    }
+} /* nfs4_request_release_sessions */
+
+void
+nfs4_session_assert_conn_thread(
+    const struct chimera_server_nfs_thread *thread,
+    const struct evpl_rpc2_conn            *conn,
+    const char                             *where)
+{
+    chimera_nfs_abort_if(conn->thread != thread->rpc2_thread,
+                         "%s: conn %p belongs to rpc2 thread %p, called on %p",
+                         where, conn, conn->thread, thread->rpc2_thread);
+} /* nfs4_session_assert_conn_thread */
 
 void
 nfs4_session_bind_conn(
-    struct evpl_rpc2_conn *conn,
-    struct nfs4_session   *session)
+    struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn            *conn,
+    struct nfs4_session              *session)
 {
     void    *existing;
     uint32_t magic = 0;
+
+    nfs4_session_assert_conn_thread(thread, conn, "nfs4_session_bind_conn");
 
     existing = evpl_rpc2_conn_get_private_data(conn);
 
@@ -1807,7 +2944,7 @@ nfs4_session_bind_conn(
                 session->nfs4_session_conn_rebound = true;
             }
         }
-        nfs4_session_put((struct nfs4_session *) existing);
+        nfs4_session_put_for((struct nfs4_session *) existing, NFS4_REF_CONN);
     } else if (magic == NLM_CLIENT_MAGIC) {
         /* NLM and NFS4 should never share a conn (different ports). */
         chimera_nfs_abort(
@@ -1815,18 +2952,21 @@ nfs4_session_bind_conn(
             conn);
     }
 
-    nfs4_session_get(session);
+    nfs4_session_get_for(session, NFS4_REF_CONN);
     evpl_rpc2_conn_set_private_data(conn, session);
 } /* nfs4_session_bind_conn */
 
 void
 nfs4_session_unbind_conn(
-    struct nfs4_client_table *table,
-    struct evpl_rpc2_conn    *conn)
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_client_table         *table,
+    struct evpl_rpc2_conn            *conn)
 {
     void                *existing;
     uint32_t             magic = 0;
     struct nfs4_session *session;
+
+    nfs4_session_assert_conn_thread(thread, conn, "nfs4_session_unbind_conn");
 
     existing = evpl_rpc2_conn_get_private_data(conn);
 
@@ -1871,7 +3011,7 @@ nfs4_session_unbind_conn(
         evpl_mutex_unlock(&table->nfs4_ct_lock);
     }
     evpl_rpc2_conn_set_private_data(conn, NULL);
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CONN);
 } /* nfs4_session_unbind_conn */
 
 /*
@@ -2049,6 +3189,25 @@ nfs4_replay_principal_digest(const struct nfs_request *req)
     return h;
 } /* nfs4_replay_principal_digest */
 
+/* The request owns its own reference on the session whose slot it holds, so
+ * the slot's session outlives the request even if req->session moves on
+ * (CREATE_SESSION mid-compound) or the session is destroyed.  Dropped in
+ * nfs4_request_release_sessions. */
+static void
+nfs4_replay_take_session(
+    struct nfs_request  *req,
+    struct nfs4_session *session)
+{
+    struct nfs4_session *old = req->replay_session;
+
+    nfs4_session_get_for(session, NFS4_REF_REQ_REPLAY);
+    req->replay_session = session;
+
+    if (old) {
+        nfs4_session_put_for(old, NFS4_REF_REQ_REPLAY);
+    }
+} /* nfs4_replay_take_session */
+
 nfsstat4
 nfs4_replay_slot_acquire(
     struct nfs4_session *session,
@@ -2095,8 +3254,8 @@ nfs4_replay_slot_acquire(
                     memory_order_acq_rel, memory_order_acquire)) {
                 continue;  /* lost the race; re-read and re-evaluate */
             }
-            req->replay_slot        = slot;
-            req->replay_session     = session;
+            req->replay_slot = slot;
+            nfs4_replay_take_session(req, session);
             req->replay_slot_id     = slotid;
             req->replay_action      = NFS4_REPLAY_ACTION_NEW;
             slot->in_progress_since = nfs4_slot_now();
@@ -2138,8 +3297,8 @@ nfs4_replay_slot_acquire(
                                               slotid, cseq);
                     }
                 }
-                req->replay_slot        = slot;
-                req->replay_session     = session;
+                req->replay_slot = slot;
+                nfs4_replay_take_session(req, session);
                 req->replay_slot_id     = slotid;
                 req->replay_action      = NFS4_REPLAY_ACTION_NEW;
                 slot->in_progress_since = nfs4_slot_now();
@@ -2196,8 +3355,8 @@ nfs4_replay_slot_acquire(
                             memory_order_acq_rel, memory_order_acquire)) {
                         continue;  /* lost the race; re-read and re-evaluate */
                     }
-                    req->replay_slot        = slot;
-                    req->replay_session     = session;
+                    req->replay_slot = slot;
+                    nfs4_replay_take_session(req, session);
                     req->replay_slot_id     = slotid;
                     req->replay_action      = NFS4_REPLAY_ACTION_FROM_CACHE;
                     *out_is_replay          = true;
@@ -2237,8 +3396,7 @@ nfs4_replay_slot_acquire(
              * RESYNCING, which every other reader treats as in progress (the
              * catch-all branch below).
              */
-            if (atomic_load_explicit(&session->replay_hydrating,
-                                     memory_order_acquire)) {
+            if (nfs4_session_is_hydrating(session)) {
                 /* While the reply scan is still running, the record for this
                  * very request may still be on its way; answering DELAY (what
                  * the hydrate already answers at SEQUENCE while the session
@@ -2343,10 +3501,10 @@ nfs4_replay_slot_finalize(struct nfs_request *req)
     /* NB: at this point req->encoding has already been freed inside
      * send_reply_NFSPROC4_COMPOUND -- do not dereference it. */
 
-    /* If the session has been destroyed under us, the slot table may
-     * still be valid (it lives until the last conn ref is dropped) but
-     * caching the reply is pointless. */
-    if (atomic_load_explicit(&session->destroyed, memory_order_acquire)) {
+    /* Cache and persist only while the session is ACTIVE
+     * (nfs4_session_may_cache).  A retired session is never replayed, and a
+     * write now could land after its records are deleted. */
+    if (!nfs4_session_may_cache(session)) {
         req->replay_slot = NULL;
         return;
     }
@@ -2368,8 +3526,9 @@ nfs4_replay_slot_finalize(struct nfs_request *req)
          * to an async put; the in-memory slot stays authoritative for
          * retransmit detection.  A returning client's hydrate reloads these
          * (nfs4_drc_session_hydrate).  nfs4_session_persist is only set when
-         * nfs4_drc is enabled.  Done while the slot is still IN_PROGRESS: once
-         * it is published, a seqid+1 may free the bytes and reads `persisted`. */
+         * server.protocols.nfs.versions.4.drc is enabled.  Done while the slot
+         * is still IN_PROGRESS: once it is published, a seqid+1 may free the
+         * bytes and reads `persisted`. */
         if (new_state == NFS4_SLOT_CACHED && session->nfs4_session_persist &&
             req->thread) {
             nfs4_drc_persist_reply(req->thread->vfs_thread, session,

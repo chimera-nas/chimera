@@ -93,9 +93,11 @@ fuse_test_start() {
     cat > "$CFG" <<EOF
 {
     "server": {
-        "fuse_enabled": true,
         "threads": 2,
-        "metrics_port": 0
+        "metrics_port": 0,
+        "protocols": {
+            "fuse": { "enabled": true }
+        }
     },
     $filesystems_json
     "mounts": {

@@ -395,6 +395,38 @@ static const uint8_t wire_kerberos_again[] = {
     0x60, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
 };
 
+/* negTokenInit, mechTypes [NEGOEX, KRB5, NTLMSSP], opaque mechToken: a
+ * client whose optimistic mechanism is NEGOEX and which can also do Kerberos
+ * and NTLM. */
+static const uint8_t wire_negoex_first_with_kerberos[] = {
+    0x60, 0x3b,
+    0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02,
+    0xa0, 0x31,
+    0x30, 0x2f,
+    0xa0, 0x25,
+    0x30, 0x23,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x1e,
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+    0xa2, 0x06,
+    0x04, 0x04, 0xde, 0xad, 0xbe, 0xef,
+};
+
+/* negTokenInit, mechTypes [NEGOEX, NTLMSSP], opaque mechToken: NEGOEX
+ * first from a client that cannot do Kerberos. */
+static const uint8_t wire_negoex_first[] = {
+    0x60, 0x30,
+    0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02,
+    0xa0, 0x26,
+    0x30, 0x24,
+    0xa0, 0x1a,
+    0x30, 0x18,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x1e,
+    0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0a,
+    0xa2, 0x06,
+    0x04, 0x04, 0xde, 0xad, 0xbe, 0xef,
+};
+
 /* The steering reply: negTokenResp { accept-incomplete, supportedMech NTLMSSP }. */
 static const uint8_t wire_ntlmssp_hint[] = {
     0xa1, 0x15,
@@ -850,13 +882,50 @@ run_ntlm_tests(void)
 
 static char kerberos_auth_args[512];
 
+/* The smbclient arguments for a Kerberos logon as the realm's test user,
+ * under the given --use-kerberos policy.  Returns 1 when the policy takes
+ * effect.  It does only in the password form: --use-krb5-ccache enforces
+ * --use-kerberos=required, so the two forms without a password log on as
+ * "required" whatever was asked, and return 0 for any other policy.
+ *
+ * Samba 4.23+ ships a private Heimdal that cannot read credential caches
+ * created by the system MIT kinit.  When a password is available
+ * (KRB_PASSWORD), pass it directly so smbclient's bundled Heimdal acquires
+ * its own ticket from the KDC.  Fall back to ccache-only for environments
+ * without a password. */
+static int
+kerberos_format_args(
+    char       *args,
+    size_t      args_size,
+    const char *policy)
+{
+    const char *ccache    = getenv("KRB5CCNAME");
+    const char *krb_user  = getenv("KRB_USER");
+    const char *krb_realm = getenv("KRB_REALM");
+    const char *krb_pass  = getenv("KRB_PASSWORD");
+
+    if (krb_user && krb_realm && krb_pass) {
+        snprintf(args, args_size, "--use-kerberos=%s -U %s@%s%%%s",
+                 policy, krb_user, krb_realm, krb_pass);
+        return 1;
+    }
+
+    if (krb_user && krb_realm) {
+        snprintf(args, args_size,
+                 "--use-kerberos=%s --use-krb5-ccache=%s -U %s@%s -N",
+                 policy, ccache, krb_user, krb_realm);
+    } else {
+        snprintf(args, args_size, "--use-kerberos=%s --use-krb5-ccache=%s -N",
+                 policy, ccache);
+    }
+    return strcmp(policy, "required") == 0;
+} /* kerberos_format_args */
+
 static int
 verify_kerberos_environment(void)
 {
     const char *krb5_config = getenv("KRB5_CONFIG");
     const char *ccache      = getenv("KRB5CCNAME");
-    const char *krb_user    = getenv("KRB_USER");
-    const char *krb_realm   = getenv("KRB_REALM");
 
     if (!krb5_config) {
         fprintf(stderr, "  Skipping Kerberos tests - KRB5_CONFIG not set\n");
@@ -871,30 +940,7 @@ verify_kerberos_environment(void)
     fprintf(stderr, "  KRB5_CONFIG: %s\n", krb5_config);
     fprintf(stderr, "  KRB5CCNAME:  %s\n", ccache);
 
-    /* Samba 4.23+ ships a private Heimdal that cannot read credential
-    * caches created by the system MIT kinit.  When a password is
-    * available (KRB_PASSWORD), pass it directly so smbclient's
-    * bundled Heimdal acquires its own ticket from the KDC.
-    * Fall back to ccache-only for environments without a password. */
-    {
-        const char *krb_pass = getenv("KRB_PASSWORD");
-
-        if (krb_user && krb_realm && krb_pass) {
-            snprintf(kerberos_auth_args, sizeof(kerberos_auth_args),
-                     "--use-kerberos=required -U %s@%s%%%s",
-                     krb_user, krb_realm, krb_pass);
-        } else if (krb_user && krb_realm) {
-            snprintf(kerberos_auth_args, sizeof(kerberos_auth_args),
-                     "--use-kerberos=required"
-                     " --use-krb5-ccache=%s -U %s@%s -N",
-                     ccache, krb_user, krb_realm);
-        } else {
-            snprintf(kerberos_auth_args, sizeof(kerberos_auth_args),
-                     "--use-kerberos=required"
-                     " --use-krb5-ccache=%s -N",
-                     ccache);
-        }
-    }
+    kerberos_format_args(kerberos_auth_args, sizeof(kerberos_auth_args), "required");
 
     return 0;
 } /* verify_kerberos_environment */
@@ -970,6 +1016,99 @@ test_kerberos_file_operations(void)
     return 0;
 } /* test_kerberos_file_operations */
 
+/* --use-kerberos=desired makes smbclient offer NTLMSSP after Kerberos in its
+ * mechTypes list: Kerberos first, NTLMSSP as the fallback.  The token that
+ * negTokenInit carries is still the Kerberos one and must reach GSSAPI: a
+ * server that reads the NTLMSSP OID in the list as "this is NTLM" hands the
+ * AP-REQ to the NTLM parser and fails the leg.
+ *
+ * A pass means the Kerberos leg was accepted only while nothing else can log
+ * the user on, so the test runs only where that holds.  The realm's test
+ * user is not a built-in account, which rules out smbclient's own NTLM
+ * fallback unless winbind knows the user; and smbclient named a user, so it
+ * does not retry anonymously.  Without the password form of the arguments
+ * the client does not offer NTLMSSP at all. */
+static int
+test_kerberos_desired_logon(struct test_env *env)
+{
+    char args[512];
+    char output[4096];
+    int  rc;
+
+    fprintf(stderr, "\n  Testing Kerberos logon from a client that also offers NTLMSSP...\n");
+
+    if (!kerberos_format_args(args, sizeof(args), "desired")) {
+        fprintf(stderr, "  Skipping - needs KRB_USER, KRB_REALM and KRB_PASSWORD\n");
+        return 0;
+    }
+    if (env->winbind_enabled) {
+        fprintf(stderr, "  Skipping - winbind could log the user on over NTLM\n");
+        return 0;
+    }
+
+    output[0] = '\0';
+    rc        = run_smbclient_with_output(args, "ls", output, sizeof(output));
+    if (rc != 0) {
+        fprintf(stderr, "    smbclient failed:\n%s\n", output);
+        test_fail("Kerberos logon with NTLMSSP also offered");
+        return -1;
+    }
+    test_pass("Kerberos logon with NTLMSSP also offered");
+    return 0;
+} /* test_kerberos_desired_logon */
+
+/* A NEGOEX-first client that offers NTLMSSP is steered to it on a
+ * Kerberos-enabled server too, whether or not its list also offers Kerberos.
+ * When it does, GSSAPI's acceptor would select Kerberos, but RFC 4178 then
+ * requires a mechListMIC exchange, and a client that asked for mutual
+ * authentication ends it with a negTokenResp that carries no mechanism
+ * token.  SESSION_SETUP classifies each leg by its token, finds no mechanism
+ * in that one and refuses it with STATUS_INVALID_PARAMETER.  NTLMSSP is the
+ * mechanism both sides can finish, as it is with Kerberos disabled. */
+static int
+test_spnego_negoex_first_is_steered(
+    const uint8_t *token,
+    size_t         token_len,
+    const char    *list)
+{
+    uint32_t status = 0;
+    uint8_t  sec[128];
+    size_t   sec_len = sizeof(sec);
+    char     name[128];
+    size_t   i;
+
+    fprintf(stderr, "\n  Testing a NEGOEX-first SESSION_SETUP %s is steered to NTLMSSP...\n", list);
+
+    if (wire_first_session_setup_leg(token, token_len, &status, sec, &sec_len, NULL, NULL) < 0) {
+        fprintf(stderr, "    raw SMB2 exchange failed\n");
+        snprintf(name, sizeof(name), "NEGOEX-first leg %s answered on the wire", list);
+        test_fail(name);
+        return -1;
+    }
+
+    snprintf(name, sizeof(name), "NEGOEX-first leg %s gets STATUS_MORE_PROCESSING_REQUIRED", list);
+    if (status != WIRE_STATUS_MORE_PROCESSING_REQUIRED) {
+        fprintf(stderr, "    status 0x%08x, expected STATUS_MORE_PROCESSING_REQUIRED\n", status);
+        test_fail(name);
+        return -1;
+    }
+    test_pass(name);
+
+    snprintf(name, sizeof(name), "NEGOEX-first leg %s is steered to NTLMSSP", list);
+    if (sec_len != sizeof(wire_ntlmssp_hint) ||
+        memcmp(sec, wire_ntlmssp_hint, sec_len) != 0) {
+        fprintf(stderr, "    security buffer (%zu bytes) is not the NTLMSSP steering hint:", sec_len);
+        for (i = 0; i < sec_len; i++) {
+            fprintf(stderr, " %02x", sec[i]);
+        }
+        fprintf(stderr, "\n");
+        test_fail(name);
+        return -1;
+    }
+    test_pass(name);
+    return 0;
+} /* test_spnego_negoex_first_is_steered */
+
 static int
 run_kerberos_tests(struct test_env *env)
 {
@@ -992,6 +1131,18 @@ run_kerberos_tests(struct test_env *env)
         failures++;
     }
     if (test_kerberos_file_operations() < 0) {
+        failures++;
+    }
+    if (test_kerberos_desired_logon(env) < 0) {
+        failures++;
+    }
+    if (test_spnego_negoex_first_is_steered(wire_negoex_first_with_kerberos,
+                                            sizeof(wire_negoex_first_with_kerberos),
+                                            "listing Kerberos") < 0) {
+        failures++;
+    }
+    if (test_spnego_negoex_first_is_steered(wire_negoex_first, sizeof(wire_negoex_first),
+                                            "not listing Kerberos") < 0) {
         failures++;
     }
 
@@ -1809,11 +1960,14 @@ main(
      * covers a missing wrapper variable, but this is the backstop: if the one
      * assertion in run_kerberos_refusal_tests() was itself skipped (e.g.
      * verify_kerberos_environment() still failed), tests_passed stays 0 with
-     * no failures, and that is a vacuous pass, not a PASS. */
+     * no failures, and that is a vacuous pass, not a PASS.  The kerberos mode
+     * has no early skip: run_kerberos_tests() returns without asserting when
+     * the keytab or the client environment is missing, so this is its only
+     * skip path. */
     if ((mode_expects_refusal(mode) || strcmp(mode, "kerberos-ntlm-fallback") == 0 ||
-         strcmp(mode, "kerberos-encrypt") == 0) &&
+         strcmp(mode, "kerberos-encrypt") == 0 || strcmp(mode, "kerberos") == 0) &&
         tests_passed == 0 && failures == 0) {
-        fprintf(stderr, "\nSKIP: refusal mode ran no assertion\n");
+        fprintf(stderr, "\nSKIP: %s mode ran no assertion\n", mode);
         test_cleanup(&env, 1);
         return 77;
     }

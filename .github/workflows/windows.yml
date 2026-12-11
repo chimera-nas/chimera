@@ -95,6 +95,10 @@ jobs:
           ref: ${{ steps.manifest.outputs.baseline }}
           path: _vcpkg
           persist-credentials: false
+      # The bootstrap fetches vcpkg.exe from a GitHub release with one request
+      # and fails on any status but 200.  That request is refused now and then
+      # while a job seconds away is served, so it is tried again here, as the
+      # downloads below are.  This retries a tool download, not a test.
       - name: Select the publisher's toolchain and bootstrap vcpkg
         shell: pwsh
         run: |
@@ -102,8 +106,13 @@ jobs:
           $vs = & $vswhere -latest -products '*' -version $env:VS_VERSION_RANGE -property installationPath
           if ($LASTEXITCODE -ne 0 -or -not $vs) { throw "Visual Studio $env:VS_VERSION_RANGE is required" }
           "VCPKG_VISUAL_STUDIO_PATH=$vs" >> $env:GITHUB_ENV
-          & ./_vcpkg/bootstrap-vcpkg.bat -disableMetrics
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          for ($attempt = 1; ; $attempt++) {
+            & ./_vcpkg/bootstrap-vcpkg.bat -disableMetrics
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 5) { exit $LASTEXITCODE }
+            Write-Warning "vcpkg bootstrap failed (attempt $attempt of 5); retrying in 10 seconds."
+            Start-Sleep -Seconds 10
+          }
       # Ninja drives cl.exe directly rather than through MSBuild, so the job
       # needs what a Developer Command Prompt provides: the environment of the
       # same Visual Studio the prebuilt dependencies were published with,
@@ -128,6 +137,11 @@ jobs:
       # Linux and macOS jobs use; the Visual Studio generators ignore a
       # compiler launcher, which is why this job no longer uses one.  Both are
       # pinned upstream releases, checked like WinFlexBison below.
+      #
+      # The downloads are retried by a loop here, not by Invoke-WebRequest's
+      # -MaximumRetryCount.  GitHub's release host now and then answers 618,
+      # and on that status the built-in retry does not retry: it throws "The
+      # request message was already sent" at once and the job is lost.
       - name: Install ninja and ccache
         shell: pwsh
         run: |
@@ -144,7 +158,16 @@ jobs:
           }
           foreach ($download in $downloads) {
             $archive = Join-Path $env:RUNNER_TEMP (Split-Path $download[0] -Leaf)
-            Invoke-WebRequest $download[0] -OutFile $archive -MaximumRetryCount 5 -RetryIntervalSec 10
+            for ($attempt = 1; ; $attempt++) {
+              try {
+                Invoke-WebRequest $download[0] -OutFile $archive
+                break
+              } catch {
+                if ($attempt -eq 5) { throw }
+                Write-Warning "$($download[0]) failed (attempt $attempt of 5): $($_.Exception.Message)  Retrying in 10 seconds."
+                Start-Sleep -Seconds 10
+              }
+            }
             if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $download[1]) { throw "$archive checksum mismatch" }
             Expand-Archive $archive $tools -Force
           }
@@ -240,7 +263,17 @@ jobs:
         shell: pwsh
         run: |
           $archive = "$env:RUNNER_TEMP/winflexbison.zip"
-          Invoke-WebRequest https://github.com/lexxmark/winflexbison/releases/download/v2.5.25/win_flex_bison-2.5.25.zip -OutFile $archive -MaximumRetryCount 5 -RetryIntervalSec 10
+          $url = 'https://github.com/lexxmark/winflexbison/releases/download/v2.5.25/win_flex_bison-2.5.25.zip'
+          for ($attempt = 1; ; $attempt++) {
+            try {
+              Invoke-WebRequest $url -OutFile $archive
+              break
+            } catch {
+              if ($attempt -eq 5) { throw }
+              Write-Warning "$url failed (attempt $attempt of 5): $($_.Exception.Message)  Retrying in 10 seconds."
+              Start-Sleep -Seconds 10
+            }
+          }
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '8d324b62be33604b2c45ad1dd34ab93d722534448f55a16ca7292de32b6ac135') { throw 'WinFlexBison checksum mismatch' }
           Expand-Archive $archive "$env:RUNNER_TEMP/winflexbison"
       # The same shared caches as the Linux and macOS jobs, one lane per arch

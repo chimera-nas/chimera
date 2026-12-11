@@ -70,11 +70,23 @@ chimera_nfs4_bind_conn_to_session(
         return;
     }
 
-    if (nfs4_drc_session_hydrating(thread, args->bctsa_sessid)) {
-        nfs4_session_put(session);
-        res->bctsr_status = NFS4ERR_DELAY;
-        chimera_nfs4_compound_complete(req, NFS4ERR_DELAY);
-        return;
+    /* Admit before touching the session: a retired session answers BADSESSION
+     * (a late BIND), a hydrating one DELAY, and while this request is admitted
+     * the session cannot be reclaimed, so its cleanup runs when this request is
+     * freed, after the backchannel fields are written below, and reads the
+     * owner this thread recorded. */
+    {
+        nfsstat4 as = nfs4_request_admit(req, session);
+
+        if (as != NFS4_OK) {
+            if (as == NFS4ERR_DELAY) {
+                nfs4_drc_session_hydrate_resume(thread, args->bctsa_sessid);
+            }
+            nfs4_session_put_for(session, NFS4_REF_CALLER);
+            res->bctsr_status = as;
+            chimera_nfs4_compound_complete(req, as);
+            return;
+        }
     }
 
     /* SP4_MACH_CRED: only the bound machine credential may bind a connection
@@ -89,7 +101,7 @@ chimera_nfs4_bind_conn_to_session(
         };
         if (!nfs4_session_mach_cred_ok(&thread->shared->nfs4_shared_clients,
                                        session, &p)) {
-            nfs4_session_put(session);
+            nfs4_session_put_for(session, NFS4_REF_CALLER);
             res->bctsr_status = NFS4ERR_WRONG_CRED;
             chimera_nfs4_compound_complete(req, NFS4ERR_WRONG_CRED);
             return;
@@ -114,7 +126,7 @@ chimera_nfs4_bind_conn_to_session(
             reply_dir = CDFS4_BOTH;
             break;
         default:
-            nfs4_session_put(session);
+            nfs4_session_put_for(session, NFS4_REF_CALLER);
             res->bctsr_status = NFS4ERR_INVAL;
             chimera_nfs4_compound_complete(req, NFS4ERR_INVAL);
             return;
@@ -124,7 +136,7 @@ chimera_nfs4_bind_conn_to_session(
      * unless it is already bound to this session).  This holds a ref before we
      * drop the lookup ref below, mirroring SEQUENCE. */
     if (bind_fore || bind_back) {
-        nfs4_session_bind_conn(req->conn, session);
+        nfs4_session_bind_conn(thread, req->conn, session);
     }
 
     if (bind_back) {
@@ -143,13 +155,13 @@ chimera_nfs4_bind_conn_to_session(
          * dispatcher took from the connection's binding when this COMPOUND
          * arrived: none on a fresh connection, or another session.  Point it
          * at the session just bound, as SEQUENCE does. */
-        req->session = session;
+        nfs4_request_set_session(req, session);
         nfs4_cb_resend_recalls_on_rebind(thread, session->client_unified, req);
     }
 
-    /* Drop the +1 from nfs4_session_lookup; the conn's ref keeps the session
-     * alive for the rest of this compound. */
-    nfs4_session_put(session);
+    /* Drop the +1 from nfs4_session_lookup; the request's own ref keeps the
+     * session alive for the rest of this compound. */
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
 
     res->bctsr_status = NFS4_OK;
     memcpy(res->bctsr_resok4.bctsr_sessid, session->nfs4_session_id,

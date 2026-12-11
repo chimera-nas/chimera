@@ -33,13 +33,26 @@
 #define SMB_ATTR_DISPOSITION        (1ULL << 13)
 #define SMB_ATTR_POSITION           (1ULL << 14)
 
-/* DOS attribute bits a client may set/clear via SET_INFO FileBasicInformation
- * and that the VFS persists.  DIRECTORY/REPARSE/etc. are derived from the
- * inode type, not stored, so they are excluded here. */
-#define SMB_DOS_ATTR_SETTABLE       (SMB2_FILE_ATTRIBUTE_READONLY | \
+/* DOS attribute bits a CREATE's FileAttributes may give the file it creates
+ * or replaces, and that the VFS persists.  DIRECTORY is derived from the
+ * inode type, not stored, and SPARSE_FILE and REPARSE_POINT are stored but
+ * managed through their FSCTLs (see SMB_DOS_ATTR_REPORTABLE), so they are
+ * excluded here.
+ * NOT_CONTENT_INDEXED is excluded as well: a new file does not take it from
+ * the request but from its parent directory (MS-FSA 2.1.5.1.1), which this
+ * server does not inherit, and an overwrite or supersede clears it (MS-FSA
+ * 2.1.5.1.2). */
+#define SMB_DOS_ATTR_CREATABLE      (SMB2_FILE_ATTRIBUTE_READONLY | \
                                      SMB2_FILE_ATTRIBUTE_HIDDEN |   \
                                      SMB2_FILE_ATTRIBUTE_SYSTEM |   \
                                      SMB2_FILE_ATTRIBUTE_ARCHIVE)
+
+/* DOS attribute bits a client may set/clear via SET_INFO FileBasicInformation
+ * and that the VFS persists.  A set replaces these as a whole.  They are the
+ * part of MS-FSA 2.1.5.15.2 ValidSetAttributes this server stores: TEMPORARY
+ * and OFFLINE are in that set too and are not kept. */
+#define SMB_DOS_ATTR_SETTABLE       (SMB_DOS_ATTR_CREATABLE | \
+                                     SMB2_FILE_ATTRIBUTE_NOT_CONTENT_INDEXED)
 
 /* Persisted DOS bits reported back to clients.  SPARSE and REPARSE_POINT are
 * reportable but excluded from SMB_DOS_ATTR_SETTABLE: they are managed through
@@ -115,7 +128,7 @@ struct chimera_smb_fs_attrs {
 
 /*
  * Does this share serve named streams?  Both halves are required: the
- * smb_named_streams knob (the operator's choice) and the serving module's
+ * server.named_streams knob (the operator's choice) and the serving module's
  * CHIMERA_VFS_CAP_NAMED_STREAMS (the backend's ability).  FileStreamInformation
  * and FileFsAttributeInformation test the conjunction here; the stream CREATE
  * path tests the two halves separately, on purpose -- the knob before the base
@@ -216,8 +229,9 @@ chimera_smb_marshal_basic_attrs(
     smb_attr->smb_attributes = 0;
 
     /* DOS attribute bits persisted by the VFS (READONLY, HIDDEN, SYSTEM,
-     * ARCHIVE, SPARSE).  Only honored when the backend reports it actually
-     * stores them; otherwise we fall back to synthesizing from the mode. */
+     * ARCHIVE, NOT_CONTENT_INDEXED, SPARSE, REPARSE_POINT).  Only honored
+     * when the backend reports it actually stores them; otherwise we fall
+     * back to synthesizing from the mode. */
     if (attr->va_set_mask & CHIMERA_VFS_ATTR_DOS_ATTRIBUTES) {
         smb_attr->smb_attributes |= attr->va_dos_attributes & SMB_DOS_ATTR_REPORTABLE;
     }

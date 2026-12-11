@@ -247,14 +247,11 @@ chimera_rest_handle_exports_create(
         const char *s = json_string_value(squash_j);
 
         opts.has_squash = 1;
-        if (s && (strcasecmp(s, "none") == 0 ||
-                  strcasecmp(s, "no_root_squash") == 0)) {
+        if (s && strcasecmp(s, "none") == 0) {
             opts.squash = CHIMERA_NFS_SQUASH_NONE;
-        } else if (s && (strcasecmp(s, "all") == 0 ||
-                         strcasecmp(s, "all_squash") == 0)) {
+        } else if (s && strcasecmp(s, "all") == 0) {
             opts.squash = CHIMERA_NFS_SQUASH_ALL;
-        } else if (s && (strcasecmp(s, "root") == 0 ||
-                         strcasecmp(s, "root_squash") == 0)) {
+        } else if (s && strcasecmp(s, "root") == 0) {
             opts.squash = CHIMERA_NFS_SQUASH_ROOT;
         } else {
             json_decref(root);
@@ -364,7 +361,7 @@ chimera_rest_handle_exports_create(
 
     if (rc == -ENOSPC) {
         chimera_rest_send_error(evpl, request, 409, "Conflict",
-                                "Export limit reached (server nfs_max_exports)");
+                                "Export limit reached (server.protocols.nfs.max_exports)");
         return;
     }
 

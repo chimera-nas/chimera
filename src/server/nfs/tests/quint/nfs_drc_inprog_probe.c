@@ -44,6 +44,7 @@
  */
 
 #include "nfs_drc_mbt_common.h"
+#include "common/rpc2_drain.h"
 #include "prometheus-c.h"
 
 /* How long the server holds a reserved request before executing it. */
@@ -558,7 +559,7 @@ ip_stop_server_first(
     }
     evpl_rpc2_client_disconnect(env->rpc2_thread, env->nfs_conn);
     evpl_rpc2_client_disconnect(env->rpc2_thread, env->mount_conn);
-    evpl_rpc2_thread_destroy(env->rpc2_thread);
+    evpl_rpc2_thread_destroy(env->rpc2_thread, CHIMERA_RPC2_DRAIN_DEADLINE_MS);
     evpl_destroy(env->evpl);
 
     prometheus_metrics_destroy(env->metrics);

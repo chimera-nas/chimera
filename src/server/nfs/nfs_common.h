@@ -123,6 +123,10 @@ typedef void (*nfs4_root_junction_resume_t)(
 struct nfs_request {
     struct chimera_server_nfs_thread *thread;
     struct nfs4_session              *session;
+    /* The session this request is admitted on (nfs4_request_admit), holding
+     * its own reference; NULL when not admitted.  Separate from req->session,
+     * which later operations may repoint. */
+    struct nfs4_session              *admitted_session;
     struct otel_span                  otel;        /* compound (aggregate) span */
     struct otel_span                  op_otel;     /* current op span, child of otel */
     uint8_t                           op_span_active;
@@ -362,6 +366,25 @@ struct nfs4_table_metrics {
     struct prometheus_gauge          *sessions_gauge;
     struct prometheus_gauge_series   *sessions_series;
     struct prometheus_gauge_instance *sessions;
+    /* Sessions by lifecycle state, one series per state (HYDRATING, ACTIVE,
+     * RETIRING, RECLAIMABLE), so a session stuck retiring shows up. */
+    struct prometheus_gauge          *by_state_gauge;
+    struct prometheus_gauge_series   *by_state_series[NFS4_SESSION_NSTATES];
+    struct prometheus_gauge_instance *by_state[NFS4_SESSION_NSTATES];
+};
+
+/* Whether NFSv4 is offered, and the client ID allocator's counters (one
+ * gauge, labelled by stat; see nfs_clientid_metrics_update).  5 plain stats
+ * plus rejected_<status> and failed_<status> for the 6 closed-set statuses. */
+#define NFS4_CLIENTID_METRIC_COUNT 17
+
+struct nfs4_clientid_metrics {
+    struct prometheus_gauge          *offered_gauge;
+    struct prometheus_gauge_series   *offered_series;
+    struct prometheus_gauge_instance *offered;
+    struct prometheus_gauge          *alloc_gauge;
+    struct prometheus_gauge_series   *alloc_series[NFS4_CLIENTID_METRIC_COUNT];
+    struct prometheus_gauge_instance *alloc[NFS4_CLIENTID_METRIC_COUNT];
 };
 
 /* The NFSv4.0 reply cache is keyed per connection; see nfs4_v40_drc.{c,h}.
@@ -370,6 +393,9 @@ struct nfs4_table_metrics {
 
 /* uthash-tracked in-flight 4.1 session hydrate (defined in nfs4_drc.c). */
 struct nfs4_drc_hydra;
+
+struct clientid_allocator;
+struct json_t;
 
 struct chimera_server_nfs_shared {
 
@@ -404,7 +430,8 @@ struct chimera_server_nfs_shared {
     evpl_mutex_t                        exports_lock;
     int                                 num_exports;
     /* Concurrent-export count cap, snapshotted from the server config
-     * (nfs_max_exports) at init; enforced in chimera_nfs_add_export(). */
+     * (server.protocols.nfs.max_exports) at init; enforced in
+     * chimera_nfs_add_export(). */
     uint32_t                            max_exports;
     /* Direct id -> export index for O(1) per-request attribution.  Sized by
      * the wire-format id space (16-bit id in every file handle), not by the
@@ -445,8 +472,9 @@ struct chimera_server_nfs_shared {
     struct nfs_fh_keyring_state         nfs_fh_keyring;
 
     /* True once the RPCSEC_GSS (Kerberos) acceptor is installed, snapshotted
-     * from server.nfs_kerberos_enabled at init.  Security-flavor advertisement
-     * consults it so we never offer a flavor the RPC layer cannot accept. */
+     * from server.protocols.nfs.auth.kerberos_enabled at init.
+     * Security-flavor advertisement consults it so we never offer a flavor
+     * the RPC layer cannot accept. */
     int                                 gss_enabled;
 
     struct chimera_nfs_mount_entry     *mount_entries;
@@ -469,10 +497,13 @@ struct chimera_server_nfs_shared {
     uint64_t                            nfs_verifier;
 
     /* Stable identity of this server instance among any peers sharing the same
-     * backing KV store.  Namespaces every persisted record + the clientid /
-     * stateid epoch so N instances over one store never collide and each
-     * reloads only its own state.  From server.nfs4_node_id, else derived from
-     * the machine name (see nfs_server_init).  Range 1..0xFFFE. */
+     * backing KV store.  Namespaces every persisted record and the stateid
+     * epoch so N instances over one store never collide and each reloads only
+     * its own state.  From server.protocols.nfs.node_id, else derived from
+     * the machine name (see nfs_server_init).  Range 1..0xFFFE.  Client IDs
+     * are not namespaced by it: they come from the client ID allocator's
+     * grant, and the Type 1 CHIMERA_NODE_ID (1..1023) is a different,
+     * unrelated node id. */
     uint16_t                            node_id;
 
     /* Lease management (Phase 3).  Set from defaults at init; future
@@ -485,9 +516,22 @@ struct chimera_server_nfs_shared {
     uint32_t                            nfs4_max_slots;
 
     struct nfs4_client_table            nfs4_shared_clients;
+    /* NFSv4 client ID allocator (clientid_allocator.h): the resolved
+     * configuration from nfs_server_init, the allocator itself from
+     * nfs_server_start.  nfs4_offered is 0 when the configuration was
+     * rejected, in which case the NFSv4 program is never registered. */
+    struct clientid_allocator          *clientid_alloc;
+    struct json_t                      *clientid_config;
+    int                                 nfs4_offered;
     struct nfs_state_table              nfs4_state_table;
     struct nfs_layout_table             nfs4_layout_table;   /* fh -> layout holders */
     struct nfs_pnfs_devcache            nfs4_pnfs_devcache;  /* sourced deviceid -> descriptor */
+    /* Server threads whose callback doorbell is armed.  A producer on another
+     * thread may only touch a thread's cb_session_queue while holding this lock
+     * and finding the thread listed, because the thread unlists itself (and
+     * drains) before it is freed.  See nfs4_cb_session_retired. */
+    evpl_mutex_t                        cb_threads_lock;
+    struct chimera_server_nfs_thread   *cb_threads;
     struct nfs_recovery                 nfs4_recovery;
 
     struct prometheus_histogram        *op_histogram;
@@ -495,6 +539,12 @@ struct chimera_server_nfs_shared {
     struct nfs4_replay_metrics          replay_metrics;
     struct nfs4_table_metrics           table_metrics;
     struct nfs4_layout_metrics          layout_metrics;
+    struct nfs4_clientid_metrics        clientid_metrics;
+    /* Refreshes clientid_metrics from an allocator stats snapshot; set by
+     * the server (nfs.c), called by the lease sweeper.  NULL in unit tests
+     * that build the sweeper without the server. */
+    void                                (*clientid_metrics_update)(
+        struct chimera_server_nfs_shared *shared);
     struct nfs4_v40_drc                 v40_drc;
     struct nfs3_drc                     nfs3_drc;
 
@@ -555,6 +605,13 @@ struct chimera_server_nfs_thread {
      * handling on this thread.  Linked via nfs4_cb_client->teardown_next,
      * protected by cb_recall_lock.  See nfs4_callback.c. */
     struct nfs4_cb_client            *cb_teardown_queue;
+    /* Retired sessions whose backchannel this thread owns, awaiting their
+     * callback cleanup (nfs4_cb_session_retired).  Linked via
+     * nfs4_session_cb_cleanup_next, protected by cb_recall_lock, each entry
+     * holding a session reference.  Registered in shared->cb_threads while the
+     * thread is alive (cb_threads_next, shared->cb_threads_lock). */
+    struct nfs4_session              *cb_session_queue;
+    struct chimera_server_nfs_thread *cb_threads_next;
     uint8_t                           cb_doorbell_armed;
 
     /* NLM deferred lock-acquire completions bounced back to their home
@@ -581,9 +638,22 @@ struct chimera_server_nfs_thread {
     struct nfs3_drc_waiter           *drc_mbox;   /* via waiter->qnext */
     struct nfs3_drc_waiter           *drc_held;   /* via waiter->tprev/tnext */
     struct nfs3_drc_delay_ctx        *drc_parked; /* test delay only */
+    struct nfs4_compound_gate_ctx    *compound_parked; /* test gate only */
     uint8_t                           drc_armed;
     uint8_t                           drc_timer_armed;
 };
+
+struct nfs_request;
+
+/* The request owns one reference on each session it points at (req->session,
+ * req->replay_session, req->admitted_session).  The setter moves req->session
+ * to a new session; the release unadmits the request if it was admitted, then
+ * drops all three references, and is called from nfs_request_free. */
+void nfs4_request_set_session(
+    struct nfs_request  *req,
+    struct nfs4_session *session);
+void nfs4_request_release_sessions(
+    struct nfs_request *req);
 
 static inline struct nfs_request *
 nfs_request_alloc(
@@ -605,10 +675,12 @@ nfs_request_alloc(
     req->conn     = conn;
     req->encoding = encoding;
 
-    req->replay_slot    = NULL;
-    req->replay_session = NULL;
-    req->replay_slot_id = 0;
-    req->replay_action  = NFS4_REPLAY_ACTION_NONE;
+    req->session          = NULL;
+    req->admitted_session = NULL;
+    req->replay_slot      = NULL;
+    req->replay_session   = NULL;
+    req->replay_slot_id   = 0;
+    req->replay_action    = NFS4_REPLAY_ACTION_NONE;
 
     /* Root span for this NFS request (a single NFSv3 op, or a whole NFSv4
      * COMPOUND).  Parent the VFS ops it issues under it; propagation in
@@ -630,6 +702,9 @@ nfs_request_free(
      * attach to this (now recycled) request's span. */
     otel_span_end(&req->otel);
     thread->vfs_thread->otel_parent = NULL;
+
+    /* Every exit path funnels here; the release also undoes any admission. */
+    nfs4_request_release_sessions(req);
 
     thread->active_requests--;
     LL_PREPEND(thread->free_requests, req);
@@ -1059,10 +1134,11 @@ chimera_nfs_fill_secinfo(
 
     /* RFC 7530 §3.2.1.1 / §16.31: SECINFO must report flavors the server will
      * actually accept.  Without the Kerberos acceptor installed (default:
-     * server.nfs_kerberos_enabled is off) an RPCSEC_GSS client would be
-     * rejected at the RPC layer, so suppress the krb5 triples -- but only when
-     * AUTH_SYS survives, since an export explicitly configured for GSS alone
-     * must not be silently downgraded to an empty (or AUTH_SYS) list. */
+     * server.protocols.nfs.auth.kerberos_enabled is off) an RPCSEC_GSS
+     * client would be rejected at the RPC layer, so suppress the krb5 triples
+     * -- but only when AUTH_SYS survives, since an export explicitly
+     * configured for GSS alone must not be silently downgraded to an empty
+     * (or AUTH_SYS) list. */
     if (!gss_enabled && (mask & CHIMERA_NFS_SEC_SYS)) {
         mask &= ~(CHIMERA_NFS_SEC_KRB5 | CHIMERA_NFS_SEC_KRB5I |
                   CHIMERA_NFS_SEC_KRB5P);

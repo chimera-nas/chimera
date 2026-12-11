@@ -40,6 +40,15 @@ import time
 import traceback
 from xml.etree import ElementTree
 
+
+def _clientid_test_env():
+    """A stand-in supervisor grant for the daemon under test: NFSv4 is offered
+    only with a client ID namespace (scripts/chimera_clientid_test_env.sh is
+    the shell counterpart).  Generation comes from the millisecond clock."""
+    import time
+    return {"CHIMERA_NODE_ID": "1", "CHIMERA_INSTANCE": "0",
+            "CHIMERA_GENERATION": str(int(time.time() * 1000) % 1048575 + 1)}
+
 if os.name == "nt":
     import msvcrt
 
@@ -72,10 +81,11 @@ def daemon_config(backends, scratch, smb_port, metrics_port):
         "common": {"huge_pages": False, "sync_delegation_threads": 2},
         "server": {
             "threads": 2,
-            "nfs_enabled": False,
-            "s3_enabled": False,
-            "smb_enabled": True,
-            "smb_port": smb_port,
+            "protocols": {
+                "nfs": {"enabled": False},
+                "s3": {"enabled": False},
+                "smb": {"enabled": True, "port": smb_port},
+            },
             "metrics_port": metrics_port,
             "state_dir": (scratch / "state").as_posix(),
             "vfs": {},
@@ -198,6 +208,7 @@ OPEN_EXISTING = 3
 CREATE_ALWAYS = 2
 FILE_ATTRIBUTE_NORMAL = 0x80
 FILE_ATTRIBUTE_HIDDEN = 0x2
+FILE_ATTRIBUTE_NOT_CONTENT_INDEXED = 0x2000
 FILE_FLAG_DELETE_ON_CLOSE = 0x04000000
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 ERROR_SHARING_VIOLATION = 32
@@ -369,6 +380,17 @@ def check_hidden_attribute(d):
     assert attrs != 0xFFFFFFFF and attrs & FILE_ATTRIBUTE_HIDDEN, f"attributes {attrs:#x}"
     win_check(kernel32.SetFileAttributesW(str(path), FILE_ATTRIBUTE_NORMAL), "SetFileAttributes")
     assert not kernel32.GetFileAttributesW(str(path)) & FILE_ATTRIBUTE_HIDDEN
+
+
+def check_not_content_indexed_attribute(d):
+    path = d / "notindexed.txt"
+    path.write_text("i")
+    win_check(kernel32.SetFileAttributesW(str(path), FILE_ATTRIBUTE_NOT_CONTENT_INDEXED),
+              "SetFileAttributes")
+    attrs = kernel32.GetFileAttributesW(str(path))
+    assert attrs != 0xFFFFFFFF and attrs & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, f"attributes {attrs:#x}"
+    win_check(kernel32.SetFileAttributesW(str(path), FILE_ATTRIBUTE_NORMAL), "SetFileAttributes")
+    assert not kernel32.GetFileAttributesW(str(path)) & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED
 
 
 def check_enumeration(d):
@@ -563,6 +585,7 @@ CHECKS = [
     check_timestamps,
     check_readonly_attribute,
     check_hidden_attribute,
+    check_not_content_indexed_attribute,
     check_enumeration,
     check_unicode_names,
     check_long_name,
@@ -640,6 +663,7 @@ def run_all(chimera, backends, daemon_debug=False, daemon_log=None):
     config_path.write_text(json.dumps(daemon_config(backends, scratch, smb_port, metrics_port)),
                            encoding="utf-8")
     env = os.environ.copy()
+    env.update(_clientid_test_env())
     env.update(TEMP=str(scratch), TMP=str(scratch))
     drives = []
     results = []

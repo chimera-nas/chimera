@@ -29,9 +29,32 @@ import sys
 import tempfile
 import time
 
-PORT_KEYS = ("nfs_port", "mount_port", "lockmgr_port", "portmap_port", "smb_port",
-             "s3_port", "rest_http_port", "rest_https_port")
+
+def _clientid_test_env():
+    """A stand-in supervisor grant for the daemon under test: NFSv4 is offered
+    only with a client ID namespace (scripts/chimera_clientid_test_env.sh is
+    the shell counterpart).  Generation comes from the millisecond clock."""
+    import time
+    return {"CHIMERA_NODE_ID": "1", "CHIMERA_INSTANCE": "0",
+            "CHIMERA_GENERATION": str(int(time.time() * 1000) % 1048575 + 1)}
+
+# Paths within the server section.
+PORT_KEYS = (("protocols", "nfs", "port"),
+             ("protocols", "nfs", "versions", "3", "mount_port"),
+             ("protocols", "nfs", "versions", "3", "lockmgr_port"),
+             ("protocols", "nfs", "versions", "3", "portmap_port"),
+             ("protocols", "smb", "port"),
+             ("protocols", "s3", "port"),
+             ("rest_http_port",),
+             ("rest_https_port",))
 PASSTHROUGH_MODULES = ("linux", "io_uring")
+
+
+def set_path(server, path, value):
+    """Set server[path[0]][path[1]]...; the objects on the way are created."""
+    for key in path[:-1]:
+        server = server.setdefault(key, {})
+    server[path[-1]] = value
 
 
 def unused_ports(count):
@@ -56,12 +79,15 @@ def main():
         state = root / "state"
         state.mkdir()
         env = os.environ.copy()
+        env.update(_clientid_test_env())
         env.update(TEMP=scratch, TMP=scratch)
 
         config = json.loads(shipped.read_text(encoding="utf-8"))
         server = config.setdefault("server", {})
-        server.update(zip(PORT_KEYS, unused_ports(len(PORT_KEYS))))
-        server.update(metrics_port=0, external_portmap=False, state_dir=state.as_posix())
+        for path, port in zip(PORT_KEYS, unused_ports(len(PORT_KEYS))):
+            set_path(server, path, port)
+        set_path(server, ("protocols", "nfs", "versions", "3", "external_portmap"), False)
+        server.update(metrics_port=0, state_dir=state.as_posix())
         for name, mount in config.get("mounts", {}).items():
             if mount.get("module") in PASSTHROUGH_MODULES:
                 backing = Path(backing_root) / name
@@ -88,6 +114,16 @@ def main():
                         raise AssertionError(f"{shipped.name}: daemon startup timed out")
                     time.sleep(0.1)
                 print(f"PASS: {shipped.name} starts", flush=True)
+                # Every parameter problem is logged as "config: <path>: <text>"
+                # before the server is ready, and a shipped config must have
+                # none: an ignored key there would teach a wrong setting.
+                log.seek(0)
+                text = log.read().decode("utf-8", errors="replace")
+                problems = [line for line in text.splitlines() if "config: " in line]
+                if problems:
+                    raise AssertionError(f"{shipped.name}: configuration problems logged:\n"
+                                         + "\n".join(problems))
+                print(f"PASS: {shipped.name} logs no configuration problem", flush=True)
                 proc.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGTERM)
                 assert proc.wait(timeout=30) == 0, f"{shipped.name}: daemon shutdown failed"
                 print(f"PASS: {shipped.name} orderly shutdown", flush=True)

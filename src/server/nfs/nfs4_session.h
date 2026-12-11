@@ -57,7 +57,7 @@ enum nfs4_slot_state {
  * NFS4_SLOT_UNUSED).  A restored session's slots start as (seqid 0,
  * NFS4_SLOT_RESYNC) and leave it only through the CAS in
  * nfs4_replay_slot_acquire (to RESYNCING, then COMPLETED; not before the
- * reply scan has finished, see replay_hydrating in struct nfs4_session) or
+ * reply scan has finished, see NFS4_SESSION_HYDRATING) or
  * the one in nfs4_drc_repopulate_slot (to IN_PROGRESS, then CACHED, or
  * COMPLETED when the record's bytes cannot be kept; while the scan runs, a
  * newer record takes over a slot the scan filled the same way).
@@ -281,6 +281,80 @@ struct nfs4_exchange_id_result {
     /* A second hierarchy to tear down: replacing a principal-mismatched
      * confirmed record also destroys its in-flight superseding record. */
     struct nfs_client *destroy_unified2;
+    /* Set (with status NFS4ERR_DELAY) when the RFC case needs a fresh client
+     * ID but the caller supplied none.  Nothing was changed in that case. */
+    bool               need_id;
+};
+
+/* Session lifecycle.  HYDRATING: rebuilt from the KV store, reply scan not yet
+ * finished.  ACTIVE: serving requests.  RETIRING: unhashed from the table,
+ * no new work.  RECLAIMABLE: retired and nothing admitted.  Freed is the last
+ * nfs4_session_put.  Legal edges: HYDRATING->ACTIVE, HYDRATING->RETIRING,
+ * ACTIVE->RETIRING, RETIRING->RECLAIMABLE.  Values are ordered so that
+ * "state >= NFS4_SESSION_RETIRING" means the session is on its way out. */
+enum nfs4_session_state {
+    NFS4_SESSION_HYDRATING   = 0,
+    NFS4_SESSION_ACTIVE      = 1,
+    NFS4_SESSION_RETIRING    = 2,
+    NFS4_SESSION_RECLAIMABLE = 3,
+};
+
+/* The number of states: sizes every per-state array. */
+#define NFS4_SESSION_NSTATES 4
+
+_Static_assert(NFS4_SESSION_NSTATES == NFS4_SESSION_RECLAIMABLE + 1,
+               "NFS4_SESSION_NSTATES must follow the last session state");
+
+/* Name of a session state ("HYDRATING", ...), and its by-state gauge label
+ * ("hydrating", ...), both from one table.  A value outside the enum reads
+ * "UNKNOWN" / "unknown". */
+const char * nfs4_session_state_name(
+    uint32_t state);
+
+const char * nfs4_session_state_label(
+    uint32_t state);
+
+/*
+ * Every holder of a session reference belongs to exactly one of these classes,
+ * named at the get and at the put (nfs4_session_get_for/nfs4_session_put_for).
+ * The invariant is
+ *
+ *     refcount == (in table ? 1 : 0) + (conn bound ? 1 : 0) + request refs
+ *
+ * and the server has four more holders than those three, so the classes are:
+ *
+ *   TABLE         the client table's ref, from create until the reclaim cleanup
+ *                 (or shutdown) drops it.
+ *   CONN          the ref an evpl_rpc2_conn's private_data holds
+ *                 (nfs4_session_bind_conn / nfs4_session_unbind_conn).
+ *   REQ_SESSION   req->session.
+ *   REQ_REPLAY    req->replay_session (the slot's session).
+ *   REQ_ADMITTED  req->admitted_session (held across the admission).
+ *   CALLER        the +1 a function holds in a local variable: returned by
+ *                 nfs4_create_session, nfs4_session_lookup and
+ *                 nfs4_session_find_by_clientid, dropped by that function.
+ *   CB_CHAN       nfs4_cb_client.session, the 4.1 backchannel's ref.
+ *   CB_QUEUE      the ref a session queued for the callback owner thread's
+ *                 cleanup holds.
+ *   RC_CTX        the RECLAIM_COMPLETE persist context (nfs4_drc_rc_ctx).
+ *
+ * There is no unclassified get or put: the plain functions are gone, so a new
+ * holder does not compile until it names its class, and in a debug build
+ * (NDEBUG unset) a put of a class that holds no ref aborts and the checks in
+ * nfs4_session_refs_check compare refcount with the sum of the classes.
+ * Release builds drop the class: the typed calls are the old get and put.
+ */
+enum nfs4_session_ref_kind {
+    NFS4_REF_TABLE,
+    NFS4_REF_CONN,
+    NFS4_REF_REQ_SESSION,
+    NFS4_REF_REQ_REPLAY,
+    NFS4_REF_REQ_ADMITTED,
+    NFS4_REF_CALLER,
+    NFS4_REF_CB_CHAN,
+    NFS4_REF_CB_QUEUE,
+    NFS4_REF_RC_CTX,
+    NFS4_REF_NKINDS
 };
 
 struct nfs4_session {
@@ -293,7 +367,22 @@ struct nfs4_session {
      * cancelled (nfs_client_destroy marks it expired). */
     struct nfs_client                *client_unified;
     _Atomic uint32_t                  refcount;
-    _Atomic bool                      destroyed;
+#ifndef NDEBUG
+    /* Debug-only exact reference accounting, see nfs4_session_ref_kind.
+     * refs_lock serializes every get/put (refcount and the class counter move
+     * together) with nfs4_session_refs_check, so the check sees them equal. */
+    _Atomic uint32_t                  refs_lock;
+    int32_t                           refs_by_kind[NFS4_REF_NKINDS];
+#endif /* ifndef NDEBUG */
+    /* enum nfs4_session_state; changed only inside nfs4_session.c.  A session
+     * rebuilt from the KV store (a restore_sessionid passed to
+     * nfs4_create_session) is HYDRATING until the hydrate's reply scan has
+     * finished (nfs4_session_hydrate_done).  While it is, a request on a
+     * RESYNC slot is answered NFS4ERR_DELAY: the scan may still install that
+     * slot's reply record. */
+    _Atomic uint32_t                  state;
+    /* Compounds admitted on this session and not yet finished. */
+    _Atomic uint32_t                  admitted;
     uint8_t                           nfs4_session_id[NFS4_SESSIONID_SIZE];
     uint64_t                          nfs4_session_clientid;
     uint32_t                          nfs4_session_implicit;
@@ -309,12 +398,6 @@ struct nfs4_session {
     uint32_t                          replay_maxresp_cached;
     _Atomic size_t                    replay_bytes_in_use;
     struct nfs4_replay_slot          *replay_slots;
-    /* Set on a session rebuilt from the KV store (a restore_sessionid passed
-     * to nfs4_create_session) until the hydrate's reply scan has finished
-     * (nfs4_session_hydrate_done).  While it is set, a request on a RESYNC
-     * slot is answered NFS4ERR_DELAY: the scan may still install that slot's
-     * reply record. */
-    _Atomic bool                      replay_hydrating;
     /* NFSv4.1 backchannel for delegation recalls (RFC 8881 §2.10.3.1).
      * cb_program and the cb_sec_* callback security (csa_sec_parms) belong to
      * the session: CREATE_SESSION records them whether or not it asks for a
@@ -341,11 +424,31 @@ struct nfs4_session {
      * here from a session whose backchannel it was.  Touched only on that
      * connection's thread.  See nfs4_session_backchannel_conn. */
     bool                              nfs4_session_conn_rebound;
-    /* CREATE_SESSION4_FLAG_PERSIST was advertised for this session (server
-     * nfs4_drc on AND client requested it): the per-slot reply cache is
-     * written through to the KV store so retransmits replay across a restart. */
+    /* CREATE_SESSION4_FLAG_PERSIST was advertised for this session
+     * (server.protocols.nfs.versions.4.drc on AND client requested it): the
+     * per-slot reply cache is written through to the KV store so retransmits
+     * replay across a restart. */
     bool                              nfs4_session_persist;
     struct UT_hash_handle             nfs4_session_hh;
+    /* Link on nfs4_ct_reclaim (table lock). */
+    struct nfs4_session              *nfs4_session_reclaim_next;
+    /* Link on the backchannel owner thread's cb_session_queue
+     * (cb_recall_lock): the queued callback cleanup.  See nfs4_callback.c. */
+    struct nfs4_session              *nfs4_session_cb_cleanup_next;
+    /* The table this session was hashed into; NULL until then.  Read by the
+     * state-count bookkeeping (nfs4_session_state_moved) and by the last
+     * unadmit of a retiring session. */
+    struct nfs4_client_table         *nfs4_session_table;
+    /* Links on nfs4_ct_retiring (table lock) while RETIRING with work still
+     * admitted: the only way to find such a session, which is no longer
+     * hashed.  nfs4_session_retiring_listed is true while linked. */
+    struct nfs4_session              *nfs4_session_retiring_prev;
+    struct nfs4_session              *nfs4_session_retiring_next;
+    bool                              nfs4_session_retiring_listed;
+    /* When it joined that list (nfs_lease_now_ns), and whether the lease sweep
+     * has already reported it as stuck. */
+    uint64_t                          nfs4_session_retiring_since_ns;
+    bool                              nfs4_session_retiring_warned;
 };
 
 /* A sessionid by value, for lists of them. */
@@ -353,38 +456,63 @@ struct nfs4_sessionid {
     uint8_t id[NFS4_SESSIONID_SIZE];
 };
 
+struct nfs4_pending_exchange;
+
 struct nfs4_client_table {
-    struct nfs4_client    *nfs4_ct_clients_by_owner;
-    struct nfs4_client    *nfs4_ct_clients_by_id;
-    struct nfs4_session   *nfs4_ct_sessions;
-    /* Low 48 bits of the next clientid; the high 16 are this instance's node_id
-     * (see nfs4_make_clientid) so peers sharing one store never collide. */
-    uint64_t               nfs4_ct_next_client_id;
-    uint16_t               nfs4_ct_node_id;
-    /* Monotonic source for SETCLIENTID setclientid_confirm verifiers; every
-     * value handed out is unique for the life of the table. */
-    uint64_t               nfs4_ct_next_confirm;
-    /* Persistent sessions taken out of the table along with their client
-     * (fence, supersede) whose KV records are still to be deleted, so a later
-     * hydrate cannot rebuild them.  The lease sweep drains this outside the
-     * lock (nfs4_client_take_forgets_locked). */
-    struct nfs4_sessionid *nfs4_ct_forget;
-    uint32_t               nfs4_ct_forget_count;
-    uint32_t               nfs4_ct_forget_capacity;
-    evpl_mutex_t           nfs4_ct_lock;
+    struct nfs4_client           *nfs4_ct_clients_by_owner;
+    struct nfs4_client           *nfs4_ct_clients_by_id;
+    struct nfs4_session          *nfs4_ct_sessions;
+    /* In-flight registrations waiting for the client ID allocator, keyed by
+     * the exact opaque owner bytes (never the XID or the verifier).  See
+     * nfs4_client_reg_begin. */
+    struct nfs4_pending_exchange *nfs4_ct_pending;
+    uint64_t                      nfs4_ct_pending_token;
+    /* High 32 bits of every setclientid_confirm verifier, derived from the
+     * boot epoch so a confirm retransmitted from before a restart never
+     * matches a record of the new boot. */
+    uint32_t                      nfs4_ct_confirm_boot;
+    /* Low 32 bits of the next setclientid_confirm verifier; starts at a
+     * random value every boot. */
+    uint64_t                      nfs4_ct_next_confirm;
+    /* Sessions that retired with nothing admitted (RETIRING -> RECLAIMABLE
+     * under the lock) and still owe their cleanup, which cannot run under the
+     * lock and needs a thread.  Linked through nfs4_session_reclaim_next; each
+     * entry carries the table's reference.  The lease sweep and
+     * DESTROY_SESSION drain it outside the lock
+     * (nfs4_client_take_reclaimable_locked, nfs4_session_reclaim_run). */
+    struct nfs4_session          *nfs4_ct_reclaim;
+    /* Sessions RETIRING with compounds still admitted (table lock), so the
+     * state report can see them. */
+    struct nfs4_session          *nfs4_ct_retiring;
+    /* Sessions by lifecycle state, indexed by enum nfs4_session_state, kept
+     * at every transition.  Atomic: transitions run on any thread.  The lease
+     * sweep copies them to the metrics gauges, which only it writes. */
+    _Atomic int64_t               nfs4_ct_state_count[NFS4_SESSION_NSTATES];
+    evpl_mutex_t                  nfs4_ct_lock;
 };
 
-/* A clientid carries the minting instance's node_id in its high 16 bits and a
- * per-instance counter in the low 48, so two instances over one backing store
- * never hand out the same value (and `clientid >> 48` is the owning node). */
-#define NFS4_CLIENTID_COUNTER_MASK 0xFFFFFFFFFFFFULL
-#define nfs4_make_clientid(node_id, counter) \
-        (((uint64_t) (node_id) << 48) | ((counter)&NFS4_CLIENTID_COUNTER_MASK))
+/* Client IDs are minted only by the client ID allocator
+ * (clientid_allocator.h) and are opaque everywhere else: registration,
+ * hydration, failover, recovery, reply caches and request handling treat the
+ * full 64-bit value as a key and never read its bits (clientid_format.h).
+ *
+ * setclientid_confirm verifiers stay in this layer: (client ID, confirm) is
+ * unique because client IDs are, and a confirm value never repeats for one
+ * client ID within a run. */
+#define NFS4_CONFIRM_SEQ_MASK 0xFFFFFFFFULL
 
 void
 nfs4_client_table_init(
+    struct nfs4_client_table *table);
+
+/* Fold this boot's epoch (nfs_recovery.current_boot_id) into every
+ * setclientid_confirm verifier minted from here on.  Called once the
+ * recovery load has settled the epoch and before any listener is bound;
+ * nfs4_client_table_init stamps a provisional one from the clock. */
+void
+nfs4_client_table_set_boot(
     struct nfs4_client_table *table,
-    uint16_t                  node_id);
+    uint64_t                  boot_id);
 
 void
 nfs4_client_table_free(
@@ -400,9 +528,13 @@ nfs4_client_table_destroy_unified(
     struct nfs_state_table    *state_table,
     struct chimera_vfs_thread *vfs_thread);
 
+/* Register (or find) a confirmed-style record for `owner` under the supplied
+ * client ID.  Test helper; protocol registration goes through
+ * nfs4_client_reg_begin. */
 uint64_t
 nfs4_client_register(
     struct nfs4_client_table *table,
+    uint64_t                  clientid,
     const void               *owner,
     int                       owner_len,
     uint64_t                  verifier,
@@ -420,12 +552,18 @@ struct nfs4_setclientid_result {
     /* A replaced unconfirmed record's state hierarchy, to be torn down with
      * nfs_client_destroy after the table lock is dropped (NULL if none). */
     struct nfs_client *destroy_unified;
+    /* See nfs4_exchange_id_result.need_id. */
+    bool               need_id;
 };
 
 /* RFC 7530 §16.33.5 SETCLIENTID record matching.  Records (or updates) an
  * unconfirmed record for the client owner and fills *out.  May return
  * NFS4ERR_CLID_INUSE when a confirmed record owned by a different principal
- * still holds open/lock state. */
+ * still holds open/lock state.  A new record takes `candidate` as its client
+ * ID; if one is needed and `candidate` is 0, no record is created or replaced
+ * and *out says need_id (status NFS4ERR_DELAY).  The one change made even
+ * then is fencing a confirmed record whose lease was cancelled (RFC 7530
+ * §9.6.3.2), which any later classification would do anyway. */
 void
 nfs4_client_setclientid(
     struct nfs4_client_table           *table,
@@ -434,6 +572,7 @@ nfs4_client_setclientid(
     uint64_t                            verifier,
     const struct nfs4_client_principal *principal,
     uint8_t                             minorversion,
+    uint64_t                            candidate,
     struct nfs4_setclientid_result     *out);
 
 /* RFC 7530 §16.34 SETCLIENTID_CONFIRM.  Confirms the (unconfirmed) record
@@ -454,7 +593,8 @@ nfs4_client_setclientid_confirm(
 
 /* RFC 8881 §18.35.4 EXCHANGE_ID client-record matching state machine.  Runs
  * entirely under the table lock and fills *out (see nfs4_exchange_id_result).
- * `update` reflects EXCHGID4_FLAG_UPD_CONFIRMED_REC_A. */
+ * `update` reflects EXCHGID4_FLAG_UPD_CONFIRMED_REC_A.  `candidate` as for
+ * nfs4_client_setclientid. */
 void
 nfs4_client_exchange_id(
     struct nfs4_client_table           *table,
@@ -464,7 +604,116 @@ nfs4_client_exchange_id(
     const struct nfs4_client_principal *principal,
     bool                                update,
     uint8_t                             minorversion,
+    uint64_t                            candidate,
     struct nfs4_exchange_id_result     *out);
+
+/* ------------------------------------------------------------------ *
+ *  Asynchronous registration (SETCLIENTID / EXCHANGE_ID)             *
+ * ------------------------------------------------------------------ *
+ *
+ * A registration that needs a fresh client ID reserves its owner, asks the
+ * allocator, and is classified again (with the new ID as candidate) when the
+ * allocator answers, because the state may have changed meanwhile.  While the
+ * owner is reserved:
+ *   - an identical request (same kind, verifier, principal, minor version and
+ *     callback arguments for v4.0 or flags and state-protection mode for
+ *     v4.1) is coalesced: it waits and gets the same reply.  Without an XID
+ *     it cannot be told from a retransmission, and answering both alike is
+ *     what a reply cache would do;
+ *   - any other request for the owner gets NFS4ERR_DELAY.
+ * The reservation is removed once the registration is finalized, before any
+ * reply, so Linux's second EXCHANGE_ID (sent only after the first reply)
+ * finds none and gets RFC 8881 Case 4. */
+
+#define NFS4_REG_MAX_WAITERS    4   /* coalesced requests besides the original */
+#define NFS4_REG_MAX_COLLISIONS 3   /* allocated IDs already in use before giving up */
+
+enum nfs4_reg_kind {
+    NFS4_REG_SETCLIENTID,
+    NFS4_REG_EXCHANGE_ID,
+};
+
+struct nfs4_reg_args {
+    enum nfs4_reg_kind kind;
+    const void                  *owner;
+    int                          owner_len;
+    uint64_t                     verifier;
+    struct nfs4_client_principal principal;
+    uint8_t                      minorversion;
+    /* EXCHANGE_ID */
+    bool                         update;
+    uint32_t                     eia_flags;
+    uint32_t                     spa_how;
+    /* SETCLIENTID callback arguments */
+    uint32_t                     cb_program;
+    uint32_t                     cb_ident;
+    const char                  *cb_netid;
+    int                          cb_netid_len;
+    const char                  *cb_addr;
+    int                          cb_addr_len;
+};
+
+struct chimera_server_nfs_thread;
+struct nfs_request;
+
+struct nfs4_reg_waiter {
+    struct chimera_server_nfs_thread *thread;
+    struct nfs_request               *req;
+    void                             *argop;
+    void                             *resop;
+};
+
+struct nfs4_reg_outcome {
+    struct nfs4_setclientid_result scid;
+    struct nfs4_exchange_id_result eid;
+};
+
+enum nfs4_reg_begin {
+    NFS4_REG_DONE,      /* *out holds the result; reply now */
+    NFS4_REG_WAITING,   /* coalesced; the original's completion replies */
+    NFS4_REG_ALLOCATE,  /* owner reserved; ask the allocator, then commit */
+};
+
+SYMBOL_EXPORT enum nfs4_reg_begin
+nfs4_client_reg_begin(
+    struct nfs4_client_table     *table,
+    const struct nfs4_reg_args   *args,
+    const struct nfs4_reg_waiter *self,
+    struct nfs4_reg_outcome      *out,
+    uint64_t                     *token);
+
+enum nfs4_reg_commit {
+    NFS4_REG_COMMITTED, /* *out holds the result; finalize, then finish */
+    NFS4_REG_RETRY,     /* the ID was already in use; allocate again */
+    NFS4_REG_STALE,     /* no such reservation (must not happen) */
+};
+
+/* Apply the allocator's answer to the reservation `token` for `owner`. */
+SYMBOL_EXPORT enum nfs4_reg_commit
+nfs4_client_reg_commit(
+    struct nfs4_client_table *table,
+    const void               *owner,
+    int                       owner_len,
+    uint64_t                  token,
+    int                       alloc_status,
+    uint64_t                  candidate,
+    struct nfs4_reg_outcome  *out);
+
+/* Remove the reservation and return its waiters (the original first). */
+SYMBOL_EXPORT int
+nfs4_client_reg_finish(
+    struct nfs4_client_table *table,
+    const void               *owner,
+    int                       owner_len,
+    uint64_t                  token,
+    struct nfs4_reg_waiter   *waiters,
+    int                       max_waiters);
+
+/* Allocator status -> NFS status: transient -> NFS4ERR_DELAY, permanent ->
+ * NFS4ERR_SERVERFAULT (both are valid for SETCLIENTID and EXCHANGE_ID). */
+SYMBOL_EXPORT nfsstat4
+nfs4_clientid_alloc_status_to_nfs(
+    int status);
 
 /* CREATE_SESSION sequencing decision (RFC 8881 §18.36.4). */
 enum nfs4_cs_action {
@@ -628,13 +877,45 @@ nfs4_client_fence_locked(
     struct nfs4_client_table *table,
     struct nfs4_client       *c);
 
-/* Caller holds the table lock.  Hand over the sessionids queued for their KV
- * records to be deleted (nfs4_drc_forget_session) and empty the queue.  Returns
- * the count; the caller frees *ids. */
-uint32_t
-nfs4_client_take_forgets_locked(
+/* Caller holds the table lock.  Detach and return the list of sessions
+ * awaiting cleanup (linked by nfs4_session_reclaim_next, NULL-terminated).
+ * Run each outside the lock with nfs4_session_reclaim_run. */
+struct nfs4_session *
+nfs4_client_take_reclaimable_locked(
+    struct nfs4_client_table *table);
+
+/* Lease sweep (caller holds the table lock): report, once each, the sessions
+ * that have been RETIRING with work still admitted for longer than
+ * `limit_ns`.  Such a session pins its KV records and the table's reference
+ * until that work finishes.  Returns the number reported now. */
+int nfs4_session_retiring_stuck_check_locked(
     struct nfs4_client_table *table,
-    struct nfs4_sessionid   **ids);
+    uint64_t                  now_ns,
+    uint64_t                  limit_ns);
+
+/* True while a session with this id is retired but its cleanup has not run
+ * (on nfs4_ct_retiring or nfs4_ct_reclaim).  Its records are still to be
+ * deleted, so it must not be rebuilt from them. */
+bool nfs4_session_is_draining(
+    struct nfs4_client_table *table,
+    const uint8_t            *sessionid);
+
+/* The state report for one session: lifecycle state name and admitted count.
+ * Finds hashed sessions and sessions RETIRING with work still admitted.
+ * Returns 0 if found, -1 if not.  Takes the table lock briefly. */
+int nfs4_session_report_lookup(
+    struct nfs4_client_table *table,
+    const uint8_t            *sessionid,
+    const char              **state,
+    uint32_t                 *admitted);
+
+/* Run the cleanup of every session on a list returned by
+ * nfs4_client_take_reclaimable_locked.  Consumes the table's reference of each.
+ * thread may be NULL only where no server thread exists (unit tests,
+ * shutdown): the KV deletion and callback cleanup are then skipped. */
+void nfs4_session_reclaim_run(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *list);
 
 /* Caller holds the table lock.  Retire a fenced record's tombstone and return
  * its state hierarchy for nfs_client_destroy once the lock is dropped. */
@@ -669,9 +950,9 @@ nfs4_create_session(
     bool                         persist);
 
 /* The hydrate's reply scan for a restored session has finished (on success or
- * error): its RESYNC slots may now take the client's seqid.  Clears
- * replay_hydrating with a release store, so a request that sees it clear also
- * sees every slot the scan installed. */
+ * error): its RESYNC slots may now take the client's seqid.  Moves the
+ * session HYDRATING -> ACTIVE with a seq_cst transition, so a request that
+ * sees it past HYDRATING also sees every slot the scan installed. */
 void
 nfs4_session_hydrate_done(
     struct nfs4_session *session);
@@ -824,31 +1105,58 @@ nfs4_session_find_by_clientid(
 /*
  * Reference counting for nfs4_session.
  *
- * A session is referenced by:
- *   - the client table (1 ref, dropped by nfs4_destroy_session or
- *     nfs4_client_table_free)
- *   - every evpl_rpc2_conn whose private_data points to it (1 ref each,
- *     installed by nfs4_session_bind_conn, dropped by
- *     nfs4_session_unbind_conn from the disconnect notify)
+ * Every holder of a reference is listed, by class, at enum
+ * nfs4_session_ref_kind.  Two to keep in mind:
+ *   - the client table's ref outlives retirement: retirement unhashes the
+ *     session but keeps this ref until the session is RECLAIMABLE, when the
+ *     cleanup (nfs4_session_reclaim_cleanup) drops it, exactly once.  Shutdown
+ *     (nfs4_client_table_free) drops it directly.
+ *   - a connection's ref is installed by nfs4_session_bind_conn and dropped by
+ *     nfs4_session_unbind_conn from the disconnect notify.
  *
  * nfs4_session_lookup() and nfs4_session_find_by_clientid() both return
  * a session with +1 ref.  Callers must release that ref with
- * nfs4_session_put() (either directly, or by binding it to a conn and then
- * putting the lookup ref).
+ * nfs4_session_put_for(NFS4_REF_CALLER) (either directly, or by binding it to a
+ * conn and then putting the lookup ref).
  *
  * nfs4_session_bind_conn() takes its own +1 ref; it does NOT consume the
  * caller's ref.
  */
-void nfs4_session_get(
-    struct nfs4_session *session);
-void nfs4_session_put(
-    struct nfs4_session *session);
+void nfs4_session_get_for(
+    struct nfs4_session       *session,
+    enum nfs4_session_ref_kind kind);
+void nfs4_session_put_for(
+    struct nfs4_session       *session,
+    enum nfs4_session_ref_kind kind);
+
+/* Debug builds: abort unless refcount equals the sum of the per-class counts
+ * and the table class holds exactly one ref, with the get/put lock held so no
+ * get or put is half done.  `where` names the call site in the abort.  The
+ * caller must hold a reference or the table lock so the session cannot be
+ * freed meanwhile.  Release builds: nothing. */
+#ifndef NDEBUG
+void nfs4_session_refs_check(
+    const struct nfs4_session *session,
+    const char                *where);
+#else  /* ifndef NDEBUG */
+#define nfs4_session_refs_check(session, where) ((void) 0)
+#endif /* ifndef NDEBUG */
 void nfs4_session_bind_conn(
-    struct evpl_rpc2_conn *conn,
-    struct nfs4_session   *session);
+    struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn            *conn,
+    struct nfs4_session              *session);
 void nfs4_session_unbind_conn(
-    struct nfs4_client_table *table,
-    struct evpl_rpc2_conn    *conn);
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_client_table         *table,
+    struct evpl_rpc2_conn            *conn);
+
+/* A connection's private_data (its bound session) is read and written without
+ * a lock because only the thread that owns the connection touches it.  Abort
+ * if thread is not that thread. */
+void nfs4_session_assert_conn_thread(
+    const struct chimera_server_nfs_thread *thread,
+    const struct evpl_rpc2_conn            *conn,
+    const char                             *where);
 bool nfs4_session_conn_associated(
     struct evpl_rpc2_conn *conn,
     struct nfs4_session   *session);
@@ -867,10 +1175,81 @@ bool nfs4_session_mach_cred_ok(
     const struct nfs4_session          *session,
     const struct nfs4_client_principal *p);
 
+static inline uint32_t
+nfs4_session_state(const struct nfs4_session *session)
+{
+    return atomic_load_explicit(&((struct nfs4_session *) session)->state,
+                                memory_order_seq_cst);
+} // nfs4_session_state
+
+static inline bool
+nfs4_session_is_hydrating(const struct nfs4_session *session)
+{
+    return nfs4_session_state(session) == NFS4_SESSION_HYDRATING;
+} // nfs4_session_is_hydrating
+
+/* True once the session has been retired (RETIRING or RECLAIMABLE). */
+static inline bool
+nfs4_session_is_retired(const struct nfs4_session *session)
+{
+    return nfs4_session_state(session) >= NFS4_SESSION_RETIRING;
+} // nfs4_session_is_retired
+
+/* Admission (concurrency contract).
+ *
+ * admitted counts compounds that passed nfs4_session_admit and have not yet
+ * nfs4_session_unadmit.  Admission and retirement race on two words, and every
+ * access to both is seq_cst so there is one total order over them:
+ *
+ *   admit  (any connection thread): fetch_add(admitted); then load(state).
+ *   retire (any thread, under nfs4_ct_lock): CAS state ->RETIRING; then
+ *          load(admitted) (nfs4_session_retire_locked).
+ *
+ * In the total order either the admitter's load sees RETIRING (it backs out and
+ * answers BADSESSION), or the retirer's load sees the admitter's increment (the
+ * count is nonzero, so the last unadmit does the RETIRING->RECLAIMABLE move).
+ * Both cannot miss each other, so no compound is admitted after a retire that
+ * saw count zero.  Whoever drops the count to zero (unadmit, or the back-out in
+ * a refused admit) re-reads state; if it is RETIRING it attempts the
+ * ->RECLAIMABLE CAS.  nfs4_session_transition returns true for exactly one
+ * caller, so the cleanup hook runs once even when several threads reach zero
+ * and race with the retirer. */
+
+/* NFS4_OK: admitted, caller must unadmit exactly once.  NFS4ERR_DELAY: the
+ * session is HYDRATING.  NFS4ERR_BADSESSION: retired.  Nothing is held on a
+ * refusal. */
+nfsstat4 nfs4_session_admit(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *session);
+
+/* Pairs with a successful nfs4_session_admit.  `thread` is the calling server
+ * thread (it runs the cleanup if this is the last unadmit of a retired
+ * session); NULL only in unit tests. */
+void nfs4_session_unadmit(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs4_session              *session);
+
+/* Admit req on session and record it, with its own session reference, so that
+ * nfs4_request_release_sessions unadmits exactly once whatever happens to
+ * req->session meanwhile.  At most one admission per request. */
+nfsstat4 nfs4_request_admit(
+    struct nfs_request  *req,
+    struct nfs4_session *session);
+
+/* True while a reply may be cached or persisted for the session: ACTIVE only.
+ * The single cache/persist gate. */
+static inline bool
+nfs4_session_may_cache(const struct nfs4_session *session)
+{
+    return nfs4_session_state(session) == NFS4_SESSION_ACTIVE;
+} // nfs4_session_may_cache
+
+/* A session that has not been retired.  A HYDRATING session counts as live
+ * (it is hashed and answers, with DELAY where it must). */
 static inline bool
 nfs4_session_is_live(struct nfs4_session *session)
 {
     return session &&
            session->magic == NFS4_SESSION_MAGIC &&
-           !atomic_load_explicit(&session->destroyed, memory_order_acquire);
+           !nfs4_session_is_retired(session);
 } // nfs4_session_is_live

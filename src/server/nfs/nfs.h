@@ -66,13 +66,13 @@ struct chimera_nfs_export;
  * Largest export id an operator may assign.  Ids are embedded in wire file
  * handles as a 16-bit field, so the id space is the full uint16_t range with
  * id 0 reserved as invalid/pseudo-root.  The id space is distinct from the
- * concurrent-export count cap (server config nfs_max_exports, default
+ * concurrent-export count cap (server.protocols.nfs.max_exports, default
  * CHIMERA_NFS_MAX_EXPORTS_DEFAULT): any id in 1..65535 may be pinned
  * regardless of how many exports the cap allows to exist at once.
  */
 #define CHIMERA_NFS_EXPORT_ID_MAX       65535u
 
-/* Default concurrent-export count cap (server config nfs_max_exports). */
+/* Default concurrent-export count cap (server.protocols.nfs.max_exports). */
 #define CHIMERA_NFS_MAX_EXPORTS_DEFAULT 4096u
 
 /*
@@ -132,7 +132,8 @@ chimera_nfs_export_name_valid(
  *         not a single path component (see chimera_nfs_export_name_valid()),
  *         -EEXIST if an export with the same name exists, -EADDRINUSE if the
  *         id is already in use, -ENOSPC if the configured export limit
- *         (nfs_max_exports) is reached, -ENOMEM on allocation failure.
+ *         (server.protocols.nfs.max_exports) is reached, -ENOMEM on
+ *         allocation failure.
  */
 SYMBOL_EXPORT int chimera_nfs_add_export(
     void                                 *nfs_shared,
@@ -351,3 +352,14 @@ chimera_nfs_export_get_anongid(
 SYMBOL_EXPORT uint32_t
 chimera_nfs_export_get_sec(
     const struct chimera_nfs_export *export);
+
+/* Per-session state report for a running server: nfs_shared is the NFS
+ * protocol's shared context.  Returns 0 and fills the lifecycle state name
+ * (HYDRATING, ACTIVE, RETIRING, RECLAIMABLE) and the admitted-compound count if the session
+ * exists, -1 otherwise. */
+SYMBOL_EXPORT int
+chimera_nfs_session_dump_lookup(
+    void          *nfs_shared,
+    const uint8_t *sessionid,
+    const char   **state,
+    uint32_t      *admitted);

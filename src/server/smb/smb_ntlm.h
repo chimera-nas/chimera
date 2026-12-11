@@ -66,6 +66,11 @@ struct smb_ntlm_server_identity {
     char netbios_name[16];
     char netbios_domain[256];
     char dns_name[256];
+    /* The DNS name of the domain winbind says the host is joined to: set for
+     * an Active Directory domain, empty otherwise (no winbind, a workgroup, a
+     * classic NT4-style domain).  Not part of the CHALLENGE; DSSETUP reports
+     * the server's domain role from it. */
+    char dns_domain[256];
 };
 
 // Resolve the identity advertised in CHALLENGE messages, preferring the

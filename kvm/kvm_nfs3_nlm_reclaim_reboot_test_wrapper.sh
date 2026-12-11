@@ -7,8 +7,9 @@
 #
 # NFSv3 lock reclaim across a real chimera server restart, backed by a
 # persistent cairn store (initialize=true on first boot, false on restart) with
-# server.kv_module=cairn and server.nfs_nsm_name set to the address the guest
-# mounts (10.0.0.1), so SM_NOTIFY carries the name the guest's statd monitors:
+# server.kv_module=cairn and server.protocols.nfs.versions.3.nsm_name set to
+# the address the guest mounts (10.0.0.1), so SM_NOTIFY carries the name the
+# guest's statd monitors:
 #
 #   1. Start chimera A.  One guest brings up rpcbind + rpc.statd, mounts NFSv3
 #      *with* locking and takes an exclusive POSIX lock on byte 0 of /mnt/rl.
@@ -27,9 +28,10 @@
 #      the byte-1 lock must be granted in under 45 s.  The full 90 s window
 #      would make it wait over a minute (the Linux client retries a
 #      DENIED_GRACE_PERIOD every 5 s).
-#   4. chimera C runs against the same store with nfs3_nsm_persist=false: it
-#      must log the switch and enter neither the NLM grace nor the NSM cold
-#      start (no guest).
+#   4. chimera C runs against the same store with
+#      server.protocols.nfs.versions.3.nsm_persist=false: it must log the
+#      switch and enter neither the NLM grace nor the NSM cold start (no
+#      guest).
 #
 # RECLAIM_STOP_SIGNAL (TERM or KILL, default TERM) is the signal that stops
 # chimera A.  TERM is the graceful shutdown, which closes every client
@@ -39,10 +41,14 @@
 # Passing proves: persisted NSM monitor records drive a real reclaim after a
 # restart -- the client accepts the notify name, the server grants its
 # reclaim during grace, and fresh locks are not stalled for the full grace
-# window -- and nfs3_nsm_persist=false turns all of that off on a persistent
-# store.
+# window -- and server.protocols.nfs.versions.3.nsm_persist=false turns all
+# of that off on a persistent store.
 
 set -u
+
+# NFSv4 is offered only with a supervisor grant; the tests stand in for the
+# supervisor (see the helper).
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/chimera_clientid_test_env.sh"
 
 ARCH=$(uname -m)
 if [ "$ARCH" = "aarch64" ]; then
@@ -125,7 +131,8 @@ cleanup() {
 trap cleanup EXIT
 
 # Generate the chimera config.  $1 = initialize flag (true/false).  $2 =
-# optional extra "server" keys, each followed by a comma.
+# optional extra "server.protocols.nfs.versions.3" keys, each followed by a
+# comma.
 generate_config() {
     local init="$1"
     local extra="${2:-}"
@@ -135,19 +142,26 @@ generate_config() {
         "rcu_reclaim_threads": 4
     },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
         "kv_module": "cairn",
-        "nfs_nsm_name": "10.0.0.1",
         "state_dir": "$STATE_DIR",
-        ${extra}
         "vfs": {
             "cairn": {
                 "config": {"initialize":${init},"path":"$CAIRN_DIR"}
             }
         },
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "versions": {
+                    "3": {
+                        "nsm_name": "10.0.0.1",
+                        ${extra}
+                        "external_portmap": false
+                    }
+                }
+            }
+        }
     },
     "filesystems": {
         "fs0": {
@@ -175,6 +189,7 @@ BOOT_N=0
 start_chimera() {
     BOOT_N=$((BOOT_N + 1))
     CHIMERA_LOG="${SESSION_DIR}/chimera_${BOOT_N}.log"
+    chimera_clientid_test_env   # a fresh supervisor grant per boot
     ip netns exec "${NETNS_NAME}" "$CHIMERA_BINARY" -c "$CONFIG_FILE" "$@" \
         > "$CHIMERA_LOG" 2>&1 &
     CHIMERA_PID=$!
@@ -404,7 +419,7 @@ expect_line "$RESTART_LOG" "NSM cold-start: 1 monitored host(s)" \
 expect_line "$RESTART_LOG" "NSM notify: told host" \
     "SM_NOTIFY did not reach the guest's statd"
 # statd answers SM_NOTIFY whatever the name; only a reclaim shows it matched
-# nfs_nsm_name against the host it monitors.
+# server.protocols.nfs.versions.3.nsm_name against the host it monitors.
 expect_line "$RESTART_LOG" "reclaim from" \
     "the guest did not reclaim its lock during grace"
 expect_line "$RESTART_LOG" "all 1 monitored host(s) answered; NLM grace ends in" \
@@ -419,9 +434,9 @@ if [ "$FAIL" != "0" ]; then
     exit 1
 fi
 
-# --- boot 3: same store, nfs3_nsm_persist=false (no guest) ---
+# --- boot 3: same store, nsm_persist=false (no guest) ---
 stop_chimera
-generate_config "false" '"nfs3_nsm_persist": false,'
+generate_config "false" '"nsm_persist": false,'
 # -d: the NSM state line that names the switch is a debug line.
 start_chimera -d || exit 1
 SWITCH_LOG="$CHIMERA_LOG"
@@ -441,18 +456,18 @@ done
 sleep 2
 
 if [ "$READY" != "1" ]; then
-    echo "FAIL: chimera with nfs3_nsm_persist=false never logged 'Server is ready.'"
+    echo "FAIL: chimera with server.protocols.nfs.versions.3.nsm_persist=false never logged 'Server is ready.'"
     FAIL=1
 fi
 if ! kill -0 "$CHIMERA_PID" 2>/dev/null; then
-    echo "FAIL: chimera with nfs3_nsm_persist=false exited"
+    echo "FAIL: chimera with server.protocols.nfs.versions.3.nsm_persist=false exited"
     FAIL=1
 fi
-expect_line "$SWITCH_LOG" "persistence=disabled (nfs3_nsm_persist=false)" \
+expect_line "$SWITCH_LOG" "persistence=disabled (server.protocols.nfs.versions.3.nsm_persist=false)" \
     "the switch did not disable NSM persistence"
 for unwanted in "NLM entering" "NSM cold-start"; do
     if grep -qaF -- "$unwanted" "$SWITCH_LOG"; then
-        echo "FAIL: '$unwanted' logged with nfs3_nsm_persist=false"
+        echo "FAIL: '$unwanted' logged with server.protocols.nfs.versions.3.nsm_persist=false"
         FAIL=1
     fi
 done
@@ -463,5 +478,5 @@ if [ "$FAIL" != "0" ]; then
     exit 1
 fi
 
-echo "PASS: NFSv3 lock reclaimed across a SIG${RECLAIM_STOP_SIGNAL} restart (notify accepted, reclaim held, grace shortened); nfs3_nsm_persist=false disables it"
+echo "PASS: NFSv3 lock reclaimed across a SIG${RECLAIM_STOP_SIGNAL} restart (notify accepted, reclaim held, grace shortened); server.protocols.nfs.versions.3.nsm_persist=false disables it"
 exit 0

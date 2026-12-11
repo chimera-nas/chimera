@@ -878,17 +878,16 @@ test_async_acquire_cancel(void)
  *   asserted the lane behaviour against grants that never reached it.
  *
  *   cancel-of-a-projected-ticket -- currently unreachable, by construction.
- *   chimera_vfs_claim_backend_range_projects() projects only
- *   CHIMERA_CLAIM_PROTO_POSIX claims, and the POSIX client never cancels;
- *   the two protocols that do cancel (NLM via NLM_CANCEL and client
- *   teardown, FUSE via FUSE_INTERRUPT) are exactly the ones excluded from
- *   projecting, because their unlock paths cannot wait on a backend release.
- *   So no protocol both projects and cancels, and no black-box test -- MBT
- *   included -- can produce the state this asserted.
+ *   chimera_vfs_claim_backend_range_projects() projects POSIX and NFSv4
+ *   claims, and neither of those cancels; the two protocols that do cancel
+ *   (NLM via NLM_CANCEL and client teardown, FUSE via FUSE_INTERRUPT) are
+ *   the ones excluded from projecting.  So no protocol both projects and
+ *   cancels, and no black-box test -- MBT included -- can produce the state
+ *   this asserted.
  *
- * The code stays: it is the correct handling for when NLM and NFSv4 ranges
- * project again, which the comment on range_projects() sets out as the plan
- * once their unlock paths become continuations.  At that point the coverage
+ * The code stays: it is the correct handling for when NLM ranges project
+ * too, which the comment on range_projects() sets out as the plan once their
+ * unlock paths become continuations.  At that point the coverage
  * arrives for free, in the NLM and FUSE MBT suites that already drive
  * cancels -- rather than in a unit test forcing internal flags, which is how
  * this rotted silently in the first place. */

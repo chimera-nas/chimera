@@ -63,7 +63,7 @@ test_each_cap_alone(void)
 } /* test_each_cap_alone */
 
 /* FILE_NAMED_STREAMS needs BOTH the backend capability and the
- * smb_named_streams knob (chimera_smb_named_streams_enabled, the gate
+ * server.named_streams knob (chimera_smb_named_streams_enabled, the gate
  * FileStreamInformation applies) so a client is never told about streams the
  * server would then refuse.  The knob-on / no-capability half is test_no_caps. */
 static int

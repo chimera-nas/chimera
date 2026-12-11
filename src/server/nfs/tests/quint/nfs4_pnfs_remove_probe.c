@@ -23,6 +23,7 @@
 #include "vfs/vfs_unlinked.h"
 #include "vfs/vfs_ref.h"
 #include "server/nfs/nfs4_pnfs_test_hooks.h"
+#include <time.h>
 
 #define P_LAYOUT_FLEX 0x4   /* LAYOUT4_FLEX_FILES (RFC 8435) */
 #define P_MAX_OPS     10
@@ -894,6 +895,32 @@ p_pump(
         usleep(10000);
     }
 } /* p_pump */
+
+static uint64_t
+p_now_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
+} /* p_now_ms */
+
+/* Run the event loop for `ms` milliseconds of wall-clock time, to within one
+ * round.  A p_pump round is 10 ms only in name: its timer and its sleep each
+ * take what the host gives them, several times that on a loaded runner, so a
+ * count of rounds does not bound a wait.  This is for a wait that has to end
+ * before a server deadline. */
+static void
+p_pump_ms(
+    struct mbt_env *env,
+    int             ms)
+{
+    uint64_t end = p_now_ms() + (uint64_t) ms;
+
+    do {
+        p_pump(env, 1);
+    } while (p_now_ms() < end);
+} /* p_pump_ms */
 
 /* Wait (10 ms a try) until the backing file's presence equals `present`. */
 static int
@@ -2019,10 +2046,12 @@ t_delay_conn_drop(void)
 
     /* The client goes away with the retry (250 ms) still pending. */
     evpl_rpc2_client_disconnect(env->rpc2_thread, a.conn);
-    p_pump(env, 10);
 
-    /* Past the retry: it must not send on the freed connection. */
-    p_pump(env, 100);
+    /* Past the retry: it must not send on the freed connection.  The wait is
+     * timed, not counted in rounds, because the checks after it have to run
+     * before the server revokes the holder, two lease periods (6 s) after
+     * the recall. */
+    p_pump_ms(env, 2000);
     CHECK(a.nlayoutrecalls == 1);
     CHECK(ds_has(env, &dsroot, backing));
 

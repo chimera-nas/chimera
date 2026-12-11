@@ -238,15 +238,12 @@ diskfs_open_stream_alloc_cb(
     stream->dos_attributes = 0;
     stream->change++;
 
-    /* A stream shares its file's metadata: the attributes a create asks for
-     * (its FileAttributes and times) land on the file, as a regular create
-     * stamps them (smb2.streams.attributes2). */
-    if (request->open_stream.set_attr) {
-        struct chimera_vfs_attrs attrs = *request->open_stream.set_attr;
-
-        attrs.va_set_mask &= CHIMERA_VFS_ATTR_DOS_ATTRIBUTES | CHIMERA_VFS_ATTR_ATIME |
-            CHIMERA_VFS_ATTR_MTIME | CHIMERA_VFS_ATTR_BTIME;
-        diskfs_apply_attrs(base, &attrs);
+    /* A stream shares its file's metadata, and the file already exists: the
+     * caller's DOS attributes are added to the ones it holds, and nothing
+     * else in set_attr is applied (see chimera_vfs_open_stream). */
+    if (request->open_stream.set_attr &&
+        (request->open_stream.set_attr->va_set_mask & CHIMERA_VFS_ATTR_DOS_ATTRIBUTES)) {
+        base->dos_attributes |= request->open_stream.set_attr->va_dos_attributes;
     }
     diskfs_stream_stamp(base, 1);
 

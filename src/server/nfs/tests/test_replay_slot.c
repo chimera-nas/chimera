@@ -16,12 +16,24 @@
 #include "common/logging.h"
 #include "nfs_common.h"
 #include "nfs4_session.h"
+#include "nfs4_session_internal.h"
+#include "nfs4_callback.h"
+#include <errno.h>
+#include "clientid_format.h"
+
+/* Client IDs come from the allocator in the server; tests supply their own
+ * Type 1 / Version 0 values (node, generation, sequence; instance 0). */
+#define TEST_T1(node, gen, seq) \
+        ((1ULL << 60) | ((uint64_t) (node) << 48) | ((uint64_t) (gen) << 24) | \
+         (uint64_t) (seq))
+static uint32_t test_next_clientid_seq = 100000;
+#define TEST_CLIENTID() TEST_T1(1, 1, test_next_clientid_seq++)
 
 /* Active in both debug (NDEBUG unset) and release (NDEBUG set) -- CHECK(3)
  * compiles to a no-op under NDEBUG, which causes -Wunused-but-set-variable
  * for inputs only consumed by asserts.  CHECK() always evaluates and dies
  * on failure. */
-#define CHECK(cond) do { \
+#define CHECK(cond)     do { \
             if (!(cond)) { \
                 fprintf(stderr, "%s:%d: CHECK failed: %s\n", \
                         __FILE__, __LINE__, #cond); \
@@ -60,9 +72,9 @@ make_session(
     uint64_t             clientid;
     struct nfs4_session *session;
 
-    nfs4_client_table_init(table, 1);
+    nfs4_client_table_init(table);
 
-    clientid = nfs4_client_register(table, owner, (int) sizeof(owner) - 1,
+    clientid = nfs4_client_register(table, TEST_CLIENTID(), owner, (int) sizeof(owner) - 1,
                                     0xdeadbeefULL, 40, NULL, NULL);
     CHECK(clientid != 0);
 
@@ -81,7 +93,7 @@ destroy_session_table(
 {
     /* Drop the +1 ref returned by nfs4_create_session.  The table still
      * holds its ref, which nfs4_client_table_free releases. */
-    nfs4_session_put(session);
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
 
     /* nfs4_client_register also allocated a unified state hierarchy on the
      * client; tear that down before freeing the table.  No state objects
@@ -108,7 +120,7 @@ test_unused_slot_first_seq_ok(void)
     nfsstat4                 status;
 
     reset_request(&req);
-    req.session = session;
+    nfs4_request_set_session(&req, session);
 
     status = nfs4_replay_slot_acquire(session, 0, 1, false, &req, &is_replay);
 
@@ -126,6 +138,7 @@ test_unused_slot_first_seq_ok(void)
     CHECK(nfs4_slot_seqid(&session->replay_slots[0]) == 1);
     CHECK(session->replay_slots[0].cached_buf == NULL);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_unused_slot_first_seq_ok */
 
@@ -140,7 +153,7 @@ test_unused_slot_wrong_seq_misordered(void)
     nfsstat4                 status;
 
     reset_request(&req);
-    req.session = session;
+    nfs4_request_set_session(&req, session);
 
     status = nfs4_replay_slot_acquire(session, 0, 2, false, &req, &is_replay);
 
@@ -148,6 +161,7 @@ test_unused_slot_wrong_seq_misordered(void)
     CHECK(!is_replay);
     CHECK(nfs4_slot_state(&session->replay_slots[0]) == NFS4_SLOT_UNUSED);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_unused_slot_wrong_seq_misordered */
 
@@ -162,13 +176,14 @@ test_out_of_range_slot(void)
     nfsstat4                 status;
 
     reset_request(&req);
-    req.session = session;
+    nfs4_request_set_session(&req, session);
 
     status = nfs4_replay_slot_acquire(session, TEST_SLOTS, 1, false, &req,
                                       &is_replay);
     CHECK(status == NFS4ERR_BADSLOT);
     CHECK(!is_replay);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_out_of_range_slot */
 
@@ -192,8 +207,8 @@ test_in_progress_retry(void)
 
     reset_request(&req1);
     reset_request(&req2);
-    req1.session = session;
-    req2.session = session;
+    nfs4_request_set_session(&req1, session);
+    nfs4_request_set_session(&req2, session);
 
     status = nfs4_replay_slot_acquire(session, 0, 1, true, &req1, &is_replay);
     CHECK(status == NFS4_OK);
@@ -211,6 +226,8 @@ test_in_progress_retry(void)
 
     /* Clean up the first request. */
     nfs4_replay_slot_finalize(&req1);
+    nfs4_request_release_sessions(&req1);
+    nfs4_request_release_sessions(&req2);
     destroy_session_table(&table, session);
 } /* test_in_progress_retry */
 
@@ -232,7 +249,7 @@ test_completed_retry_uncached(void)
     nfsstat4                 status;
 
     reset_request(&req);
-    req.session = session;
+    nfs4_request_set_session(&req, session);
 
     /* Run a request with cachethis=false. */
     status = nfs4_replay_slot_acquire(session, 0, 1, false, &req, &is_replay);
@@ -241,12 +258,14 @@ test_completed_retry_uncached(void)
     CHECK(nfs4_slot_state(&session->replay_slots[0]) == NFS4_SLOT_COMPLETED);
 
     /* Retry (same seqid) -> no cached bytes -> RETRY_UNCACHED_REP. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session = session;
-    status      = nfs4_replay_slot_acquire(session, 0, 1, false, &req, &is_replay);
+    nfs4_request_set_session(&req, session);
+    status = nfs4_replay_slot_acquire(session, 0, 1, false, &req, &is_replay);
     CHECK(status == NFS4ERR_RETRY_UNCACHED_REP);
     CHECK(!is_replay);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_completed_retry_uncached */
 
@@ -263,7 +282,7 @@ test_cached_retry_replay(void)
     char                    *fake_reply;
 
     reset_request(&req);
-    req.session = session;
+    nfs4_request_set_session(&req, session);
 
     /* Run with cachethis=true.  Encoding is NULL so arm_capture is a
      * no-op; we simulate the capture callback effect manually. */
@@ -282,14 +301,16 @@ test_cached_retry_replay(void)
     CHECK(session->replay_slots[0].cached_buf == fake_reply);
 
     /* Retry same seqid -> REPLAY. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session = session;
-    status      = nfs4_replay_slot_acquire(session, 0, 1, true, &req, &is_replay);
+    nfs4_request_set_session(&req, session);
+    status = nfs4_replay_slot_acquire(session, 0, 1, true, &req, &is_replay);
     CHECK(status == NFS4_OK);
     CHECK(is_replay);
     CHECK(req.replay_action == NFS4_REPLAY_ACTION_FROM_CACHE);
     CHECK(req.replay_slot == &session->replay_slots[0]);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
     /* fake_reply was freed by session_put -> slot teardown. */
 } /* test_cached_retry_replay */
@@ -306,7 +327,7 @@ test_advance_frees_cache(void)
     char                    *fake_reply;
 
     reset_request(&req);
-    req.session = session;
+    nfs4_request_set_session(&req, session);
 
     /* Get into CACHED with simulated bytes. */
     status = nfs4_replay_slot_acquire(session, 0, 1, true, &req, &is_replay);
@@ -320,9 +341,10 @@ test_advance_frees_cache(void)
     CHECK(session->replay_bytes_in_use == 128);
 
     /* Advance: seqid + 1.  Old buf must be freed and bytes accounted. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session = session;
-    status      = nfs4_replay_slot_acquire(session, 0, 2, false, &req, &is_replay);
+    nfs4_request_set_session(&req, session);
+    status = nfs4_replay_slot_acquire(session, 0, 2, false, &req, &is_replay);
     CHECK(status == NFS4_OK);
     CHECK(!is_replay);
     CHECK(req.replay_action == NFS4_REPLAY_ACTION_NEW);
@@ -333,6 +355,7 @@ test_advance_frees_cache(void)
     nfs4_replay_slot_finalize(&req);
     CHECK(nfs4_slot_state(&session->replay_slots[0]) == NFS4_SLOT_COMPLETED);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_advance_frees_cache */
 
@@ -354,8 +377,8 @@ test_retransmit_pins_cache_against_advance(void)
 
     /* Get slot 0 into CACHED with simulated captured bytes. */
     reset_request(&req_replay);
-    req_replay.session = session;
-    status             = nfs4_replay_slot_acquire(session, 0, 1, true, &req_replay, &is_replay);
+    nfs4_request_set_session(&req_replay, session);
+    status = nfs4_replay_slot_acquire(session, 0, 1, true, &req_replay, &is_replay);
     CHECK(status == NFS4_OK);
     fake_reply = malloc(96);
     memset(fake_reply, 'z', 96);
@@ -367,9 +390,10 @@ test_retransmit_pins_cache_against_advance(void)
 
     /* Retransmit (same seqid) claims the slot for replay: IN_PROGRESS, with the
      * buffer still present and pinned. */
+    nfs4_request_release_sessions(&req_replay);
     reset_request(&req_replay);
-    req_replay.session = session;
-    status             = nfs4_replay_slot_acquire(session, 0, 1, true, &req_replay, &is_replay);
+    nfs4_request_set_session(&req_replay, session);
+    status = nfs4_replay_slot_acquire(session, 0, 1, true, &req_replay, &is_replay);
     CHECK(status == NFS4_OK);
     CHECK(is_replay);
     CHECK(req_replay.replay_action == NFS4_REPLAY_ACTION_FROM_CACHE);
@@ -378,8 +402,8 @@ test_retransmit_pins_cache_against_advance(void)
 
     /* An advance arriving during the replay window must NOT free the buffer. */
     reset_request(&req_adv);
-    req_adv.session = session;
-    status          = nfs4_replay_slot_acquire(session, 0, 2, false, &req_adv, &is_replay);
+    nfs4_request_set_session(&req_adv, session);
+    status = nfs4_replay_slot_acquire(session, 0, 2, false, &req_adv, &is_replay);
     CHECK(status == NFS4ERR_SEQ_MISORDERED);
     CHECK(session->replay_slots[0].cached_buf == fake_reply);   /* still alive */
     CHECK(session->replay_bytes_in_use == 96);
@@ -391,9 +415,10 @@ test_retransmit_pins_cache_against_advance(void)
     CHECK(session->replay_slots[0].cached_buf == fake_reply);
 
     /* Now the advance succeeds and frees the buffer as usual. */
+    nfs4_request_release_sessions(&req_adv);
     reset_request(&req_adv);
-    req_adv.session = session;
-    status          = nfs4_replay_slot_acquire(session, 0, 2, false, &req_adv, &is_replay);
+    nfs4_request_set_session(&req_adv, session);
+    status = nfs4_replay_slot_acquire(session, 0, 2, false, &req_adv, &is_replay);
     CHECK(status == NFS4_OK);
     CHECK(!is_replay);
     CHECK(nfs4_slot_state(&session->replay_slots[0]) == NFS4_SLOT_IN_PROGRESS);
@@ -401,6 +426,8 @@ test_retransmit_pins_cache_against_advance(void)
     CHECK(session->replay_bytes_in_use == 0);
     nfs4_replay_slot_finalize(&req_adv);
 
+    nfs4_request_release_sessions(&req_replay);
+    nfs4_request_release_sessions(&req_adv);
     destroy_session_table(&table, session);
 } /* test_retransmit_pins_cache_against_advance */
 
@@ -415,18 +442,20 @@ test_misordered_after_completed(void)
     nfsstat4                 status;
 
     reset_request(&req);
-    req.session = session;
+    nfs4_request_set_session(&req, session);
 
     status = nfs4_replay_slot_acquire(session, 0, 1, false, &req, &is_replay);
     CHECK(status == NFS4_OK);
     nfs4_replay_slot_finalize(&req);
 
     /* seqid = last+2 -> MISORDERED. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session = session;
-    status      = nfs4_replay_slot_acquire(session, 0, 3, false, &req, &is_replay);
+    nfs4_request_set_session(&req, session);
+    status = nfs4_replay_slot_acquire(session, 0, 3, false, &req, &is_replay);
     CHECK(status == NFS4ERR_SEQ_MISORDERED);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_misordered_after_completed */
 
@@ -441,7 +470,7 @@ test_slots_independent(void)
     nfsstat4                 status;
 
     reset_request(&req);
-    req.session = session;
+    nfs4_request_set_session(&req, session);
 
     status = nfs4_replay_slot_acquire(session, 0, 1, false, &req, &is_replay);
     CHECK(status == NFS4_OK);
@@ -449,19 +478,22 @@ test_slots_independent(void)
 
     /* Slot 1 is still UNUSED.  Its first seqid must be 1, not slot 0's
      * last+1 value. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session = session;
-    status      = nfs4_replay_slot_acquire(session, 1, 2, false, &req, &is_replay);
+    nfs4_request_set_session(&req, session);
+    status = nfs4_replay_slot_acquire(session, 1, 2, false, &req, &is_replay);
     CHECK(status == NFS4ERR_SEQ_MISORDERED);
 
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session = session;
-    status      = nfs4_replay_slot_acquire(session, 1, 1, false, &req, &is_replay);
+    nfs4_request_set_session(&req, session);
+    status = nfs4_replay_slot_acquire(session, 1, 1, false, &req, &is_replay);
     CHECK(status == NFS4_OK);
     nfs4_replay_slot_finalize(&req);
     CHECK(nfs4_slot_state(&session->replay_slots[1]) == NFS4_SLOT_COMPLETED);
     CHECK(nfs4_slot_state(&session->replay_slots[0]) == NFS4_SLOT_COMPLETED);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_slots_independent */
 
@@ -478,8 +510,8 @@ test_implicit_session_no_slots(void)
     bool                     is_replay;
     nfsstat4                 status;
 
-    nfs4_client_table_init(&table, 1);
-    clientid = nfs4_client_register(&table, owner, (int) sizeof(owner) - 1,
+    nfs4_client_table_init(&table);
+    clientid = nfs4_client_register(&table, TEST_CLIENTID(), owner, (int) sizeof(owner) - 1,
                                     0xfeedfaceULL, 40, NULL, NULL);
 
     /* implicit=1 -> replay_slots stays NULL, replay_max_slots = 0. */
@@ -490,10 +522,11 @@ test_implicit_session_no_slots(void)
     CHECK(session->replay_max_slots == 0);
 
     reset_request(&req);
-    req.session = session;
-    status      = nfs4_replay_slot_acquire(session, 0, 1, false, &req, &is_replay);
+    nfs4_request_set_session(&req, session);
+    status = nfs4_replay_slot_acquire(session, 0, 1, false, &req, &is_replay);
     CHECK(status == NFS4ERR_BADSLOT);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_implicit_session_no_slots */
 
@@ -521,7 +554,7 @@ test_false_retry_other_principal(void)
     char                     buf[8] = "cached";
 
     reset_request(&req);
-    req.session                   = session;
+    nfs4_request_set_session(&req, session);
     req.principal_flavor          = 1;    /* AUTH_SYS */
     req.principal_uid             = 1000;
     req.principal_gid             = 1000;
@@ -541,8 +574,9 @@ test_false_retry_other_principal(void)
                  nfs4_slot_word(1, NFS4_SLOT_CACHED));
 
     /* The same user retries: replayed. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session                   = session;
+    nfs4_request_set_session(&req, session);
     req.principal_flavor          = 1;
     req.principal_uid             = 1000;
     req.principal_gid             = 1000;
@@ -554,8 +588,9 @@ test_false_retry_other_principal(void)
     nfs4_replay_slot_replay_done(&req);
 
     /* A different uid on the same host: a false retry. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session                   = session;
+    nfs4_request_set_session(&req, session);
     req.principal_flavor          = 1;
     req.principal_uid             = 1001;
     req.principal_gid             = 1001;
@@ -566,8 +601,9 @@ test_false_retry_other_principal(void)
     CHECK(!is_replay);
 
     /* The same uid from a different machine is also a different user. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session                   = session;
+    nfs4_request_set_session(&req, session);
     req.principal_flavor          = 1;
     req.principal_uid             = 1000;
     req.principal_gid             = 1000;
@@ -579,8 +615,9 @@ test_false_retry_other_principal(void)
 
     /* An error from SEQUENCE must leave the slot alone (RFC 8881
      * Section 2.10.6.1.2), so the rightful owner can still replay. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session                   = session;
+    nfs4_request_set_session(&req, session);
     req.principal_flavor          = 1;
     req.principal_uid             = 1000;
     req.principal_gid             = 1000;
@@ -591,6 +628,7 @@ test_false_retry_other_principal(void)
     CHECK(is_replay);
     nfs4_replay_slot_replay_done(&req);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_false_retry_other_principal */
 
@@ -610,7 +648,7 @@ test_resync_slot_accepts_client_seqid(void)
                  nfs4_slot_word(0, NFS4_SLOT_RESYNC));
 
     reset_request(&req);
-    req.session       = session;
+    nfs4_request_set_session(&req, session);
     req.principal_uid = 1000;
     status            = nfs4_replay_slot_acquire(session, 0, 31, false, &req, &is_replay);
     CHECK(status == NFS4ERR_RETRY_UNCACHED_REP);
@@ -621,22 +659,25 @@ test_resync_slot_accepts_client_seqid(void)
     CHECK(session->replay_slots[0].principal == nfs4_replay_principal_digest(&req));
 
     /* The same user retransmits the request that resynced the slot. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session       = session;
+    nfs4_request_set_session(&req, session);
     req.principal_uid = 1000;
     status            = nfs4_replay_slot_acquire(session, 0, 31, false, &req, &is_replay);
     CHECK(status == NFS4ERR_RETRY_UNCACHED_REP);
 
     /* Another user at that seqid is a false retry, as on a live slot. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session       = session;
+    nfs4_request_set_session(&req, session);
     req.principal_uid = 1001;
     status            = nfs4_replay_slot_acquire(session, 0, 31, false, &req, &is_replay);
     CHECK(status == NFS4ERR_SEQ_FALSE_RETRY);
 
     /* The client moves on: an ordinary advance. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session       = session;
+    nfs4_request_set_session(&req, session);
     req.principal_uid = 1000;
     status            = nfs4_replay_slot_acquire(session, 0, 32, false, &req, &is_replay);
     CHECK(status == NFS4_OK);
@@ -648,12 +689,14 @@ test_resync_slot_accepts_client_seqid(void)
     CHECK(nfs4_slot_seqid(&session->replay_slots[0]) == 32);
 
     /* Jumping ahead after the resync is misordered as usual. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session       = session;
+    nfs4_request_set_session(&req, session);
     req.principal_uid = 1000;
     status            = nfs4_replay_slot_acquire(session, 0, 34, false, &req, &is_replay);
     CHECK(status == NFS4ERR_SEQ_MISORDERED);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_resync_slot_accepts_client_seqid */
 
@@ -675,28 +718,31 @@ test_resync_slot_no_special_seqids(void)
                  nfs4_slot_word(0, NFS4_SLOT_RESYNC));
 
     reset_request(&req);
-    req.session = session;
-    status      = nfs4_replay_slot_acquire(session, 1, 1, false, &req, &is_replay);
+    nfs4_request_set_session(&req, session);
+    status = nfs4_replay_slot_acquire(session, 1, 1, false, &req, &is_replay);
     CHECK(status == NFS4ERR_RETRY_UNCACHED_REP);
     CHECK(nfs4_slot_state(&session->replay_slots[1]) == NFS4_SLOT_COMPLETED);
     CHECK(nfs4_slot_seqid(&session->replay_slots[1]) == 1);
 
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session = session;
-    status      = nfs4_replay_slot_acquire(session, 1, 2, false, &req, &is_replay);
+    nfs4_request_set_session(&req, session);
+    status = nfs4_replay_slot_acquire(session, 1, 2, false, &req, &is_replay);
     CHECK(status == NFS4_OK);
     nfs4_replay_slot_finalize(&req);
     CHECK(nfs4_slot_state(&session->replay_slots[1]) == NFS4_SLOT_COMPLETED);
     CHECK(nfs4_slot_seqid(&session->replay_slots[1]) == 2);
 
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session = session;
-    status      = nfs4_replay_slot_acquire(session, 2, 0xFFFFFFFFu, false, &req,
-                                           &is_replay);
+    nfs4_request_set_session(&req, session);
+    status = nfs4_replay_slot_acquire(session, 2, 0xFFFFFFFFu, false, &req,
+                                      &is_replay);
     CHECK(status == NFS4ERR_RETRY_UNCACHED_REP);
     CHECK(nfs4_slot_state(&session->replay_slots[2]) == NFS4_SLOT_COMPLETED);
     CHECK(nfs4_slot_seqid(&session->replay_slots[2]) == 0xFFFFFFFFu);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_resync_slot_no_special_seqids */
 
@@ -714,13 +760,13 @@ test_restored_session_starts_resync(void)
     uint32_t                 i;
 
     memset(sid, 0xab, sizeof(sid));
-    nfs4_client_table_init(&table, 1);
-    clientid = nfs4_client_register(&table, owner, (int) sizeof(owner) - 1,
+    nfs4_client_table_init(&table);
+    clientid = nfs4_client_register(&table, TEST_CLIENTID(), owner, (int) sizeof(owner) - 1,
                                     0xabcdULL, 40, NULL, NULL);
     session = nfs4_create_session(&table, clientid, 0, TEST_SLOTS, TEST_MAXRESP,
                                   NULL, NULL, sid, true);
     CHECK(session != NULL);
-    CHECK(atomic_load(&session->replay_hydrating));
+    CHECK(nfs4_session_is_hydrating(session));
     for (i = 0; i < TEST_SLOTS; i++) {
         CHECK(nfs4_slot_state(&session->replay_slots[i]) == NFS4_SLOT_RESYNC);
         CHECK(nfs4_slot_seqid(&session->replay_slots[i]) == 0);
@@ -728,10 +774,317 @@ test_restored_session_starts_resync(void)
     }
 
     nfs4_session_hydrate_done(session);
-    CHECK(!atomic_load(&session->replay_hydrating));
+    CHECK(!nfs4_session_is_hydrating(session));
 
     destroy_session_table(&table, session);
 } /* test_restored_session_starts_resync */
+
+/* The session state word moves only along the legal edges; a second retire or
+ * a hydrate_done on a retired session is a no-op. */
+static void
+test_session_state_transitions(void)
+{
+    struct nfs4_session s;
+    uint32_t            from, to;
+
+    for (from = NFS4_SESSION_HYDRATING; from <= NFS4_SESSION_RECLAIMABLE; from++) {
+        for (to = NFS4_SESSION_HYDRATING; to <= NFS4_SESSION_RECLAIMABLE; to++) {
+            bool legal = (from == 0 && to == 1) || (from == 0 && to == 2) ||
+                (from == 1 && to == 2) || (from == 2 && to == 3);
+
+            CHECK(nfs4_session_edge_legal(from, to) == legal);
+        }
+    }
+
+    memset(&s, 0, sizeof(s));
+    s.magic = NFS4_SESSION_MAGIC;
+    atomic_init(&s.state, NFS4_SESSION_HYDRATING);
+    CHECK(nfs4_session_is_live(&s));
+    nfs4_session_set_active(&s);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_ACTIVE);
+    nfs4_session_set_active(&s);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_ACTIVE);
+    CHECK(nfs4_session_retire(&s));
+    CHECK(!nfs4_session_retire(&s));
+    CHECK(!nfs4_session_is_live(&s));
+    nfs4_session_set_active(&s);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RETIRING);
+    CHECK(nfs4_session_set_reclaimable(&s));
+    CHECK(!nfs4_session_set_reclaimable(&s));
+    CHECK(!nfs4_session_retire(&s));
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RECLAIMABLE);
+
+    atomic_init(&s.state, NFS4_SESSION_HYDRATING);
+    CHECK(nfs4_session_retire(&s));
+    nfs4_session_set_active(&s);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RETIRING);
+} /* test_session_state_transitions */
+
+/* Admission: only ACTIVE admits; a refusal holds nothing; the last unadmit of
+ * a RETIRING session performs RETIRING->RECLAIMABLE, and so does a refused
+ * admit whose back-out brings the count to zero. */
+/* A session built by hand has refcount 2 and no per-class counts; give it the
+ * two classes a created session starts with (table, and one holder standing for
+ * the creator) so the exactness check in the cleanup sees refcount == sum. */
+static void
+hand_built_refs(struct nfs4_session *s)
+{
+    atomic_init(&s->refcount, 2);
+#ifndef NDEBUG
+    memset(s->refs_by_kind, 0, sizeof(s->refs_by_kind));
+    s->refs_by_kind[NFS4_REF_TABLE]  = 1;
+    s->refs_by_kind[NFS4_REF_CALLER] = 1;
+#endif /* ifndef NDEBUG */
+} /* hand_built_refs */
+
+static void
+test_session_admission(void)
+{
+    struct nfs4_session s;
+
+    memset(&s, 0, sizeof(s));
+    s.magic = NFS4_SESSION_MAGIC;
+    atomic_init(&s.state, NFS4_SESSION_HYDRATING);
+    atomic_init(&s.admitted, 0);
+    /* The table's reference, which the cleanup drops exactly once; the stack
+     * session is never freed. */
+    hand_built_refs(&s);
+
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4ERR_DELAY);
+    CHECK(atomic_load(&s.admitted) == 0);
+    CHECK(!nfs4_session_may_cache(&s));
+
+    nfs4_session_set_active(&s);
+    CHECK(nfs4_session_may_cache(&s));
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4_OK);
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4_OK);
+    CHECK(atomic_load(&s.admitted) == 2);
+
+    CHECK(nfs4_session_retire(&s));
+    CHECK(!nfs4_session_may_cache(&s));
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4ERR_BADSESSION);
+    CHECK(atomic_load(&s.admitted) == 2);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RETIRING);
+
+    nfs4_session_unadmit(NULL, &s);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RETIRING);
+    CHECK(atomic_load(&s.refcount) == 2);
+    nfs4_session_unadmit(NULL, &s);
+    CHECK(atomic_load(&s.admitted) == 0);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RECLAIMABLE);
+    /* The last unadmit ran the cleanup: the table's reference is gone. */
+    CHECK(atomic_load(&s.refcount) == 1);
+
+    /* Retired with nothing admitted: a late admit backs out and finishes the
+     * move itself. */
+    atomic_init(&s.state, NFS4_SESSION_RETIRING);
+    hand_built_refs(&s);
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4ERR_BADSESSION);
+    CHECK(atomic_load(&s.admitted) == 0);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RECLAIMABLE);
+    CHECK(atomic_load(&s.refcount) == 1);
+    /* Already RECLAIMABLE: a further refusal does not clean up again. */
+    CHECK(nfs4_session_admit(NULL, &s) == NFS4ERR_BADSESSION);
+    CHECK(nfs4_session_state(&s) == NFS4_SESSION_RECLAIMABLE);
+    CHECK(atomic_load(&s.refcount) == 1);
+} /* test_session_admission */
+
+/* The lease sweep's report of a session stuck RETIRING: once, and only after
+ * the limit. */
+static void
+test_retiring_stuck_check(void)
+{
+    struct nfs4_client_table table;
+    struct nfs4_session      s;
+
+    memset(&table, 0, sizeof(table));
+    memset(&s, 0, sizeof(s));
+    s.magic = NFS4_SESSION_MAGIC;
+    atomic_init(&s.state, NFS4_SESSION_RETIRING);
+    atomic_init(&s.admitted, 1);
+    s.nfs4_session_retiring_listed   = true;
+    s.nfs4_session_retiring_since_ns = 1000;
+    table.nfs4_ct_retiring           = &s;
+
+    CHECK(nfs4_session_retiring_stuck_check_locked(&table, 1500, 1000) == 0);
+    CHECK(nfs4_session_retiring_stuck_check_locked(&table, 2000, 1000) == 0);
+    CHECK(nfs4_session_retiring_stuck_check_locked(&table, 2001, 1000) == 1);
+    /* Reported once. */
+    CHECK(nfs4_session_retiring_stuck_check_locked(&table, 9000, 1000) == 0);
+} /* test_retiring_stuck_check */
+
+/* A thread that stops with callback work still queued for it (a channel whose
+ * free was handed to it, a retired session's callback cleanup) and whose
+ * doorbell never ran: nfs4_cb_thread_destroy frees the channel and drops the
+ * session reference each queue held. */
+static void
+test_cb_thread_destroy_drains(void)
+{
+    struct nfs4_client_table          table;
+    struct nfs4_session              *session = make_session(&table, TEST_SLOTS, TEST_MAXRESP);
+    struct chimera_server_nfs_shared *shared  = calloc(1, sizeof(*shared));
+    struct chimera_server_nfs_thread *thread  = calloc(1, sizeof(*thread));
+    struct nfs4_cb_client            *chan    = calloc(1, sizeof(*chan));
+    struct nfs4_cb_path               path;
+    uint32_t                          base;
+
+    CHECK(shared && thread && chan);
+    evpl_mutex_init(&shared->cb_threads_lock, NULL);
+    thread->shared = shared;
+    thread->evpl   = evpl_create(NULL);
+    nfs4_cb_thread_init(thread);
+
+    base = atomic_load(&session->refcount);
+
+    /* A 4.1 channel riding the session, owned by the thread; tearing its path
+     * down off the owner hands the free to the owner. */
+    chan->magic        = NFS4_CB_CLIENT_MAGIC;
+    chan->owner_thread = thread;
+    chan->session      = session;
+    nfs4_session_get_for(session, NFS4_REF_CB_CHAN);
+    atomic_init(&chan->refcount, 1);
+    memset(&path, 0, sizeof(path));
+    path.cb_client = chan;
+    chan->cb_path  = &path;
+    nfs4_cb_path_teardown(&path, false);
+    CHECK(thread->cb_teardown_queue == chan);
+
+    /* The session's callback cleanup, queued on the backchannel owner. */
+    session->nfs4_session_backchannel_owner = thread;
+    nfs4_cb_session_retired(thread, session);
+    CHECK(thread->cb_session_queue == session);
+    CHECK(atomic_load(&session->refcount) == base + 2);
+
+    /* No evpl_continue: the doorbell never runs, only the destroy drains. */
+    nfs4_cb_thread_destroy(thread);
+    CHECK(shared->cb_threads == NULL);
+    CHECK(atomic_load(&session->refcount) == base);
+
+    evpl_destroy(thread->evpl);
+    evpl_mutex_destroy(&shared->cb_threads_lock);
+    free(thread);
+    free(shared);
+    session->nfs4_session_backchannel_owner = NULL;
+    destroy_session_table(&table, session);
+} /* test_cb_thread_destroy_drains */
+
+/* A request releases its admission exactly once, on release, whatever
+ * req->session points at by then. */
+static void
+test_request_unadmit_at_release(void)
+{
+    struct nfs4_client_table table;
+    struct nfs4_session     *session = make_session(&table, TEST_SLOTS, TEST_MAXRESP);
+    struct nfs_request       req;
+
+    memset(&req, 0, sizeof(req));
+    nfs4_session_get_for(session, NFS4_REF_REQ_SESSION);
+    req.session = session;
+    CHECK(nfs4_request_admit(&req, session) == NFS4_OK);
+    CHECK(req.admitted_session == session);
+    CHECK(atomic_load(&session->admitted) == 1);
+
+    nfs4_request_set_session(&req, NULL);
+    CHECK(atomic_load(&session->admitted) == 1);
+
+    nfs4_request_release_sessions(&req);
+    CHECK(req.admitted_session == NULL);
+    CHECK(atomic_load(&session->admitted) == 0);
+    nfs4_request_release_sessions(&req);
+    CHECK(atomic_load(&session->admitted) == 0);
+
+    destroy_session_table(&table, session);
+} /* test_request_unadmit_at_release */
+
+/* Retire while idle (nothing admitted): the session goes straight to
+ * RECLAIMABLE, is unhashed, refuses new work, and is parked for its cleanup,
+ * which drops the table's reference exactly once.  A second destroy of the
+ * same id finds nothing. */
+static void
+test_retire_while_idle(void)
+{
+    struct nfs4_client_table table;
+    struct nfs4_session     *session = make_session(&table, TEST_SLOTS, TEST_MAXRESP);
+    uint8_t                  id[NFS4_SESSIONID_SIZE];
+
+    memcpy(id, session->nfs4_session_id, sizeof(id));
+    CHECK(atomic_load(&session->refcount) == 2); /* test + table */
+
+    nfs4_destroy_session(&table, id);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_RECLAIMABLE);
+    CHECK(nfs4_session_lookup(&table, id) == NULL);
+    CHECK(nfs4_session_admit(NULL, session) == NFS4ERR_BADSESSION);
+    CHECK(atomic_load(&session->admitted) == 0);
+
+    /* The table's reference now rides the reclaim list. */
+    CHECK(atomic_load(&session->refcount) == 2);
+    nfs4_destroy_session(&table, id);   /* idempotent: not found */
+    CHECK(atomic_load(&session->refcount) == 2);
+    nfs4_session_reclaim_run(NULL, nfs4_client_take_reclaimable_locked(&table));
+    CHECK(atomic_load(&session->refcount) == 1);
+    nfs4_session_reclaim_run(NULL, nfs4_client_take_reclaimable_locked(&table));
+    CHECK(atomic_load(&session->refcount) == 1);
+
+    destroy_session_table(&table, session);
+    printf("ok: retire_while_idle\n");
+} /* test_retire_while_idle */
+
+/* Retire with a compound admitted: the state is RETIRING, nothing waits, the
+ * request still finishes on its own references; its reply is neither cached
+ * nor persisted; new work is refused; the last unadmit (the request's release)
+ * moves the session to RECLAIMABLE and runs the cleanup once. */
+static void
+test_retire_with_admitted_work(void)
+{
+    struct nfs4_client_table table;
+    struct nfs4_session     *session = make_session(&table, TEST_SLOTS, TEST_MAXRESP);
+    struct nfs_request       req;
+    bool                     is_replay = true;
+    uint8_t                  id[NFS4_SESSIONID_SIZE];
+    nfsstat4                 status;
+
+    memcpy(id, session->nfs4_session_id, sizeof(id));
+    /* A persistent session whose reply must not reach the store; req.thread is
+     * NULL so a stray persist would be skipped, hence also check the slot. */
+    session->nfs4_session_persist = true;
+
+    reset_request(&req);
+    nfs4_session_get_for(session, NFS4_REF_REQ_SESSION);
+    req.session = session;
+    CHECK(nfs4_request_admit(&req, session) == NFS4_OK);
+    status = nfs4_replay_slot_acquire(session, 0, 1, true, &req, &is_replay);
+    CHECK(status == NFS4_OK);
+    CHECK(atomic_load(&session->refcount) == 5); /* test, table, req x3 */
+
+    nfs4_destroy_session(&table, id);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_RETIRING);
+    CHECK(atomic_load(&session->admitted) == 1);
+    CHECK(nfs4_session_lookup(&table, id) == NULL);
+    CHECK(nfs4_client_take_reclaimable_locked(&table) == NULL);
+    CHECK(!nfs4_session_may_cache(session));
+    CHECK(nfs4_session_admit(NULL, session) == NFS4ERR_BADSESSION);
+    CHECK(atomic_load(&session->admitted) == 1);
+
+    /* The admitted compound completes: a reply captured for it is dropped,
+     * the slot is not published as CACHED and nothing is persisted. */
+    session->replay_slots[0].cached_buf = malloc(8);
+    session->replay_slots[0].cached_len = 8;
+    nfs4_replay_slot_finalize(&req);
+    CHECK(nfs4_slot_state(&session->replay_slots[0]) != NFS4_SLOT_CACHED);
+    CHECK(!session->replay_slots[0].persisted);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_RETIRING);
+
+    /* The last unadmit completes the cleanup: once. */
+    CHECK(atomic_load(&session->refcount) == 5);
+    nfs4_request_release_sessions(&req);
+    CHECK(atomic_load(&session->admitted) == 0);
+    CHECK(nfs4_session_state(session) == NFS4_SESSION_RECLAIMABLE);
+    CHECK(atomic_load(&session->refcount) == 1); /* table ref gone too */
+    CHECK(nfs4_client_take_reclaimable_locked(&table) == NULL);
+
+    destroy_session_table(&table, session);
+    printf("ok: retire_with_admitted_work\n");
+} /* test_retire_with_admitted_work */
 
 /* Case 15: a resync in flight is in progress to every other reader: the same
  * seqid is NFS4ERR_DELAY, any other is NFS4ERR_SEQ_MISORDERED, and the word is
@@ -749,8 +1102,8 @@ test_resyncing_slot_is_in_progress(void)
                  nfs4_slot_word(17, NFS4_SLOT_RESYNCING));
 
     reset_request(&req);
-    req.session = session;
-    status      = nfs4_replay_slot_acquire(session, 0, 17, false, &req, &is_replay);
+    nfs4_request_set_session(&req, session);
+    status = nfs4_replay_slot_acquire(session, 0, 17, false, &req, &is_replay);
     CHECK(status == NFS4ERR_DELAY);
     CHECK(!is_replay);
     CHECK(nfs4_slot_state(&session->replay_slots[0]) == NFS4_SLOT_RESYNCING);
@@ -761,6 +1114,7 @@ test_resyncing_slot_is_in_progress(void)
     CHECK(nfs4_slot_state(&session->replay_slots[0]) == NFS4_SLOT_RESYNCING);
     CHECK(nfs4_slot_seqid(&session->replay_slots[0]) == 17);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_resyncing_slot_is_in_progress */
 
@@ -783,7 +1137,7 @@ test_resync_slot_cachethis_not_captured(void)
 
     memset(&encoding, 0, sizeof(encoding));
     reset_request(&req);
-    req.session  = session;
+    nfs4_request_set_session(&req, session);
     req.encoding = &encoding;
     status       = nfs4_replay_slot_acquire(session, 3, 9, true, &req, &is_replay);
     CHECK(status == NFS4ERR_RETRY_UNCACHED_REP);
@@ -796,14 +1150,16 @@ test_resync_slot_cachethis_not_captured(void)
 
     /* The same encoding on an ordinary first request does arm the capture,
      * so the check above is not vacuous. */
+    nfs4_request_release_sessions(&req);
     reset_request(&req);
-    req.session  = session;
+    nfs4_request_set_session(&req, session);
     req.encoding = &encoding;
     status       = nfs4_replay_slot_acquire(session, 0, 1, true, &req, &is_replay);
     CHECK(status == NFS4_OK);
     CHECK(encoding.reply_capture_cb != NULL);
     nfs4_replay_slot_finalize(&req);
 
+    nfs4_request_release_sessions(&req);
     destroy_session_table(&table, session);
 } /* test_resync_slot_cachethis_not_captured */
 
@@ -834,6 +1190,13 @@ main(
     test_resync_slot_accepts_client_seqid();
     test_resync_slot_no_special_seqids();
     test_restored_session_starts_resync();
+    test_session_state_transitions();
+    test_session_admission();
+    test_retiring_stuck_check();
+    test_cb_thread_destroy_drains();
+    test_request_unadmit_at_release();
+    test_retire_while_idle();
+    test_retire_with_admitted_work();
     test_resyncing_slot_is_in_progress();
     test_resync_slot_cachethis_not_captured();
 

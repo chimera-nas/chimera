@@ -59,10 +59,27 @@ native SID alongside the resolved id: on the owner and group as SID
 companions to the uid/gid, and on each DACL entry's principal.  A SID that
 does not resolve at all is kept verbatim as an opaque principal that grants
 nobody anything -- the same way NTFS keeps an entry for a departed domain
-user -- instead of being dropped from the DACL.  The native backends (memfs,
-cairn, diskfs) persist those SIDs, and a QUERY returns them byte for byte
-without consulting winbind again, so a stored descriptor survives a winbind
-outage and can be read by any other consumer of the on-disk data.
+user -- instead of being dropped from the DACL.  An account winbind can no
+longer name counts as one that does not resolve: once winbind's own lookup
+of a deleted user's SID fails, the SID stops resolving when chimera's
+identity cache entry for it expires, even while winbind's idmap and passwd
+caches still answer for the old uid.  Reading a file that user still owns
+can keep refreshing that entry, as winbind's netsamlogon cache keeps the
+user's passwd entry without expiry.  An owner or group in a descriptor that
+names such an account is not applied, like any other owner or group SID that
+does not resolve.  Because libwbclient reports an unreachable domain
+controller the same way as a missing account, a SID winbind's idmap still
+maps counts as a winbind outage rather than a missing account while winbind
+cannot reach its domain's controller.  Both rules hold for the domain
+winbind is joined to and for the host's own passdb, which winbind answers
+for without a controller.  Winbind looks a trusted domain's SIDs up through
+its own domain controller, so it cannot tell a deleted account there from a
+trusted controller it cannot reach: a trusted domain's SID that winbind's
+idmap still maps keeps resolving to its uid, named by winbind's passwd entry
+or, without one, by the SID itself.  The native backends (memfs, cairn,
+diskfs) persist those SIDs, and a QUERY returns them byte for byte without
+consulting winbind again, so a stored descriptor survives a winbind outage
+and can be read by any other consumer of the on-disk data.
 
 Only when no native SID is known does chimera fall back to the identity
 cache and then to the algorithmic `S-1-5-88-1-<uid>` / `S-1-5-88-2-<gid>`
@@ -76,19 +93,26 @@ rebuilt against SDK version 2.
 
 ### Configuration keys
 
-The chimera side of both procedures is the `server.smb_auth` object:
+The chimera side of both procedures is in two objects. Winbind is a setting
+of the server as a whole, in `server.smb_auth`:
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `winbind_enabled` | bool | `false` | Authenticate through winbindd, and register winbind as a SID/uid resolver for SMB security descriptors. |
 | `winbind_domain` | string | - | Fallback NetBIOS domain advertised in the NTLM CHALLENGE if winbindd cannot be queried for the join identity at startup. |
+
+Kerberos is a setting of the SMB server, in `server.protocols.smb.auth`:
+
+| Key | Type | Default | Description |
+|---|---|---|---|
 | `kerberos_enabled` | bool | `false` | Accept Kerberos through SPNEGO. |
 | `kerberos_keytab` | string | - | Keytab used to accept Kerberos contexts. If unset, the MIT default (or `KRB5_KTNAME`) applies. |
 | `kerberos_realm` | string | - | Realm the host belongs to, recorded at startup. |
 | `kerberos_anonymous_fallback` | bool | `false` | Serve an authenticated Kerberos principal as uid/gid 65534 when `winbind_enabled` is off. Off, a Kerberos logon without winbind is refused with `NT_STATUS_LOGON_FAILURE`. Ignored when `winbind_enabled` is set. |
 
-See [server.smb_auth](configuration#serversmb_auth) in the configuration
-reference for how these sit in the wider config file.
+See [server.smb_auth](configuration#serversmb_auth) and
+[server.protocols.smb.auth](configuration#serverprotocolssmbauth) in the
+configuration reference for how these sit in the wider config file.
 
 ### Requirements
 
@@ -137,6 +161,12 @@ server is installed as a side effect of another package, disable and mask it.
 > its KDC issues a ticket for the server name, is steered to NTLMSSP per
 > RFC 4178 and logs on with its NTLM credential; no client-side setting is
 > needed. A client offering only Kerberos is refused with
+> `NT_STATUS_LOGON_FAILURE`.
+
+> **Note:** a client that opens with NEGOEX while also offering NTLMSSP is
+> steered to NTLMSSP even when `kerberos_enabled` is set, including when its
+> list offers Kerberos as well: it logs on with its NTLM credential, not with
+> Kerberos. A NEGOEX-first client that does not offer NTLMSSP is refused with
 > `NT_STATUS_LOGON_FAILURE`.
 
 > **Note:** the uid and gid resolved for a session are applied to files it
@@ -363,13 +393,19 @@ In `/usr/local/etc/chimera.json`:
 ```json
 {
     "server": {
-        "smb_enabled": true,
         "smb_auth": {
             "winbind_enabled": true,
-            "winbind_domain": "EXAMPLE",
-            "kerberos_enabled": true,
-            "kerberos_keytab": "/etc/krb5.keytab",
-            "kerberos_realm": "EXAMPLE.COM"
+            "winbind_domain": "EXAMPLE"
+        },
+        "protocols": {
+            "smb": {
+                "enabled": true,
+                "auth": {
+                    "kerberos_enabled": true,
+                    "kerberos_keytab": "/etc/krb5.keytab",
+                    "kerberos_realm": "EXAMPLE.COM"
+                }
+            }
         }
     },
     "mounts": { "data": { "module": "linux", "path": "/srv/chimera/data" } },
@@ -759,11 +795,15 @@ In `/usr/local/etc/chimera.json`:
 ```json
 {
     "server": {
-        "smb_enabled": true,
         "smb_auth": {
             "winbind_enabled": true,
-            "winbind_domain": "EXAMPLE",
-            "kerberos_enabled": false
+            "winbind_domain": "EXAMPLE"
+        },
+        "protocols": {
+            "smb": {
+                "enabled": true,
+                "auth": { "kerberos_enabled": false }
+            }
         }
     },
     "mounts": { "data": { "module": "linux", "path": "/srv/chimera/data" } },
@@ -810,7 +850,7 @@ must fail with `NT_STATUS_LOGON_FAILURE` or `NT_STATUS_WRONG_PASSWORD`.
 | `adcli join` fails intermittently with `Message stream modified` | `--domain-controller` was given a name with no `ldap/` service principal, often a round-robin alias. | Use `--domain` and let adcli discover a controller. |
 | The join reports it cannot store the machine password, and `wbinfo --ping-dc` then fails | On samba 4.16 and newer, `net changesecretpw` can only upgrade an existing record. | Seed the two `secrets.tdb` records with `tdbtool` before joining. |
 | Kerberos works against the hostname but not `127.0.0.1` | The client derives the service principal from the name you gave it, and there is no `cifs/127.0.0.1` in the keytab. | Address the host by its real name. |
-| Kerberos is attempted even though `kerberos_enabled` is `false` | SPNEGO advertises Kerberos unconditionally. | Have clients select NTLM, e.g. `smbclient --use-kerberos=off`. |
+| Kerberos is attempted even though `kerberos_enabled` is `false` | The client holds, or can get, a ticket for the server name and opens with Kerberos anyway. Chimera's SPNEGO NEGOTIATE response offers NTLMSSP alone in this configuration. | Nothing to do for a client that also offers NTLMSSP: it is steered to NTLMSSP and logs on with its NTLM credential. A client that insists on Kerberos, e.g. `smbclient --use-kerberos=required`, is refused with `NT_STATUS_LOGON_FAILURE`; let it fall back to NTLM or enable Kerberos. |
 | `wbinfo -a` fails but `ntlm_auth` succeeds | `wbinfo -a` also tries an NTLMv1 challenge/response, which many domains disable. | Trust `ntlm_auth` and the `smbclient` tests. Clients normally log on with NTLMv2. A domain user's NTLMv1 logon (with extended session security) works only where the DC accepts NTLMv1: `ntlm auth = yes` on samba, a permissive LmCompatibilityLevel on Windows. |
 | Chimera fails to bind port 445 | `smbd` holds it. | `systemctl disable --now smbd nmbd` and `systemctl mask smbd nmbd`. |
 | `pdbedit` reports uid 4294967295 and `Failed to find a Unix account` | `ldapsam:trusted = yes` is missing. | Add it to `smb.conf` and restart winbind. |

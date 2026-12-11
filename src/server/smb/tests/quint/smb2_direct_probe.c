@@ -6,22 +6,33 @@
  * its SMB Direct listener, which on the in-process transport is a datagram
  * endpoint standing in for RDMA, so the SMB Direct framing -- the transport
  * negotiate, the data-transfer header, and the server's fragmentation of a
- * reply larger than the client's MaxReceiveSize -- runs without RDMA
- * hardware.  The harness reassembles each reply and records how it was
- * fragmented, so every READ here is checked twice: the bytes against what was
- * written, and the fragment count and sizes against what MaxReceiveSize
+ * reply larger than the client's MaxReceiveSize -- runs without RDMA hardware.
+ * The harness splits each request into messages of a size the test sets, as
+ * Windows does at 1364 bytes, and reassembles each reply and records how it
+ * was fragmented, so every READ here is checked twice: the bytes against what
+ * was written, and the fragment count and sizes against what MaxReceiveSize
  * dictates.  The harness accepts no message larger than the PreferredSendSize
- * the server answered the negotiate with, as Windows does, and each
- * connection checks that PreferredSendSize is the smaller of the server's own
- * send size and the MaxReceiveSize offered.  The datagram transport also
- * performs real one-sided transfers, so READs and WRITEs under both RDMA
- * channel values are checked to move their data through a client buffer by
- * RDMA.  Keepalives -- empty messages asking for a response -- are checked to
- * be answered on a full-size and a minimum-size connection.
+ * the server answered the negotiate with, as Windows does, and each connection
+ * checks that PreferredSendSize is the smaller of the server's own send size
+ * and the MaxReceiveSize offered.  The datagram transport also performs real
+ * one-sided transfers, so READs and WRITEs under both RDMA channel values are
+ * checked to move their data through a client buffer by RDMA.  Keepalives --
+ * empty messages asking for a response -- are checked to be answered on a
+ * full-size and a minimum-size connection.
+ *
+ * Requests split over several messages must reach the server whole, however
+ * short their last fragment and however many fragments they take, up to
+ * MaxFragmentedSize.  A malformed message, or a fragment that contradicts the
+ * size its first fragment announced, must close the connection (MS-SMBD
+ * 3.1.5.8), and a connection that ends mid-request must leave no buffer
+ * behind, which libevpl's leak check at exit confirms.  Before a session
+ * exists on a connection, a request over 68 KiB must close it too.
  *
  * Given a wire profile name (signed311), every session is signed and every
  * signed reply's signature is checked, which is what shows the server signed
- * each reply from the right place behind the SMB Direct header.
+ * each reply from the right place behind the SMB Direct header.  Given
+ * smallbuf instead, libevpl's buffers are 256 KiB, so the server reassembles a
+ * large request into several of them.
  */
 
 #include "smb2_mbt_common.h"
@@ -74,6 +85,433 @@ open_direct(
     }
     return c;
 } /* open_direct */
+
+static uint8_t fragdata[1048460];
+static uint8_t fragread[1048460];
+
+/* WRITE len bytes at offset 0 of the file in messages of at most send_size
+ * bytes, then check how the request went out (nfrag messages, the last
+ * carrying last payload bytes) and that the data reads back intact. */
+static void
+check_frag_write(
+    struct smb2_conn *c,
+    const uint8_t     fid[16],
+    int               k,
+    uint32_t          len,
+    uint32_t          send_size,
+    int               nfrag,
+    uint32_t          last)
+{
+    uint32_t st, got, charge = 1, off;
+    int      blen;
+
+    for (uint32_t i = 0; i < len; i++) {
+        fragdata[i] = (uint8_t) (i ^ (i >> 8) ^ (i >> 16) ^ k);
+    }
+    c->direct_send_size = send_size;
+    blen                = smb2c_build_write(c, fid, 0, fragdata, len);
+    if (len > 65536) {
+        /* Signing happens in smb2c_send, so charge before the transfer. */
+        charge = (len - 1) / 65536 + 1;
+        p16(c->sbuf + 4, 6, charge);
+    }
+    st = smb2c_xfer(c, blen);
+    if (len > 65536) {
+        c->msg_id += charge - 1;
+    }
+    c->direct_send_size = 0;
+    CHECK(st == ST_SUCCESS && smb2c_write_count(c) == len,
+          "F%d: WRITE %u in %u-byte messages -> 0x%08x", k, len, send_size, st);
+    CHECK(c->direct_last_tx_nfrag == nfrag && c->direct_last_tx_last == last,
+          "F%d: sent as %d fragment(s), the last %u bytes (%d, %u)", k, nfrag, last,
+          c->direct_last_tx_nfrag, c->direct_last_tx_last);
+
+    memset(fragread, 0, len);
+    for (off = 0; off < len; off += 65536) {
+        uint32_t piece = len - off < 65536 ? len - off : 65536;
+
+        got = 0;
+        st  = smb2_read(c, fid, off, piece, fragread + off, &got);
+        if (st != ST_SUCCESS || got != piece) {
+            break;
+        }
+    }
+    CHECK(memcmp(fragread, fragdata, len) == 0, "F%d: read back intact", k);
+} /* check_frag_write */
+
+/* S1: a SET_INFO too large for one message.  A DACL of 35 ACEs is a 1288-byte
+ * descriptor, so the request is 1384 bytes: 2 messages at 1364, the last
+ * carrying 44 bytes.  The DACL must come back from a QUERY_INFO whole.  It
+ * grants the test user nothing, and memfs checks it on every WRITE, so it
+ * goes on a file of its own. */
+static void
+check_frag_set_security(struct smb2_conn *c)
+{
+    struct smb2_create_out co;
+    struct smb2_sd_ace     aces[35];
+    struct smb2_sd         d;
+    uint8_t                buf[2048], sd[4096];
+    uint32_t               st, len = 0;
+    int                    nlen, i, same = 1;
+
+    memset(aces, 0, sizeof(aces));
+    for (i = 0; i < 35; i++) {
+        aces[i].access_mask = 0x001f01ffu;
+        snprintf(aces[i].sid, sizeof(aces[i].sid), "S-1-5-21-1-2-3-%d", 2000 + i);
+    }
+    nlen = smb2_sd_build(buf, sizeof(buf), NULL, NULL, aces, 35);
+    CHECK(nlen == 1288, "S1: a 35-ACE DACL is a 1288-byte descriptor (%d)", nlen);
+    if (nlen != 1288) {
+        return;
+    }
+
+    st = smb2_create(c, "frag-sd.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "S1: CREATE frag-sd.bin -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+
+    c->direct_send_size = 1364;
+    st                  = smb2_set_info_addl(c, SMB2_INFO_SECURITY_T, 0, co.file_id, SMB2_SEC_DACL,
+                                             buf, (uint32_t) nlen);
+    c->direct_send_size = 0;
+    CHECK(st == ST_SUCCESS, "S1: SET_INFO of the DACL in 1364-byte messages -> 0x%08x", st);
+    CHECK(c->direct_last_tx_nfrag == 2 && c->direct_last_tx_last == 44,
+          "S1: sent as 2 fragments, the last 44 bytes (%d, %u)",
+          c->direct_last_tx_nfrag, c->direct_last_tx_last);
+
+    st = smb2_query_info(c, SMB2_INFO_SECURITY_T, 0, co.file_id, SMB2_SEC_DACL, sd, sizeof(sd), &len);
+    CHECK(st == ST_SUCCESS, "S1: QUERY_INFO of the DACL -> 0x%08x", st);
+    if (st == ST_SUCCESS && smb2_sd_parse(sd, len, &d) == 0) {
+        CHECK(d.nace == 35, "S1: the DACL read back has 35 ACEs (%d)", d.nace);
+        for (i = 0; i < d.nace && i < 35; i++) {
+            if (strcmp(d.ace[i].sid, aces[i].sid) != 0) {
+                same = 0;
+            }
+        }
+        CHECK(same, "S1: every ACE's SID reads back as set");
+    } else {
+        CHECK(0, "S1: the DACL read back decodes");
+    }
+
+    st = smb2_close(c, co.file_id);
+    CHECK(st == ST_SUCCESS, "S1: CLOSE frag-sd.bin -> 0x%08x", st);
+} /* check_frag_set_security */
+
+/* K5: a keepalive between the fragments of a request.  It carries no payload,
+ * so it is answered and leaves the reassembly alone: the WRITE around it still
+ * completes, and its data reads back intact. */
+static void
+check_keepalive_mid_request(
+    struct smb2_conn *c,
+    const uint8_t     fid[16])
+{
+    uint32_t st, count = 0, got = 0;
+    int      n0 = c->direct_nempty;
+
+    for (uint32_t i = 0; i < 2000; i++) {
+        fragdata[i] = (uint8_t) (i * 7 + 5);
+    }
+    c->direct_send_size       = 1364;
+    c->direct_keepalive_after = 1;
+    st                        = smb2_write(c, fid, 0, fragdata, 2000, &count);
+    c->direct_send_size       = 0;
+    CHECK(st == ST_SUCCESS && count == 2000,
+          "K5: WRITE 2000 with a keepalive after the first fragment -> 0x%08x count=%u", st, count);
+    CHECK(c->direct_last_tx_nfrag == 2 && c->direct_last_tx_last == 772,
+          "K5: sent as 2 fragments, the last 772 bytes (%d, %u)",
+          c->direct_last_tx_nfrag, c->direct_last_tx_last);
+    CHECK(c->direct_nempty == n0 + 1, "K5: the keepalive is answered (%d)", c->direct_nempty - n0);
+
+    memset(fragread, 0, 2000);
+    st = smb2_read(c, fid, 0, 2000, fragread, &got);
+    CHECK(st == ST_SUCCESS && got == 2000 && memcmp(fragread, fragdata, 2000) == 0,
+          "K5: read back intact (0x%08x, %u bytes)", st, got);
+} /* check_keepalive_mid_request */
+
+/* H1: a handshake in which every request is split over several messages.
+ * The server must reassemble NEGOTIATE and each SESSION_SETUP before the
+ * 3.1.1 preauth hash folds them in and the session keys are derived from it,
+ * and on a signed session every request must verify over the reassembled
+ * bytes.  At 96 bytes a message carries 72 of payload, less than the
+ * smallest handshake request: the 100-byte TREE_CONNECT. */
+#define H1_SEND_SIZE 96
+
+static void
+check_fragmented_handshake(struct smb2_env *env)
+{
+    struct smb2_conn      *h = open_direct(env, DIRECT_MAX_RECV);
+    struct smb2_create_out co;
+    uint32_t               st, count = 0, got = 0;
+    int                    split0, whole0;
+
+    for (uint32_t i = 0; i < 300; i++) {
+        fragdata[i] = (uint8_t) (i * 11 + 3);
+    }
+    h->direct_send_size = H1_SEND_SIZE;
+
+    split0 = h->direct_tx_nsplit;
+    whole0 = h->direct_tx_nwhole;
+    st     = smb2_negotiate(h);
+    CHECK(st == ST_SUCCESS && h->direct_tx_nsplit == split0 + 1 && h->direct_tx_nwhole == whole0,
+          "H1: NEGOTIATE in %d-byte messages -> 0x%08x, %d fragments",
+          H1_SEND_SIZE, st, h->direct_last_tx_nfrag);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+
+    /* Every leg of the logon, not just the last. */
+    split0 = h->direct_tx_nsplit;
+    whole0 = h->direct_tx_nwhole;
+    st     = smb2_session_setup(h);
+    CHECK(st == ST_SUCCESS && h->direct_tx_nsplit - split0 >= 2 && h->direct_tx_nwhole == whole0,
+          "H1: SESSION_SETUP -> 0x%08x, %d legs in more than one fragment, %d whole",
+          st, h->direct_tx_nsplit - split0, h->direct_tx_nwhole - whole0);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+
+    split0 = h->direct_tx_nsplit;
+    whole0 = h->direct_tx_nwhole;
+    st     = smb2_tree_connect(h, "\\\\server\\share");
+    CHECK(st == ST_SUCCESS && h->direct_tx_nsplit == split0 + 1 && h->direct_tx_nwhole == whole0,
+          "H1: TREE_CONNECT -> 0x%08x, %d fragments", st, h->direct_last_tx_nfrag);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+
+    smb2_echo_barrier(h);
+
+    st = smb2_create(h, "h1.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "H1: CREATE h1.bin -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    st = smb2_write(h, co.file_id, 0, fragdata, 300, &count);
+    CHECK(st == ST_SUCCESS && count == 300 && h->direct_last_tx_nfrag > 1,
+          "H1: WRITE 300 -> 0x%08x count=%u, %d fragments", st, count, h->direct_last_tx_nfrag);
+    memset(fragread, 0, 300);
+    st = smb2_read(h, co.file_id, 0, 300, fragread, &got);
+    CHECK(st == ST_SUCCESS && got == 300 && memcmp(fragread, fragdata, 300) == 0,
+          "H1: read back intact (0x%08x, %u bytes)", st, got);
+    st = smb2_close(h, co.file_id);
+    CHECK(st == ST_SUCCESS, "H1: CLOSE h1.bin -> 0x%08x", st);
+    h->direct_send_size = 0;
+} /* check_fragmented_handshake */
+
+/* Pump until the server closes c, for at most 5000 ms, and say whether it
+ * did. */
+static int
+expect_server_close(struct smb2_conn *c)
+{
+    uint64_t deadline = smb2c_now_ms() + 5000;
+
+    while (!c->disconnected && smb2c_now_ms() < deadline) {
+        smb2_pump(c->env);
+    }
+    return c->disconnected;
+} /* expect_server_close */
+
+/* Send one data-transfer message with exactly these header fields. */
+static void
+send_raw(
+    struct smb2_conn *c,
+    uint16_t          credits_requested,
+    uint32_t          remaining,
+    uint32_t          data_offset,
+    uint32_t          data_length,
+    const void       *payload,
+    uint32_t          payload_len)
+{
+    struct smb2_direct_raw m;
+
+    m.credits_requested = credits_requested;
+    m.remaining         = remaining;
+    m.data_offset       = data_offset;
+    m.data_length       = data_length;
+    smb2_direct_send_raw(c, &m, payload, payload_len);
+} /* send_raw */
+
+/* A fresh SMB Direct connection, past the SMB2 handshake. */
+static struct smb2_conn *
+open_session(struct smb2_env *env)
+{
+    struct smb2_conn *c = open_direct(env, DIRECT_MAX_RECV);
+
+    smb2_handshake(c);
+    return c;
+} /* open_session */
+
+/* After a connection ended mid-request or was closed for a malformed message,
+ * the server still serves a fresh one. */
+static void
+check_server_serves(
+    struct smb2_env *env,
+    const char      *after)
+{
+    struct smb2_conn *c = open_session(env);
+
+    smb2_echo_barrier(c);
+    CHECK(smb2c_check_live(c), "%s: a fresh connection handshakes and echoes", after);
+} /* check_server_serves */
+
+static uint8_t zeros[1340];
+
+/* Send a keepalive and say whether the server answered it, within 5000 ms and
+ * with the connection still up.  The server reads a connection's messages in
+ * order and answers a keepalive as it reads it, so an answer also shows that
+ * it took in whatever was sent before, without closing the connection. */
+static int
+keepalive_answered(struct smb2_conn *c)
+{
+    int      n0       = c->direct_nempty;
+    uint64_t deadline = smb2c_now_ms() + 5000;
+
+    smb2_direct_send_empty(c, SMB2C_DIRECT_RESPONSE_REQUESTED);
+    while (c->direct_nempty == n0 && !c->disconnected && smb2c_now_ms() < deadline) {
+        smb2_pump(c->env);
+    }
+    return c->direct_nempty == n0 + 1 && !c->disconnected;
+} /* keepalive_answered */
+
+/* D1: the client goes away with a request half sent.  The server must drop
+ * the reassembly it had begun, and the checks at exit are what show the
+ * buffer was released: libevpl aborts on a buffer still referenced, and in a
+ * Debug build, where it only logs one, LeakSanitizer reports the reference's
+ * trace record.  A keepalive after the fragment, answered before the
+ * disconnect, shows the server had taken the fragment in. */
+static void
+check_abandoned_reassembly(struct smb2_env *env)
+{
+    struct smb2_conn *c5 = open_session(env);
+
+    send_raw(c5, 255, 772, SMB2C_DIRECT_HDR, 1340, zeros, 1340);
+    CHECK(keepalive_answered(c5),
+          "D1: the server took in the first fragment (the keepalive after it was answered)");
+    smb2_conn_disconnect(c5);
+    check_server_serves(env, "D1");
+} /* check_abandoned_reassembly */
+
+/* Build, but do not send, a WRITE request of total bytes -- 112 of header and
+ * body, the rest data -- to a file of c's own, and return where it starts.
+ * The malformed-fragment cases carry it, so that a server which dispatched
+ * what it had instead of closing the connection would answer: SUCCESS, or
+ * ACCESS_DENIED on a signed session, since the request is not signed
+ * (MS-SMB2 3.3.5.2.9).  Such a case then fails by timeout, rather than pass
+ * because bytes that are not SMB2 got the connection closed anyway. */
+static const uint8_t *
+write_request(
+    struct smb2_conn *c,
+    uint32_t          total)
+{
+    struct smb2_create_out co;
+    uint32_t               st;
+
+    st = smb2_create(c, "malformed.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "CREATE malformed.bin -> 0x%08x", st);
+    smb2c_build_write(c, co.file_id, 0, zeros, total - (SMB2_HDR_SIZE + 48));
+    c->msg_id++;
+    return c->sbuf + 4;
+} /* write_request */
+
+/* Messages MS-SMBD 3.1.5.8 says the receiver must terminate the connection
+ * for, and fragments that contradict the size the first fragment announced.
+ * Each runs on a fresh connection, which the server must close. */
+static void
+check_malformed(struct smb2_env *env)
+{
+    struct smb2_conn *b;
+    const uint8_t    *w;
+    int               e;
+
+    /* M1: a 68-byte ECHO whose DataLength says 76, 8 bytes past the end of
+     * the message. */
+    b = open_session(env);
+    e = smb2c_begin(b, SMB2_ECHO, 0);
+    p16(b->sbuf + e, 0, 4);           /* StructureSize */
+    b->msg_id++;
+    send_raw(b, 255, 0, SMB2C_DIRECT_HDR, 76, b->sbuf + 4, 68);
+    CHECK(expect_server_close(b), "M1: DataOffset + DataLength past the end of the message closes");
+
+    /* M2: a 68-byte ECHO at offset 28, which is not 8-byte aligned.  The
+     * message is 96 bytes, so it is in bounds. */
+    b = open_session(env);
+    e = smb2c_begin(b, SMB2_ECHO, 0);
+    p16(b->sbuf + e, 0, 4);           /* StructureSize */
+    b->msg_id++;
+    send_raw(b, 255, 0, 28, 68, b->sbuf + 4, 68);
+    CHECK(expect_server_close(b), "M2: a DataOffset that is not 8-byte aligned closes");
+
+    /* M3: an ECHO whose CreditsRequested is 0. */
+    b = open_session(env);
+    e = smb2c_begin(b, SMB2_ECHO, 0);
+    p16(b->sbuf + e, 0, 4);           /* StructureSize */
+    b->msg_id++;
+    send_raw(b, 0, 0, SMB2C_DIRECT_HDR, 68, b->sbuf + 4, 68);
+    CHECK(expect_server_close(b), "M3: CreditsRequested of 0 closes");
+
+    /* M4: DataLength + RemainingDataLength over MaxFragmentedSize. */
+    b = open_session(env);
+    send_raw(b, 255, 1048576 - 1340 + 1, SMB2C_DIRECT_HDR, 1340, zeros, 1340);
+    CHECK(expect_server_close(b), "M4: a message over MaxFragmentedSize closes");
+
+    /* M5: the second fragment's RemainingDataLength disagrees with the size
+     * the first announced.  The fragments carry the start of a 300-byte
+     * WRITE. */
+    b = open_session(env);
+    w = write_request(b, 300);
+    send_raw(b, 255, 200, SMB2C_DIRECT_HDR, 100, w, 100);
+    send_raw(b, 255, 50, SMB2C_DIRECT_HDR, 100, w + 100, 100);
+    CHECK(expect_server_close(b), "M5: a fragment that changes the message size closes");
+
+    /* M6: the message ends before the size the first fragment announced.  The
+     * fragments carry the first 200 bytes of a 300-byte WRITE. */
+    b = open_session(env);
+    w = write_request(b, 300);
+    send_raw(b, 255, 200, SMB2C_DIRECT_HDR, 100, w, 100);
+    send_raw(b, 255, 0, SMB2C_DIRECT_HDR, 100, w + 100, 100);
+    CHECK(expect_server_close(b), "M6: a truncated message closes");
+
+    /* M7: the last fragment carries more than was announced: a 200-byte
+     * WRITE, and 50 bytes past it. */
+    b = open_session(env);
+    w = write_request(b, 200);
+    send_raw(b, 255, 100, SMB2C_DIRECT_HDR, 100, w, 100);
+    send_raw(b, 255, 0, SMB2C_DIRECT_HDR, 150, w + 100, 150);
+    CHECK(expect_server_close(b), "M7: a last fragment that overshoots closes");
+
+    check_server_serves(env, "malformed messages");
+} /* check_malformed */
+
+/* The most a request may hold before a session exists on its connection:
+ * what MS-SMB2 3.3.5.2 allows NEGOTIATE and SESSION_SETUP, the only requests
+ * a peer has cause to send by then. */
+#define PRESESSION_MAX (68 * 1024)
+
+/* P1, P2: a peer that has not logged on cannot make the server set aside a
+ * MaxFragmentedSize buffer.  On a connection with no session, a first
+ * fragment announcing one byte over the limit closes it, and one announcing
+ * exactly the limit is taken in.  F7 is the other half: on a connection with
+ * a session, a request of 1 MiB goes through. */
+static void
+check_presession_limit(struct smb2_env *env)
+{
+    struct smb2_conn *p;
+
+    p = open_direct(env, DIRECT_MAX_RECV);
+    send_raw(p, 255, PRESESSION_MAX + 1 - 1340, SMB2C_DIRECT_HDR, 1340, zeros, 1340);
+    CHECK(expect_server_close(p), "P1: a request over 68 KiB before a session exists closes");
+
+    p = open_direct(env, DIRECT_MAX_RECV);
+    send_raw(p, 255, PRESESSION_MAX - 1340, SMB2C_DIRECT_HDR, 1340, zeros, 1340);
+    CHECK(keepalive_answered(p), "P2: a request of exactly 68 KiB before a session exists is taken in");
+    smb2_conn_disconnect(p);
+
+    check_server_serves(env, "the pre-session limit");
+} /* check_presession_limit */
 
 /* READ len bytes at offset 0, then check the data and the fragmentation: the
  * reply arrived in nfrag fragments, each but the final one carrying max_send
@@ -450,12 +888,22 @@ main(
     char *argv[])
 {
     struct smb2_env                 env;
-    struct smb2_env_opts            opts = { 0 };
-    const struct smb2_wire_profile *wire = argc > 1 ? smb2_wire_profile_find(argv[1]) : NULL;
+    struct smb2_env_opts            opts     = { 0 };
+    int                             smallbuf = argc > 1 && strcmp(argv[1], "smallbuf") == 0;
+    const struct smb2_wire_profile *wire     = argc > 1 && !smallbuf ? smb2_wire_profile_find(argv[1]) : NULL;
     struct smb2_conn               *c, *c2, *c3, *c4, *bad;
-    struct smb2_create_out          co, co2, co3, co4;
+    struct smb2_create_out          co, co2, co3, co4, cf;
     uint32_t                        st, count, off;
     uint8_t                         tail[4096];
+
+    if (smallbuf) {
+        /* 256 KiB buffers, so a request reassembled to 1 MiB spans several
+         * iovecs.  Set before anything creates an evpl. */
+        struct evpl_global_config *g = evpl_global_config_init();
+
+        evpl_global_config_set_buffer_size(g, 262144);
+        evpl_init(g);
+    }
 
     for (uint32_t i = 0; i < DIRECT_FILE_SIZE; i++) {
         pattern[i] = (uint8_t) (i ^ (i >> 8) ^ (i >> 16));
@@ -482,8 +930,8 @@ main(
                      MBT_FILE_SHARE_RWD, NULL, &co);
     CHECK(st == ST_SUCCESS, "CREATE direct.bin -> 0x%08x", st);
 
-    /* 16 WRITEs of 4096: a request must fit one SMB Direct message, and the
-     * harness does not fragment requests. */
+    /* 16 WRITEs of 4096: the 8192-byte MaxReceiveSize is the default send
+     * size, and a 4208-byte request fits one message with room to spare. */
     for (off = 0; off < DIRECT_FILE_SIZE; off += 4096) {
         count = 0;
         st    = smb2_write(c, co.file_id, off, pattern + off, 4096, &count);
@@ -530,6 +978,32 @@ main(
 
     st = smb2_close(c, co.file_id);
     CHECK(st == ST_SUCCESS, "CLOSE -> 0x%08x", st);
+
+    /* Requests split across several messages, as Windows sends them at its
+     * 1364-byte send size: 1340 payload bytes per message.  First a whole
+     * handshake that way, on a connection of its own. */
+    check_fragmented_handshake(&env);                             /* H1 */
+
+    st = smb2_create(c, "frag.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &cf);
+    CHECK(st == ST_SUCCESS, "CREATE frag.bin -> 0x%08x", st);
+    CHECK(c->direct_peer_max_frag == 1048576, "server MaxFragmentedSize 1048576 (%u)", c->direct_peer_max_frag);
+    check_frag_write(c, cf.file_id, 1, 1228, 1364, 1, 1340);      /* F1: exactly one message */
+    check_frag_write(c, cf.file_id, 2, 1229, 1364, 2, 1);         /* F2: a 1-byte last fragment */
+    check_frag_write(c, cf.file_id, 3, 1250, 1364, 2, 22);        /* F3 */
+    check_frag_write(c, cf.file_id, 4, 1291, 1364, 2, 63);        /* F4: largest tail the old check refused */
+    check_frag_write(c, cf.file_id, 5, 1292, 1364, 2, 64);        /* F5: 64-byte last fragment */
+    check_frag_write(c, cf.file_id, 6, 65536, 1364, 49, 1328);    /* F6: 49 fragments */
+    check_frag_write(c, cf.file_id, 7, 1048460, 1364, 783, 692);  /* F7: 783 > 256 fragments, 4 bytes under MaxFragmentedSize */
+    check_frag_write(c, cf.file_id, 8, 300, 25, 412, 1);          /* F8: 412 one-byte fragments */
+    check_frag_set_security(c);                                   /* S1 */
+    check_keepalive_mid_request(c, cf.file_id);                   /* K5 */
+    st = smb2_close(c, cf.file_id);
+    CHECK(st == ST_SUCCESS, "CLOSE frag.bin -> 0x%08x", st);
+
+    check_abandoned_reassembly(&env);                             /* D1 */
+    check_malformed(&env);                                        /* M1-M7 */
+    check_presession_limit(&env);                                 /* P1, P2 */
 
     /* A second connection offering a small MaxReceiveSize, so every reply
      * larger than 1000 bytes fragments, the handshake's included. */

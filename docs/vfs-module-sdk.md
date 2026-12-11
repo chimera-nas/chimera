@@ -168,6 +168,18 @@ must return it in private, writable storage (see below).  The request
 layout changes, so modules built against earlier SDK versions must be
 rebuilt.  The open flags change no layout and ignoring them is fail-closed
 (see the open parent gate contract below), so they need no further bump.
+Version 7 changes what a module does with `open_stream.set_attr`.  It is
+no longer applied to the base file the way an `open_at` create applies its
+`set_attr`: when the open creates the stream, the module adds the DOS
+attributes it carries to the ones the base file holds, in the step that
+makes the stream, and ignores every other attribute.  A module may add them
+as well when the open truncates a stream that exists, and on no other open:
+memfs and cairn do, diskfs does not.  SMB now passes
+`FILE_ATTRIBUTE_ARCHIVE` alone, so a module that still stored the word over
+the file's would clear the file's READONLY, HIDDEN, SYSTEM and SPARSE_FILE
+each time it gained a stream.  No layout changes, but registration refuses
+a module built against any other SDK version, so all modules must be
+rebuilt; one that implements named streams must also take up the new rule.
 
 ## Windows-identity ACLs (`CHIMERA_VFS_CAP_ACL_WINDOWS`)
 
@@ -214,13 +226,21 @@ Behaviour operators and protocol authors can rely on:
   change notification and cache updates are skipped.
 * **Unknown SIDs.**  A SID the authority positively reports as unknown
   stays in the ACL as an opaque principal that matches no caller.
-* **What winbind can report as an outage.**  libwbclient gives an
-  unreachable domain controller or idmap backend the same error code as an
-  identity that does not exist, so while winbindd is running such an outage
-  is not failed closed: reads treat the SID as unknown, and writes store an
-  algorithmic SID for a domain user.  Only winbindd itself being down is
-  reliably an outage.  `src/server/smb/smb_wbclient_status.h` states the
-  limit and its consequences in full.
+* **What winbind can report as an outage.**  For a SID of the domain
+  winbind is joined to, or of the host's own passdb, reads fail closed when
+  the lookup does not run: a controller or LDAP server winbind cannot reach
+  is UNAVAILABLE, never "unknown", so a DENY naming the SID fails the op
+  rather than matching nobody.  That needs Samba 4.7 or later, an ldapsam
+  passdb set to `ldapsam:trusted = yes`, and RID 513 named by the passdb
+  (for ldapsam, a group mapping in the directory).  A SID of any other
+  domain that winbind cannot name, including while that domain's
+  controller is unreachable, is answered from the uid or gid the idmap
+  maps it to, and stays unknown only when the idmap does not map it
+  either; under `idmap_rid` or `idmap_autorid` a trusted group then reads
+  as a user.  An idmap backend winbind cannot reach also reads as
+  unknown.  Writes still store an algorithmic SID for a domain uid or gid
+  whose SID cannot be looked up.  `src/server/smb/smb_wbclient_status.h`
+  states the limit and its consequences in full.
 * **Readdir is cache-only.**  Directory listings never block on the
   resolver; entries whose ACL needs a cold resolution are queued for
   warming and their ACL is withheld (`CHIMERA_VFS_ATTR_ACL_WITHHELD`).
@@ -309,3 +329,32 @@ queue that callback on another thread. Use `chimera_vfs_request_alloc_memory()`
 for result data that would otherwise refer to reusable scratch; the core frees
 these allocations when it recycles the request. Check its return value for
 allocation failure, and do not free the returned storage yourself.
+
+## Running the model-based NFS tests against an out-of-tree module
+
+The NFS trace replayers (`nfs3_mbt_replay`, `nfs4_mbt_replay`) take a built-in
+backend with `--backend memfs|diskfs|cairn|linux|io_uring`.  `--backend ext`
+runs the same traces against a module loaded from a shared object, so an
+out-of-tree module can be held to the same model as the in-tree backends.  The
+module is configured through the environment:
+
+| Variable | Meaning |
+|---|---|
+| `CHIMERA_MBT_EXT_NAME` | Module name (required), as for `server.vfs`. |
+| `CHIMERA_MBT_EXT_PATH` | Shared object to load, if it is not in the module directory. |
+| `CHIMERA_MBT_EXT_CONFIG` | Module configuration JSON; unset means the empty string, i.e. the module defaults. |
+| `CHIMERA_MBT_EXT_MOUNT` | Path passed to the module's mount (default `/`).  The first `%s` is replaced by the name of the per-trace filesystem. |
+
+The module has no `mkfs`, so every trace is a fresh mount of that path.  The
+module therefore has to give each mount an empty tree of its own, for example
+by mounting a new subdirectory per trace; mounting the same tree again would
+carry one trace's files into the next.  Replay one process per trace if the
+module keeps state that outlives a mount.
+
+```sh
+CHIMERA_MBT_EXT_NAME=mymod \
+CHIMERA_MBT_EXT_PATH=/path/to/vfs_mymod.so \
+CHIMERA_MBT_EXT_CONFIG='{"root": "/scratch"}' \
+CHIMERA_MBT_EXT_MOUNT='/scratch/run1-%s' \
+    nfs4_mbt_replay --backend ext --trace-dir <corpus>/nfs4/memfs41
+```

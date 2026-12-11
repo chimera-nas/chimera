@@ -17,6 +17,75 @@
 #include "vfs/vfs_release.h"
 #include "vfs/vfs_claim.h"
 
+/* Fill the LOCKT DENIED reply from a conflict, whether this node found it or
+ * the backend did. */
+static void
+chimera_nfs4_lockt_fill_denied(
+    struct nfs_request                      *req,
+    const struct chimera_vfs_claim_conflict *conflict)
+{
+    struct LOCKT4res *res = &req->res_compound.resarray[req->index].oplockt;
+
+    res->status        = NFS4ERR_DENIED;
+    res->denied.offset = conflict->offset;
+    /* conflict->length already uses UINT64_MAX for a to-EOF holder, so it
+     * maps directly to the NFSv4 denied length. */
+    res->denied.length = conflict->length;
+    /* WRITE_LT iff the holder writes: a write delegation (CW) must report
+     * WRITE_LT though it holds no LW. */
+    res->denied.locktype = (conflict->used & (CHIMERA_CLAIM_W |
+                                              CHIMERA_CLAIM_CW |
+                                              CHIMERA_CLAIM_LW))
+                           ? WRITE_LT : READ_LT;
+    nfs4_fill_denied_owner(&req->thread->shared->nfs4_shared_clients,
+                           conflict, &res->denied.owner,
+                           req->encoding->dbuf);
+} /* chimera_nfs4_lockt_fill_denied */
+
+/* Backend answer to the LOCKT probe.  Runs once, possibly inline inside
+ * chimera_vfs_claim_backend_test_range.  It releases the handle the probe
+ * held and completes the compound. */
+static void
+chimera_nfs4_lockt_backend_complete(
+    enum chimera_vfs_error                     error_code,
+    uint8_t                                    granted,
+    uint64_t                                   token,
+    const struct chimera_claim_range_conflict *bconflict,
+    void                                      *private_data)
+{
+    struct nfs_request               *req = private_data;
+    struct LOCKT4res                 *res = &req->res_compound.resarray[req->index].oplockt;
+    struct chimera_vfs_claim_conflict conflict;
+
+    (void) granted;
+    (void) token;
+
+    chimera_vfs_release(req->thread->vfs_thread, req->handle);
+    req->handle = NULL;
+
+    if (error_code == CHIMERA_VFS_ENOTSUP) {
+        /* The backend does not arbitrate byte ranges, so no other node can
+         * hold one through it. */
+        res->status = NFS4_OK;
+    } else if (error_code != CHIMERA_VFS_OK) {
+        res->status = chimera_nfs4_errno_to_nfsstat4(error_code);
+    } else if (!bconflict || bconflict->type == CHIMERA_VFS_LOCK_UNLOCK) {
+        res->status = NFS4_OK;
+    } else {
+        /* The holder lives on another node, so the backend gives only the
+         * range and the pid.  The owner stays empty in the DENIED reply. */
+        memset(&conflict, 0, sizeof(conflict));
+        conflict.offset = bconflict->offset;
+        conflict.length = bconflict->length;
+        conflict.used   = (bconflict->type == CHIMERA_VFS_LOCK_WRITE)
+            ? (CHIMERA_CLAIM_LR | CHIMERA_CLAIM_LW) : CHIMERA_CLAIM_LR;
+        chimera_nfs4_lockt_fill_denied(req, &conflict);
+    }
+
+    /* LOCKT NFS4ERR_DENIED is a successful query result. */
+    chimera_nfs4_compound_complete(req, res->status);
+} /* chimera_nfs4_lockt_backend_complete */
+
 static void
 chimera_nfs4_lockt_probe(
     enum chimera_vfs_error    error_code,
@@ -34,6 +103,7 @@ chimera_nfs4_lockt_probe(
     struct chimera_vfs_claim_conflict conflict;
     enum chimera_vfs_claim_result     result;
     uint64_t                          vfs_length;
+    uint8_t                           exclusive;
 
     if (error_code != CHIMERA_VFS_OK) {
         chimera_vfs_release(req->thread->vfs_thread, handle);
@@ -55,18 +125,6 @@ chimera_nfs4_lockt_probe(
     /* NFSv4 and the claim core both use UINT64_MAX as the "to EOF"
      * sentinel, so the wire length passes through unchanged. */
     vfs_length = args->length;
-
-    file_state = chimera_vfs_state_get(vfs_state,
-                                       handle->fh, handle->fh_len,
-                                       handle->fh_hash, false);
-
-    if (!file_state) {
-        /* No state on this file means no lock could conflict. */
-        chimera_vfs_release(req->thread->vfs_thread, handle);
-        res->status = NFS4_OK;
-        chimera_nfs4_compound_complete(req, NFS4_OK);
-        return;
-    }
 
     memset(&owner, 0, sizeof(owner));
     owner.proto = CHIMERA_CLAIM_PROTO_NFSV4;
@@ -92,35 +150,45 @@ chimera_nfs4_lockt_probe(
                                  args->offset, vfs_length,
                                  &owner);
 
-    memset(&conflict, 0, sizeof(conflict));
-    conflict.length = UINT64_MAX;
+    exclusive = !(args->locktype == READ_LT || args->locktype == READW_LT);
 
-    result = chimera_vfs_claim_test(file_state, &probe, &conflict);
+    /* Node-local holders first: the backend's F_GETLK-style answer does not
+     * see this process's own locks, so this check must run either way. */
+    file_state = chimera_vfs_state_get(vfs_state,
+                                       handle->fh, handle->fh_len,
+                                       handle->fh_hash, false);
 
-    if (result == CHIMERA_CLAIM_GRANTED) {
-        res->status = NFS4_OK;
-    } else {
-        res->status        = NFS4ERR_DENIED;
-        res->denied.offset = conflict.offset;
-        /* conflict.length already uses UINT64_MAX for a to-EOF holder, so it
-         * maps directly to the NFSv4 denied length. */
-        res->denied.length = conflict.length;
-        /* WRITE_LT iff the holder writes: a write delegation (CW) must report
-         * WRITE_LT though it holds no LW. */
-        res->denied.locktype = (conflict.used & (CHIMERA_CLAIM_W |
-                                                 CHIMERA_CLAIM_CW |
-                                                 CHIMERA_CLAIM_LW))
-                               ? WRITE_LT : READ_LT;
-        nfs4_fill_denied_owner(&req->thread->shared->nfs4_shared_clients,
-                               &conflict, &res->denied.owner,
-                               req->encoding->dbuf);
+    if (file_state) {
+        memset(&conflict, 0, sizeof(conflict));
+        conflict.length = UINT64_MAX;
+
+        result = chimera_vfs_claim_test(file_state, &probe, &conflict);
+
+        if (result != CHIMERA_CLAIM_GRANTED) {
+            chimera_nfs4_lockt_fill_denied(req, &conflict);
+            chimera_vfs_state_put(vfs_state, file_state);
+            chimera_vfs_release(req->thread->vfs_thread, handle);
+            chimera_nfs4_compound_complete(req, res->status);
+            return;
+        }
     }
 
-    chimera_vfs_state_put(vfs_state, file_state);
-    chimera_vfs_release(req->thread->vfs_thread, handle);
+    /* Nothing on this node conflicts.  Holders on other nodes are visible only
+     * to the backend, and this node may hold no state for the file at all, so
+     * ask the backend whether or not file_state exists.  The callback releases
+     * the handle and completes the compound. */
+    chimera_vfs_claim_backend_test_range(req->thread->vfs_thread, vfs_state,
+                                         file_state,
+                                         handle->fh, handle->fh_len,
+                                         handle->fh_hash,
+                                         exclusive,
+                                         args->offset, vfs_length, &owner,
+                                         chimera_nfs4_lockt_backend_complete,
+                                         req);
 
-    /* LOCKT NFS4ERR_DENIED is a successful query result. */
-    chimera_nfs4_compound_complete(req, res->status);
+    if (file_state) {
+        chimera_vfs_state_put(vfs_state, file_state);
+    }
 } /* chimera_nfs4_lockt_probe */
 
 static void
@@ -197,7 +265,7 @@ chimera_nfs4_lockt(
             /* RFC 7530 §9.5: LOCKT is a clientid-bearing operation and renews
              * all of the client's leases. */
             nfs_client_touch(s->client_unified);
-            nfs4_session_put(s);
+            nfs4_session_put_for(s, NFS4_REF_CALLER);
         } else {
             res->status = NFS4ERR_STALE_CLIENTID;
             chimera_nfs4_compound_complete(req, res->status);

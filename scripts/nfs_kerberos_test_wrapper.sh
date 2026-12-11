@@ -19,6 +19,8 @@
 
 set -u
 
+source "$(dirname "${BASH_SOURCE[0]}")/chimera_clientid_test_env.sh"
+
 # Clear LD_PRELOAD up front so ASAN does not perturb system binaries (ip,
 # kadmin, ...).  Restored only for the chimera daemon.
 SAVED_LD_PRELOAD="${LD_PRELOAD:-}"
@@ -239,17 +241,21 @@ generate_config() {
 {
     "common": { "rcu_reclaim_threads": 4 },
     "server": {
-        "nfs_enabled": true,
         "threads": 4,
-        "delegation_threads": 4,
-        "nfs4_lease_time": 5,
-        "nfs4_grace_time": 10,
         ${vfs_section}
-        "nfs_auth": {
-            "kerberos_enabled": true,
-            "kerberos_keytab": "${KEYTAB_FILE}"
-        },
-        "external_portmap": false
+        "protocols": {
+            "nfs": {
+                "enabled": true,
+                "auth": {
+                    "kerberos_enabled": true,
+                    "kerberos_keytab": "${KEYTAB_FILE}"
+                },
+                "versions": {
+                    "3": { "external_portmap": false },
+                    "4": { "lease_time": 5, "grace_time": 10 }
+                }
+            }
+        }
     },
     ${fs_section}
     "mounts": {
@@ -266,6 +272,7 @@ start_chimera() {
     local preload_env=()
     [ -n "${SAVED_LD_PRELOAD}" ] && preload_env=(LD_PRELOAD="${SAVED_LD_PRELOAD}")
 
+    chimera_clientid_test_env   # a fresh supervisor grant per start
     ip netns exec "${NETNS_NAME}" env \
         KRB5_CONFIG="${KRB_DIR}/etc/krb5.conf" \
         KRB5_KTNAME="${KEYTAB_FILE}" \
