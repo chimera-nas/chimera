@@ -163,7 +163,7 @@ EOF
     dns_lookup_kdc = false
     dns_canonicalize_hostname = false
     rdns = false
-    ticket_lifetime = 24h
+    ticket_lifetime = ${KRB_TICKET_LIFETIME:-24h}
     forwardable = true
 
 [realms]
@@ -228,16 +228,23 @@ generate_config() {
         export_sec_json=", \"sec\": [$(echo "${NFS_EXPORT_SEC}" | sed 's/[^,]\+/"&"/g')]"
     fi
 
+    # KRB_CONTEXT_IDLE_S overrides the server's Kerberos context idle timeout.
+    local ctx_idle_json=""
+    if [ -n "${KRB_CONTEXT_IDLE_S:-}" ]; then
+        ctx_idle_json=", \"kerberos_context_idle_s\": ${KRB_CONTEXT_IDLE_S}"
+    fi
+
     cat > "$CONFIG_FILE" <<EOF
 {
     "common": { "rcu_reclaim_threads": 4 },
     "server": {
         "threads": 4,
         ${vfs_section}
+        "metrics_port": ${KRB_METRICS_PORT:-9000},
         "protocols": {
             "nfs": {
                 "enabled": true,
-                "auth": { "kerberos_enabled": true, "kerberos_keytab": "${SERVER_KEYTAB}" },
+                "auth": { "kerberos_enabled": true, "kerberos_keytab": "${SERVER_KEYTAB}"${ctx_idle_json} },
                 "versions": {
                     "3": { "external_portmap": false }
                 }
@@ -290,6 +297,23 @@ for _ in $(seq 1 250); do
     kill -0 "$CHIMERA_PID" 2>/dev/null || { log "chimera exited prematurely"; exit 1; }
     sleep 0.02
 done
+
+# Optional host-side scrape of the server's Kerberos context metrics while the
+# guest runs: KRB_SCRAPE_FILE names the output, KRB_SCRAPE_INTERVAL (seconds,
+# default 30) the period.  Each line is "<seconds since start> <metric> <value>".
+if [ -n "${KRB_SCRAPE_FILE:-}" ]; then
+    : > "${KRB_SCRAPE_FILE}"
+    (
+        t0=$(date +%s)
+        while kill -0 "$CHIMERA_PID" 2>/dev/null; do
+            ip netns exec "${NETNS_NAME}" curl -s --max-time 5 \
+                "http://127.0.0.1:${KRB_METRICS_PORT:-9000}/metrics" 2>/dev/null |
+                grep '^chimera_nfs_gss' |
+                sed "s/^/$(( $(date +%s) - t0 )) /" >> "${KRB_SCRAPE_FILE}"
+            sleep "${KRB_SCRAPE_INTERVAL:-30}"
+        done
+    ) &
+fi
 
 # Guest test command: bring up the GSS client, krb5 mount, caller checks.
 # rpc.gssd backs the kernel's sec=krb5 upcall over rpc_pipefs; this nfs-utils
@@ -363,4 +387,18 @@ if ! kill -0 "$CHIMERA_PID" 2>/dev/null; then
 fi
 
 EXIT_CODE=$(grep -oP 'CHIMERA_KVM_EXIT_CODE=\K[0-9]+' "$LOG_FILE" | tail -1)
+
+# Context-reaping check over the scraped series (see KRB_SCRAPE_FILE above):
+# the live-context gauge must stay at or below KRB_EXPECT_MAX_LIVE and the
+# reaped_expired counter must reach KRB_EXPECT_MIN_EXPIRED.  Without reaping the
+# gauge grows by one context per ticket renewal for the whole run.
+if [ "${EXIT_CODE:-1}" = "0" ] && [ -n "${KRB_EXPECT_MAX_LIVE:-}" ]; then
+    max_live=$(awk '/chimera_nfs_gss_contexts\{/ {if ($3+0 > m) m=$3+0} END {print m+0}' "${KRB_SCRAPE_FILE}")
+    expired=$(awk '/reaped_expired/ {v=$3+0} END {print v+0}' "${KRB_SCRAPE_FILE}")
+    echo "kerberos context check: max live ${max_live} (limit ${KRB_EXPECT_MAX_LIVE}), reaped_expired ${expired} (need ${KRB_EXPECT_MIN_EXPIRED:-1})"
+    if [ "${max_live}" -gt "${KRB_EXPECT_MAX_LIVE}" ] || [ "${expired}" -lt "${KRB_EXPECT_MIN_EXPIRED:-1}" ]; then
+        echo "FAIL: Kerberos contexts are not being reaped"
+        EXIT_CODE=1
+    fi
+fi
 exit "${EXIT_CODE:-1}"

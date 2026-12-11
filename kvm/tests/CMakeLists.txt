@@ -413,6 +413,24 @@ foreach(image_spec ${KVM_IMAGES})
         SKIP_RETURN_CODE 77
         ENVIRONMENT "MOUNT_SEC=krb5p")
 
+    # Kerberos context reaping: tickets last 30 s, so the client renews its
+    # context about every 30 s over a 12 minute workload.  The server learns a
+    # context's lifetime from the ticket (about 330 s here, 300 s of it clock
+    # skew allowance), so contexts expire from about 5.5 minutes on and the
+    # live count levels off near 11 instead of growing by one per renewal.  The
+    # wrapper scrapes chimera_nfs_gss_contexts and fails the test if the gauge
+    # passes 14 or fewer than 5 contexts were reaped for expiry.  Slow: 12
+    # minutes of guest time.
+    add_test(NAME chimera/kvm/${IMAGE_NAME}/kerberos/context_reap_memfs_nfs4.1
+        COMMAND bash ${NFS_KRB_WRAPPER}
+                ${IMAGE_DIR}/vmlinuz ${IMAGE_DIR}/rootfs.qcow2
+                ${CHIMERA_BINARY} memfs 4.1
+                "end=$(( $(date +%s) + 720 )); while [ $(date +%s) -lt $end ]; do dd if=/dev/zero of=/mnt/f bs=64k count=16 2>/dev/null && cat /mnt/f >/dev/null && rm -f /mnt/f || { echo IO_FAIL; exit 1; }; sleep 2; done; umount /mnt && echo KRB5_REAP_RW_OK")
+    set_tests_properties(chimera/kvm/${IMAGE_NAME}/kerberos/context_reap_memfs_nfs4.1
+        PROPERTIES LABELS "kvm;${IMAGE_NAME};rpcsec_gss" PROCESSORS 2
+        SKIP_RETURN_CODE 77 TIMEOUT 1500
+        ENVIRONMENT "KRB_TICKET_LIFETIME=30s;KRB_CONTEXT_IDLE_S=3600;KRB_SCRAPE_FILE=${CMAKE_CURRENT_BINARY_DIR}/context_reap_scrape.txt;KRB_SCRAPE_INTERVAL=15;KRB_EXPECT_MAX_LIVE=14;KRB_EXPECT_MIN_EXPIRED=5;KVM_QEMU_DEADLINE=1300")
+
     # NFS cthon04 tests
     foreach(nfsver ${NFS_VERSIONS})
         foreach(category ${CTHON_CATEGORIES})

@@ -105,6 +105,32 @@ chimera_nfs_gss_accept(
     return 0;
 } /* chimera_nfs_gss_accept */
 
+/*
+ * Seconds the established context remains valid, from the ticket's end time.
+ * libevpl asks once, when accept() completes, and reaps the context when the
+ * time is up.
+ */
+static int
+chimera_nfs_gss_context_time(
+    void     *arg,
+    void     *gss_ctx,
+    uint32_t *lifetime_s)
+{
+    OM_uint32 major, minor, ttl = 0;
+
+    (void) arg;
+
+    major = gss_context_time(&minor, (gss_ctx_id_t) gss_ctx, &ttl);
+    if (GSS_ERROR(major)) {
+        return -1;
+    }
+
+    *lifetime_s = (ttl == GSS_C_INDEFINITE) ?
+        EVPL_RPC2_GSS_INDEFINITE : (uint32_t) ttl;
+    chimera_nfs_debug("rpcsec_gss: context lifetime %u s", (unsigned) ttl);
+    return 0;
+} /* chimera_nfs_gss_context_time */
+
 static int
 chimera_nfs_gss_get_mic(
     void       *arg,
@@ -307,9 +333,10 @@ chimera_nfs_gss_destroy(
 } /* chimera_nfs_gss_destroy */
 
 const struct evpl_rpc2_gss_provider chimera_nfs_gss_provider = {
-    .accept     = chimera_nfs_gss_accept,
-    .get_mic    = chimera_nfs_gss_get_mic,
-    .verify_mic = chimera_nfs_gss_verify_mic,
+    .accept       = chimera_nfs_gss_accept,
+    .get_mic      = chimera_nfs_gss_get_mic,
+    .verify_mic   = chimera_nfs_gss_verify_mic,
+    .context_time = chimera_nfs_gss_context_time,
 #ifdef GSS_IOV_BUFFER_TYPE_MIC_TOKEN
     .verify_mic_iov = chimera_nfs_gss_verify_mic_iov,
 #endif /* GSS_IOV_BUFFER_TYPE_MIC_TOKEN */

@@ -561,3 +561,15 @@ get_property(_nfs_tests DIRECTORY PROPERTY TESTS)
 if(_nfs_tests)
     set_property(TEST ${_nfs_tests} APPEND PROPERTY LABELS nfs)
 endif()
+
+# The Kerberos context table series, driven with synthetic snapshots.
+add_executable(test_gss_metrics test_gss_metrics.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_gss_metrics.c)
+target_include_directories(test_gss_metrics PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(test_gss_metrics chimera_common evpl evpl_rpc2)
+set(CHIMERA_TEST_TIER quick)
+add_test(NAME chimera/server/nfs/gss_metrics COMMAND test_gss_metrics)
+set_tests_properties(chimera/server/nfs/gss_metrics PROPERTIES TIMEOUT 30)
+set(CHIMERA_TEST_TIER extended)

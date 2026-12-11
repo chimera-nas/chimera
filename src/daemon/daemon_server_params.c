@@ -639,8 +639,10 @@ parse_s3_anon(
 } /* parse_s3_anon */
 
 static const struct chimera_cfg_param nfs_auth_params[] = {
-    CHIMERA_CFG_BOOL("kerberos_enabled",  chimera_server_config_set_nfs_kerberos_enabled),
-    CHIMERA_CFG_STRING("kerberos_keytab", chimera_server_config_set_nfs_kerberos_keytab),
+    CHIMERA_CFG_BOOL("kerberos_enabled",       chimera_server_config_set_nfs_kerberos_enabled),
+    CHIMERA_CFG_STRING("kerberos_keytab",      chimera_server_config_set_nfs_kerberos_keytab),
+    CHIMERA_CFG_U32("kerberos_context_idle_s", chimera_server_config_set_nfs_kerberos_context_idle_s,1,    UINT32_MAX),
+    CHIMERA_CFG_U32("kerberos_context_max",    chimera_server_config_set_nfs_kerberos_context_max,   1,    UINT32_MAX),
     CHIMERA_CFG_END
 };
 
