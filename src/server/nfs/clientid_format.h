@@ -200,25 +200,30 @@ clientid_format(
     struct clientid_decoded d;
     int                     rc = clientid_decode(clientid, &d);
 
-    if (rc == ENOTSUP) {
-        return snprintf(buf, len, "0x%016llx (Type %u, not decodable here)",
-                        (unsigned long long) clientid, d.type);
-    }
-    if (rc == EINVAL && d.type == CLIENTID_TYPE_NODE_EPOCH) {
-        return snprintf(buf, len, "0x%016llx (Type 2, invalid fields)",
-                        (unsigned long long) clientid);
-    }
-    if (rc == EINVAL) {
-        return snprintf(buf, len, "0x%016llx (Type 1, invalid fields; possibly a "
-                        "pre-allocator ID)", (unsigned long long) clientid);
-    }
-    if (d.type == CLIENTID_TYPE_NODE_EPOCH) {
-        return snprintf(buf, len, "0x%016llx (Type 2: node %u epoch %llu sequence %u)",
-                        (unsigned long long) clientid, d.payload.type2.node,
-                        (unsigned long long) d.payload.type2.epoch, d.payload.type2.sequence);
-    }
-    return snprintf(buf, len, "0x%016llx (Type 1 Version 0: node %u instance %u "
-                    "generation %u sequence %u)", (unsigned long long) clientid,
-                    d.payload.type1_v0.node_id, d.payload.type1_v0.instance,
-                    d.payload.type1_v0.generation, d.payload.type1_v0.sequence);
+    switch (d.type) {
+        case CLIENTID_TYPE_NODE_EPOCH:
+            if (rc) {
+                return snprintf(buf, len, "0x%016llx (Type 2, invalid fields)",
+                                (unsigned long long) clientid);
+            }
+            return snprintf(buf, len, "0x%016llx (Type 2: node %u epoch %llu sequence %u)",
+                            (unsigned long long) clientid, d.payload.type2.node,
+                            (unsigned long long) d.payload.type2.epoch, d.payload.type2.sequence);
+        case CLIENTID_TYPE_SUPERVISOR:
+            if (rc == ENOTSUP) {
+                return snprintf(buf, len, "0x%016llx (Type 1, not decodable here)",
+                                (unsigned long long) clientid);
+            }
+            if (rc) {
+                return snprintf(buf, len, "0x%016llx (Type 1, invalid fields; possibly a "
+                                "pre-allocator ID)", (unsigned long long) clientid);
+            }
+            return snprintf(buf, len, "0x%016llx (Type 1 Version 0: node %u instance %u "
+                            "generation %u sequence %u)", (unsigned long long) clientid,
+                            d.payload.type1_v0.node_id, d.payload.type1_v0.instance,
+                            d.payload.type1_v0.generation, d.payload.type1_v0.sequence);
+        default:
+            return snprintf(buf, len, "0x%016llx (Type %u, not decodable here)",
+                            (unsigned long long) clientid, d.type);
+    } /* switch */
 } /* clientid_format */
