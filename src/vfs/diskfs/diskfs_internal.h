@@ -241,6 +241,14 @@ enum diskfs_alloc_step {
     DISKFS_ALLOC_STEP_FAIL,      /* abort the txn with alloc_status (terminal) */
 };
 
+/* DEALLOCATE (punch) walk steps, run by diskfs_dealloc_run (see dealloc_step). */
+enum diskfs_dealloc_step {
+    DISKFS_DEALLOC_STEP_NONE = 0,  /* nothing queued: the walk is suspended on I/O */
+    DISKFS_DEALLOC_STEP_PROCESS,   /* handle the extent in ext_iter (loop_have) */
+    DISKFS_DEALLOC_STEP_ADVANCE,   /* look up the extent after ext_iter */
+    DISKFS_DEALLOC_STEP_FINISH,    /* walk complete: finalize, or hand back to WRITE_SAME (terminal) */
+};
+
 struct diskfs_request_private {
     int                         opcode;
     int                         status;
@@ -373,6 +381,14 @@ struct diskfs_request_private {
     uint64_t                    dz_zs, dz_ze;
     int                         dz_edge;
     struct evpl_iovec           dz_blk;
+    /* DEALLOCATE walk loop (diskfs_dealloc_run), shared with WRITE_SAME's
+     * punch.  The walk's per-extent steps complete synchronously when the
+     * b+tree is cache-resident, so one loop drives them instead of tail calls,
+     * which recursed once per extent and overflowed the stack on a fragmented
+     * file.  dealloc_looping marks an active loop; dealloc_step is the next
+     * step it runs (DISKFS_DEALLOC_STEP_*). */
+    int                         dealloc_looping;
+    int                         dealloc_step;
 
     struct evpl_iovec           iov[66];
 

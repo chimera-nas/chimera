@@ -436,6 +436,11 @@ diskfs_dealloc_first_cb(
     void                *private_data);
 
 static void
+diskfs_dealloc_run(
+    struct chimera_vfs_request *request,
+    int                         step);
+
+static void
 diskfs_allocate_alloc_resume(
     struct diskfs_thread *thread,
     void                 *arg);
@@ -3222,7 +3227,7 @@ diskfs_dealloc_walk_cb(
 
     p->loop_have = diskfs_ext_from_op(op, result, &p->ext_iter);
     diskfs_bt_op_free(p->thread, op);
-    diskfs_dealloc_process(request);
+    diskfs_dealloc_run(request, DISKFS_DEALLOC_STEP_PROCESS);
 } /* diskfs_dealloc_walk_cb */
 
 
@@ -3252,7 +3257,7 @@ diskfs_dealloc_modify_advance_cb(
 
     (void) result;
     diskfs_bt_op_free(((struct diskfs_request_private *) request->plugin_data)->thread, op);
-    diskfs_dealloc_advance(request);
+    diskfs_dealloc_run(request, DISKFS_DEALLOC_STEP_ADVANCE);
 } /* diskfs_dealloc_modify_advance_cb */
 
 
@@ -3266,7 +3271,7 @@ diskfs_dealloc_modify_finish_cb(
 
     (void) result;
     diskfs_bt_op_free(((struct diskfs_request_private *) request->plugin_data)->thread, op);
-    diskfs_dealloc_finish(request);
+    diskfs_dealloc_run(request, DISKFS_DEALLOC_STEP_FINISH);
 } /* diskfs_dealloc_modify_finish_cb */
 
 
@@ -3335,7 +3340,7 @@ diskfs_dealloc_spans_before_cb(
 
     (void) result;
     diskfs_bt_op_free(((struct diskfs_request_private *) request->plugin_data)->thread, op);
-    diskfs_dealloc_finish(request);
+    diskfs_dealloc_run(request, DISKFS_DEALLOC_STEP_FINISH);
 } /* diskfs_dealloc_spans_before_cb */
 
 
@@ -3397,7 +3402,7 @@ diskfs_dealloc_process(struct chimera_vfs_request *request)
     struct diskfs_bt_op           *op;
 
     if (!p->loop_have) {
-        diskfs_dealloc_finish(request);
+        diskfs_dealloc_run(request, DISKFS_DEALLOC_STEP_FINISH);
         return;
     }
 
@@ -3405,11 +3410,11 @@ diskfs_dealloc_process(struct chimera_vfs_request *request)
     ee = es + p->ext_iter.length;
 
     if (ee <= hole_start) {     /* entirely before the hole: skip */
-        diskfs_dealloc_advance(request);
+        diskfs_dealloc_run(request, DISKFS_DEALLOC_STEP_ADVANCE);
         return;
     }
     if (es >= hole_end) {       /* at/after hole end: done */
-        diskfs_dealloc_finish(request);
+        diskfs_dealloc_run(request, DISKFS_DEALLOC_STEP_FINISH);
         return;
     }
 
@@ -3501,7 +3506,7 @@ diskfs_dealloc_loop_start(struct chimera_vfs_request *request)
     struct diskfs_bt_op           *op;
 
     if (p->loop_off >= p->loop_left) {
-        diskfs_dealloc_finish(request);
+        diskfs_dealloc_run(request, DISKFS_DEALLOC_STEP_FINISH);
         return;
     }
 
@@ -3726,8 +3731,71 @@ diskfs_dealloc_first_cb(
     }
 
     p->loop_have = 1;
-    diskfs_dealloc_process(request);
+    diskfs_dealloc_run(request, DISKFS_DEALLOC_STEP_PROCESS);
 } /* diskfs_dealloc_first_cb */
+
+
+/*
+ * Drive the DEALLOCATE (punch) walk, which WRITE_SAME also borrows to clear its
+ * range.  Each step (extent lookup, remove, trimmed-edge re-insert) completes
+ * synchronously whenever the b+tree blocks are cache-resident, so chaining the
+ * steps as tail calls recursed once per extent: punching a file of tens of
+ * thousands of extents overflowed the worker stack.  Instead every
+ * continuation calls this function with the step to run next.  Called from
+ * inside an active loop it only queues the step and returns, unwinding the
+ * stack; the loop then runs it.  Called from an async completion (no loop
+ * active) it starts a new loop on that fresh stack.
+ *
+ * A step that suspends on I/O queues nothing; the loop then exits and the I/O
+ * completion re-enters here.  FINISH either completes the request, which
+ * recycles it and its plugin_data onto the thread's free list, or hands it
+ * back to WRITE_SAME, whose fill phase may complete it; so the loop clears
+ * dealloc_looping first and touches nothing afterwards.
+ *
+ * Invariant: no callee of a PROCESS or ADVANCE step completes the request
+ * itself; every outcome is queued here as the next step.  (The edge-zeroing
+ * phase, which can fail the request, runs before the walk starts.)  The NONE
+ * arm relies on it, since it writes p->dealloc_looping after the step
+ * returned.  A step that returns without queuing a step or parking on I/O
+ * would hang the request silently, so an unknown step aborts.
+ */
+static void
+diskfs_dealloc_run(
+    struct chimera_vfs_request *request,
+    int                         step)
+{
+    struct diskfs_request_private *p = request->plugin_data;
+
+    p->dealloc_step = step;
+    if (p->dealloc_looping) {
+        return;
+    }
+
+    p->dealloc_looping = 1;
+    for (;;) {
+        step            = p->dealloc_step;
+        p->dealloc_step = DISKFS_DEALLOC_STEP_NONE;
+
+        switch (step) {
+            case DISKFS_DEALLOC_STEP_PROCESS:
+                diskfs_dealloc_process(request);
+                break;
+            case DISKFS_DEALLOC_STEP_ADVANCE:
+                diskfs_dealloc_advance(request);
+                break;
+            case DISKFS_DEALLOC_STEP_FINISH:
+                p->dealloc_looping = 0;
+                diskfs_dealloc_finish(request);
+                return;
+            case DISKFS_DEALLOC_STEP_NONE:
+                /* Suspended on I/O; its completion re-enters this function. */
+                p->dealloc_looping = 0;
+                return;
+            default:
+                chimera_diskfs_abort("DEALLOCATE walk: unknown step %d", step);
+        } /* switch */
+    }
+} /* diskfs_dealloc_run */
 
 
 static void
@@ -4064,8 +4132,9 @@ diskfs_allocate_inode_cb(
             p->dz_edge   = 0;
             /* plugin_data is pooled and not memset on reuse: zero the edge-I/O
              * bookkeeping the edge zeroing relies on. */
-            p->status  = 0;
-            p->pending = 0;
+            p->status          = 0;
+            p->pending         = 0;
+            p->dealloc_looping = 0;
 
             diskfs_dealloc_edge_step(request);
             return;
@@ -4803,8 +4872,9 @@ diskfs_write_same_inode_cb(
     }
 
     if (offset < punch_end) {
-        p->loop_off  = offset;
-        p->loop_left = punch_end;
+        p->loop_off        = offset;
+        p->loop_left       = punch_end;
+        p->dealloc_looping = 0;     /* plugin_data is pooled, not memset */
 
         op = diskfs_bt_op_alloc(thread);
         if (diskfs_ext_floor_async(op, thread, inode, offset, p->rec_scratch,
