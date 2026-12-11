@@ -5,7 +5,7 @@
 include_directories(${NFS_COMMON_INCLUDE_DIR})
 
 # Create libraries for NFSv3 and NFSv4
-add_library(chimera_nfs ${CHIMERA_LIBRARY_TYPE} nfs.c clientid_allocator.c clientid_local.c nfs4_registration.c nfs4_session.c nfs4_state.c nfs4_lease.c nfs4_recovery.c nfs4_drc.c nfs3_drc.c nfs4_v40_drc.c nfs_drc_reply.c nfs4_callback.c nfs_mount.c nfs_portmap.c nfs3_dump.c nfs4_dump.c nfs3_trace.c nfs4_trace.c
+add_library(chimera_nfs ${CHIMERA_LIBRARY_TYPE} nfs.c clientid_allocator.c clientid_local.c clientid_local_type1.c clientid_local_type2.c nfs4_registration.c nfs4_session.c nfs4_state.c nfs4_lease.c nfs4_recovery.c nfs4_drc.c nfs3_drc.c nfs4_v40_drc.c nfs_drc_reply.c nfs4_callback.c nfs_mount.c nfs_portmap.c nfs3_dump.c nfs4_dump.c nfs3_trace.c nfs4_trace.c
             nfs_fh_keyring.c
             nfs_external_portmap.c nfs_peer_probe.c nfs_nlm.c nfs_nlm_state.c nfs_nlm_granted.c nfs_nsm.c nfs_nsm_notify.c nfs_nsm_state.c
             nfs3_proc_null.c nfs3_proc_getattr.c nfs3_proc_setattr.c nfs3_proc_lookup.c 

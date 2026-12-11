@@ -512,15 +512,20 @@ struct chimera_vfs_module {
     /* Optional
      * Supplies the epoch for the NFSv4 Type 2 ("node + epoch") client ID
      * allocator (clientid_epoch_source_fn, clientid_allocator.h).  Receives
-     * the module's own global state (whatever init() returned).  Must be
+     * the module's own global state (what init() returned: a module whose
+     * init() failed is refused as the source at startup).  Must be
      * synchronous and do no I/O: a local read of a value the module already
      * holds.
      *
      *   - returns 0 and sets *epoch (nonzero, below 2^40): an epoch is
      *     available.
-     *   - returns EAGAIN (or anything else): not ready yet; the allocator
-     *     reports this as a transient failure (NFS4ERR_DELAY) rather than
-     *     minting an ID with no epoch.
+     *   - returns EAGAIN: not ready yet; the allocator reports this as a
+     *     transient failure (NFS4ERR_DELAY) rather than minting an ID with no
+     *     epoch.
+     *   - returns any other error, or 0 with *epoch 0: the source is broken;
+     *     the allocator reports it as a permanent failure
+     *     (NFS4ERR_SERVERFAULT) so the mount fails instead of retrying for
+     *     ever.
      *
      * The epoch must never repeat or go backwards, and that must hold across
      * restarts of the server: the first epoch of a run has to be greater than

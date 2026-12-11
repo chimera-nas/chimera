@@ -66,7 +66,7 @@
  * from a module-supplied clock); the allocator itself only holds the
  * in-process Sequence counter.  A value of 0 in any field is reserved and
  * never minted: the allocator refuses to start without a nonzero Node, and
- * never mints while the epoch source reports 0 ("not ready").  Uniqueness
+ * never mints an ID with epoch 0.  Uniqueness
  * holds because Node separates minting hosts, Epoch separates runs of one
  * host (the epoch source never repeats or goes backwards within a process
  * lifetime), and Sequence separates allocations within one (Node, Epoch).

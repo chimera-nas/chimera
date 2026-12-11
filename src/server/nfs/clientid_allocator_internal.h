@@ -127,7 +127,8 @@ clientid_local_create(
     void                    *epoch_source_private,
     struct clientid_local  **out);
 
-/* Mint the next ID.  Returns 0 or ENOSPC. */
+/* Mint the next ID.  Returns 0, or EAGAIN, EIO or ENOSPC with the meanings in
+ * clientid_allocator.h. */
 int
 clientid_local_mint(
     struct clientid_local *local,
@@ -142,9 +143,9 @@ clientid_local_destroy(
     struct clientid_local *local);
 
 /* Test hook: move the next sequence (to exercise exhaustion and warnings).
- * The allocator-level entry point rejects 0 and values above
- * CLIENTID_T1_SEQUENCE_MAX with EINVAL. */
-void
+ * EINVAL for 0 and for a value above the last Sequence of the allocator's own
+ * Type (255 for Type 2), which the encoder could not hold. */
+int
 clientid_local_set_next_sequence(
     struct clientid_local *local,
     uint32_t               sequence);

@@ -422,6 +422,12 @@ test_type2(struct evpl *evpl)
     n++;
     st.next_epoch = 100;   /* restore before the roll below reads it */
 
+    /* The hook only takes what the Type's encoder can hold: 256 would encode
+     * as sequence 0 and 257 as a repeat of 1. */
+    CHECK(clientid_allocator_local_set_next_sequence(a, 0) == EINVAL);
+    CHECK(clientid_allocator_local_set_next_sequence(a, CLIENTID_T2_SEQUENCE_MAX + 1) == EINVAL);
+    CHECK(clientid_allocator_local_set_next_sequence(a, CLIENTID_T2_SEQUENCE_MAX + 2) == EINVAL);
+
     /* Drive Sequence to its last value (CLIENTID_T2_SEQUENCE_MAX), then roll:
      * the roll reads the epoch source again, and a non-increasing epoch
      * there is EAGAIN, never a fallback to the stale epoch. */
@@ -566,18 +572,26 @@ test_type2_source_faults(struct evpl *evpl)
     a = create_ex("{\"schema\":1,\"backend\":\"local\",\"type\":2,\"kwargs\":{\"node_id\":3}}",
                   faulty_epoch_source, &st);
 
-    /* Any failure status from the source is transient, like EAGAIN. */
+    /* A source that fails with anything but EAGAIN is broken: permanent, so
+     * the mount fails instead of retrying for ever. */
     mint_one(a, evpl, &r);
-    CHECK(r.status == EAGAIN && r.id == 0);
+    CHECK(r.status == EIO && r.id == 0);
+    CHECK(!clientid_allocator_status_is_transient(r.status));
     st.rc = ENOMEM;
     mint_one(a, evpl, &r);
-    CHECK(r.status == EAGAIN && r.id == 0);
+    CHECK(r.status == EIO && r.id == 0);
 
-    /* Success with epoch 0 is still "not ready". */
+    /* EAGAIN is "not ready yet": transient. */
+    st.rc = EAGAIN;
+    mint_one(a, evpl, &r);
+    CHECK(r.status == EAGAIN && r.id == 0);
+    CHECK(clientid_allocator_status_is_transient(r.status));
+
+    /* Success with epoch 0 breaks the contract: permanent too. */
     st.rc    = 0;
     st.epoch = 0;
     mint_one(a, evpl, &r);
-    CHECK(r.status == EAGAIN && r.id == 0);
+    CHECK(r.status == EIO && r.id == 0);
 
     /* An epoch that does not fit 40 bits is never truncated into an ID
     * (the encoder would alias it onto an unrelated, smaller epoch). */
@@ -594,6 +608,25 @@ test_type2_source_faults(struct evpl *evpl)
     CHECK(r.status == 0);
     CHECK(clientid_decode(r.id, &d) == 0 && d.payload.type2.epoch == CLIENTID_T2_EPOCH_MAX &&
           d.payload.type2.sequence == 1);
+
+    /* Sequence 255 of the largest epoch is the last ID there will ever be: no
+     * newer epoch fits, so what follows is ENOSPC, not an EAGAIN loop,
+     * whether the source repeats the epoch, is not ready or has failed. */
+    CHECK(clientid_allocator_local_set_next_sequence(a, CLIENTID_T2_SEQUENCE_MAX) == 0);
+    mint_one(a, evpl, &r);
+    CHECK(r.status == 0);
+    CHECK(clientid_decode(r.id, &d) == 0 && d.payload.type2.epoch == CLIENTID_T2_EPOCH_MAX &&
+          d.payload.type2.sequence == CLIENTID_T2_SEQUENCE_MAX);
+    mint_one(a, evpl, &r);
+    CHECK(r.status == ENOSPC && r.id == 0);
+    CHECK(!clientid_allocator_status_is_transient(r.status));
+    st.rc = EAGAIN;
+    mint_one(a, evpl, &r);
+    CHECK(r.status == ENOSPC && r.id == 0);
+    st.rc = EIO;
+    mint_one(a, evpl, &r);
+    CHECK(r.status == ENOSPC && r.id == 0);
+    st.rc = 0;
     clientid_allocator_destroy(a);
 
     /* Going backwards across a roll: EAGAIN each time, never an ID from the

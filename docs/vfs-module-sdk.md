@@ -184,8 +184,11 @@ Version 8 adds the optional `chimera_vfs_module.get_epoch`, through which a
 module supplies the epoch of the NFSv4 Type 2 client ID allocator (see
 `docs/design/nfs4_clientid_allocator.md`).  The hook is synchronous and does
 no I/O, its epoch must never repeat or go backwards across restarts of the
-server, and at most one loaded module may provide it.  A module that does
-not supply an epoch leaves it NULL.  The module struct layout changes, so
+server, and at most one loaded module may provide it.  It returns `EAGAIN`
+while it is not ready (the client is told to retry); any other error, or
+success with epoch 0, is treated as a broken source and fails the client's
+registration for good.  The server also refuses a module whose `init()` failed
+as the source.  A module that does not supply an epoch leaves it NULL.  The module struct layout changes, so
 modules built against earlier SDK versions must be rebuilt.
 
 ## Windows-identity ACLs (`CHIMERA_VFS_CAP_ACL_WINDOWS`)
