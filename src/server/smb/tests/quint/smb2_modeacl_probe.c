@@ -34,8 +34,8 @@
  * set explicit times and DOS attributes, so a group writer's GENERIC_WRITE
  * handle may.  An overwriting open is checked for, and granted, that right
  * whatever it asked for, so it may stamp the file's attributes as it empties
- * it.  A new named stream of another user's file is created without an
- * access check (named streams are on for that row), and its handle may not.
+ * it.  Adding a named stream to another user's file takes FILE_WRITE_DATA on
+ * the file and is refused without it (named streams are on for those rows).
  *
  * memfs hands the check an ACL synthesized from the mode.  A cairn leg checks
  * that a named stream's open takes its access from the file's stored ACL.
@@ -761,6 +761,25 @@ stream_create_set_basic(
 } /* stream_create_set_basic */
 
 /* Create the named stream `name` (file:stream) with FILE_CREATE and
+* FILE_READ_DATA alone, close it, and return the create's status. */
+static uint32_t
+stream_create_status(
+    struct smb2_conn *c,
+    const char       *name)
+{
+    struct smb2_create_out co;
+    uint32_t               st;
+
+    st = smb2_create_opts(c, name, MBT_FILE_CREATE, MBT_FILE_READ_DATA,
+                          MBT_FILE_SHARE_RWD, MBT_FILE_NON_DIRECTORY_FILE,
+                          NULL, &co);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, co.file_id);
+    }
+    return st;
+} /* stream_create_status */
+
+/* Create the named stream `name` (file:stream) with FILE_CREATE and
  * FILE_WRITE_DATA and write to it, then open it again with `disp` and
  * FILE_WRITE_DATA, as a client replacing a stream's contents does.  Return
  * the second open's status; *prep_st is the create's or the write's. */
@@ -1086,19 +1105,31 @@ run_checks(
           "empties it -> write 0x%08x, overwrite 0x%08x, EndOfFile %llu",
           leg, st2, st, (unsigned long long) eof);
 
-    /* A handle's FILE_WRITE_ATTRIBUTES counts only where the descriptor grants
-     * it.  A FILE_CREATE of a new stream of another user's file is opened
-     * without a check of the access asked for, so its handle may not set the
-     * file's times and DOS attributes when the descriptor does not grant that
-     * right.  The create's own success is checked too: these two checks are
-     * what show the set refused for that reason. */
+    /* A FILE_CREATE of a new stream of another user's file opens that file:
+     * it is checked for the access it asks for, and creating the stream
+     * takes FILE_WRITE_DATA on the file (MS-FSA 2.1.5.1.2).  The 0644 mode
+     * grants this caller neither, so the create is refused, no handle can
+     * set the file's times and DOS attributes, and no stream is made. */
     st = stream_create_set_basic(c, "strm_0644.bin:x", &st2);
-    CHECK(st == ST_SUCCESS,
+    CHECK(st == ST_ACCESS_DENIED,
           "%s: FILE_CREATE of a new stream of another user's 0644 file with "
-          "FILE_WRITE_ATTRIBUTES -> 0x%08x", leg, st);
-    CHECK(st2 == ST_ACCESS_DENIED,
-          "%s: SET_INFO FileBasicInformation through that stream's handle is "
-          "denied -> 0x%08x", leg, st2);
+          "FILE_WRITE_ATTRIBUTES is denied -> 0x%08x", leg, st);
+    st = open_status(c, "strm_0644.bin:x", MBT_FILE_READ_DATA,
+                     MBT_FILE_NON_DIRECTORY_FILE);
+    CHECK(st == ST_OBJECT_NAME_NOT_FOUND,
+          "%s: and that stream was not created -> 0x%08x", leg, st);
+
+    /* The owner holds FILE_WRITE_DATA on its file only as the mode grants it,
+     * as for a write open of the file itself: a stream is added to its 0644
+     * file, not to its 0444 one. */
+    st = stream_create_status(c, "mine_0644.bin:s");
+    CHECK(st == ST_SUCCESS,
+          "%s: FILE_CREATE READ_DATA of a new stream of own 0644 file "
+          "-> 0x%08x", leg, st);
+    st = stream_create_status(c, "mine_0444.bin:s");
+    CHECK(st == ST_ACCESS_DENIED,
+          "%s: FILE_CREATE READ_DATA of a new stream of own 0444 file is "
+          "denied -> 0x%08x", leg, st);
 
     st = open_status(c, "grp_0640.bin", MBT_GENERIC_READ, MBT_FILE_NON_DIRECTORY_FILE);
     CHECK(st == ST_SUCCESS,
@@ -1379,15 +1410,17 @@ passthrough_leg(
 
 #ifdef HAVE_CAIRN
 /* cairn stores an ACL a client sets, and its reply to a named-stream open
- * carries the file's mode but not that ACL.  The stream's open is judged, and
- * granted, against the file's stored ACL nonetheless.  The stored ACL denies
- * the caller FILE_WRITE_DATA and FILE_WRITE_ATTRIBUTES by name and gives
- * everyone full control, so the mode, which a named entry does not reach,
- * would grant the caller both. */
+ * carries the file's mode but not that ACL.  A stream's open is judged, and
+ * granted, against the file's stored ACL nonetheless.  cdeny's stored ACL
+ * denies the caller FILE_WRITE_DATA and FILE_WRITE_ATTRIBUTES by name, and
+ * cdenywa's FILE_WRITE_ATTRIBUTES alone; both give everyone full control, so
+ * the mode, which a named entry does not reach, would grant the caller both,
+ * and with them a new stream of either file. */
 /* *INDENT-OFF* */
 static const struct seed_obj cairn_objs[] = {
     /* name             dir  perm  uid        gid        acl                acl_mask    chmod */
     { "cdeny.bin",      0,   0666, 0,         0,         SEED_ACL_DENY_USER,0x00000102, 0     },
+    { "cdenywa.bin",    0,   0666, 0,         0,         SEED_ACL_DENY_USER,0x00000100, 0     },
 };
 /* *INDENT-ON* */
 
@@ -1396,22 +1429,45 @@ run_cairn_checks(
     struct smb2_conn *c,
     const char       *leg)
 {
-    uint32_t st, st2, granted = 0;
+    struct smb2_create_out co;
+    uint32_t               st, st2, granted = 0;
 
     st = stream_create_set_basic(c, "cdeny.bin:x", &st2);
-    CHECK(st == ST_SUCCESS,
-          "%s: FILE_CREATE of a new named stream of a file whose stored ACL "
-          "denies the caller FILE_WRITE_DATA|FILE_WRITE_ATTRIBUTES -> 0x%08x",
+    CHECK(st == ST_ACCESS_DENIED,
+          "%s: FILE_CREATE of a new named stream with FILE_WRITE_ATTRIBUTES "
+          "of a file whose stored ACL denies the caller "
+          "FILE_WRITE_DATA|FILE_WRITE_ATTRIBUTES is denied -> 0x%08x",
           leg, st);
-    CHECK(st2 == ST_ACCESS_DENIED,
-          "%s: SET_INFO FileBasicInformation through that stream's "
-          "FILE_WRITE_ATTRIBUTES handle is denied -> 0x%08x", leg, st2);
 
-    st = open_granted(c, "cdeny.bin:x", MBT_MAXIMUM_ALLOWED, &granted);
-    CHECK(st == ST_SUCCESS &&
-          !(granted & (MBT_FILE_WRITE_DATA | MBT_FILE_WRITE_ATTRIBUTES)),
-          "%s: MAXIMUM_ALLOWED of that stream is granted neither "
-          "FILE_WRITE_DATA nor FILE_WRITE_ATTRIBUTES -> 0x%08x, granted 0x%08x",
+    /* Creating the stream takes FILE_WRITE_DATA on the file, whatever the
+     * create asks for. */
+    st = smb2_create_opts(c, "cdeny.bin:x", MBT_FILE_OPEN_IF,
+                          MBT_MAXIMUM_ALLOWED, MBT_FILE_SHARE_RWD,
+                          MBT_FILE_NON_DIRECTORY_FILE, NULL, &co);
+    CHECK(st == ST_ACCESS_DENIED,
+          "%s: MAXIMUM_ALLOWED OPEN_IF of that new stream is denied -> 0x%08x",
+          leg, st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, co.file_id);
+    }
+
+    st = open_status(c, "cdeny.bin:x", MBT_FILE_READ_DATA,
+                     MBT_FILE_NON_DIRECTORY_FILE);
+    CHECK(st == ST_OBJECT_NAME_NOT_FOUND,
+          "%s: and that stream was not created -> 0x%08x", leg, st);
+
+    /* The caller may write cdenywa, so it adds a stream; the stream's grant
+     * still leaves out the FILE_WRITE_ATTRIBUTES the stored ACL denies. */
+    st = stream_create_status(c, "cdenywa.bin:x");
+    CHECK(st == ST_SUCCESS,
+          "%s: FILE_CREATE READ_DATA of a new named stream of a file whose "
+          "stored ACL denies the caller FILE_WRITE_ATTRIBUTES -> 0x%08x",
+          leg, st);
+    st = open_granted(c, "cdenywa.bin:x", MBT_MAXIMUM_ALLOWED, &granted);
+    CHECK(st == ST_SUCCESS && (granted & MBT_FILE_WRITE_DATA) &&
+          !(granted & MBT_FILE_WRITE_ATTRIBUTES),
+          "%s: MAXIMUM_ALLOWED of that stream is granted FILE_WRITE_DATA but "
+          "not FILE_WRITE_ATTRIBUTES -> 0x%08x, granted 0x%08x",
           leg, st, granted);
 } /* run_cairn_checks */
 

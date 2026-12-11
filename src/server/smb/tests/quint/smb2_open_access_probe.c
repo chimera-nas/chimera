@@ -1192,9 +1192,11 @@ oa_other_conn(struct smb2_env *env)
  * 2.1.5.1.1).  A MAXIMUM_ALLOWED CREATE of a new named stream on an existing
  * file is granted what the file's descriptor allows -- MxAc -- not
  * FILE_ALL_ACCESS, so a caller who does not own the file cannot change its
- * descriptor through the stream handle.  A second user owns the file; this
- * connection's anonymous user creates the stream.  memfs only: the
- * descriptor is set by the CREATE's SecD context. */
+ * descriptor through the stream handle.  A second user owns the file, which
+ * Everyone may read and write (adding a stream takes FILE_WRITE_DATA) but
+ * only its owner may change the descriptor of; this connection's anonymous
+ * user creates the stream.  memfs only: the descriptor is set by the
+ * CREATE's SecD context. */
 static void
 probe_max_allowed_new_stream(
     struct smb2_env  *env,
@@ -1218,8 +1220,8 @@ probe_max_allowed_new_stream(
         return;
     }
     st = oa_create_with_dacl(other, "ns1", MBT_FILE_NON_DIRECTORY_FILE,
-                             0x00120089u, &o);
-    CHECK(st == ST_SUCCESS, "setup: %s CREATEs ns1, Everyone read only "
+                             OA_READ_WRITE, &o);
+    CHECK(st == ST_SUCCESS, "setup: %s CREATEs ns1, Everyone read and write "
           "-> 0x%08x", OA_OTHER_USER, st);
     if (st != ST_SUCCESS) {
         return;
@@ -2216,11 +2218,12 @@ probe_exta_existing_open(
     if (st == ST_SUCCESS) {
         smb2_close(c, o.file_id);
     }
-    /* Whether a reader may add a stream is a separate question; either way
-     * the stream is not a new file and the file's EAs stay as they are. */
+    /* A reader may not add a stream (it needs FILE_WRITE_DATA on e1), and
+     * the file's EAs stay as they are. */
     st = oa_open_exta(c, "e1:t", MBT_FILE_CREATE, MBT_FILE_READ_DATA, 0,
                       "NEWS", "z", &o);
-    printf("# CREATE new stream e1:t with EA NEWS -> 0x%08x\n", st);
+    CHECK(st == ST_ACCESS_DENIED, "CREATE new stream e1:t READ_DATA as a "
+          "reader -> ACCESS_DENIED (0x%08x)", st);
     if (st == ST_SUCCESS) {
         smb2_close(c, o.file_id);
     }
@@ -2243,6 +2246,325 @@ probe_exta_existing_open(
     CHECK(oa_has_ea(c, "e1", NULL, "OVER") == 0,
           "  no OVER (the overwrite was refused)");
 } /* probe_exta_existing_open */
+
+#define OA_ST_CANNOT_DELETE 0xC0000121u
+
+/* Whether the stream `name` does not exist: a FILE_OPEN of it answers
+ * OBJECT_NAME_NOT_FOUND. */
+static int
+oa_stream_absent(
+    struct smb2_conn *c,
+    const char       *name)
+{
+    struct smb2_create_out o;
+    uint32_t               st;
+
+    st = oa_open(c, name, MBT_FILE_OPEN, MBT_FILE_READ_DATA, 0, 0, NULL, &o);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    return st == ST_OBJECT_NAME_NOT_FOUND;
+} /* oa_stream_absent */
+
+/* Adding a named stream to a file that already exists opens that file
+ * (MS-FSA 2.1.5.1.2): the rights the CREATE asks for are checked against
+ * the file's descriptor, whatever the disposition, so the new stream's
+ * handle never holds a right the file refuses the caller.  A FILE_CREATE
+ * of a stream on an existing file is no exception.  memfs only: named
+ * streams, descriptors set over SMB. */
+static void
+probe_stream_create_access(
+    struct smb2_env  *env,
+    struct smb2_conn *c,
+    const char       *dir)
+{
+    struct smb2_conn      *other;
+    struct smb2_create_out o, oe;
+    struct smb2_sd_ace     ace[1];
+    uint8_t                sd[256];
+    uint32_t               st, st_open_if;
+    int                    len;
+
+    printf("# stream_create_access\n");
+    if (dir && dir[0]) {
+        printf("# skip stream_create_access: memfs only\n");
+        return;
+    }
+    other = oa_other_conn(env);
+    if (!other) {
+        return;
+    }
+
+    /* sa1: a second user's file, which Everyone may only read, holding KEEP
+     * and a stream sa1:s.  Built while its owner can still write it. */
+    st = oa_open_exta(other, "sa1", MBT_FILE_CREATE, MBT_MAXIMUM_ALLOWED,
+                      MBT_FILE_NON_DIRECTORY_FILE, "KEEP", "1", &oe);
+    CHECK(st == ST_SUCCESS, "setup: %s CREATEs sa1 with EA KEEP -> 0x%08x",
+          OA_OTHER_USER, st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    st = oa_open(other, "sa1:s", MBT_FILE_CREATE, MBT_MAXIMUM_ALLOWED, 0, 0,
+                 NULL, &o);
+    CHECK(st == ST_SUCCESS, "setup: %s CREATEs stream sa1:s -> 0x%08x",
+          OA_OTHER_USER, st);
+    if (st == ST_SUCCESS) {
+        smb2_close(other, o.file_id);
+    }
+    memset(ace, 0, sizeof(ace));
+    ace[0].type        = 0;             /* ACCESS_ALLOWED */
+    ace[0].access_mask = 0x00120089u;   /* FILE_GENERIC_READ */
+    snprintf(ace[0].sid, sizeof(ace[0].sid), "S-1-1-0");
+    len = smb2_sd_build(sd, sizeof(sd), NULL, NULL, ace, 1);
+    st  = smb2_set_info_addl(other, SMB2_INFO_SECURITY_T, 0, oe.file_id,
+                             OA_DACL_SECURITY_INFO, sd, (uint32_t) len);
+    CHECK(st == ST_SUCCESS, "setup: SET sa1's DACL to Everyone read only "
+          "-> 0x%08x", st);
+    smb2_close(other, oe.file_id);
+
+    /* sw1: a second user's file, which Everyone may read and write, but
+     * whose descriptor only its owner may change. */
+    st = oa_create_with_dacl(other, "sw1", MBT_FILE_NON_DIRECTORY_FILE,
+                             OA_READ_WRITE, &o);
+    CHECK(st == ST_SUCCESS, "setup: %s CREATEs sw1, Everyone read and write "
+          "-> 0x%08x", OA_OTHER_USER, st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    smb2_close(other, o.file_id);
+
+    /* A reader asking, through a new stream, for rights sa1 refuses it. */
+    st = oa_open(c, "sa1:a", MBT_FILE_CREATE, MBT_GENERIC_WRITE, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_ACCESS_DENIED, "CREATE new stream sa1:a GENERIC_WRITE as "
+          "a reader -> ACCESS_DENIED (0x%08x)", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open(c, "sa1:u", MBT_FILE_CREATE,
+                 OA_FILE_WRITE_EA | MBT_SYNCHRONIZE, 0, 0, NULL, &o);
+    CHECK(st == ST_ACCESS_DENIED, "CREATE new stream sa1:u FILE_WRITE_EA as "
+          "a reader -> ACCESS_DENIED (0x%08x)", st);
+    if (st == ST_SUCCESS) {
+        st = oa_set_class(c, o.file_id, SMB2_FILE_FULL_EA_INFO_T);
+        printf("#   SET FileFullEaInformation through sa1:u -> 0x%08x\n", st);
+        smb2_close(c, o.file_id);
+    }
+    /* A stream that exists is a name collision whatever the FILE_CREATE asks
+     * for: it fails before the rights are checked (MS-FSA 2.1.5.1.2). */
+    st = oa_open(c, "sa1:s", MBT_FILE_CREATE,
+                 OA_FILE_WRITE_EA | MBT_SYNCHRONIZE, 0, 0, NULL, &o);
+    CHECK(st == ST_OBJECT_NAME_COLLISION, "CREATE existing stream sa1:s "
+          "FILE_WRITE_EA as a reader -> OBJECT_NAME_COLLISION (0x%08x)", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    CHECK(oa_has_ea(c, "sa1", NULL, "PROBE.EA") == 0,
+          "  sa1 has no PROBE.EA (a reader cannot add one through a stream)");
+    CHECK(oa_has_ea(c, "sa1", NULL, "KEEP") == 1, "  sa1 still holds KEEP");
+    CHECK(oa_stream_absent(c, "sa1:a"), "  no stream sa1:a");
+    CHECK(oa_stream_absent(c, "sa1:u"), "  no stream sa1:u");
+
+    /* A writer asking, through a new stream, for a right sw1 refuses it. */
+    st = oa_open(c, "sw1:d", MBT_FILE_CREATE, OA_WRITE_DAC | MBT_SYNCHRONIZE,
+                 0, 0, NULL, &o);
+    CHECK(st == ST_ACCESS_DENIED, "CREATE new stream sw1:d WRITE_DAC as a "
+          "non-owner -> ACCESS_DENIED (0x%08x)", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    CHECK(oa_stream_absent(c, "sw1:d"), "  no stream sw1:d");
+
+    /* FILE_ATTRIBUTE_READONLY fences what the CREATE asks for (MS-FSA
+     * 2.1.5.1.2.1), on this connection's own file. */
+    if (oa_make_readonly_file(c, "sro1")) {
+        st = oa_open(c, "sro1:w", MBT_FILE_CREATE, MBT_FILE_WRITE_DATA, 0, 0,
+                     NULL, &o);
+        CHECK(st == ST_ACCESS_DENIED, "CREATE new stream sro1:w WRITE_DATA on "
+              "a READONLY file -> ACCESS_DENIED (0x%08x)", st);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+        }
+        st = oa_open(c, "sro1:x", MBT_FILE_CREATE,
+                     MBT_FILE_READ_DATA | MBT_DELETE, MBT_FILE_DELETE_ON_CLOSE,
+                     0, NULL, &o);
+        CHECK(st == OA_ST_CANNOT_DELETE, "CREATE new stream sro1:x "
+              "DELETE_ON_CLOSE on a READONLY file -> CANNOT_DELETE (0x%08x)",
+              st);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+        }
+        /* Two refusals at once: a FILE_CREATE, which answers only after the
+         * stream lookup, gives the one a FILE_OPEN_IF gives. */
+        st_open_if = oa_open(c, "sro1:y", MBT_FILE_OPEN_IF,
+                             MBT_GENERIC_WRITE | MBT_DELETE,
+                             MBT_FILE_DELETE_ON_CLOSE, 0, NULL, &o);
+        if (st_open_if == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+        }
+        st = oa_open(c, "sro1:y", MBT_FILE_CREATE,
+                     MBT_GENERIC_WRITE | MBT_DELETE, MBT_FILE_DELETE_ON_CLOSE,
+                     0, NULL, &o);
+        CHECK(st != ST_SUCCESS && st == st_open_if, "CREATE new stream sro1:y "
+              "GENERIC_WRITE DELETE_ON_CLOSE on a READONLY file -> refused as "
+              "OPEN_IF is (0x%08x, OPEN_IF 0x%08x)", st, st_open_if);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+        }
+        st = oa_open(c, "sro1:r", MBT_FILE_CREATE, MBT_FILE_READ_DATA, 0, 0,
+                     NULL, &o);
+        CHECK(st == ST_SUCCESS && o.action == MBT_FILE_ACT_CREATED,
+              "CREATE new stream sro1:r READ_DATA on a READONLY file "
+              "-> 0x%08x, action %u", st, o.action);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+        }
+        /* sro1:r exists now: a collision, READONLY or not, and a
+         * delete-on-close that is refused deletes nothing. */
+        st = oa_open(c, "sro1:r", MBT_FILE_CREATE, MBT_GENERIC_WRITE, 0, 0,
+                     NULL, &o);
+        CHECK(st == ST_OBJECT_NAME_COLLISION, "CREATE existing stream sro1:r "
+              "GENERIC_WRITE on a READONLY file -> OBJECT_NAME_COLLISION "
+              "(0x%08x)", st);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+        }
+        st = oa_open(c, "sro1:r", MBT_FILE_CREATE,
+                     MBT_FILE_READ_DATA | MBT_DELETE, MBT_FILE_DELETE_ON_CLOSE,
+                     0, NULL, &o);
+        CHECK(st == ST_OBJECT_NAME_COLLISION, "CREATE existing stream sro1:r "
+              "DELETE_ON_CLOSE on a READONLY file -> OBJECT_NAME_COLLISION "
+              "(0x%08x)", st);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+        }
+        /* READONLY takes FILE_WRITE_DATA out of a MAXIMUM_ALLOWED grant, and
+         * adding a stream needs it (MS-FSA 2.1.5.1.2.1).  Opening the stream
+         * that exists does not. */
+        st = oa_open(c, "sro1:m", MBT_FILE_OPEN_IF, MBT_MAXIMUM_ALLOWED, 0, 0,
+                     NULL, &o);
+        CHECK(st == ST_ACCESS_DENIED, "OPEN_IF new stream sro1:m "
+              "MAXIMUM_ALLOWED on a READONLY file -> ACCESS_DENIED (0x%08x)",
+              st);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+        }
+        st = oa_open(c, "sro1:n", MBT_FILE_CREATE, MBT_MAXIMUM_ALLOWED, 0, 0,
+                     NULL, &o);
+        CHECK(st == ST_ACCESS_DENIED, "CREATE new stream sro1:n "
+              "MAXIMUM_ALLOWED on a READONLY file -> ACCESS_DENIED (0x%08x)",
+              st);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+        }
+        st = oa_open(c, "sro1:r", MBT_FILE_OPEN_IF, MBT_MAXIMUM_ALLOWED, 0, 0,
+                     NULL, &o);
+        CHECK(st == ST_SUCCESS && o.action == MBT_FILE_ACT_OPENED,
+              "OPEN_IF existing stream sro1:r MAXIMUM_ALLOWED on a READONLY "
+              "file -> 0x%08x, action %u", st, o.action);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+        }
+        CHECK(oa_stream_absent(c, "sro1:w"), "  no stream sro1:w");
+        CHECK(oa_stream_absent(c, "sro1:x"), "  no stream sro1:x");
+        CHECK(oa_stream_absent(c, "sro1:m"), "  no stream sro1:m");
+        CHECK(oa_stream_absent(c, "sro1:n"), "  no stream sro1:n");
+    }
+
+    /* Creating a stream on a file that exists needs FILE_WRITE_DATA on the
+     * file, whatever the CREATE asks for (MS-FSA 2.1.5.1.2, stream not
+     * found).  A reader of sa1 may not add one, and nothing is created. */
+    st = oa_open(c, "sa1", MBT_FILE_OPEN, MBT_FILE_WRITE_DATA, 0, 0, NULL, &o);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN sa1 WRITE_DATA as a reader "
+          "-> ACCESS_DENIED (0x%08x)", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open(c, "sa1:b", MBT_FILE_OPEN_IF, MBT_MAXIMUM_ALLOWED, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN_IF new stream sa1:b MAXIMUM_ALLOWED "
+          "as a reader -> ACCESS_DENIED (0x%08x)", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open(c, "sa1:c", MBT_FILE_OPEN_IF, MBT_FILE_READ_DATA, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN_IF new stream sa1:c READ_DATA as a "
+          "reader -> ACCESS_DENIED (0x%08x)", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open(c, "sa1:e", MBT_FILE_CREATE, MBT_FILE_READ_DATA, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_ACCESS_DENIED, "CREATE new stream sa1:e READ_DATA as a "
+          "reader -> ACCESS_DENIED (0x%08x)", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open(c, "sa1:o", MBT_FILE_OVERWRITE_IF, MBT_FILE_READ_DATA, 0, 0,
+                 NULL, &o);
+    CHECK(st == ST_ACCESS_DENIED, "OVERWRITE_IF new stream sa1:o READ_DATA "
+          "as a reader -> ACCESS_DENIED (0x%08x)", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    CHECK(oa_stream_absent(c, "sa1:b"), "  no stream sa1:b");
+    CHECK(oa_stream_absent(c, "sa1:c"), "  no stream sa1:c");
+    CHECK(oa_stream_absent(c, "sa1:e"), "  no stream sa1:e");
+    CHECK(oa_stream_absent(c, "sa1:o"), "  no stream sa1:o");
+
+    /* The stream that exists is the reader's to open, as before; a
+     * FILE_CREATE of it is a name collision. */
+    st = oa_open(c, "sa1:s", MBT_FILE_OPEN, MBT_FILE_READ_DATA, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_SUCCESS, "OPEN existing stream sa1:s READ_DATA as a "
+          "reader -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open(c, "sa1:s", MBT_FILE_OPEN_IF, MBT_FILE_READ_DATA, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_SUCCESS && o.action == MBT_FILE_ACT_OPENED,
+          "OPEN_IF existing stream sa1:s READ_DATA as a reader -> 0x%08x, "
+          "action %u", st, o.action);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open(c, "sa1:s", MBT_FILE_CREATE, MBT_FILE_READ_DATA, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_OBJECT_NAME_COLLISION, "CREATE existing stream sa1:s "
+          "READ_DATA as a reader -> OBJECT_NAME_COLLISION (0x%08x)", st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+
+    /* A caller who may write sw1 adds streams to it, asking for no more
+     * than it needs.  The grant is what was asked for. */
+    st = oa_open(c, "sw1:a", MBT_FILE_CREATE, MBT_FILE_READ_DATA, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_SUCCESS && o.action == MBT_FILE_ACT_CREATED,
+          "CREATE new stream sw1:a READ_DATA as a writer -> 0x%08x, "
+          "action %u", st, o.action);
+    if (st == ST_SUCCESS) {
+        uint32_t ga = oa_access_info(c, o.file_id);
+
+        CHECK(!(ga & OA_FILE_WRITE_DATA), "  granted access 0x%08x has no "
+              "FILE_WRITE_DATA", ga);
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open(c, "sw1:b", MBT_FILE_OPEN_IF, MBT_MAXIMUM_ALLOWED, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_SUCCESS && o.action == MBT_FILE_ACT_CREATED,
+          "OPEN_IF new stream sw1:b MAXIMUM_ALLOWED as a writer -> 0x%08x, "
+          "action %u", st, o.action);
+    if (st == ST_SUCCESS) {
+        uint32_t ga = oa_access_info(c, o.file_id);
+
+        CHECK(!(ga & OA_WRITE_DAC), "  granted access 0x%08x has no WRITE_DAC",
+              ga);
+        smb2_close(c, o.file_id);
+    }
+} /* probe_stream_create_access */
 
 int
 main(
@@ -2311,6 +2633,7 @@ main(
     probe_max_allowed_no_read(c, pt_dir);
     probe_share_mode_on_grant(c);
     probe_exta_existing_open(&env, c, pt_dir);
+    probe_stream_create_access(&env, c, pt_dir);
 
     smb2_env_stop(&env);
 

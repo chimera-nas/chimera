@@ -646,6 +646,12 @@ struct chimera_smb_request {
              * delete-on-close open is refused, and a MAXIMUM_ALLOWED grant
              * loses FILE_WRITE_DATA, FILE_APPEND_DATA and FILE_DELETE_CHILD. */
             uint8_t                         readonly_fenced;
+            /* Set by the open callback when a named-stream CREATE that could
+             * create the stream found its file already there, and the file
+             * refuses the caller that: the status to answer if the stream is
+             * missing (SMB2_STATUS_SUCCESS: it may be created).  The stream is
+             * then opened if it exists, never created (MS-FSA 2.1.5.1.2). */
+            uint32_t                        stream_create_status;
             /* Set, for a MAXIMUM_ALLOWED open, when the parent's descriptor
              * grants the caller FILE_DELETE_CHILD: the grant then includes
              * DELETE (MS-FSA 2.1.5.1.2.1). */
@@ -3928,9 +3934,9 @@ chimera_smb_grant_remove_member(
  * only where the open's maximal access holds it too: what the object's
  * descriptor grants, in the server's Windows-terms view, or full control for a
  * directory this CREATE made (the creator's grant, MS-FSA 2.1.5.1.1).  That
- * bound matters because not every CREATE path checks the access it records.
- * A FILE_CREATE of a new named stream on an existing file is opened without
- * that check.
+ * bound matters because not every CREATE path checks the access it records: a
+ * FILE_CREATE that makes its file is granted what it asks for, whatever the
+ * descriptor the file inherits says.
  */
 static inline uint32_t
 chimera_smb_setattr_rights(
