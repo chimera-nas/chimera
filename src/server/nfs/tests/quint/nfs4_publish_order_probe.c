@@ -1,0 +1,1066 @@
+// SPDX-FileCopyrightText: 2026 Chimera-NAS Project Contributors
+//
+// SPDX-License-Identifier: LGPL-2.1-only
+
+/*
+ * When a session slot becomes final, as a client sees it, against the
+ * in-process server.  A reply cache entry has to be complete before any byte
+ * of its reply can reach the client: a client that sends sequence id n+1 the
+ * instant it sees the reply to n must never be refused with
+ * NFS4ERR_SEQ_MISORDERED, and a retry of n must find the entry the original
+ * left.  The server's test gate (nfs4_compound_test_gate.h) parks a COMPOUND
+ * after its SEQUENCE for the checks that need the original still running.  Run
+ * from a sanitizer build.
+ *
+ *   seq_loop           one session, one slot, sequence id n+1 sent as soon as
+ *                      the reply to n arrives: with cachethis set, with it
+ *                      clear, and with a reply too big for the session's
+ *                      cached-reply size.  Never MISORDERED, never BADSLOT.
+ *   retransmit         a retransmit of n is answered with the original results
+ *                      when cachethis was set, and with
+ *                      NFS4ERR_RETRY_UNCACHED_REP after the SEQUENCE result
+ *                      when it was clear.  Not asserted: the retransmit of a
+ *                      reply larger than the session's cached-reply size.
+ *                      RFC 8881 2.10.6.4 requires NFS4ERR_REP_TOO_BIG_TO_CACHE
+ *                      on the operation that overflows, with that reply cached;
+ *                      the server does not do that yet, and this probe is about
+ *                      when a slot becomes final, not about that limit.
+ *   close_retry        a WRITE is parked, its connection closed and the WRITE
+ *                      released; the retry of the same slot and sequence id
+ *                      over a new connection bound to the session is answered
+ *                      from the slot, and the file holds one write.
+ *   retry_in_progress  a retry of a slot whose WRITE is parked is answered
+ *                      NFS4ERR_DELAY and does not run; after the release the
+ *                      file holds one write and a later retry is replayed.
+ *
+ * The retry of a WRITE carries different bytes from the original, so a retry
+ * that ran would show in the file.
+ *
+ * A session destroyed under a running COMPOUND, then retried, is covered by
+ * the "admitted" check of nfs4_session_lifetime_probe.c.
+ *
+ * Sessions are created under SP4_NONE, so any connection may use them.
+ */
+
+#include "nfs3_mbt_common.h"
+#include "common/mbt_watchdog.h"
+#include "server/nfs/nfs4_compound_test_gate.h"
+
+#define PB_LOOP_ROUNDS 2000
+#define PB_CACHED_CAP  2048
+#define PB_FILE_LEN    4096
+#define PB_SMALL_READ  16
+#define PB_WRITE_LEN   64
+
+static int failures = 0;
+
+static void
+expect(
+    const char *label,
+    int         ok,
+    const char *fmt,
+    ...)
+{
+    va_list ap;
+
+    printf("  %s %s: ", ok ? "ok  " : "FAIL", label);
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+    if (!ok) {
+        failures++;
+    }
+} /* expect */
+
+/* ---- one COMPOUND --------------------------------------------------------- */
+
+struct pb_reply {
+    int             done;
+    int             rpc_err;
+    uint32_t        status;
+    int             nres;
+    uint32_t        st[8];
+    uint64_t        clientid;
+    uint32_t        eir_seq;
+    uint8_t         sessionid[NFS4_SESSIONID_SIZE];
+    struct mbt_fh   fh;
+    struct stateid4 open_sid;
+    uint32_t        write_count;
+    uint32_t        read_len;
+    uint8_t         read_buf[PB_FILE_LEN];
+};
+
+static void
+pb_reply_cb(
+    struct evpl                 *evpl,
+    const struct evpl_rpc2_verf *verf,
+    struct COMPOUND4res         *reply,
+    int                          status,
+    void                        *private_data)
+{
+    struct pb_reply *r = private_data;
+    uint32_t         i;
+    int              k;
+
+    (void) verf;
+
+    r->rpc_err = status;
+    if (status == 0) {
+        r->status = reply->status;
+        r->nres   = (int) reply->num_resarray;
+        for (i = 0; i < reply->num_resarray && i < 8; i++) {
+            const struct nfs_resop4 *op = &reply->resarray[i];
+
+            switch (op->resop) {
+                case OP_SEQUENCE:
+                    r->st[i] = op->opsequence.sr_status;
+                    break;
+                case OP_EXCHANGE_ID:
+                    r->st[i] = op->opexchange_id.eir_status;
+                    if (r->st[i] == NFS4_OK) {
+                        r->clientid = op->opexchange_id.eir_resok4.eir_clientid;
+                        r->eir_seq  =
+                            op->opexchange_id.eir_resok4.eir_sequenceid;
+                    }
+                    break;
+                case OP_CREATE_SESSION:
+                    r->st[i] = op->opcreate_session.csr_status;
+                    if (r->st[i] == NFS4_OK) {
+                        memcpy(r->sessionid,
+                               op->opcreate_session.csr_resok4.csr_sessionid,
+                               NFS4_SESSIONID_SIZE);
+                    }
+                    break;
+                case OP_BIND_CONN_TO_SESSION:
+                    r->st[i] = op->opbind_conn_to_session.bctsr_status;
+                    break;
+                case OP_PUTROOTFH:
+                    r->st[i] = op->opputrootfh.status;
+                    break;
+                case OP_PUTFH:
+                    r->st[i] = op->opputfh.status;
+                    break;
+                case OP_GETFH:
+                    r->st[i] = op->opgetfh.status;
+                    if (r->st[i] == NFS4_OK) {
+                        mbt_copy_fh(&r->fh, &op->opgetfh.resok4.object);
+                    }
+                    break;
+                case OP_OPEN:
+                    r->st[i] = op->opopen.status;
+                    if (r->st[i] == NFS4_OK) {
+                        r->open_sid = op->opopen.resok4.stateid;
+                    }
+                    break;
+                case OP_CLOSE:
+                    r->st[i] = op->opclose.status;
+                    break;
+                case OP_WRITE:
+                    r->st[i] = op->opwrite.status;
+                    if (r->st[i] == NFS4_OK) {
+                        r->write_count = op->opwrite.resok4.count;
+                    }
+                    break;
+                case OP_READ:
+                    r->st[i] = op->opread.status;
+                    if (r->st[i] == NFS4_OK) {
+                        uint32_t off = 0;
+
+                        r->read_len = op->opread.resok4.data.length;
+                        if (r->read_len > sizeof(r->read_buf)) {
+                            r->read_len = sizeof(r->read_buf);
+                        }
+                        /* The reply's data iovecs carry references the
+                         * caller now owns. */
+                        for (k = 0; k < op->opread.resok4.data.niov; k++) {
+                            const struct evpl_iovec *v =
+                                &op->opread.resok4.data.iov[k];
+                            uint32_t                 n = v->length;
+
+                            if (off + n > r->read_len) {
+                                n = r->read_len - off;
+                            }
+                            memcpy(r->read_buf + off, v->data, n);
+                            off += n;
+                            evpl_iovec_release(evpl, (struct evpl_iovec *) v);
+                        }
+                    }
+                    break;
+                default:
+                    r->st[i] = 0;
+                    break;
+            } /* switch */
+        }
+    }
+    r->done = 1;
+} /* pb_reply_cb */
+
+/* A session as the probe tracks it: its id and slot 0's sequence id. */
+struct pb_session {
+    uint8_t  id[NFS4_SESSIONID_SIZE];
+    uint32_t seq;
+};
+
+/* Send ops on conn, preceded by SEQUENCE on `sess` unless it is NULL, at
+ * sess->seq + 1, and return without waiting.  `r` must outlive the call: a
+ * COMPOUND whose connection is closed may be answered, with an error, long
+ * after. */
+static void
+pb_send(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct pb_session     *sess,
+    int                    cachethis,
+    struct nfs_argop4     *ops,
+    int                    nops,
+    struct pb_reply       *r)
+{
+    struct nfs_argop4    argarray[8];
+    struct COMPOUND4args args;
+    int                  base = 0;
+    int                  i;
+
+    memset(r, 0, sizeof(*r));
+    memset(&args, 0, sizeof(args));
+    memset(argarray, 0, sizeof(argarray));
+
+    if (sess) {
+        argarray[0].argop = OP_SEQUENCE;
+        memcpy(argarray[0].opsequence.sa_sessionid, sess->id,
+               NFS4_SESSIONID_SIZE);
+        argarray[0].opsequence.sa_sequenceid = sess->seq + 1;
+        argarray[0].opsequence.sa_cachethis  = cachethis;
+        base                                 = 1;
+    }
+    for (i = 0; i < nops; i++) {
+        argarray[base + i] = ops[i];
+    }
+    args.minorversion = 1;
+    args.argarray     = argarray;
+    args.num_argarray = (uint32_t) (base + nops);
+
+    env->nfs_v4.send_call_NFSPROC4_COMPOUND(&env->nfs_v4.rpc2, env->evpl, conn,
+                                            &env->cred, &args,
+                                            0, 0, NULL, 0, 0,
+                                            pb_reply_cb, r);
+} /* pb_send */
+
+static void
+pb_wait(
+    struct mbt_env  *env,
+    struct pb_reply *r)
+{
+    while (!r->done) {
+        evpl_continue(env->evpl);
+    }
+    if (r->rpc_err) {
+        fprintf(stderr, "transport error %d\n", r->rpc_err);
+        exit(2);
+    }
+} /* pb_wait */
+
+/* Send, wait, and advance the session's sequence id if SEQUENCE succeeded. */
+static void
+pb_compound(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct pb_session     *sess,
+    struct nfs_argop4     *ops,
+    int                    nops,
+    struct pb_reply       *r)
+{
+    pb_send(env, conn, sess, 0, ops, nops, r);
+    pb_wait(env, r);
+    if (sess && r->nres > 0 && r->st[0] == NFS4_OK) {
+        sess->seq++;
+    }
+} /* pb_compound */
+
+static struct evpl_rpc2_conn *
+pb_connect(struct mbt_env *env)
+{
+    struct evpl_endpoint  *ep;
+    struct evpl_rpc2_conn *conn;
+
+    ep = chimera_tcp_flavor_endpoint_create(CHIMERA_TCP_FLAVOR_INPROC,
+                                            "127.0.0.1", 2049);
+    conn = evpl_rpc2_client_connect(env->rpc2_thread, EVPL_STREAM_INPROC, ep,
+                                    NULL, 0, NULL);
+    if (!conn) {
+        fprintf(stderr, "cannot open a connection\n");
+        exit(2);
+    }
+    return conn;
+} /* pb_connect */
+
+/* ---- waiting -------------------------------------------------------------- */
+
+struct pb_tick {
+    struct evpl_timer timer;
+    volatile int      ticks;
+};
+
+static void
+pb_tick_cb(
+    struct evpl       *evpl,
+    struct evpl_timer *timer)
+{
+    (void) evpl;
+    ((struct pb_tick *) timer)->ticks++;
+} /* pb_tick_cb */
+
+/* Pump the client's event loop for `ms` milliseconds, or until the gate holds
+ * `parked` COMPOUNDs when `parked` is not negative. */
+static int
+pb_pump(
+    struct mbt_env *env,
+    int             ms,
+    int             parked)
+{
+    struct pb_tick t;
+    int            met;
+
+    t.ticks = 0;
+    evpl_add_timer(env->evpl, &t.timer, pb_tick_cb, 1000);
+    while (!(met = parked >= 0 &&
+                 atomic_load(&chimera_nfs4_compound_test_gate.parked) == parked) &&
+           t.ticks < ms) {
+        evpl_continue(env->evpl);
+    }
+    evpl_remove_timer(env->evpl, &t.timer);
+    return met;
+} /* pb_pump */
+
+/* ---- session setup -------------------------------------------------------- */
+
+static uint64_t
+pb_exchange_id(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    const char            *owner,
+    uint32_t              *csa_seq)
+{
+    struct nfs_argop4      op;
+    static struct pb_reply r;
+
+    memset(&op, 0, sizeof(op));
+    op.argop = OP_EXCHANGE_ID;
+    memset(op.opexchange_id.eia_clientowner.co_verifier, 0x5b, 8);
+    op.opexchange_id.eia_clientowner.co_ownerid.data = (void *) owner;
+    op.opexchange_id.eia_clientowner.co_ownerid.len  = (uint32_t) strlen(owner);
+    op.opexchange_id.eia_state_protect.spa_how       = SP4_NONE;
+
+    pb_compound(env, conn, NULL, &op, 1, &r);
+    if (r.status != NFS4_OK) {
+        fprintf(stderr, "EXCHANGE_ID (%s) failed: %u\n", owner, r.status);
+        exit(2);
+    }
+    *csa_seq = r.eir_seq;
+    return r.clientid;
+} /* pb_exchange_id */
+
+/* CREATE_SESSION over conn, which binds the new session.  The cached-reply
+ * size is small so that a READ of the whole file does not fit in it. */
+static void
+pb_create_session(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    uint64_t               clientid,
+    uint32_t              *csa_seq,
+    struct pb_session     *sess)
+{
+    static struct channel_attrs4      chan = {
+        .ca_maxrequestsize         = 1048576,
+        .ca_maxresponsesize        = 1048576,
+        .ca_maxresponsesize_cached = PB_CACHED_CAP,
+        .ca_maxoperations          = 16,
+        .ca_maxrequests            = 8,
+    };
+    static struct callback_sec_parms4 sec = { .cb_secflavor = 0 };
+    static struct pb_reply            r;
+    struct nfs_argop4                 op;
+
+    memset(&op, 0, sizeof(op));
+    op.argop                                = OP_CREATE_SESSION;
+    op.opcreate_session.csa_clientid        = clientid;
+    op.opcreate_session.csa_flags           = 0;
+    op.opcreate_session.csa_cb_program      = 0x40000000;
+    op.opcreate_session.csa_sequence        = (*csa_seq)++;
+    op.opcreate_session.csa_fore_chan_attrs = chan;
+    op.opcreate_session.csa_back_chan_attrs = chan;
+    op.opcreate_session.num_csa_sec_parms   = 1;
+    op.opcreate_session.csa_sec_parms       = &sec;
+
+    pb_compound(env, conn, NULL, &op, 1, &r);
+    if (r.status != NFS4_OK) {
+        fprintf(stderr, "CREATE_SESSION failed: %u\n", r.status);
+        exit(2);
+    }
+    memcpy(sess->id, r.sessionid, NFS4_SESSIONID_SIZE);
+    sess->seq = 0;
+} /* pb_create_session */
+
+static uint32_t
+pb_bind(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct pb_session     *sess)
+{
+    static struct pb_reply r;
+    struct nfs_argop4      op;
+
+    memset(&op, 0, sizeof(op));
+    op.argop = OP_BIND_CONN_TO_SESSION;
+    memcpy(op.opbind_conn_to_session.bctsa_sessid, sess->id,
+           NFS4_SESSIONID_SIZE);
+    op.opbind_conn_to_session.bctsa_dir = CDFC4_FORE;
+    pb_send(env, conn, NULL, 0, &op, 1, &r);
+    pb_wait(env, &r);
+    return r.st[0];
+} /* pb_bind */
+
+/* ---- operations ----------------------------------------------------------- */
+
+static struct nfs_argop4
+op_putfh(const struct mbt_fh *fh)
+{
+    struct nfs_argop4 a;
+
+    memset(&a, 0, sizeof(a));
+    a.argop               = OP_PUTFH;
+    a.opputfh.object.data = (void *) fh->data;
+    a.opputfh.object.len  = fh->len;
+    return a;
+} /* op_putfh */
+
+static void
+pack_be32(
+    uint8_t *p,
+    uint32_t v)
+{
+    p[0] = (uint8_t) ((v >> 24) & 0xff);
+    p[1] = (uint8_t) ((v >> 16) & 0xff);
+    p[2] = (uint8_t) ((v >> 8) & 0xff);
+    p[3] = (uint8_t) (v & 0xff);
+} /* pack_be32 */
+
+/* OPEN(CLAIM_NULL) creating `name` with mode 0644.  The bitmap and value blob
+ * are static because the argument only borrows them. */
+static struct nfs_argop4
+op_open_create(
+    uint64_t    clientid,
+    const char *owner,
+    const char *name)
+{
+    static uint32_t   bitmap[2];
+    static uint8_t    blob[4];
+    struct nfs_argop4 a;
+
+    memset(&a, 0, sizeof(a));
+    a.argop                   = OP_OPEN;
+    a.opopen.share_access     = OPEN4_SHARE_ACCESS_BOTH;
+    a.opopen.owner.clientid   = clientid;
+    a.opopen.owner.owner.data = (void *) owner;
+    a.opopen.owner.owner.len  = (uint32_t) strlen(owner);
+
+    bitmap[0] = 0;
+    bitmap[1] = 1U << (FATTR4_MODE - 32);
+    pack_be32(blob, 0644);
+
+    a.opopen.openhow.opentype                       = OPEN4_CREATE;
+    a.opopen.openhow.how.mode                       = UNCHECKED4;
+    a.opopen.openhow.how.createattrs.num_attrmask   = 2;
+    a.opopen.openhow.how.createattrs.attrmask       = bitmap;
+    a.opopen.openhow.how.createattrs.attr_vals.data = blob;
+    a.opopen.openhow.how.createattrs.attr_vals.len  = 4;
+    a.opopen.claim.claim                            = CLAIM_NULL;
+    a.opopen.claim.file.data                        = (void *) name;
+    a.opopen.claim.file.len                         = (uint32_t) strlen(name);
+    return a;
+} /* op_open_create */
+
+/* WRITE of `len` bytes at offset 0 through the anonymous stateid; byte i is
+ * fill + i.  The iovec struct is static (the argument only borrows it) but its
+ * buffer is allocated afresh on every call: the send releases its reference. */
+static struct nfs_argop4
+op_write(
+    struct evpl *evpl,
+    uint8_t      fill,
+    uint32_t     len)
+{
+    static struct evpl_iovec iov;
+    struct nfs_argop4        a;
+    uint32_t                 i;
+
+    if (evpl_iovec_alloc(evpl, len, 4096, 1, 0, &iov) < 0) {
+        fprintf(stderr, "iovec alloc failed\n");
+        exit(2);
+    }
+    for (i = 0; i < len; i++) {
+        ((uint8_t *) iov.data)[i] = (uint8_t) (fill + i);
+    }
+    iov.length = len;
+
+    memset(&a, 0, sizeof(a));
+    a.argop               = OP_WRITE;
+    a.opwrite.offset      = 0;
+    a.opwrite.stable      = FILE_SYNC4;
+    a.opwrite.data.iov    = &iov;
+    a.opwrite.data.niov   = 1;
+    a.opwrite.data.length = len;
+    return a;
+} /* op_write */
+
+static struct nfs_argop4
+op_read(uint32_t len)
+{
+    struct nfs_argop4 a;
+
+    memset(&a, 0, sizeof(a));
+    a.argop         = OP_READ;
+    a.opread.offset = 0;
+    a.opread.count  = len;
+    return a;
+} /* op_read */
+
+/* Setup, not measurement: each step is followed by a short pause so that the
+ * measured traffic starts from a settled slot.  Complete the client's reclaim,
+ * create `name` in the export, write `len` bytes into it (byte i is fill + i),
+ * close it, and return its handle. */
+static struct mbt_fh
+pb_make_file(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct pb_session     *sess,
+    uint64_t               clientid,
+    const char            *name,
+    uint8_t                fill,
+    uint32_t               len)
+{
+    static struct pb_reply r;
+    struct nfs_argop4      ops[4];
+    struct mbt_fh          fh;
+    struct stateid4        sid;
+
+    /* An OPEN is refused while the client has not completed its reclaim. */
+    memset(&ops[0], 0, sizeof(ops[0]));
+    ops[0].argop                         = OP_RECLAIM_COMPLETE;
+    ops[0].opreclaim_complete.rca_one_fs = 0;
+    pb_compound(env, conn, sess, ops, 1, &r);
+    pb_pump(env, 20, -1);
+    if (r.status != NFS4_OK) {
+        fprintf(stderr, "RECLAIM_COMPLETE failed: %u\n", r.status);
+        exit(2);
+    }
+
+    memset(&ops[0], 0, sizeof(ops[0]));
+    ops[0].argop = OP_PUTROOTFH;
+    memset(&ops[1], 0, sizeof(ops[1]));
+    ops[1].argop                 = OP_LOOKUP;
+    ops[1].oplookup.objname.data = "fs0";
+    ops[1].oplookup.objname.len  = 3;
+    ops[2]                       = op_open_create(clientid, name, name);
+    memset(&ops[3], 0, sizeof(ops[3]));
+    ops[3].argop = OP_GETFH;
+    pb_compound(env, conn, sess, ops, 4, &r);
+    pb_pump(env, 20, -1);
+    if (r.status != NFS4_OK || !r.fh.has) {
+        fprintf(stderr, "create %s failed: %u\n", name, r.status);
+        exit(2);
+    }
+    fh  = r.fh;
+    sid = r.open_sid;
+
+    ops[0] = op_putfh(&fh);
+    ops[1] = op_write(env->evpl, fill, len);
+    memset(&ops[2], 0, sizeof(ops[2]));
+    ops[2].argop                = OP_CLOSE;
+    ops[2].opclose.open_stateid = sid;
+    /* The write goes through the open stateid's file with the anonymous
+     * stateid, then the open is closed. */
+    pb_compound(env, conn, sess, ops, 3, &r);
+    pb_pump(env, 20, -1);
+    if (r.status != NFS4_OK) {
+        fprintf(stderr, "fill %s failed: %u (WRITE %u)\n", name, r.status,
+                r.st[2]);
+        exit(2);
+    }
+    return fh;
+} /* pb_make_file */
+
+/* ---- the checks ----------------------------------------------------------- */
+
+/* Parked replies are written to long after the check that sent them returns
+ * when their connection is closed, so they are not on any stack. */
+static struct pb_reply parked_reply;
+static struct pb_reply retry_reply;
+static struct pb_reply scratch_reply;
+
+static const char *
+pb_status_name(uint32_t st)
+{
+    switch (st) {
+        case NFS4_OK:
+            return "NFS4_OK";
+        case NFS4ERR_SEQ_MISORDERED:
+            return "NFS4ERR_SEQ_MISORDERED";
+        case NFS4ERR_BADSLOT:
+            return "NFS4ERR_BADSLOT";
+        case NFS4ERR_DELAY:
+            return "NFS4ERR_DELAY";
+        case NFS4ERR_RETRY_UNCACHED_REP:
+            return "NFS4ERR_RETRY_UNCACHED_REP";
+        case NFS4ERR_BADSESSION:
+            return "NFS4ERR_BADSESSION";
+        default:
+            return "other";
+    } /* switch */
+} /* pb_status_name */
+
+/* PB_LOOP_ROUNDS COMPOUNDs on one slot, each sent the instant the previous
+ * reply arrives.  A MISORDERED answer is counted and the same sequence id is
+ * sent again (a bounded number of times).  With check_result clear only the
+ * SEQUENCE status and the sequence-id progression are checked, not the
+ * COMPOUND status or the READ result (used where the reply may exceed the
+ * session's cached-reply size). */
+static void
+loop_phase(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct pb_session     *sess,
+    const struct mbt_fh   *fh,
+    int                    cachethis,
+    uint32_t               readlen,
+    int                    check_result,
+    const char            *label)
+{
+    int      i, tries, misordered = 0, badslot = 0, other = 0, first = -1;
+    uint32_t first_st = 0;
+
+    for (i = 0; i < PB_LOOP_ROUNDS; i++) {
+        struct nfs_argop4 ops[2];
+
+        for (tries = 0; tries < 50; tries++) {
+            ops[0] = op_putfh(fh);
+            ops[1] = op_read(readlen);
+            pb_send(env, conn, sess, cachethis, ops, 2, &scratch_reply);
+            pb_wait(env, &scratch_reply);
+            if (scratch_reply.st[0] == NFS4_OK) {
+                break;
+            }
+            if (first < 0) {
+                first    = i;
+                first_st = scratch_reply.st[0];
+            }
+            if (scratch_reply.st[0] == NFS4ERR_SEQ_MISORDERED) {
+                misordered++;
+            } else if (scratch_reply.st[0] == NFS4ERR_BADSLOT) {
+                badslot++;
+            } else {
+                other++;
+                break;
+            }
+        }
+        if (scratch_reply.st[0] != NFS4_OK) {
+            break;
+        }
+        sess->seq++;
+        if (check_result &&
+            (scratch_reply.status != NFS4_OK || scratch_reply.st[1] != NFS4_OK ||
+             scratch_reply.read_len != readlen)) {
+            other++;
+            break;
+        }
+    }
+    expect(label, misordered == 0 && badslot == 0 && other == 0 &&
+           i == PB_LOOP_ROUNDS,
+           "%d rounds, %d NFS4ERR_SEQ_MISORDERED, %d NFS4ERR_BADSLOT, %d other"
+           "%s%s", i, misordered, badslot, other,
+           first >= 0 ? ", first failure: " : "",
+           first >= 0 ? pb_status_name(first_st) : "");
+    if (first >= 0) {
+        printf("    first failing SEQUENCE status %u (%s) at round %d\n",
+               first_st, pb_status_name(first_st), first);
+    }
+} /* loop_phase */
+
+static void
+check_seq_loop(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = pb_connect(env);
+    struct pb_session      s1;
+    struct mbt_fh          fh;
+    uint64_t               clientid;
+    uint32_t               csa_seq;
+
+    printf("seq_loop: sequence id n+1 sent as soon as the reply to n arrives, "
+           "%d rounds per phase\n", PB_LOOP_ROUNDS);
+    clientid = pb_exchange_id(env, a, "pb-seq-loop", &csa_seq);
+    pb_create_session(env, a, clientid, &csa_seq, &s1);
+    fh = pb_make_file(env, a, &s1, clientid, "pb-seq-loop-file", 'A',
+                      PB_FILE_LEN);
+
+    loop_phase(env, a, &s1, &fh, 1, PB_SMALL_READ, 1, "cachethis set");
+    loop_phase(env, a, &s1, &fh, 0, PB_SMALL_READ, 1, "cachethis clear");
+    loop_phase(env, a, &s1, &fh, 1, PB_FILE_LEN, 0, "reply over the cache size");
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+} /* check_seq_loop */
+
+/* The decoded results of two replies to the same request are the same. */
+static int
+same_results(
+    const struct pb_reply *x,
+    const struct pb_reply *y)
+{
+    int i;
+
+    if (x->status != y->status || x->nres != y->nres ||
+        x->read_len != y->read_len || x->write_count != y->write_count ||
+        memcmp(x->read_buf, y->read_buf, x->read_len) != 0) {
+        return 0;
+    }
+    for (i = 0; i < x->nres && i < 8; i++) {
+        if (x->st[i] != y->st[i]) {
+            return 0;
+        }
+    }
+    return 1;
+} /* same_results */
+
+static void
+retransmit_case(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct pb_session     *sess,
+    const struct mbt_fh   *fh,
+    int                    cachethis,
+    uint32_t               readlen,
+    int                    replayed,
+    const char            *label)
+{
+    static struct pb_reply first;
+    struct nfs_argop4      ops[2];
+    uint32_t               seq0 = sess->seq;
+
+    ops[0] = op_putfh(fh);
+    ops[1] = op_read(readlen);
+    pb_send(env, conn, sess, cachethis, ops, 2, &first);
+    pb_wait(env, &first);
+    expect(label, first.status == NFS4_OK && first.nres == 3 &&
+           first.st[0] == NFS4_OK && first.st[2] == NFS4_OK &&
+           first.read_len == readlen,
+           "the original: %u, SEQUENCE %u, READ %u bytes", first.status,
+           first.st[0], first.read_len);
+
+    /* The same slot and sequence id, same operations. */
+    ops[0] = op_putfh(fh);
+    ops[1] = op_read(readlen);
+    pb_send(env, conn, sess, cachethis, ops, 2, &retry_reply);
+    pb_wait(env, &retry_reply);
+    if (replayed) {
+        expect(label, same_results(&first, &retry_reply),
+               "the retransmit: %u, SEQUENCE %u, READ %u bytes, the original "
+               "results", retry_reply.status, retry_reply.st[0],
+               retry_reply.read_len);
+    } else {
+        expect(label, retry_reply.status == NFS4ERR_RETRY_UNCACHED_REP &&
+               retry_reply.nres == 2 && retry_reply.st[0] == NFS4_OK &&
+               retry_reply.st[1] == NFS4ERR_RETRY_UNCACHED_REP,
+               "the retransmit: %u (%s), SEQUENCE %u, next op %u (%s)",
+               retry_reply.status, pb_status_name(retry_reply.status),
+               retry_reply.st[0], retry_reply.st[1],
+               pb_status_name(retry_reply.st[1]));
+    }
+    sess->seq = seq0 + 1;
+} /* retransmit_case */
+
+static void
+check_retransmit(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = pb_connect(env);
+    struct pb_session      s1;
+    struct mbt_fh          fh;
+    uint64_t               clientid;
+    uint32_t               csa_seq;
+
+    printf("retransmit: retransmit of n after its reply\n");
+    clientid = pb_exchange_id(env, a, "pb-retransmit", &csa_seq);
+    pb_create_session(env, a, clientid, &csa_seq, &s1);
+    fh = pb_make_file(env, a, &s1, clientid, "pb-retransmit-file", 'A',
+                      PB_FILE_LEN);
+
+    retransmit_case(env, a, &s1, &fh, 1, PB_SMALL_READ, 1, "cachethis set");
+    retransmit_case(env, a, &s1, &fh, 0, PB_SMALL_READ, 0, "cachethis clear");
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+} /* check_retransmit */
+
+/* The file reads back as the original's bytes, not the fill and not the
+ * retry's. */
+static void
+expect_one_write(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct pb_session     *sess,
+    const struct mbt_fh   *fh,
+    const char            *label)
+{
+    static struct pb_reply r;
+    struct nfs_argop4      ops[2];
+    uint32_t               i;
+    int                    ok = 1;
+
+    ops[0] = op_putfh(fh);
+    ops[1] = op_read(PB_FILE_LEN);
+    pb_compound(env, conn, sess, ops, 2, &r);
+    for (i = 0; i < r.read_len; i++) {
+        if (r.read_buf[i] != (uint8_t) ('A' + i)) {
+            ok = 0;
+        }
+    }
+    expect(label, r.status == NFS4_OK && r.read_len == PB_WRITE_LEN && ok,
+           "the file holds %u bytes, %s the original's", r.read_len,
+           ok ? "all" : "not all");
+} /* expect_one_write */
+
+/* A WRITE parked on a, a closed, the WRITE released, then the same slot and
+ * sequence id retried over a new connection bound to the session. */
+static void
+close_retry_round(
+    struct mbt_env *env,
+    int             cachethis,
+    const char     *tag)
+{
+    struct evpl_rpc2_conn *a = pb_connect(env);
+    struct evpl_rpc2_conn *c = pb_connect(env);
+    struct evpl_rpc2_conn *b;
+    struct pb_session      s1, s2;
+    struct nfs_argop4      ops[2];
+    struct mbt_fh          fh;
+    uint64_t               clientid;
+    uint32_t               csa_seq, seq0, st;
+
+    printf("close_retry (%s): WRITE parked, its connection closed, released, "
+           "retried over a new connection\n", tag);
+    clientid = pb_exchange_id(env, a, tag, &csa_seq);
+    pb_create_session(env, a, clientid, &csa_seq, &s1);
+    pb_create_session(env, c, clientid, &csa_seq, &s2);
+    fh = pb_make_file(env, c, &s2, clientid, tag, 'Z', PB_WRITE_LEN);
+
+    seq0   = s1.seq;
+    ops[0] = op_putfh(&fh);
+    ops[1] = op_write(env->evpl, 'A', PB_WRITE_LEN);
+    atomic_store(&chimera_nfs4_compound_test_gate.armed, 1);
+    pb_send(env, a, &s1, cachethis, ops, 2, &parked_reply);
+    s1.seq++;
+    if (!pb_pump(env, 10000, 1)) {
+        atomic_store(&chimera_nfs4_compound_test_gate.armed, 0);
+        fprintf(stderr, "the gate did not take the COMPOUND\n");
+        exit(2);
+    }
+
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    pb_pump(env, 300, -1);
+
+    atomic_fetch_add(&chimera_nfs4_compound_test_gate.released, 1);
+    if (!pb_pump(env, 10000, 0)) {
+        fprintf(stderr, "the parked COMPOUND was not released\n");
+        exit(2);
+    }
+    pb_pump(env, 200, -1);
+
+    b  = pb_connect(env);
+    st = pb_bind(env, b, &s1);
+    expect(tag, st == NFS4_OK, "BIND_CONN_TO_SESSION over the new connection: "
+           "%u", st);
+
+    s1.seq = seq0;
+    ops[0] = op_putfh(&fh);
+    ops[1] = op_write(env->evpl, 'B', PB_WRITE_LEN);
+    pb_send(env, b, &s1, cachethis, ops, 2, &retry_reply);
+    pb_wait(env, &retry_reply);
+    if (cachethis) {
+        expect(tag, retry_reply.status == NFS4_OK && retry_reply.nres == 3 &&
+               retry_reply.st[0] == NFS4_OK && retry_reply.st[1] == NFS4_OK &&
+               retry_reply.st[2] == NFS4_OK &&
+               retry_reply.write_count == PB_WRITE_LEN,
+               "the retry: %u, SEQUENCE %u, WRITE %u count %u (the cached "
+               "reply)", retry_reply.status, retry_reply.st[0],
+               retry_reply.st[2], retry_reply.write_count);
+    } else {
+        expect(tag, retry_reply.status == NFS4ERR_RETRY_UNCACHED_REP &&
+               retry_reply.nres == 2 && retry_reply.st[0] == NFS4_OK &&
+               retry_reply.st[1] == NFS4ERR_RETRY_UNCACHED_REP,
+               "the retry: %u (%s), SEQUENCE %u", retry_reply.status,
+               pb_status_name(retry_reply.status), retry_reply.st[0]);
+    }
+    s1.seq = seq0 + 1;
+    ops[0] = op_putfh(&fh);
+    pb_compound(env, b, &s1, ops, 1, &scratch_reply);
+    st = scratch_reply.st[0];
+    expect(tag, st == NFS4_OK, "the next sequence id on the new connection: "
+           "%u", st);
+
+    expect_one_write(env, c, &s2, &fh, tag);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, b);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, c);
+} /* close_retry_round */
+
+static void
+check_close_retry(struct mbt_env *env)
+{
+    close_retry_round(env, 1, "pb-close-retry-cached");
+    close_retry_round(env, 0, "pb-close-retry-uncached");
+} /* check_close_retry */
+
+static void
+check_retry_in_progress(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = pb_connect(env);
+    struct evpl_rpc2_conn *b = pb_connect(env);
+    struct evpl_rpc2_conn *c = pb_connect(env);
+    struct pb_session      s1, s2;
+    struct nfs_argop4      ops[2];
+    struct mbt_fh          fh;
+    static struct pb_reply r;
+    uint64_t               clientid;
+    uint32_t               csa_seq, seq0;
+    int                    i;
+
+    printf("retry_in_progress: retry of a slot whose WRITE is parked\n");
+    clientid = pb_exchange_id(env, a, "pb-retry-in-progress", &csa_seq);
+    pb_create_session(env, a, clientid, &csa_seq, &s1);
+    pb_create_session(env, c, clientid, &csa_seq, &s2);
+    fh = pb_make_file(env, c, &s2, clientid, "pb-retry-in-progress-file",
+                      'Z', PB_WRITE_LEN);
+
+    seq0   = s1.seq;
+    ops[0] = op_putfh(&fh);
+    ops[1] = op_write(env->evpl, 'A', PB_WRITE_LEN);
+    atomic_store(&chimera_nfs4_compound_test_gate.armed, 1);
+    pb_send(env, a, &s1, 1, ops, 2, &parked_reply);
+    s1.seq++;
+    if (!pb_pump(env, 10000, 1)) {
+        atomic_store(&chimera_nfs4_compound_test_gate.armed, 0);
+        fprintf(stderr, "the gate did not take the COMPOUND\n");
+        exit(2);
+    }
+
+    for (i = 0; i < 3; i++) {
+        s1.seq = seq0;
+        ops[0] = op_putfh(&fh);
+        ops[1] = op_write(env->evpl, 'B', PB_WRITE_LEN);
+        pb_send(env, b, &s1, 1, ops, 2, &retry_reply);
+        pb_wait(env, &retry_reply);
+        expect("retry_in_progress", retry_reply.st[0] == NFS4ERR_DELAY,
+               "retry %d while the original is parked: SEQUENCE %u (%s)",
+               i + 1, retry_reply.st[0], pb_status_name(retry_reply.st[0]));
+    }
+    s1.seq = seq0 + 1;
+
+    ops[0] = op_putfh(&fh);
+    ops[1] = op_read(PB_FILE_LEN);
+    pb_compound(env, c, &s2, ops, 2, &r);
+    expect("retry_in_progress", r.status == NFS4_OK &&
+           r.read_len == PB_WRITE_LEN && r.read_buf[0] == 'Z',
+           "no retry ran: the file still holds the first fill, %u bytes", r.read_len);
+
+    atomic_fetch_add(&chimera_nfs4_compound_test_gate.released, 1);
+    if (!pb_pump(env, 10000, 0)) {
+        fprintf(stderr, "the parked COMPOUND was not released\n");
+        exit(2);
+    }
+    pb_wait(env, &parked_reply);
+    expect("retry_in_progress", parked_reply.status == NFS4_OK &&
+           parked_reply.nres == 3 && parked_reply.st[0] == NFS4_OK &&
+           parked_reply.st[2] == NFS4_OK &&
+           parked_reply.write_count == PB_WRITE_LEN,
+           "the original completed: %u, SEQUENCE %u, WRITE %u count %u",
+           parked_reply.status, parked_reply.st[0], parked_reply.st[2],
+           parked_reply.write_count);
+
+    s1.seq = seq0;
+    ops[0] = op_putfh(&fh);
+    ops[1] = op_write(env->evpl, 'B', PB_WRITE_LEN);
+    pb_send(env, b, &s1, 1, ops, 2, &retry_reply);
+    pb_wait(env, &retry_reply);
+    expect("retry_in_progress", retry_reply.status == NFS4_OK &&
+           retry_reply.nres == 3 && retry_reply.st[0] == NFS4_OK &&
+           retry_reply.st[2] == NFS4_OK &&
+           retry_reply.write_count == PB_WRITE_LEN,
+           "the retry after the release: %u, SEQUENCE %u, WRITE %u count %u "
+           "(replayed)", retry_reply.status, retry_reply.st[0],
+           retry_reply.st[2], retry_reply.write_count);
+    s1.seq = seq0 + 1;
+
+    ops[0] = op_putfh(&fh);
+    pb_compound(env, b, &s1, ops, 1, &r);
+    expect("retry_in_progress", r.st[0] == NFS4_OK,
+           "the next sequence id: %u", r.st[0]);
+    expect_one_write(env, c, &s2, &fh, "retry_in_progress");
+
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, b);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, c);
+} /* check_retry_in_progress */
+
+int
+main(
+    int    argc,
+    char **argv)
+{
+    struct mbt_env_opts opts  = { .disable_caches = 1 };
+    struct mbt_env     *env   = malloc(sizeof(*env));
+    const char         *check = NULL;
+    int                 i;
+
+    for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+            opts.module = argv[++i];
+        } else if (strcmp(argv[i], "--check") == 0 && i + 1 < argc) {
+            check = argv[++i];
+        }
+    }
+    opts.sec = mbt_sec_scan_argv(argc, argv);
+    if (opts.sec != MBT_SEC_SYS) {
+        printf("AUTH_SYS only; skipping\n");
+        free(env);
+        return 77;
+    }
+    if (!check) {
+        fprintf(stderr,
+                "usage: %s --check seq_loop|retransmit|close_retry|retry_in_progress\n",
+                argv[0]);
+        free(env);
+        return 2;
+    }
+
+    setvbuf(stdout, NULL, _IONBF, 0);
+    mbt_watchdog_arm(60);
+    mbt_env_start_opts(env, &opts);
+
+    if (strcmp(check, "seq_loop") == 0) {
+        check_seq_loop(env);
+    } else if (strcmp(check, "retransmit") == 0) {
+        check_retransmit(env);
+    } else if (strcmp(check, "close_retry") == 0) {
+        check_close_retry(env);
+    } else if (strcmp(check, "retry_in_progress") == 0) {
+        check_retry_in_progress(env);
+    } else {
+        fprintf(stderr, "unknown check %s\n", check);
+        mbt_env_stop(env);
+        free(env);
+        return 2;
+    }
+
+    mbt_env_stop(env);
+    free(env);
+
+    if (failures) {
+        printf("\n%d check(s) failed\n", failures);
+        return 1;
+    }
+    printf("\nall checks passed\n");
+    return 0;
+} /* main */
