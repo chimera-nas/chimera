@@ -12,6 +12,7 @@
  * Linux only. */
 
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "server/nfs/nfs4_drc_test_hooks.h"
@@ -31,4 +32,11 @@ nfs4_drc_hooks_preload_init(void)
     if (v && *v) {
         atomic_store(&chimera_nfs4_drc_test_hooks.put_fail, atoi(v));
     }
+
+    /* A marker for the test that loaded the shim: if the shim is not loaded the
+     * dynamic loader only warns, and the tests that rely on the delay would
+     * quietly run undelayed. */
+    fprintf(stderr, "nfs4_drc_hooks_preload: put_delay_ms=%u put_fail=%d\n",
+            atomic_load(&chimera_nfs4_drc_test_hooks.put_delay_ms),
+            atomic_load(&chimera_nfs4_drc_test_hooks.put_fail));
 } /* nfs4_drc_hooks_preload_init */

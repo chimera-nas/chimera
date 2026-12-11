@@ -505,7 +505,7 @@ if(CAIRN_ENABLED)
         set_tests_properties(chimera/pynfs/reply_persist_restart/pending_delayed_put_cairn_nfs4.1 PROPERTIES
             LABELS "pynfs;pynfs_reply_persist;cairn;nfs4.1"
             TIMEOUT 120
-            ENVIRONMENT "PYTHONUNBUFFERED=1;CHIMERA_TEST_DRC_PUT_DELAY_MS=300;CHIMERA_TEST_DRC_HOOKS_PRELOAD=$<TARGET_FILE:nfs4_drc_hooks_preload>")
+            ENVIRONMENT "PYTHONUNBUFFERED=1;CHIMERA_TEST_DRC_PUT_DELAY_MS=2000;CHIMERA_TEST_DRC_HOOKS_PRELOAD=$<TARGET_FILE:nfs4_drc_hooks_preload>")
 
         # A put that lands after the persist deadline (5 s) must still be
         # deleted when the client acknowledges the reply, or it wins at the

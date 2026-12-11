@@ -12,6 +12,9 @@
 # A correct server replays the reply byte for byte; one that sent the reply
 # before its reply-cache write was durable re-executes the operation.
 #
+# The daemon logs are scanned after every phase for sanitizer reports, and the
+# preload shim's marker line is required in each boot's log when it is in use.
+#
 # Mode "pending" is one boot with no kill, run with the reply-record put delayed
 # (CHIMERA_TEST_DRC_PUT_DELAY_MS): a retransmit that arrives while the reply is
 # held for its write must be answered NFS4ERR_DELAY, and replayed afterwards.
@@ -70,6 +73,24 @@ trap cleanup EXIT
 fail() {
     echo "FAIL: $*"
     exit 1
+}
+
+# A daemon that crashed or hit a sanitizer report passes a test that only looks
+# at the store, so every boot's log is scanned.
+check_logs() {
+    local f
+    for f in "${SESSION_DIR}"/chimera_*.log; do
+        [ -f "$f" ] || continue
+        if grep -qE 'AddressSanitizer|LeakSanitizer|runtime error' "$f"; then
+            grep -E -m5 'AddressSanitizer|LeakSanitizer|runtime error' "$f"
+            fail "$(basename "$f"): the daemon reported a sanitizer error"
+        fi
+    done
+}
+
+# $1 = the daemon's status after it was SIGKILLed: 137 and nothing else.
+check_killed() {
+    [ "$1" -eq 137 ] || fail "the daemon ended with status $1, not by the test's SIGKILL"
 }
 
 # $1 = cairn initialize flag (true on the first boot, false afterwards).
@@ -135,6 +156,10 @@ start_chimera() {
     for _ in $(seq 1 500); do
         if grep -q "Server is ready." "$CHIMERA_LOG" &&
            ip netns exec "${NETNS_NAME}" bash -c "echo > /dev/tcp/127.0.0.1/2049" 2>/dev/null; then
+            if [ -n "${CHIMERA_TEST_DRC_HOOKS_PRELOAD:-}" ]; then
+                grep -q "^nfs4_drc_hooks_preload: " "$CHIMERA_LOG" ||
+                    fail "boot ${BOOT_N}: the DRC test hooks shim did not load"
+            fi
             return 0
         fi
         kill -0 "$CHIMERA_PID" 2>/dev/null || fail "boot ${BOOT_N}: daemon exited during startup"
@@ -162,7 +187,9 @@ mkdir -p "$CAIRN_DIR"
 if [ "$MODE" = pending ]; then
     generate_config true
     start_chimera
-    run_client --phase pending || fail "retransmit during the record write"
+    run_client --phase pending --pause 1 || fail "retransmit during the record write"
+    kill -0 "$CHIMERA_PID" 2>/dev/null || fail "the daemon is not running after the pending phase"
+    check_logs
     echo "PASS: reply persist pending (${MODE})"
     exit 0
 fi
@@ -173,11 +200,15 @@ if [ "$MODE" = deadline_late_put ] || [ "$MODE" = deadline_late_put_after_advanc
     generate_config true
     start_chimera
     run_client --phase deadline $EARLY --kill-pid "$CHIMERA_PID" || fail "deadline phase failed"
-    wait "$CHIMERA_PID" 2>/dev/null || true
+    wait "$CHIMERA_PID" 2>/dev/null
+    check_killed $?
     CHIMERA_PID=""
+    check_logs
     generate_config false
     start_chimera
     run_client --phase resync || fail "stale reply record after the restart"
+    kill -0 "$CHIMERA_PID" 2>/dev/null || fail "the daemon is not running after the resync phase"
+    check_logs
     echo "PASS: reply persist deadline (${MODE})"
     exit 0
 fi
@@ -187,13 +218,17 @@ fi
 generate_config true
 start_chimera
 run_client --phase send --kill-pid "$CHIMERA_PID" || fail "send phase failed"
-wait "$CHIMERA_PID" 2>/dev/null || true
+wait "$CHIMERA_PID" 2>/dev/null
+check_killed $?
 CHIMERA_PID=""
+check_logs
 
 # --- boot 2: same store; the retransmit must be replayed ---------------------
 generate_config false
 start_chimera
 run_client --phase retransmit || fail "retransmit was not replayed (mode ${MODE})"
+kill -0 "$CHIMERA_PID" 2>/dev/null || fail "the daemon is not running after the retransmit phase"
+check_logs
 
 echo "PASS: reply persist restart (${MODE})"
 exit 0
