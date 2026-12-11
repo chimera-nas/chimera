@@ -23,8 +23,9 @@
 # Then a grant that was configured but is unusable must stop the daemon at
 # startup (exit 1, the reason logged), never leave it running without NFSv4:
 # an incomplete or non-decimal set of variables, a config the allocator
-# rejects (Node ID 0, a typo'd key), config and variables together, and the
-# "test" backend without the test suite's CHIMERA_CLIENTID_TEST_BACKEND=1.
+# rejects (Node ID 0, a typo'd key), config and variables together, the
+# "test" backend without the test suite's CHIMERA_CLIENTID_TEST_BACKEND=1, and
+# a Type 2 allocator when no loaded VFS module supplies an epoch source.
 #
 # Unlike the other wrappers this one does not use chimera_clientid_test_env:
 # each scenario sets (or withholds) the grant itself.
@@ -327,6 +328,11 @@ expect_refusal test_backend_no_optin ',
         "clientid_allocator": { "schema": 1, "backend": "test", "type": 1,
             "kwargs": { "version": 0, "node_id": 7, "instance": 0, "generation": 3 } }' \
     "for the test suite only"
+# Type 2 takes its epoch from a VFS module; memfs supplies none.
+expect_refusal type2_no_epoch_source ',
+        "clientid_allocator": { "schema": 1, "backend": "local", "type": 2,
+            "kwargs": { "node_id": 7 } }' \
+    "supplies an epoch source"
 
 echo "all allocator scenarios passed"
 exit 0
