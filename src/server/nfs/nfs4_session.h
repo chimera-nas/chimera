@@ -414,6 +414,9 @@ struct nfs4_session {
     uint32_t                          nfs4_session_cb_sec_flavor;
     uint32_t                          nfs4_session_cb_sec_uid;
     uint32_t                          nfs4_session_cb_sec_gid;
+    /* Next CB_SEQUENCE slot-0 sequence id, scoped to this session and kept
+     * across callback-channel rebuilds / connection rebinds. */
+    _Atomic uint32_t                  nfs4_session_cb_seq;
     struct evpl_rpc2_conn            *nfs4_session_backchannel_conn;
     /* The thread that owns nfs4_session_backchannel_conn's evpl (set whenever
      * the backchannel conn is (re)assigned, on that conn's own handler thread).

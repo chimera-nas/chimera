@@ -64,7 +64,6 @@ struct nfs4_cb_client {
     uint8_t                           owns_conn;   /* 1 => 4.0 owned conn */
     uint32_t                          cb_ident;    /* 4.0 callback_ident */
     uint8_t                           sessionid[NFS4_SESSIONID_SIZE]; /* 4.1 */
-    _Atomic uint32_t                  cb_seq;      /* 4.1 CB_SEQUENCE slot-0 seqid */
     /* Lifetime: 1 reference for the owning cb_path plus one per in-flight CB
      * RPC (CB_RECALL / CB_GETATTR / CB_LAYOUTRECALL), each of which keeps
      * &cb_prog alive until its reply dispatches.  The path ref is dropped by
@@ -183,13 +182,13 @@ void nfs4_cb_recall(
 
 /*
  * Re-drive any outstanding (un-returned) delegation recalls for `client` over
- * the backchannel `req->session` just bound by CREATE_SESSION (RFC 8881
- * §20.4.1 -- a recall the client did not answer over a now-destroyed session is
- * re-sent over the new one).  Rebuilds the client's callback channel against the
- * new session first.  A no-op unless the client has a recall that was attempted
- * and did not land (so it is a cheap scan when delegations are idle/disabled).
- * Must run on the thread that owns the new fore connection (the CREATE_SESSION
- * handler thread).
+ * the backchannel `req->session` just bound by CREATE_SESSION, BIND_CONN_TO_SESSION
+ * or BACKCHANNEL_CTL (RFC 8881 §20.4.1 -- a recall the client did not answer over
+ * a now-destroyed session is re-sent over the new one).  Rebuilds the client's
+ * callback channel against the target session first.  The CB_SEQUENCE slot-0
+ * sequence is maintained on that session, so rebuilding a channel preserves it
+ * without borrowing sequence state from a different session.
+ * Must run on the thread that owns the new fore connection.
  */
 void nfs4_cb_resend_recalls_on_rebind(
     struct chimera_server_nfs_thread *thread,
