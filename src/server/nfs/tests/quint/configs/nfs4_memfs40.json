@@ -15,5 +15,15 @@
 
   "policies": {
     "minor": 0
-  }
+  },
+
+  // nfs4_memfs41's list without stepStateid: TEST_STATEID does not exist at
+  // 4.0, so that flavour would only be a second stepState here.
+  "batches": [
+    { "flavor": "step",          "steps": 80, "traces": 8, "seed": "0x7" },
+    { "flavor": "stepState",     "steps": 80, "traces": 8, "seed": "0x7" },
+    { "flavor": "stepNamespace", "steps": 80, "traces": 8, "seed": "0x7" },
+    { "flavor": "stepData",      "steps": 80, "traces": 8, "seed": "0x7" },
+    { "flavor": "stepTypes",     "steps": 80, "traces": 6, "seed": "0x7" }
+  ]
 }

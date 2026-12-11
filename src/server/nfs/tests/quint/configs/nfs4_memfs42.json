@@ -26,6 +26,10 @@
     {
       "run": "exclusiveCreateAttrsetRegression",
       "flavor": "step"
+    },
+    {
+      "run": "testStateidRegression",
+      "flavor": "step"
     }
   ],
   "traceStem": "nfs4Memfs42",
@@ -73,6 +77,12 @@
     },
     {
       "flavor": "stepState",
+      "steps": 80,
+      "traces": 8,
+      "seed": "0x7"
+    },
+    {
+      "flavor": "stepStateid",
       "steps": 80,
       "traces": 8,
       "seed": "0x7"

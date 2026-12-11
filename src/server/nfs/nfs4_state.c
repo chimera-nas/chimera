@@ -313,10 +313,66 @@ nfs_state_table_expire_slot(
 } /* nfs_state_table_expire_slot */
 
 /*
+ * TEST_STATEID's verdict on a slot that resolved to live state (RFC 8881
+ * §18.48.3).  Called with the shard rdlock held, which is what keeps the state
+ * object alive here: no reference is taken, so there is nothing to release.
+ *
+ * "All stateids are interpreted as being associated with the client for the
+ * current session", so a stateid issued to any other client designates no
+ * state for the asker and is NFS4ERR_BAD_STATEID, exactly as it is when used
+ * in an operation (nfs_state_check_client).  The seqid is then judged as a
+ * stateid-modifying operation would judge it: an earlier one is
+ * NFS4ERR_OLD_STATEID, a never-issued one NFS4ERR_BAD_STATEID, zero means
+ * "the most current" (RFC 8881 §8.2.2).  A layout stateid's seqid is advanced
+ * by the server under rules of its own (§12.5.3) and is not judged here.
+ */
+static nfsstat4
+state_table_test_locked(
+    const struct nfs_state_slot *slot,
+    const struct stateid4       *sid,
+    struct nfs_client           *client)
+{
+    struct nfs_client *owner_client = NULL;
+    uint32_t           cur_seqid    = 0;
+    bool               has_seqid    = true;
+
+    if (slot->type == NFS4_SLOT_TYPE_OPEN) {
+        struct nfs_open_state *os = slot->state;
+
+        owner_client = os->owner ? os->owner->client : NULL;
+        cur_seqid    = os->seqid;
+    } else if (slot->type == NFS4_SLOT_TYPE_LOCK) {
+        struct nfs_lock_state *ls = slot->state;
+
+        owner_client = ls->lock_owner ? ls->lock_owner->client : NULL;
+        cur_seqid    = ls->seqid;
+    } else if (slot->type == NFS4_SLOT_TYPE_DELEG) {
+        struct nfs_delegation *d = slot->state;
+
+        owner_client = d->client;
+        cur_seqid    = d->seqid;
+    } else if (slot->type == NFS4_SLOT_TYPE_LAYOUT) {
+        owner_client = ((struct nfs_layout_state *) slot->state)->client;
+        has_seqid    = false;
+    }
+
+    if (!owner_client || (client && owner_client != client)) {
+        return NFS4ERR_BAD_STATEID;
+    }
+
+    return has_seqid ? nfs4_stateid_check_seqid(cur_seqid, sid->seqid)
+           : NFS4_OK;
+} /* state_table_test_locked */
+
+/*
  * Internal lookup: under shard rdlock, validate slot identity and (when
  * `bump_refcount` is true) increment the state's refcount before unlocking.
  * Doing the refcount bump under the shard rdlock prevents the destroy path
  * (which takes the shard wrlock first) from racing the cleanup.
+ *
+ * With `test` set the lookup is TEST_STATEID's: live state is additionally
+ * judged against `test_client` and the presented seqid while the lock is
+ * held (state_table_test_locked), and nothing is handed back.
  */
 static nfsstat4
 state_table_lookup_locked(
@@ -324,6 +380,8 @@ state_table_lookup_locked(
     const struct stateid4  *sid,
     uint8_t                 want_type,
     bool                    bump_refcount,
+    bool                    test,
+    struct nfs_client      *test_client,
     void                  **out_state,
     uint8_t                *out_type)
 {
@@ -416,6 +474,12 @@ state_table_lookup_locked(
             return NFS4ERR_EXPIRED;
         }
 
+        if (test) {
+            status = state_table_test_locked(slot, sid, test_client);
+            evpl_rwlock_unlock(&shard->lock);
+            return status;
+        }
+
         *out_state = slot->state;
         if (out_type) {
             *out_type = slot->type;
@@ -468,6 +532,7 @@ nfs_state_table_acquire(
     uint8_t                *out_type)
 {
     nfsstat4 status = state_table_lookup_locked(table, sid, want_type, true,
+                                                false, NULL,
                                                 out_state, out_type);
 
     if (status == NFS4_OK) {
@@ -620,9 +685,22 @@ nfs_state_table_validate(
     void   *unused_state;
     uint8_t unused_type;
 
-    return state_table_lookup_locked(table, sid, 0, false,
+    return state_table_lookup_locked(table, sid, 0, false, false, NULL,
                                      &unused_state, &unused_type);
 } /* nfs_state_table_validate */
+
+nfsstat4
+nfs_state_table_test(
+    struct nfs_state_table *table,
+    const struct stateid4  *sid,
+    struct nfs_client      *client)
+{
+    void   *unused_state;
+    uint8_t unused_type;
+
+    return state_table_lookup_locked(table, sid, 0, false, true, client,
+                                     &unused_state, &unused_type);
+} /* nfs_state_table_test */
 
 /* ---------------------------------------------------------------------- *
 *  Lifecycle: client / open_owner / open_state / lock_owner / lock_state
