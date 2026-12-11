@@ -1728,6 +1728,14 @@ chimera_vfs_find_epoch_source(
         return 0;
     }
 
+    /* A module whose init() failed stays registered with NULL global state,
+     * and no other callback is ever handed that.  Do not pass it on. */
+    if (!vfs->module_private[found->fh_magic]) {
+        chimera_vfs_error("VFS module %s supplies the client ID epoch source "
+                          "but failed to initialize", found->name);
+        return EIO;
+    }
+
     *epoch_source         = found->get_epoch;
     *epoch_source_private = vfs->module_private[found->fh_magic];
     return 0;

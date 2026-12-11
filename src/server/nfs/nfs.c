@@ -287,8 +287,10 @@ nfs_clientid_resolve_config(struct chimera_server_nfs_shared *shared)
     if (json_integer_value(json_object_get(cfg, "type")) == CLIENTID_TYPE_NODE_EPOCH) {
         rc = chimera_vfs_find_epoch_source(shared->vfs, &acfg.epoch_source,
                                            &acfg.epoch_source_private);
-        chimera_nfs_fatal_if(rc, "NFSv4 client ID allocator: more than one loaded VFS "
-                             "module supplies a client ID epoch source");
+        chimera_nfs_fatal_if(rc == EINVAL, "NFSv4 client ID allocator: more than one loaded "
+                             "VFS module supplies a client ID epoch source");
+        chimera_nfs_fatal_if(rc, "NFSv4 client ID allocator: the VFS module that supplies "
+                             "the client ID epoch source is not usable (%s)", strerror(rc));
         chimera_nfs_fatal_if(!acfg.epoch_source, "NFSv4 client ID allocator is configured "
                              "for type 2 (\"node + epoch\") but no loaded VFS module "
                              "supplies an epoch source (struct chimera_vfs_module.get_epoch)");

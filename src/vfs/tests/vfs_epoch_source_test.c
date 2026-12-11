@@ -6,7 +6,8 @@
  * chimera_vfs_find_epoch_source(): the NFS server uses it to find the one
  * loaded VFS module that supplies the client ID epoch.  It must report no
  * source when no module has one, return the module's own global state with
- * the hook, and refuse to pick between two modules.
+ * the hook, refuse a source that failed to initialize, and refuse to pick
+ * between two modules.
  */
 
 #include <errno.h>
@@ -72,6 +73,12 @@ main(void)
     vfs->module_private[with_a.fh_magic] = &state_a;
     assert(chimera_vfs_find_epoch_source(vfs, &source, &source_private) == 0);
     assert(source == epoch_a && source_private == &state_a);
+
+    /* The one that supplies it failed to initialize (NULL global state): refused. */
+    vfs->module_private[with_a.fh_magic] = NULL;
+    assert(chimera_vfs_find_epoch_source(vfs, &source, &source_private) == EIO);
+    assert(source == NULL && source_private == NULL);
+    vfs->module_private[with_a.fh_magic] = &state_a;
 
     /* Two: refused, and nothing is left in the outputs to be used by mistake. */
     vfs->modules[with_b.fh_magic]        = &with_b;
