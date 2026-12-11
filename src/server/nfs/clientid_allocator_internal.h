@@ -42,6 +42,18 @@ clientid_type1_encode(
            (uint64_t) (sequence & CLIENTID_T1_SEQUENCE_MAX);
 } /* clientid_type1_encode */
 
+static inline uint64_t
+clientid_type2_encode(
+    uint32_t node,
+    uint64_t epoch,
+    uint32_t sequence)
+{
+    return ((uint64_t) CLIENTID_TYPE_NODE_EPOCH << CLIENTID_TYPE_SHIFT) |
+           ((uint64_t) (node & CLIENTID_T2_NODE_MAX) << CLIENTID_T2_NODE_SHIFT) |
+           ((epoch & CLIENTID_T2_EPOCH_MAX) << CLIENTID_T2_EPOCH_SHIFT) |
+           (uint64_t) (sequence & CLIENTID_T2_SEQUENCE_MAX);
+} /* clientid_type2_encode */
+
 struct clientid_req;
 
 struct clientid_backend_ops {
@@ -54,13 +66,19 @@ struct clientid_backend_ops {
     bool               cross_thread;
     /* kwargs names whose values are secrets, redacted in logs (NULL-ended). */
     const char *const *secret_keys;
+    /* epoch_source is NULL unless the caller's clientid_allocator_config set
+     * one; only a Type 2 backend may accept a non-NULL epoch_source, and
+     * only a Type 2 backend may require one. */
     int                (*supported)(
-        uint8_t       type,
-        const json_t *kwargs);
+        uint8_t                  type,
+        const json_t            *kwargs,
+        clientid_epoch_source_fn epoch_source);
     int                (*create)(
-        uint8_t       type,
-        const json_t *kwargs,
-        void        **state);
+        uint8_t                  type,
+        const json_t            *kwargs,
+        clientid_epoch_source_fn epoch_source,
+        void                    *epoch_source_private,
+        void                   **state);
     /* Must lead to exactly one clientid_allocator_complete(req, ...), with
      * status 0 only for an ID of the configured Type (anything else is
      * reported as EIO).  The wrapper has no timeout and shutdown waits for
@@ -97,16 +115,20 @@ struct clientid_local;
 
 int
 clientid_local_supported(
-    uint8_t       type,
-    const json_t *kwargs);
+    uint8_t                  type,
+    const json_t            *kwargs,
+    clientid_epoch_source_fn epoch_source);
 
 int
 clientid_local_create(
-    uint8_t                 type,
-    const json_t           *kwargs,
-    struct clientid_local **out);
+    uint8_t                  type,
+    const json_t            *kwargs,
+    clientid_epoch_source_fn epoch_source,
+    void                    *epoch_source_private,
+    struct clientid_local  **out);
 
-/* Mint the next ID.  Returns 0 or ENOSPC. */
+/* Mint the next ID.  Returns 0, or EAGAIN, EIO or ENOSPC with the meanings in
+ * clientid_allocator.h. */
 int
 clientid_local_mint(
     struct clientid_local *local,
@@ -121,9 +143,9 @@ clientid_local_destroy(
     struct clientid_local *local);
 
 /* Test hook: move the next sequence (to exercise exhaustion and warnings).
- * The allocator-level entry point rejects 0 and values above
- * CLIENTID_T1_SEQUENCE_MAX with EINVAL. */
-void
+ * EINVAL for 0 and for a value above the last Sequence of the allocator's own
+ * Type (255 for Type 2), which the encoder could not hold. */
+int
 clientid_local_set_next_sequence(
     struct clientid_local *local,
     uint32_t               sequence);
