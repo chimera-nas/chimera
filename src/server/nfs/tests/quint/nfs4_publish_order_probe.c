@@ -19,7 +19,12 @@
  *   retransmit         a retransmit of n is answered with the original results
  *                      when cachethis was set, and with
  *                      NFS4ERR_RETRY_UNCACHED_REP after the SEQUENCE result
- *                      when it was clear or the reply was too big to cache.
+ *                      when it was clear.  Not asserted: the retransmit of a
+ *                      reply larger than the session's cached-reply size.
+ *                      RFC 8881 2.10.6.4 requires NFS4ERR_REP_TOO_BIG_TO_CACHE
+ *                      on the operation that overflows, with that reply cached;
+ *                      the server does not do that yet, and this probe is about
+ *                      when a slot becomes final, not about that limit.
  *   close_retry        a WRITE is parked, its connection closed and the WRITE
  *                      released; the retry of the same slot and sequence id
  *                      over a new connection bound to the session is answered
@@ -782,8 +787,6 @@ check_retransmit(struct mbt_env *env)
 
     retransmit_case(env, a, &s1, &fh, 1, PB_SMALL_READ, 1, "cachethis set");
     retransmit_case(env, a, &s1, &fh, 0, PB_SMALL_READ, 0, "cachethis clear");
-    retransmit_case(env, a, &s1, &fh, 1, PB_FILE_LEN, 0,
-                    "reply over the cache size");
     evpl_rpc2_client_disconnect(env->rpc2_thread, a);
 } /* check_retransmit */
 
