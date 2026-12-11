@@ -918,16 +918,16 @@ clientid_allocator_local_set_next_sequence(
     struct clientid_allocator *a,
     uint32_t                   sequence)
 {
-    /* Out of range would spill into Generation in the encoder. */
-    if (!a || sequence == 0 || sequence > CLIENTID_T1_SEQUENCE_MAX) {
+    if (!a) {
         return EINVAL;
     }
+    /* The range depends on the Type, so the backend checks it. */
     if (a->ops == &clientid_local_ops) {
-        clientid_local_set_next_sequence(a->state, sequence);
+        return clientid_local_set_next_sequence(a->state, sequence);
     }
 #ifdef CHIMERA_CLIENTID_TEST_BACKEND
     else if (a->ops == &clientid_test_ops) {
-        clientid_local_set_next_sequence(*(struct clientid_local **) a->state, sequence);
+        return clientid_local_set_next_sequence(*(struct clientid_local **) a->state, sequence);
     }
 #endif /* ifdef CHIMERA_CLIENTID_TEST_BACKEND */
     return 0;

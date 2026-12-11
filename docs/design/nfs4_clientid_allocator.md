@@ -103,8 +103,9 @@ Epoch is 40 bits so that it holds, unshifted in meaning, the major tick of a
 64-bit logical clock whose low 24 bits count operations within a tick; the ID
 layer then carries no wraparound claim of its own beyond the source's.
 
-The allocator never mints while the epoch source reports 0 ("not ready"),
-and refuses to start without a nonzero Node. Sequence counts 1..255 within an
+The allocator never mints an ID with epoch 0 (a source that reports one fails
+the mint, see "Epoch source" below), and refuses to start without a nonzero
+Node. Sequence counts 1..255 within an
 epoch; when it is exhausted the allocator re-reads the epoch source and
 takes a new epoch, Sequence back to 1. The new epoch must be strictly
 greater than the last epoch used in this run: if the epoch source has not
@@ -130,9 +131,13 @@ must do no I/O: it is a local read of a value the module already has.
   lag the source's clock, for example after a long idle; it only has to be
   greater than the last one used.
 - returns `EAGAIN`: not ready yet; the allocator reports this mint as
-  `EAGAIN` (`NFS4ERR_DELAY`) and does not mint an ID with epoch 0.
-- any other return is treated the same as `EAGAIN`: the hook has no way to
-  make the failure permanent.
+  `EAGAIN` (`NFS4ERR_DELAY`) and does not mint an ID with epoch 0.  An
+  informational line is logged once, until the source answers again.
+- any other return, or success with `*epoch` 0: the source is broken; the
+  allocator reports `EIO` (`NFS4ERR_SERVERFAULT`), so the mount fails instead
+  of retrying for ever, and logs an error once until the source answers
+  again.  A source that never becomes ready should therefore keep returning
+  `EAGAIN` only while it is genuinely starting up.
 
 What the allocator enforces, and what it cannot:
 
@@ -142,6 +147,8 @@ What the allocator enforces, and what it cannot:
   error is logged, once until the source moves forward again.
 - An epoch above 2^40-1 is refused (`ENOSPC`) and an error is logged; it is
   never truncated into the Node field.
+- Once Sequence 255 has been issued in epoch 2^40-1 no newer epoch fits, so the
+  allocator answers `ENOSPC` for good without asking the source again.
 - It cannot know what epochs earlier runs of the server used.  Uniqueness
   across restarts therefore rests on the source: the first epoch of a run
   must be greater than every epoch any earlier run could have used.  A source
@@ -460,8 +467,11 @@ reference.
 ## Diagnostics
 
 `chimera-clientid decode [--json] <id>...` prints the fields of a Type 1 /
-Version 0 ID or reports an unsupported or invalid encoding. It does not infer
-the backend and knows nothing about live ownership.
+Version 0 or a Type 2 ID, or reports an unsupported or invalid encoding. With
+`--json` each ID is one object whose fields depend on the Type: Type 1 has
+`version`, `node_id`, `instance`, `generation` and `sequence`; Type 2 has
+`node_id`, `epoch` and `sequence`. It does not infer the backend and knows
+nothing about live ownership.
 
 ## Tests
 
@@ -480,8 +490,10 @@ the backend and knows nothing about live ownership.
   Type 2 coverage: encode/decode round-trip at the layout extremes, all-zero
   field rejection, out-of-range kwargs rejection, Sequence roll to a fresh
   epoch, `EAGAIN` when the epoch source does not advance across a roll, an
-  epoch source that fails, returns 0, goes backwards or returns a value
-  above 2^40-1, and the module lookup (`vfs_epoch_source_test`).
+  epoch source that is not ready (`EAGAIN`), fails (`EIO`), returns 0, goes
+  backwards or returns a value above 2^40-1, exhaustion at the largest epoch,
+  the sequence hook's per-Type range, and the module lookup, including a source
+  whose `init()` failed (`vfs_epoch_source_test`).
 - `test_nfs_persist` (`test_clientid_registration`): `need_id`, coalescing of
   SETCLIENTID and EXCHANGE_ID, `NFS4ERR_DELAY` for differing requests,
   collision retry and give-up, error mapping, re-classification before the

@@ -89,8 +89,10 @@ struct clientid_allocator;
  *   - returns EAGAIN: not ready yet (nothing has been read that lets the
  *     caller supply a value); the allocator reports this mint as EAGAIN
  *     (NFS4ERR_DELAY) and does not mint an ID with epoch 0.
- *   - any other return is treated the same as EAGAIN: the hook has no way
- *     to make the failure permanent.
+ *   - any other return, or success with *epoch 0: the source is broken; the
+ *     allocator reports EIO (NFS4ERR_SERVERFAULT) so the mount fails rather
+ *     than retrying for ever, and logs it once until the source answers
+ *     again.
  *
  * The allocator never calls it twice concurrently (it holds its own lock
  * across the call), so the hook does not need to be reentrant-safe against
