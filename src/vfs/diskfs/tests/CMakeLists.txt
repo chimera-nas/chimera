@@ -58,6 +58,20 @@ set_tests_properties(chimera/vfs/diskfs/allocate_loop_test PROPERTIES
     LABELS "quint;diskfs_mbt"
     TIMEOUT 300)
 
+# DEALLOCATE / WRITE_SAME punch walk stack-depth regression: a file with one
+# extent per block turns one punch into tens of thousands of walk steps.
+add_executable(diskfs_punch_loop_test diskfs_punch_loop_test.c)
+target_include_directories(diskfs_punch_loop_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/..)
+target_link_libraries(diskfs_punch_loop_test
+    chimera_vfs chimera_vfs_diskfs_objs evpl)
+set_target_properties(diskfs_punch_loop_test PROPERTIES ENABLE_EXPORTS ON)
+add_test(NAME chimera/vfs/diskfs/punch_loop_test COMMAND diskfs_punch_loop_test)
+set_tests_properties(chimera/vfs/diskfs/punch_loop_test PROPERTIES
+    LABELS "quint;diskfs_mbt"
+    TIMEOUT 300)
+
 # The quint diskfs stress model + replay harness (generated corpus).
 add_subdirectory(quint)
 
