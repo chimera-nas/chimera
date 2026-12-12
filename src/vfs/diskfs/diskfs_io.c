@@ -3822,10 +3822,12 @@ diskfs_allocate_next(struct chimera_vfs_request *request)
 
     /* The whole ALLOCATE is one transaction, written at commit as one redo
      * record (diskfs_il_write_redo): a header region of 32 bytes per block
-     * attach and per space-map delta, materialized in a single evpl buffer,
-     * then a 4 KiB image per block attach.  Attaches track b+tree depth per
-     * insert, not distinct blocks, so nearly all of them repeat the same few
-     * hundred leaves and interior nodes.  A record whose header does not fit
+     * and per space-map delta (one delta per chunk), materialized in a single
+     * evpl buffer, then a 4 KiB image per block.  A block is logged once per
+     * transaction however often it is edited (diskfs_txn_add_block), so the
+     * images track the distinct b+tree leaves and interior nodes the walk
+     * dirties, while the deltas grow with the chunk count.  A record whose
+     * header does not fit
      * in one buffer aborts the commit, and one larger than the intent log can
      * never be placed, so its commit and every commit queued behind it wait
      * forever.  Stop before either -- the header at the buffer size, the
