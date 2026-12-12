@@ -880,6 +880,15 @@ chimera_server_config_get_nfs_max_exports(
     const struct chimera_server_config *config);
 
 SYMBOL_EXPORT void
+chimera_server_config_set_nfs_principal_map_only(
+    struct chimera_server_config *config,
+    int                           enabled);
+
+SYMBOL_EXPORT int
+chimera_server_config_get_nfs_principal_map_only(
+    const struct chimera_server_config *config);
+
+SYMBOL_EXPORT void
 chimera_server_config_set_anongid(
     struct chimera_server_config *config,
     uint32_t                      anongid);

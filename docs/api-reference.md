@@ -300,6 +300,44 @@ curl -X DELETE http://localhost:8080/api/v1/exports/export
 
 ---
 
+## NFS principal map
+
+The principal map turns an authenticated Kerberos principal into a UNIX identity. An entry is keyed by the full principal, realm included, and optionally by the acceptor: the server principal the client's context was accepted by (see the export `acceptor`). An entry with an acceptor matches only requests under that acceptor; one without matches under any. Changes take effect on the next request.
+
+The map lives in memory only and is empty after a restart. Whoever loads it must load it again after every start, before creating the exports whose users it maps; until then those users map as if they had no entry (in `server.protocols.nfs.auth.principal_map_only` mode, to the anonymous identity). A typical start loads the keytab, then the map, then the exports.
+
+### List entries
+
+```http
+GET /api/v1/principal_map
+```
+
+Returns an array of `{ "acceptor", "principal", "uid", "gid", "gids" }`; `acceptor` is absent for an entry that names none.
+
+### Add or replace an entry
+
+```http
+POST /api/v1/principal_map
+```
+
+| Field       | Type    | Required | Description |
+|-------------|---------|----------|-------------|
+| `acceptor`  | string  | no       | Server principal the entry applies to. Omitted or empty: any. |
+| `principal` | string  | yes      | Full Kerberos principal, realm included. |
+| `uid`       | integer | yes      | 0..4294967295 |
+| `gid`       | integer | yes      | 0..4294967295 |
+| `gids`      | array   | no       | Up to 16 further group ids. |
+
+Returns `200` with `{ "message": "Principal mapping stored" }`, or `400` on a malformed field.
+
+### Remove an entry
+
+```http
+POST /api/v1/principal_map/delete
+```
+
+Body `{ "acceptor": "...", "principal": "..." }`. Returns `204`, or `404` when there is no such entry.
+
 ## SMB Shares
 
 SMB shares map a share name to a VFS path served over SMB2/SMB3.

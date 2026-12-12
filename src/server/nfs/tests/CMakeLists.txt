@@ -753,6 +753,7 @@ set(CHIMERA_TEST_TIER extended)
 # in-process (krb5_local), so it needs MIT krb5 and nothing else.
 if(CHIMERA_GSSAPI)
     add_executable(test_gss_acceptor test_gss_acceptor.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_principal_map.c
         ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_gss.c)
     target_include_directories(test_gss_acceptor PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/..
@@ -766,4 +767,18 @@ if(CHIMERA_GSSAPI)
     add_test(NAME chimera/server/nfs/gss_acceptor COMMAND test_gss_acceptor)
     set_tests_properties(chimera/server/nfs/gss_acceptor PROPERTIES
         SKIP_RETURN_CODE 77)
+    # The runtime principal map: lookup by (acceptor, principal), no fixed
+    # size, map-only rules, and lookups racing updates (ASan in Debug).
+    add_executable(test_principal_map test_principal_map.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_gss.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_principal_map.c)
+    target_include_directories(test_principal_map PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_SOURCE_DIR}/src
+        ${NFS_COMMON_INCLUDE_DIR})
+    add_dependencies(test_principal_map chimera_nfs_common)
+    target_link_libraries(test_principal_map chimera_server_config chimera_vfs
+        chimera_common evpl ${CHIMERA_GSS_LIB} ${CHIMERA_RCU_LIBS})
+    set(CHIMERA_TEST_TIER quick)
+    add_test(NAME chimera/server/nfs/principal_map COMMAND test_principal_map)
 endif()

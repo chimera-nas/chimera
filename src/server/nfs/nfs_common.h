@@ -817,7 +817,8 @@ chimera_nfs_map_cred(
                                    rpc_cred->authsys.gids);
     } else if (rpc_cred->flavor == EVPL_RPC2_AUTH_RPCSEC_GSS) {
         /* RPCSEC_GSS: map the authenticated principal to a UNIX identity. */
-        chimera_nfs_gss_map_principal(rpc_cred->gss.principal, vfs_cred);
+        chimera_nfs_gss_map_principal(rpc_cred->gss.principal,
+                                      rpc_cred->gss.acceptor, vfs_cred);
     } else {
         /* Unknown auth flavor - use anonymous */
         chimera_vfs_cred_init_anonymous(vfs_cred,

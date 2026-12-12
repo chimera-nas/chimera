@@ -22,8 +22,10 @@ chimera_nfs_gss_set_principal_map(const struct chimera_server_config *config)
 void
 chimera_nfs_gss_map_principal(
     const char              *principal,
+    const char              *acceptor,
     struct chimera_vfs_cred *cred)
 {
     (void) principal;
+    (void) acceptor;
     chimera_vfs_cred_init_anonymous(cred, CHIMERA_VFS_ANON_UID, CHIMERA_VFS_ANON_GID);
 } /* chimera_nfs_gss_map_principal */

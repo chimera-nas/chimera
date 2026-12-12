@@ -1668,6 +1668,20 @@ chimera_server_config_get_nfs_max_exports(const struct chimera_server_config *co
     return config->nfs_max_exports;
 } /* chimera_server_config_get_nfs_max_exports */
 
+SYMBOL_EXPORT void
+chimera_server_config_set_nfs_principal_map_only(
+    struct chimera_server_config *config,
+    int                           enabled)
+{
+    config->nfs_principal_map_only = enabled ? 1 : 0;
+} /* chimera_server_config_set_nfs_principal_map_only */
+
+SYMBOL_EXPORT int
+chimera_server_config_get_nfs_principal_map_only(const struct chimera_server_config *config)
+{
+    return config->nfs_principal_map_only;
+} /* chimera_server_config_get_nfs_principal_map_only */
+
 SYMBOL_EXPORT uint32_t
 chimera_server_config_get_anonuid(const struct chimera_server_config *config)
 {

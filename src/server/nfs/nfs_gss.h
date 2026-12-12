@@ -43,11 +43,13 @@ extern const struct evpl_rpc2_gss_provider chimera_nfs_gss_provider;
 
 /*
  * Map an authenticated GSS principal ("user@REALM") to a VFS credential.
- * A user principal resolves via the local password database to its uid/gid;
- * a service/machine principal (one containing '/') or an unresolvable name
- * is squashed to the anonymous credential.
+ * The runtime map is consulted first, by (acceptor, full principal) and then
+ * by (any acceptor, full principal).  In map-only mode nothing else is: an
+ * unmapped principal is anonymous.  Otherwise the static map, the
+ * service-principal-is-root rule and the password database follow, as before.
  */
 void
 chimera_nfs_gss_map_principal(
     const char              *principal,
+    const char              *acceptor,
     struct chimera_vfs_cred *cred);

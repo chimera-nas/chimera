@@ -150,6 +150,7 @@ struct chimera_server_config {
     uint32_t                              anonuid;
     uint32_t                              anongid;
     uint32_t                              nfs_max_exports;   /* concurrent-export count cap */
+    int                                   nfs_principal_map_only; /* runtime map is the only principal source */
     int                                   nfs_fh_sign;       /* sign wire file handles (default on) */
     /* Optional 32-hex-char (128-bit) signing key.  Held with room to spare so
      * an over-long key is not truncated into a well-formed one: NFS init

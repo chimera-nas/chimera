@@ -13,6 +13,7 @@ add_library(chimera_rest ${CHIMERA_LIBRARY_TYPE}
     rest.c
     rest_users.c
     rest_exports.c
+    rest_principal_map.c
     rest_shares.c
     rest_buckets.c
     rest_mounts.c

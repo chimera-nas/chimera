@@ -570,6 +570,135 @@
         }
       }
     },
+    "/principal_map": {
+      "get": {
+        "summary": "List principal map entries",
+        "description": "Returns every entry of the NFS principal map, which turns an authenticated Kerberos principal into a UNIX identity.",
+        "operationId": "listPrincipalMap",
+        "tags": [
+          "NFS Principal Map"
+        ],
+        "responses": {
+          "200": {
+            "description": "List of principal map entries",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PrincipalMapEntry"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized - missing or invalid Bearer token"
+          }
+        }
+      },
+      "post": {
+        "summary": "Add or replace a principal map entry",
+        "description": "Stores the UNIX identity of a Kerberos principal, optionally only under one acceptor. An entry with the same acceptor and principal is replaced. The change takes effect on the next request.",
+        "operationId": "upsertPrincipalMap",
+        "tags": [
+          "NFS Principal Map"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrincipalMapCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Principal mapping stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Message"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request (malformed JSON, missing or empty principal, uid or gid missing or outside 0..4294967295, gids not an array of at most 16 such integers, or a principal or acceptor of 256 bytes or more)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Failed to store the mapping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized - missing or invalid Bearer token"
+          }
+        }
+      }
+    },
+    "/principal_map/delete": {
+      "post": {
+        "summary": "Remove a principal map entry",
+        "description": "Removes the entry with this acceptor and principal. Uses POST with a body because a principal contains '/' and '@' and cannot be a path segment.",
+        "operationId": "deletePrincipalMap",
+        "tags": [
+          "NFS Principal Map"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrincipalMapDelete"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Entry removed"
+          },
+          "400": {
+            "description": "Bad request (malformed JSON, missing principal, or a non-string acceptor)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such mapping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized - missing or invalid Bearer token"
+          }
+        }
+      }
+    },
     "/shares": {
       "get": {
         "summary": "List SMB shares",
@@ -1274,6 +1403,106 @@
               "enum": ["sys", "krb5", "krb5i", "krb5p"]
             },
             "description": "Optional allowed RPC security flavors; other flavors are rejected. Omitted or empty permits any flavor."
+          }
+        }
+      },
+      "PrincipalMapEntry": {
+        "type": "object",
+        "properties": {
+          "acceptor": {
+            "type": "string",
+            "description": "Server principal the entry applies to: the principal a client's security context was accepted by (see the export acceptor). Absent when the entry applies under every acceptor."
+          },
+          "principal": {
+            "type": "string",
+            "description": "Full Kerberos principal, realm included"
+          },
+          "uid": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "UNIX user id"
+          },
+          "gid": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "UNIX primary group id"
+          },
+          "gids": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "description": "Further UNIX group ids"
+          }
+        }
+      },
+      "PrincipalMapCreate": {
+        "type": "object",
+        "required": [
+          "principal",
+          "uid",
+          "gid"
+        ],
+        "properties": {
+          "acceptor": {
+            "type": "string",
+            "maxLength": 255,
+            "description": "Server principal the entry applies to: the principal a client's security context was accepted by (see the export acceptor). Omitted or empty: the entry applies under every acceptor."
+          },
+          "principal": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "Full Kerberos principal, realm included"
+          },
+          "uid": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "UNIX user id"
+          },
+          "gid": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "UNIX primary group id"
+          },
+          "gids": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "description": "Optional further UNIX group ids, at most 16"
+          }
+        }
+      },
+      "PrincipalMapDelete": {
+        "type": "object",
+        "required": [
+          "principal"
+        ],
+        "properties": {
+          "acceptor": {
+            "type": "string",
+            "description": "Acceptor of the entry to remove; omitted or empty for an entry without one"
+          },
+          "principal": {
+            "type": "string",
+            "description": "Full Kerberos principal, realm included"
           }
         }
       },

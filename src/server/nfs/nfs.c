@@ -571,7 +571,14 @@ nfs_server_init(
             .idle_s       = chimera_server_config_get_nfs_kerberos_context_idle_s(config),
             .max_contexts = chimera_server_config_get_nfs_kerberos_context_max(config),
         });
+        chimera_nfs_principal_map_set_only(
+            chimera_server_config_get_nfs_principal_map_only(config));
         chimera_nfs_info("RPCSEC_GSS: Kerberos authentication enabled");
+    } else if (chimera_server_config_get_nfs_principal_map_only(config)) {
+        /* The log has no warning level; this follows the other ignored
+         * settings, such as portmap_hostname below. */
+        chimera_nfs_info("principal_map_only is ignored because Kerberos "
+                         "is not enabled: the setting has no effect");
     }
 
     shared->portmap_hostname[0] = '\0';

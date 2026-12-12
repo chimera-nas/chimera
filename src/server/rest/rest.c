@@ -53,6 +53,23 @@ void chimera_rest_handle_exports_create(
     struct chimera_rest_thread *,
     const char *,
     int);
+/* External handlers from rest_principal_map.c */
+void chimera_rest_handle_principal_map_list(
+    struct evpl *,
+    struct evpl_http_request *,
+    struct chimera_rest_thread *);
+void chimera_rest_handle_principal_map_upsert(
+    struct evpl *,
+    struct evpl_http_request *,
+    struct chimera_rest_thread *,
+    const char *,
+    int);
+void chimera_rest_handle_principal_map_delete(
+    struct evpl *,
+    struct evpl_http_request *,
+    struct chimera_rest_thread *,
+    const char *,
+    int);
 void chimera_rest_handle_exports_delete(
     struct evpl *,
     struct evpl_http_request *,
@@ -171,10 +188,17 @@ chimera_rest_handle_not_found(
     struct evpl              *evpl,
     struct evpl_http_request *request);
 
+static void
+chimera_rest_handle_method_not_allowed(
+    struct evpl              *evpl,
+    struct evpl_http_request *request);
+
 /* Deferred POST handler types */
 enum chimera_rest_post_handler {
     REST_POST_USERS_CREATE,
     REST_POST_EXPORTS_CREATE,
+    REST_POST_PRINCIPAL_MAP_UPSERT,
+    REST_POST_PRINCIPAL_MAP_DELETE,
     REST_POST_SHARES_CREATE,
     REST_POST_BUCKETS_CREATE,
     REST_POST_MOUNTS_CREATE,
@@ -184,6 +208,7 @@ enum chimera_rest_post_handler {
     /* Answer an error only once the request body has been consumed; see
      * chimera_rest_reply_not_found. */
     REST_POST_NOT_FOUND,
+    REST_POST_METHOD_NOT_ALLOWED,
 };
 
 #define REST_POST_MAX_BODY 65536
@@ -272,6 +297,14 @@ chimera_rest_notify(
             chimera_rest_handle_exports_create(evpl, request, thread,
                                                body, body_len);
             break;
+        case REST_POST_PRINCIPAL_MAP_UPSERT:
+            chimera_rest_handle_principal_map_upsert(evpl, request, thread,
+                                                     body, body_len);
+            break;
+        case REST_POST_PRINCIPAL_MAP_DELETE:
+            chimera_rest_handle_principal_map_delete(evpl, request, thread,
+                                                     body, body_len);
+            break;
         case REST_POST_SHARES_CREATE:
             chimera_rest_handle_shares_create(evpl, request, thread,
                                               body, body_len);
@@ -298,6 +331,9 @@ chimera_rest_notify(
             break;
         case REST_POST_NOT_FOUND:
             chimera_rest_handle_not_found(evpl, request);
+            break;
+        case REST_POST_METHOD_NOT_ALLOWED:
+            chimera_rest_handle_method_not_allowed(evpl, request);
             break;
     } /* switch */
 
@@ -430,6 +466,18 @@ chimera_rest_handle_method_not_allowed(
     chimera_rest_send_json_response(evpl, request, 405,
                                     "{\"error\":\"Method Not Allowed\"}");
 } /* chimera_rest_handle_method_not_allowed */
+
+/* Answer 405 once the whole request has arrived, whatever its method: any of
+ * them may carry a body, and an answer given before it is never sent.  See
+ * chimera_rest_reply_not_found. */
+static void
+chimera_rest_reply_method_not_allowed(void **notify_data)
+{
+    struct chimera_rest_post_ctx *ctx = calloc(1, sizeof(*ctx));
+
+    ctx->handler = REST_POST_METHOD_NOT_ALLOWED;
+    *notify_data = ctx;
+} /* chimera_rest_reply_method_not_allowed */
 
 static int
 chimera_rest_url_starts_with(
@@ -673,6 +721,33 @@ chimera_rest_dispatch(
             }
             return;
         }
+    }
+
+    /* Principal map API: /api/v1/principal_map and .../delete */
+    if (url_len == 21 && strncmp(url, "/api/v1/principal_map", 21) == 0) {
+        if (req_type == EVPL_HTTP_REQUEST_TYPE_GET) {
+            chimera_rest_handle_principal_map_list(evpl, request, thread);
+        } else if (req_type == EVPL_HTTP_REQUEST_TYPE_POST) {
+            struct chimera_rest_post_ctx *ctx;
+            ctx          = calloc(1, sizeof(*ctx));
+            ctx->handler = REST_POST_PRINCIPAL_MAP_UPSERT;
+            *notify_data = ctx;
+        } else {
+            chimera_rest_reply_method_not_allowed(notify_data);
+        }
+        return;
+    }
+
+    if (url_len == 28 && strncmp(url, "/api/v1/principal_map/delete", 28) == 0) {
+        if (req_type == EVPL_HTTP_REQUEST_TYPE_POST) {
+            struct chimera_rest_post_ctx *ctx;
+            ctx          = calloc(1, sizeof(*ctx));
+            ctx->handler = REST_POST_PRINCIPAL_MAP_DELETE;
+            *notify_data = ctx;
+        } else {
+            chimera_rest_reply_method_not_allowed(notify_data);
+        }
+        return;
     }
 
     /* Shares API: /api/v1/shares */
