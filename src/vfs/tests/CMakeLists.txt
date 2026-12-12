@@ -124,6 +124,13 @@ target_link_libraries(vfs_split_blocking_test chimera_vfs chimera_vfs_memfs_objs
 set_target_properties(vfs_split_blocking_test PROPERTIES ENABLE_EXPORTS ON)
 add_test(chimera/vfs/split_blocking_test vfs_split_blocking_test)
 
+# A shim module over memfs with chosen capabilities; found in the executable's
+# own exports, like split_blocking_test.
+add_executable(vfs_claim_session_test vfs_claim_session_test.c)
+target_link_libraries(vfs_claim_session_test chimera_vfs chimera_vfs_memfs_objs evpl)
+set_target_properties(vfs_claim_session_test PROPERTIES ENABLE_EXPORTS ON)
+add_test(chimera/vfs/claim_session_test vfs_claim_session_test)
+
 add_executable(vfs_clone_range_test vfs_clone_range_test.c)
 target_link_libraries(vfs_clone_range_test chimera_vfs evpl)
 # Pooled request lifetime is outside the sequential protocol models.

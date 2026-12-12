@@ -1163,6 +1163,58 @@ test_resync_slot_cachethis_not_captured(void)
     destroy_session_table(&table, session);
 } /* test_resync_slot_cachethis_not_captured */
 
+static bool
+session_live(
+    struct nfs4_client_table *t,
+    struct nfs_client        *asking)
+{
+    return nfs4_client_table_claim_session_live(t, asking->claim_session_id,
+                                                asking);
+} /* session_live */
+
+static void
+test_claim_session_live_guard(void)
+{
+    struct nfs4_client_table *t = calloc(1, sizeof(*t));
+    struct nfs4_client       *r1, *r2;
+    uint64_t                  id1, id2;
+
+    nfs4_client_table_init(t);
+    id1 = nfs4_client_register(t, TEST_CLIENTID(), "guard-a", 7, 0x1111ULL,
+                               40, NULL, NULL);
+    id2 = nfs4_client_register(t, TEST_CLIENTID(), "guard-b", 7, 0x1111ULL,
+                               40, NULL, NULL);
+    HASH_FIND(nfs4_client_hh_by_id, t->nfs4_ct_clients_by_id, &id1,
+              sizeof(id1), r1);
+    HASH_FIND(nfs4_client_hh_by_id, t->nfs4_ct_clients_by_id, &id2,
+              sizeof(id2), r2);
+    CHECK(r1 && r2 && r1->unified && r2->unified);
+
+    /* Different owners, different sessions: nobody else uses r1's. */
+    CHECK(r1->unified->claim_session_id != r2->unified->claim_session_id);
+    CHECK(!session_live(t, r1->unified));
+
+    /* r2 reconnects as the same session (same owner and verifier). */
+    r2->unified->claim_session_id = r1->unified->claim_session_id;
+    CHECK(session_live(t, r1->unified));
+    CHECK(session_live(t, r2->unified));
+
+    /* r2 expires: r1 is the only record left on the session. */
+    evpl_mutex_lock(&r2->unified->lock);
+    r2->unified->expired = 1;
+    evpl_mutex_unlock(&r2->unified->lock);
+    CHECK(!session_live(t, r1->unified));
+    CHECK(session_live(t, r2->unified));
+
+    /* An id nobody holds. */
+    CHECK(!nfs4_client_table_claim_session_live(t, 0x1234, NULL));
+
+    nfs4_client_table_destroy_unified(t, NULL, NULL);
+    nfs4_client_table_free(t);
+    free(t);
+    printf("ok: claim_session_live_guard\n");
+} /* test_claim_session_live_guard */
+
 int
 main(
     int   argc,
@@ -1199,6 +1251,7 @@ main(
     test_retire_with_admitted_work();
     test_resyncing_slot_is_in_progress();
     test_resync_slot_cachethis_not_captured();
+    test_claim_session_live_guard();
 
     printf("nfs4_replay_slot: all tests passed\n");
     return 0;

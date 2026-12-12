@@ -1898,6 +1898,55 @@ test_persist_and_heartbeat_cadence(void)
 } /* test_persist_and_heartbeat_cadence */
 
 /*
+ * An NFSv4.1 client is confirmed by CREATE_SESSION, not SETCLIENTID_CONFIRM.
+ * Its stable-storage record must then be refreshed every half lease like a
+ * 4.0 client's, or a restart more than 1.5 leases after EXCHANGE_ID purges it
+ * as stale and the client cannot reclaim.
+ */
+static void
+test_session_confirm_enables_record_refresh(void)
+{
+    struct nfs4_client_table       table;
+    struct nfs4_client_principal   princ;
+    struct nfs4_exchange_id_result eid;
+    struct nfs4_client            *c;
+    struct nfs_client             *destroy_unified = NULL;
+    struct nfs_recovery            rec;
+    static const uint8_t           owner[] = "co_owner_refresh_v41";
+    const uint64_t                 S       = 1000000000ULL;
+    uint64_t                       now     = nfs_lease_now_ns();
+
+    nfs4_client_table_init(&table);
+    CHECK(nfs_recovery_load(&rec,NULL,1,90,180,true) == 0);
+
+    memset(&princ,0,sizeof(princ));
+    nfs4_client_exchange_id(&table,owner,(int) sizeof(owner) - 1,0x3333ULL,
+                            &princ,false,1,TEST_CLIENTID(),&eid);
+    CHECK(eid.status == NFS4_OK);
+
+    HASH_FIND(nfs4_client_hh_by_id,table.nfs4_ct_clients_by_id,
+              &eid.clientid,sizeof(eid.clientid),c);
+    CHECK(c != NULL && c->unified != NULL);
+    atomic_store(&c->unified->recovery_stamp_ns,now);
+
+    /* Not confirmed yet: never refreshed. */
+    CHECK(!nfs_recovery_persist_due(&rec,c->unified,now + 100 * S));
+
+    CHECK(nfs4_client_confirm(&table,eid.clientid,&destroy_unified));
+    CHECK(destroy_unified == NULL);
+
+    /* Confirmed by CREATE_SESSION: refreshed every half lease. */
+    CHECK(!nfs_recovery_persist_due(&rec,c->unified,now + 44 * S));
+    CHECK(nfs_recovery_persist_due(&rec,c->unified,now + 45 * S));
+
+    nfs_recovery_free(&rec);
+    nfs4_client_table_destroy_unified(&table,NULL,NULL);
+    nfs4_client_table_free(&table);
+
+    printf("ok: session_confirm_enables_record_refresh\n");
+} /* test_session_confirm_enables_record_refresh */
+
+/*
  * A reloaded record whose renewal stamp is more than 1.5 leases behind the
  * previous instance's last heartbeat belongs to a client whose lease had
  * lapsed before the crash; it must not open the grace window.  Anything
@@ -3535,6 +3584,7 @@ main(void)
     test_grace_survives_reclaim_complete_during_load();
     test_cold_start_without_store_is_ready();
     test_persist_and_heartbeat_cadence();
+    test_session_confirm_enables_record_refresh();
     test_stale_record_classification();
     test_grace_deadline_purges_unreclaimed_records();
     test_grace_held_during_peer_import();

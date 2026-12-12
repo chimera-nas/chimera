@@ -345,7 +345,7 @@ chimera_vfs_request_alloc_common(
     const void                    *fh,
     int                            fhlen,
     uint64_t                       fh_hash,
-    uint32_t                       required_cap)
+    uint64_t                       required_cap)
 {
     struct chimera_vfs_request *request;
 

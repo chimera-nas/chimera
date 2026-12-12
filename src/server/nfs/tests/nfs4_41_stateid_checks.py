@@ -28,6 +28,9 @@ Cases (one minorversion=1 session, each case on its own fresh file):
                       seqid is OLD_STATEID; the current one is granted.
   old_seqid_locku   : LOCKU presenting a superseded lock-stateid seqid is
                       OLD_STATEID; the current one succeeds.
+  locku_reply_seqid : a partial LOCKU advances the lock stateid: its reply
+                      carries seqid + 1, the reply stateid is accepted by the
+                      next LOCKU, and the seqid it replaced is OLD_STATEID.
   old_seqid_downgrade : OPEN_DOWNGRADE presenting a superseded open-stateid
                       seqid is OLD_STATEID; the current one succeeds.
   old_seqid_close   : CLOSE presenting a superseded seqid is OLD_STATEID and
@@ -216,6 +219,32 @@ def case_old_seqid_locku(h, fh, lock_sid1):
                            ).status, NFS4_OK)
 
 
+def case_locku_reply_seqid(h):
+    case = "locku_reply_seqid"
+    fh, sid1, sid2 = h.open_advance(case, b"lrs")
+    res = h.lock_new_owner(fh, sid2, b"lrs_lo_%s" % RUN)
+    expect(case, "LOCK [0,100)", res.status, NFS4_OK)
+    lock_sid1 = res.resarray[-1].lock_stateid
+    # A partial unlock leaves [0,20) and [30,100) held.  The reply stateid
+    # must be the next seqid of the same lock state.
+    res = h.locku(fh, lock_sid1, 20, 10)
+    expect(case, "partial LOCKU [20,30)", res.status, NFS4_OK)
+    lock_sid2 = res.resarray[-1].lock_stateid
+    if lock_sid2.other != lock_sid1.other:
+        fatal(case, "LOCKU reply changed the lock stateid other")
+    expect(case, "LOCKU reply seqid is the previous one + 1",
+           lock_sid2.seqid, lock_sid1.seqid + 1)
+    expect(case, "LOCKU with the superseded seqid",
+           h.locku(fh, lock_sid1, 0, 20).status, NFS4ERR_OLD_STATEID)
+    res = h.locku(fh, lock_sid2, 0, 20)
+    expect(case, "LOCKU with the reply stateid", res.status, NFS4_OK)
+    expect(case, "second LOCKU reply seqid",
+           res.resarray[-1].lock_stateid.seqid, lock_sid2.seqid + 1)
+    res = h.locku(fh, res.resarray[-1].lock_stateid, 30, 70)
+    expect(case, "LOCKU of the rest with the latest reply stateid",
+           res.status, NFS4_OK)
+
+
 def case_stale_epoch_class(h):
     case = "stale_epoch_class"
     owner = b"owner_sec_%s" % RUN
@@ -395,6 +424,7 @@ def main():
 
     fh, lock_sid = case_old_seqid_lock(h)
     case_old_seqid_locku(h, fh, lock_sid)
+    case_locku_reply_seqid(h)
     case_old_seqid_downgrade(h)
     case_old_seqid_close(h)
     case_current_stateid_close(h)

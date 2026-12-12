@@ -123,7 +123,16 @@ struct chimera_claim_owner {
     uint64_t owner_lo;
     uint64_t owner_hi;
     uint8_t  key[16];
+    /* The claim session this owner's client belongs to; 0 means none.  Not
+     * part of the owner's identity (chimera_claim_owner_equal ignores it). */
+    uint64_t session_id;
 };
+
+/* flags: the claim re-establishes one held before a restart.  Shares the
+ * flags field with CHIMERA_CLAIM_OWNER_UNSTABLE.  Cleared by the claim core
+ * once the backend grants, so a copy of a granted claim never asks for a
+ * reclaim again.  Not part of the owner's identity. */
+#define CHIMERA_CLAIM_OWNER_RECLAIM (1U << 1)
 
 /* Actor: who is performing an I/O or a mutating operation.  Presented to the
  * trigger engine and the I/O predicate.  op_handle is the HOLDER-circle

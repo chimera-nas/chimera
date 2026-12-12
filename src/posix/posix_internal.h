@@ -319,9 +319,11 @@ chimera_posix_lock_claim_unlock_ranged(
     uint64_t                        length);
 
 /* F_GETLK's backend half: ask a range-arbitrating backend whether anything
- * outside this process holds the probed range.  Returns false when nothing
- * arbitrates ranges or the range is free; true fills *conflict. */
-bool
+ * outside this process holds the probed range.  Returns 0 when nothing
+ * arbitrates ranges or the range is free, 1 and fills *conflict when it is
+ * held, and -EAGAIN when the backend has no answer yet, which must not be
+ * read as a free range. */
+int
 chimera_posix_lock_claim_test(
     struct chimera_posix_client       *posix,
     struct chimera_vfs_open_handle    *handle,
@@ -434,6 +436,7 @@ chimera_posix_errno_from_status(enum chimera_vfs_error status)
         /* Internal statuses with no host errno equivalent. */
         case CHIMERA_VFS_ESYMLINK:     return ELOOP;
         case CHIMERA_VFS_EBADCOOKIE:   return EINVAL;
+        case CHIMERA_VFS_ERETRY:       return EAGAIN;
         default:                       return EIO;
     } // switch
 } // chimera_posix_errno_from_status

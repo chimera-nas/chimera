@@ -531,6 +531,24 @@ nfs4_client_table_destroy_unified(
     struct nfs_state_table    *state_table,
     struct chimera_vfs_thread *vfs_thread);
 
+/* True when a record other than `skip` still holds a live (not expired) unified
+ * client with this claim session id: a superseded or reconnected record has
+ * the same owner and verifier, and so the same id. */
+bool
+nfs4_client_table_claim_session_live(
+    struct nfs4_client_table *table,
+    uint64_t                  session_id,
+    const struct nfs_client  *skip);
+
+/* The hook the server installs on its state table: end `client`'s claim
+ * session in the VFS backend unless another live record uses it.  `ctx` is the
+ * struct nfs4_client_table. */
+void
+nfs4_claim_session_end(
+    void                      *ctx,
+    struct chimera_vfs_thread *vfs_thread,
+    struct nfs_client         *client);
+
 /* Register (or find) a confirmed-style record for `owner` under the supplied
  * client ID.  Test helper; protocol registration goes through
  * nfs4_client_reg_begin. */

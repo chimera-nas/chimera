@@ -700,7 +700,7 @@ chimera_nfs4_lockt(
     struct nfs_argop4                *argop,
     struct nfs_resop4                *resop);
 
-void
+SYMBOL_EXPORT void
 chimera_nfs4_locku(
     struct chimera_server_nfs_thread *thread,
     struct nfs_request               *req,

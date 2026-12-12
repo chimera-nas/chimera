@@ -180,6 +180,49 @@ the file's would clear the file's READONLY, HIDDEN, SYSTEM and SPARSE_FILE
 each time it gained a stream.  No layout changes, but registration refuses
 a module built against any other SDK version, so all modules must be
 rebuilt; one that implements named streams must also take up the new rule.
+Version 8 adds claim sessions to byte-range claims.  `struct
+chimera_claim_owner` gains `session_id`, the claim session of the client
+that holds the claim (0 means none); it grows from 48 to 56 bytes and is not
+part of the owner's identity, so `chimera_claim_owner_equal` ignores it.
+`claim_acquire` gains `session_id` and `keep_ms` ahead of `r_token`, so the
+result fields move.  A module that declares the new capability
+`CHIMERA_VFS_CAP_CLAIM_SESSION` (bit 33 of the capability word, used
+together with `CHIMERA_VFS_CAP_CLAIM_RANGE`) receives, on every range
+acquire, the client's session id, a keep time in milliseconds, which is how
+long the module should keep the claims of a session whose server went away
+without releasing them, and the new flag `CHIMERA_VFS_CLAIM_RECLAIM`, which
+marks a claim that re-establishes one held before a restart.  The core
+clears the reclaim bit on the claim once the module grants it, so a later
+carve or regrant of that claim never asks for a reclaim again.  For any
+module without the capability, `session_id` and `keep_ms` are zero, the
+reclaim flag is never set, and the owner copy in the request carries no
+session id and no reclaim bit, so such a module behaves as before.  The
+new opcode `CHIMERA_VFS_OP_CLAIM_SESSION_END` (47) is sent only to modules
+with `CHIMERA_VFS_CAP_CLAIM_SESSION`, when a claim session ends while the
+server keeps running; the session id is in `claim_session_end.session_id`.
+It is dispatched in queue order, behind the range releases already queued,
+but the core does not wait for those to complete, so a late `CLAIM_RELEASE`
+for the session may still arrive after it and must be tolerated, and ending
+a session the module does not know is a success.  When the server shuts
+down it does not release the range claims of a client that has a claim
+session id: it unlinks them and forgets the module's token for them without
+sending `CLAIM_RELEASE`, so a module with the capability must keep those
+ranges for the session for `keep_ms` and hold them across a restart of the
+server, until the same client reclaims them or the session ends.  Claims
+released for any other reason, such as `LOCKU`, a close or the lease
+expiring, still arrive as `CLAIM_RELEASE`.  The
+version also adds the result `CHIMERA_VFS_ERETRY`, which a range acquire may
+return to say that no decision can be made yet: the claim is denied with the
+retry flag set on the conflict, a blocking acquire is not requeued, and the
+protocol layer decides when to ask again.  `claim_acquire` also carries
+`open_hint`, the open handle of the protocol request that took the lock
+(NFSv4 LOCK, including a reclaim), so a module that locks through an open
+need not open the file again.  It is NULL when the caller has none, such as a
+lock test, a re-claim of the remainder of a partly unlocked range, or a
+protocol without an open, and a module must then open the file itself for the
+call.  It is valid only until the request completes, and a module must not
+keep it.  Registration refuses a module
+built against any other SDK version, so all modules must be rebuilt.
 
 ## Windows-identity ACLs (`CHIMERA_VFS_CAP_ACL_WINDOWS`)
 

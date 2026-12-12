@@ -11,6 +11,7 @@
 
 #include "nfs_internal.h"
 #include "vfs/sdk/vfs_error.h"
+#include "vfs/vfs_claim_types.h"
 
 static inline nfsstat4
 chimera_nfs4_errno_to_nfsstat4(enum chimera_vfs_error err)
@@ -72,11 +73,21 @@ chimera_nfs4_errno_to_nfsstat4(enum chimera_vfs_error err)
             return NFS4ERR_SYMLINK;
         case CHIMERA_VFS_ELOOP:
             return NFS4ERR_SERVERFAULT;
+        case CHIMERA_VFS_ERETRY:
+            return NFS4ERR_DELAY;
         default:
             chimera_nfs_error("Unknown VFS error code: %d", err);
             return NFS4ERR_SERVERFAULT;
     } /* switch */
 } /* chimera_nfs4_errno_to_nfsstat4 */
+
+/* A refused range claim is DENIED, unless the backend only has no answer yet:
+ * then the client is told to try again. */
+static inline nfsstat4
+chimera_nfs4_claim_denied_status(const struct chimera_vfs_claim_conflict *c)
+{
+    return (c && c->retry) ? NFS4ERR_DELAY : NFS4ERR_DENIED;
+} /* chimera_nfs4_claim_denied_status */
 
 /*
  * Status for a data-path op -- READ, WRITE, COMMIT, LOCKT, SETATTR(size) and

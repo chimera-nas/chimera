@@ -50,6 +50,8 @@ chimera_vfs_error_to_nfsstat3(enum chimera_vfs_error err)
             return NFS3ERR_STALE;
         case CHIMERA_VFS_EBADCOOKIE:
             return NFS3ERR_BAD_COOKIE;
+        case CHIMERA_VFS_ERETRY:
+            return NFS3ERR_JUKEBOX;
         case CHIMERA_VFS_EBADF:
             return NFS3ERR_BADHANDLE;
         case CHIMERA_VFS_ENOTSUP:
