@@ -47,9 +47,9 @@ chimera_nfs4_open_confirm(
         return;
     }
 
-    status = nfs_state_table_acquire(table, &args->open_stateid,
-                                     NFS4_SLOT_TYPE_OPEN,
-                                     &state_void, &state_type);
+    status = chimera_nfs4_state_acquire(req, table, &args->open_stateid,
+                                        NFS4_SLOT_TYPE_OPEN,
+                                        &state_void, &state_type);
     if (status != NFS4_OK) {
         res->status = status;
         chimera_nfs4_compound_complete(req, res->status);

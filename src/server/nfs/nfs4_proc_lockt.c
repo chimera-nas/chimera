@@ -289,6 +289,16 @@ chimera_nfs4_lockt(
         struct nfs4_session *s = nfs4_session_find_by_clientid(
             &thread->shared->nfs4_shared_clients, args->owner.clientid);
         if (s) {
+            nfsstat4 acc = nfs4_clientid_acceptor_status(
+                &thread->shared->nfs4_shared_clients, args->owner.clientid,
+                req->acceptor_principal);
+
+            if (acc != NFS4_OK) {
+                nfs4_session_put_for(s, NFS4_REF_CALLER);
+                res->status = acc;
+                chimera_nfs4_compound_complete(req, res->status);
+                return;
+            }
             /* RFC 7530 §9.5: LOCKT is a clientid-bearing operation and renews
              * all of the client's leases. */
             nfs_client_touch(s->client_unified);

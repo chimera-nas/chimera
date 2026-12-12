@@ -83,7 +83,7 @@ test_slot_lifecycle(void)
     nfs_state_table_init(&table, 1);
 
     /* Allocate a slot.  Generation must start at 1 (every (re)use bumps). */
-    rc = nfs_state_table_alloc(&table, NFS4_SLOT_TYPE_OPEN,
+    rc = nfs_state_table_alloc(&table, NFS4_SLOT_TYPE_OPEN, 0,
                                &first_shard, &first_slot, &first_gen);
     CHECK(rc == 0);
     CHECK(first_gen == 1);
@@ -116,7 +116,7 @@ test_slot_lifecycle(void)
 
     /* A stateid carrying a different server-instance epoch (i.e. minted
      * before a reboot) must be reported as stale, not merely bad. */
-    rc = nfs_state_table_alloc(&table, NFS4_SLOT_TYPE_OPEN,
+    rc = nfs_state_table_alloc(&table, NFS4_SLOT_TYPE_OPEN, 0,
                                &first_shard, &first_slot, &first_gen);
     CHECK(rc == 0);
     struct stateid4 wrong_epoch;
@@ -161,7 +161,7 @@ test_owner_state_lifecycle(void)
     CHECK(owner_again == owner);
 
     /* Create an open_state with NULL handle (no VFS). */
-    state = nfs_open_state_create(owner, 0, NULL, 0, fh, sizeof(fh),
+    state = nfs_open_state_create(owner, 0, NULL, 0, NULL, fh, sizeof(fh),
                                   OPEN4_SHARE_ACCESS_READ,
                                   OPEN4_SHARE_DENY_NONE,
                                   /*handle_dup*/ NULL,
@@ -276,7 +276,7 @@ test_share_mode_conflict(void)
     CHECK(owner_a != owner_b);
 
     /* Owner A opens with SHARE_DENY_WRITE. */
-    state_a = nfs_open_state_create(owner_a, 0, NULL, 0, fh, sizeof(fh),
+    state_a = nfs_open_state_create(owner_a, 0, NULL, 0, NULL, fh, sizeof(fh),
                                     OPEN4_SHARE_ACCESS_READ,
                                     OPEN4_SHARE_DENY_WRITE,
                                     NULL, &table, &sid_a);
@@ -390,7 +390,7 @@ test_lock_state_free_interlock(void)
     nfs_state_table_init(&table, 1);
     client = nfs_client_alloc(7, "client-free", 11, 0x7922, /*minor*/ 1);
     oo     = nfs_open_owner_find_or_create(client, "owner-F", 7, &created);
-    os     = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+    os     = nfs_open_state_create(oo, 0, NULL, 0, NULL, fh, sizeof(fh),
                                    OPEN4_SHARE_ACCESS_BOTH,
                                    OPEN4_SHARE_DENY_NONE,
                                    /*handle_dup*/ NULL, &table, &sid);
@@ -460,7 +460,7 @@ test_lock_pin_refused_after_close(void)
     nfs_state_table_init(&table, 1);
     client = nfs_client_alloc(8, "client-pin", 10, 0x7923, /*minor*/ 1);
     oo     = nfs_open_owner_find_or_create(client, "owner-P", 7, &created);
-    os     = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+    os     = nfs_open_state_create(oo, 0, NULL, 0, NULL, fh, sizeof(fh),
                                    OPEN4_SHARE_ACCESS_BOTH,
                                    OPEN4_SHARE_DENY_NONE,
                                    /*handle_dup*/ NULL, &table, &sid);
@@ -510,7 +510,7 @@ test_lock_abandon_keeps_reused_state(void)
     nfs_state_table_init(&table, 1);
     client = nfs_client_alloc(9, "client-reuse", 12, 0x7924, /*minor*/ 1);
     oo     = nfs_open_owner_find_or_create(client, "owner-R", 7, &created);
-    os     = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+    os     = nfs_open_state_create(oo, 0, NULL, 0, NULL, fh, sizeof(fh),
                                    OPEN4_SHARE_ACCESS_BOTH,
                                    OPEN4_SHARE_DENY_NONE,
                                    /*handle_dup*/ NULL, &table, &sid);
@@ -661,7 +661,7 @@ test_locku_gate_vs_lock_pin(void)
     nfs_state_table_init(&table, 1);
     client = nfs_client_alloc(10, "client-gate", 11, 0x7925, /*minor*/ 1);
     oo     = nfs_open_owner_find_or_create(client, "owner-G", 7, &created);
-    os     = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+    os     = nfs_open_state_create(oo, 0, NULL, 0, NULL, fh, sizeof(fh),
                                    OPEN4_SHARE_ACCESS_BOTH,
                                    OPEN4_SHARE_DENY_NONE,
                                    /*handle_dup*/ NULL, &table, &sid);
@@ -842,7 +842,7 @@ make_held_lock_state(
     uint8_t                fh[4] = { 0x0F, 0x5E, 0xED, 0x03 };
 
     oo = nfs_open_owner_find_or_create(client, "owner-K", 7, &created);
-    os = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+    os = nfs_open_state_create(oo, 0, NULL, 0, NULL, fh, sizeof(fh),
                                OPEN4_SHARE_ACCESS_BOTH, OPEN4_SHARE_DENY_NONE,
                                /*handle_dup*/ NULL, table, &sid);
     lo = nfs_lock_owner_find_or_create(client, "lockowner-K", 11, &created);

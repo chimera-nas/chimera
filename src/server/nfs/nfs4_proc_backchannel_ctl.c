@@ -40,6 +40,15 @@ chimera_nfs4_backchannel_ctl(
     }
 
     session = req->session;
+
+    /* Only a request under the acceptor of the session's client may redirect
+     * its callbacks. */
+    if (!nfs4_session_may_manage(session, req->acceptor_principal)) {
+        res->bcr_status = NFS4ERR_WRONG_CRED;
+        chimera_nfs4_compound_complete(req, res->bcr_status);
+        return;
+    }
+
     nfs4_cb_sec_from_parms(args->bca_sec_parms, args->num_bca_sec_parms,
                            &flavor, &uid, &gid);
 

@@ -160,10 +160,23 @@ nfs_state_table_free(
  * atomic counter; the shard is private once chosen. */
 static _Atomic uint32_t g_alloc_rr = 0;
 
+uint64_t
+nfs_acceptor_hash(const char *acceptor)
+{
+    uint64_t h;
+
+    if (!acceptor || acceptor[0] == '\0') {
+        return 0;
+    }
+    h = XXH3_64bits(acceptor, strlen(acceptor));
+    return h ? h : 1;
+} /* nfs_acceptor_hash */
+
 int
 nfs_state_table_alloc(
     struct nfs_state_table *table,
     uint8_t                 type,
+    uint64_t                acceptor_hash,
     uint8_t                *out_shard,
     uint32_t               *out_slot_idx,
     uint32_t               *out_generation)
@@ -192,11 +205,12 @@ nfs_state_table_alloc(
         slot_idx = shard->slots_used++;
     }
 
-    slot               = &shard->slots[slot_idx];
-    slot->generation  += 1;         /* every (re)use advances generation */
-    slot->type         = type;
-    slot->state        = NULL;      /* installed separately */
-    slot->replay.valid = 0;
+    slot                = &shard->slots[slot_idx];
+    slot->generation   += 1;        /* every (re)use advances generation */
+    slot->type          = type;
+    slot->state         = NULL;     /* installed separately */
+    slot->replay.valid  = 0;
+    slot->acceptor_hash = acceptor_hash;
 
     *out_shard      = shard_idx;
     *out_slot_idx   = slot_idx;
@@ -256,6 +270,31 @@ nfs_state_table_free_slot(
     evpl_rwlock_unlock(&shard->lock);
 } /* nfs_state_table_free_slot */
 
+void
+nfs_client_set_scope(
+    struct nfs_client *client,
+    const char        *acceptor)
+{
+    snprintf(client->scope_acceptor, sizeof(client->scope_acceptor), "%s",
+             acceptor);
+} /* nfs_client_set_scope */
+
+/* Whether a request may learn what became of the state a slot last held: that
+ * it expired, or the reply cached for its CLOSE.  The state and maybe its
+ * client are gone, so only the acceptor is left to compare. */
+static bool
+slot_past_scope_ok(
+    const struct nfs_state_slot  *slot,
+    const struct nfs_state_scope *scope)
+{
+    uint64_t hash = nfs_acceptor_hash(scope->acceptor);
+
+    if (scope->has_session && (hash == 0 || slot->acceptor_hash == 0)) {
+        return true;
+    }
+    return slot->acceptor_hash == hash;
+} /* slot_past_scope_ok */
+
 static void
 nfs_state_table_free_slot_replay(
     struct nfs_state_table         *table,
@@ -287,6 +326,53 @@ nfs_state_table_free_slot_replay(
 
     evpl_rwlock_unlock(&shard->lock);
 } /* nfs_state_table_free_slot_replay */
+
+/* Whether nfs_client_destroy has run, or is about to, on a client a session
+ * still names.  State added under client->lock while this is false is removed
+ * by that destroy; state added later never would be.  A client whose lease
+ * only expired is not torn down: its destroy is still to come. */
+static inline bool
+client_torn_down(const struct nfs_client *client)
+{
+    return atomic_load_explicit(&client->record_gone, memory_order_acquire);
+} /* client_torn_down */
+
+/* The client owning the live state of a slot.  Shard lock held. */
+static struct nfs_client *
+slot_owner_client(const struct nfs_state_slot *slot)
+{
+    if (slot->type == NFS4_SLOT_TYPE_OPEN) {
+        struct nfs_open_state *os = slot->state;
+
+        return os->owner ? os->owner->client : NULL;
+    }
+    if (slot->type == NFS4_SLOT_TYPE_LOCK) {
+        struct nfs_lock_state *ls = slot->state;
+
+        return ls->lock_owner ? ls->lock_owner->client : NULL;
+    }
+    return nfs_state_owner_client(slot->state, slot->type);
+} /* slot_owner_client */
+
+/* Whether a request may use the live state of a slot (struct nfs_state_scope).
+ * Shard lock held.  State of a 4.1 client is never open to a 4.0 request, which
+ * could otherwise go around the session check. */
+static bool
+slot_scope_ok(
+    const struct nfs_state_slot  *slot,
+    const struct nfs_state_scope *scope)
+{
+    const struct nfs_client *client = slot_owner_client(slot);
+
+    if (!client) {
+        return false;
+    }
+    if (scope->has_session) {
+        return client == scope->session_client;
+    }
+    return atomic_load_explicit(&client->minor, memory_order_relaxed) == 0 &&
+           slot->acceptor_hash == nfs_acceptor_hash(scope->acceptor);
+} /* slot_scope_ok */
 
 /* Like nfs_state_table_free_slot, but for a slot whose owning client was
  * purged.  The generation is left unchanged so a stateid the client still
@@ -325,7 +411,8 @@ nfs_state_table_expire_slot(
  * "All stateids are interpreted as being associated with the client for the
  * current session", so a stateid issued to any other client designates no
  * state for the asker and is NFS4ERR_BAD_STATEID, exactly as it is when used
- * in an operation (nfs_state_check_client).  The seqid is then judged as a
+ * in an operation (nfs_state_check_client): the lookup has already refused
+ * it when this is called.  The seqid is then judged as a
  * stateid-modifying operation would judge it: an earlier one is
  * NFS4ERR_OLD_STATEID, a never-issued one NFS4ERR_BAD_STATEID, zero means
  * "the most current" (RFC 8881 §8.2.2).  A layout stateid's seqid is advanced
@@ -334,8 +421,7 @@ nfs_state_table_expire_slot(
 static nfsstat4
 state_table_test_locked(
     const struct nfs_state_slot *slot,
-    const struct stateid4       *sid,
-    struct nfs_client           *client)
+    const struct stateid4       *sid)
 {
     struct nfs_client *owner_client = NULL;
     uint32_t           cur_seqid    = 0;
@@ -361,7 +447,7 @@ state_table_test_locked(
         has_seqid    = false;
     }
 
-    if (!owner_client || (client && owner_client != client)) {
+    if (!owner_client) {
         return NFS4ERR_BAD_STATEID;
     }
 
@@ -375,20 +461,26 @@ state_table_test_locked(
  * Doing the refcount bump under the shard rdlock prevents the destroy path
  * (which takes the shard wrlock first) from racing the cleanup.
  *
- * With `test` set the lookup is TEST_STATEID's: live state is additionally
- * judged against `test_client` and the presented seqid while the lock is
- * held (state_table_test_locked), and nothing is handed back.
+ * With `test` set the lookup is TEST_STATEID's: live state is judged by the
+ * presented seqid while the lock is held (state_table_test_locked), and nothing
+ * is handed back.
+ *
+ * With `scope` set, state outside it is NFS4ERR_BAD_STATEID.  That is
+ * decided first, so the answer does not tell another client that the
+ * state is revoked or reclaimed, and under the shard lock: a state holds no
+ * reference on its client, but the client is destroyed only after its slots
+ * have been released under the write lock.
  */
 static nfsstat4
 state_table_lookup_locked(
-    struct nfs_state_table *table,
-    const struct stateid4  *sid,
-    uint8_t                 want_type,
-    bool                    bump_refcount,
-    bool                    test,
-    struct nfs_client      *test_client,
-    void                  **out_state,
-    uint8_t                *out_type)
+    struct nfs_state_table       *table,
+    const struct nfs_state_scope *scope,
+    const struct stateid4        *sid,
+    uint8_t                       want_type,
+    bool                          bump_refcount,
+    bool                          test,
+    void                        **out_state,
+    uint8_t                      *out_type)
 {
     struct nfs4_stateid_view view;
     struct nfs_state_shard  *shard;
@@ -439,13 +531,21 @@ state_table_lookup_locked(
     if (slot->type == NFS4_SLOT_TYPE_EXPIRED) {
         /* The owning client was purged.  A stateid still naming this slot's
          * generation gets NFS4ERR_EXPIRED; an older generation is stale. */
-        status = (slot->generation == view.generation)
-                 ? NFS4ERR_EXPIRED : NFS4ERR_STALE_STATEID;
+        if (slot->generation != view.generation) {
+            status = NFS4ERR_STALE_STATEID;
+        } else if (scope && !slot_past_scope_ok(slot, scope)) {
+            status = NFS4ERR_BAD_STATEID;
+        } else {
+            status = NFS4ERR_EXPIRED;
+        }
     } else if (slot->type == NFS4_SLOT_TYPE_FREE) {
         status = NFS4ERR_BAD_STATEID;
     } else if (slot->generation != view.generation) {
         status = NFS4ERR_STALE_STATEID;
     } else if (want_type != 0 && slot->type != want_type) {
+        status = NFS4ERR_BAD_STATEID;
+    } else if (slot->state && scope &&
+               !slot_scope_ok(slot, scope)) {
         status = NFS4ERR_BAD_STATEID;
     } else if (slot->type == NFS4_SLOT_TYPE_DELEG &&
                atomic_load_explicit(
@@ -480,7 +580,7 @@ state_table_lookup_locked(
         }
 
         if (test) {
-            status = state_table_test_locked(slot, sid, test_client);
+            status = state_table_test_locked(slot, sid);
             evpl_rwlock_unlock(&shard->lock);
             return status;
         }
@@ -536,8 +636,21 @@ nfs_state_table_acquire(
     void                  **out_state,
     uint8_t                *out_type)
 {
-    nfsstat4 status = state_table_lookup_locked(table, sid, want_type, true,
-                                                false, NULL,
+    return nfs_state_table_acquire_scoped(table, NULL, sid, want_type,
+                                          out_state, out_type);
+} /* nfs_state_table_acquire */
+
+nfsstat4
+nfs_state_table_acquire_scoped(
+    struct nfs_state_table       *table,
+    const struct nfs_state_scope *scope,
+    const struct stateid4        *sid,
+    uint8_t                       want_type,
+    void                        **out_state,
+    uint8_t                      *out_type)
+{
+    nfsstat4 status = state_table_lookup_locked(table, scope, sid, want_type,
+                                                true, false,
                                                 out_state, out_type);
 
     if (status == NFS4_OK) {
@@ -562,15 +675,16 @@ nfs_state_table_acquire(
     }
 
     return status;
-} /* nfs_state_table_acquire */
+} /* nfs_state_table_acquire_scoped */
 
 nfsstat4
 nfs_state_table_lookup_replay(
-    struct nfs_state_table   *table,
-    const struct stateid4    *sid,
-    uint32_t                  op,
-    uint32_t                  seqid,
-    struct nfs4_replay_cache *out_replay)
+    struct nfs_state_table       *table,
+    const struct nfs_state_scope *scope,
+    const struct stateid4        *sid,
+    uint32_t                      op,
+    uint32_t                      seqid,
+    struct nfs4_replay_cache     *out_replay)
 {
     struct nfs4_stateid_view view;
     struct nfs_state_shard  *shard;
@@ -597,7 +711,8 @@ nfs_state_table_lookup_replay(
     if (!slot->replay.valid ||
         slot->replay_generation != view.generation ||
         slot->replay.op != op ||
-        slot->replay.seqid != seqid) {
+        slot->replay.seqid != seqid ||
+        !slot_past_scope_ok(slot, scope)) {
         evpl_rwlock_unlock(&shard->lock);
         return NFS4ERR_BAD_STATEID;
     }
@@ -690,7 +805,7 @@ nfs_state_table_validate(
     void   *unused_state;
     uint8_t unused_type;
 
-    return state_table_lookup_locked(table, sid, 0, false, false, NULL,
+    return state_table_lookup_locked(table, NULL, sid, 0, false, false,
                                      &unused_state, &unused_type);
 } /* nfs_state_table_validate */
 
@@ -700,10 +815,22 @@ nfs_state_table_test(
     const struct stateid4  *sid,
     struct nfs_client      *client)
 {
-    void   *unused_state;
-    uint8_t unused_type;
+    void                  *unused_state;
+    uint8_t                unused_type;
 
-    return state_table_lookup_locked(table, sid, 0, false, true, client,
+    /* As a request of the asking client's session.  Its acceptor decides
+     * whether the asker is told that a stateid expired: that slot no longer
+     * names its client. */
+    struct nfs_state_scope scope = { 0 };
+
+    if (client) {
+        scope.acceptor       = client->scope_acceptor;
+        scope.has_session    = true;
+        scope.session_client = client;
+    }
+
+    return state_table_lookup_locked(table, client ? &scope : NULL, sid, 0,
+                                     false, true,
                                      &unused_state, &unused_type);
 } /* nfs_state_table_test */
 
@@ -723,9 +850,9 @@ nfs_client_alloc(
 
     chimera_nfs_abort_if(c == NULL, "nfs_client_alloc OOM");
 
-    c->client_id     = client_id;
-    c->verifier      = verifier;
-    c->minor         = minor;
+    c->client_id = client_id;
+    c->verifier  = verifier;
+    atomic_init(&c->minor, minor);
     c->last_touch_ns = nfs_lease_now_ns();
     atomic_init(&c->recovery_stamp_ns, c->last_touch_ns);
     if (owner_len > NFS4_OPAQUE_LIMIT) {
@@ -1189,6 +1316,7 @@ nfs_open_state_create(
     uint32_t                        principal_flavor,
     const char                     *principal_machinename,
     uint32_t                        principal_machinename_len,
+    const char                     *acceptor,
     const uint8_t                  *fh,
     uint16_t                        fh_len,
     uint32_t                        share_access,
@@ -1210,7 +1338,10 @@ nfs_open_state_create(
     state = calloc(1, sizeof(*state));
     chimera_nfs_abort_if(state == NULL, "open_state alloc OOM");
 
-    rc = nfs_state_table_alloc(table, NFS4_SLOT_TYPE_OPEN, &shard, &slot_idx, &gen);
+    state->acceptor_hash = nfs_acceptor_hash(acceptor);
+    rc                   = nfs_state_table_alloc(table, NFS4_SLOT_TYPE_OPEN,
+                                                 state->acceptor_hash,
+                                                 &shard, &slot_idx, &gen);
     chimera_nfs_abort_if(rc != 0, "state table exhausted");
 
     state->owner            = owner;
@@ -1246,7 +1377,22 @@ nfs_open_state_create(
 
     HASH_FIND(hh, client->open_owners_by_str,
               owner->owner, owner->owner_len, published);
-    if (published != owner) {
+    /* An owner can also be registered on a client that is already torn down,
+     * by an operation of a session that outlives it: refuse that too. */
+    if (published != owner || client_torn_down(client)) {
+        bool unused = false;
+
+        if (published == owner) {
+            evpl_mutex_lock(&owner->lock);
+            unused = owner->states_by_fh == NULL;
+            evpl_mutex_unlock(&owner->lock);
+        }
+        if (unused) {
+            /* No teardown is left to drop the owner's hash-table ref; the
+             * caller still holds its own. */
+            HASH_DELETE(hh, client->open_owners_by_str, owner);
+            nfs_open_owner_put(owner);
+        }
         evpl_mutex_unlock(&client->lock);
         nfs_state_table_free_slot(table, shard, slot_idx);
         free(state);
@@ -1599,7 +1745,10 @@ nfs_layout_state_create(
         *handle = NULL;
     }
 
-    rc = nfs_state_table_alloc(table, NFS4_SLOT_TYPE_LAYOUT, &shard, &slot_idx, &gen);
+    /* Layouts are 4.1 only, where the client is what counts. */
+    rc = nfs_state_table_alloc(table, NFS4_SLOT_TYPE_LAYOUT,
+                               nfs_acceptor_hash(client->scope_acceptor),
+                               &shard, &slot_idx, &gen);
     chimera_nfs_abort_if(rc != 0, "state table exhausted");
 
     st->client = client;
@@ -1616,9 +1765,21 @@ nfs_layout_state_create(
     atomic_init(&st->refcount, 1);
     atomic_init(&st->destroyed, 0);
 
-    nfs_state_table_install(table, shard, slot_idx, NFS4_SLOT_TYPE_LAYOUT, st);
-
+    /* Serialize installation against client teardown, as
+     * nfs_open_state_create does: a layout added after it would never be
+     * removed, and would name the client after it is freed. */
     evpl_mutex_lock(&client->lock);
+    if (client_torn_down(client)) {
+        evpl_mutex_unlock(&client->lock);
+        nfs_state_table_free_slot(table, shard, slot_idx);
+        if (st->handle) {
+            chimera_vfs_ref_release_recallable(vfs_thread, &st->recall);
+        }
+        free(st);
+        *status = NFS4ERR_LAYOUTUNAVAILABLE;
+        return NULL;
+    }
+    nfs_state_table_install(table, shard, slot_idx, NFS4_SLOT_TYPE_LAYOUT, st);
     HASH_ADD_KEYPTR(hh, client->layouts_by_fh, st->fh, st->fh_len, st);
     evpl_mutex_unlock(&client->lock);
 
@@ -1840,7 +2001,10 @@ nfs_lock_state_create(
     state = calloc(1, sizeof(*state));
     chimera_nfs_abort_if(state == NULL, "lock_state alloc OOM");
 
-    rc = nfs_state_table_alloc(table, NFS4_SLOT_TYPE_LOCK, &shard, &slot_idx, &gen);
+    /* A 4.0 LOCK is accepted only under the acceptor of the open. */
+    rc = nfs_state_table_alloc(table, NFS4_SLOT_TYPE_LOCK,
+                               open_state->acceptor_hash,
+                               &shard, &slot_idx, &gen);
     chimera_nfs_abort_if(rc != 0, "state table exhausted");
 
     state->lock_owner = lock_owner;
@@ -2645,6 +2809,7 @@ nfs_lock_state_free(
 struct nfs_delegation *
 nfs_delegation_create(
     struct nfs_client      *client,
+    const char             *acceptor,
     uint8_t                 deleg_type,
     const uint8_t          *fh,
     uint16_t                fh_len,
@@ -2664,7 +2829,9 @@ nfs_delegation_create(
     deleg = calloc(1, sizeof(*deleg));
     chimera_nfs_abort_if(deleg == NULL, "delegation alloc OOM");
 
-    rc = nfs_state_table_alloc(table, NFS4_SLOT_TYPE_DELEG, &shard, &slot_idx, &gen);
+    rc = nfs_state_table_alloc(table, NFS4_SLOT_TYPE_DELEG,
+                               nfs_acceptor_hash(acceptor),
+                               &shard, &slot_idx, &gen);
     chimera_nfs_abort_if(rc != 0, "state table exhausted");
 
     deleg->client = client;
@@ -2690,9 +2857,17 @@ nfs_delegation_create(
     atomic_init(&deleg->refcount, 1);
     atomic_init(&deleg->destroyed, 0);
 
-    nfs_state_table_install(table, shard, slot_idx, NFS4_SLOT_TYPE_DELEG, deleg);
-
+    /* Serialize installation against client teardown, as
+     * nfs_open_state_create does. */
     evpl_mutex_lock(&client->lock);
+    if (client_torn_down(client)) {
+        evpl_mutex_unlock(&client->lock);
+        nfs_state_table_free_slot(table, shard, slot_idx);
+        evpl_mutex_destroy(&deleg->combine_lock);
+        free(deleg);
+        return NULL;
+    }
+    nfs_state_table_install(table, shard, slot_idx, NFS4_SLOT_TYPE_DELEG, deleg);
     LL_PREPEND2(client->delegations, deleg, next_in_client);
     evpl_mutex_unlock(&client->lock);
 
@@ -2849,9 +3024,10 @@ nfs_delegation_lease_alive(
 * freed), or the usual NFS4ERR_BAD/STALE/EXPIRED for an invalid stateid. */
 SYMBOL_EXPORT nfsstat4
 nfs_state_table_free_revoked_deleg(
-    struct nfs_state_table    *table,
-    const struct stateid4     *sid,
-    struct chimera_vfs_thread *vfs_thread)
+    struct nfs_state_table       *table,
+    const struct nfs_state_scope *scope,
+    const struct stateid4        *sid,
+    struct chimera_vfs_thread    *vfs_thread)
 {
     struct nfs4_stateid_view view;
     struct nfs_state_shard  *shard;
@@ -2884,8 +3060,13 @@ nfs_state_table_free_revoked_deleg(
     slot = &shard->slots[view.slot_idx];
 
     if (slot->type == NFS4_SLOT_TYPE_EXPIRED) {
-        nfsstat4 st = (slot->generation == view.generation)
-                      ? NFS4ERR_EXPIRED : NFS4ERR_STALE_STATEID;
+        nfsstat4 st = NFS4ERR_EXPIRED;
+
+        if (slot->generation != view.generation) {
+            st = NFS4ERR_STALE_STATEID;
+        } else if (!slot_past_scope_ok(slot, scope)) {
+            st = NFS4ERR_BAD_STATEID;
+        }
         evpl_rwlock_unlock(&shard->lock);
         return st;
     }
@@ -2896,6 +3077,11 @@ nfs_state_table_free_revoked_deleg(
     if (slot->generation != view.generation) {
         evpl_rwlock_unlock(&shard->lock);
         return NFS4ERR_STALE_STATEID;
+    }
+    if (slot->state &&
+        !slot_scope_ok(slot, scope)) {
+        evpl_rwlock_unlock(&shard->lock);
+        return NFS4ERR_BAD_STATEID;
     }
     if (slot->type != NFS4_SLOT_TYPE_DELEG ||
         !atomic_load_explicit(&((struct nfs_delegation *) slot->state)->revoked,

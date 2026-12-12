@@ -210,7 +210,7 @@ test_lock_state_install_after_expire_fails(void)
 
     oo = nfs_open_owner_find_or_create(client, "owner-A", 7, &created);
     CHECK(created);
-    os = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+    os = nfs_open_state_create(oo, 0, NULL, 0, NULL, fh, sizeof(fh),
                                OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_DENY_NONE,
                                /*handle_dup*/ NULL, &table, &sid);
     CHECK(os != NULL);
@@ -270,7 +270,7 @@ test_lock_state_install_after_close_fails(void)
     client = nfs_client_alloc(5, "client-lk2", 10, 0x2222, /*minor*/ 0);
 
     oo = nfs_open_owner_find_or_create(client, "owner-A", 7, &created);
-    os = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+    os = nfs_open_state_create(oo, 0, NULL, 0, NULL, fh, sizeof(fh),
                                OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_DENY_NONE,
                                NULL, &table, &sid);
     status = nfs_state_table_acquire(&table, &sid, NFS4_SLOT_TYPE_OPEN,
@@ -317,7 +317,7 @@ test_expire_with_fully_linked_lock_state(void)
     client = nfs_client_alloc(6, "client-lk3", 10, 0x3333, /*minor*/ 0);
 
     oo = nfs_open_owner_find_or_create(client, "owner-A", 7, &created);
-    os = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+    os = nfs_open_state_create(oo, 0, NULL, 0, NULL, fh, sizeof(fh),
                                OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_DENY_NONE,
                                NULL, &table, &sid);
     lo = nfs_lock_owner_find_or_create(client, "lockowner-A", 11, &created);
@@ -564,7 +564,7 @@ stress_worker(void *arg)
         uint8_t                acq_type;
 
         oo = nfs_open_owner_find_or_create(ctx->client, "owner-A", 7, NULL);
-        os = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+        os = nfs_open_state_create(oo, 0, NULL, 0, NULL, fh, sizeof(fh),
                                    OPEN4_SHARE_ACCESS_READ,
                                    OPEN4_SHARE_DENY_NONE,
                                    NULL, ctx->table, &sid);

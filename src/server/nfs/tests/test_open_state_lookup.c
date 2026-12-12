@@ -41,7 +41,7 @@ test_lookup_lifetime(bool expire)
     owner  = nfs_open_owner_find_or_create(client, "owner", 5, &created);
     CHECK(created);
     handle.access_mode = CHIMERA_VFS_ACCESS_MODE_RO;
-    state              = nfs_open_state_create(owner, 0, NULL, 0, fh, sizeof(fh),
+    state              = nfs_open_state_create(owner, 0, NULL, 0, NULL, fh, sizeof(fh),
                                                OPEN4_SHARE_ACCESS_READ,
                                                OPEN4_SHARE_DENY_NONE, &handle, &table, &sid);
     CHECK(state != NULL);
@@ -78,7 +78,7 @@ test_lookup_lifetime(bool expire)
      * leaking a reference.  Use a fresh owner if expiry unpublished it. */
     nfs_open_owner_put(owner);
     owner = nfs_open_owner_find_or_create(client, "owner", 5, &created);
-    state = nfs_open_state_create(owner, 0, NULL, 0, fh, sizeof(fh),
+    state = nfs_open_state_create(owner, 0, NULL, 0, NULL, fh, sizeof(fh),
                                   OPEN4_SHARE_ACCESS_READ,
                                   OPEN4_SHARE_DENY_NONE, NULL, &table, &sid);
     CHECK(state != NULL);
@@ -113,7 +113,7 @@ test_test_stateid(void)
     other  = nfs_client_alloc(2, "other", 5, 0x5678, 1);
     owner  = nfs_open_owner_find_or_create(client, "owner", 5, &created);
     CHECK(created);
-    state = nfs_open_state_create(owner, 0, NULL, 0, fh, sizeof(fh),
+    state = nfs_open_state_create(owner, 0, NULL, 0, NULL, fh, sizeof(fh),
                                   OPEN4_SHARE_ACCESS_READ,
                                   OPEN4_SHARE_DENY_NONE, NULL, &table, &sid);
     CHECK(state != NULL);

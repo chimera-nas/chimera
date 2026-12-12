@@ -36,6 +36,16 @@ chimera_nfs4_release_lockowner(
         return;
     }
 
+    /* The connection's client may have been bound under another Kerberos
+     * acceptor than this request's. */
+    res->status = nfs4_clientid_acceptor_status(
+        &thread->shared->nfs4_shared_clients, client->client_id,
+        req->acceptor_principal);
+    if (res->status != NFS4_OK) {
+        chimera_nfs4_compound_complete(req, res->status);
+        return;
+    }
+
     /* RFC 7530 §9.5: RELEASE_LOCKOWNER is a clientid-bearing operation and
      * renews all of the client's leases. */
     nfs_client_touch(client);

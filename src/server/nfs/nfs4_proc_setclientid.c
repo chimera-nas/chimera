@@ -16,6 +16,8 @@ chimera_nfs4_setclientid(
 {
     struct SETCLIENTID4args *args = &argop->opsetclientid;
     struct nfs4_reg_args     ra;
+    uint8_t                  scoped[NFS4_OPAQUE_LIMIT];
+    uint32_t                 scoped_len;
 
     /* RFC 7530 §16.33: record (or update) an unconfirmed client record.  The
      * clientid is not usable until SETCLIENTID_CONFIRM, so no session is
@@ -39,6 +41,21 @@ chimera_nfs4_setclientid(
     ra.cb_netid_len              = args->callback.cb_location.na_r_netid.len;
     ra.cb_addr                   = args->callback.cb_location.na_r_addr.str;
     ra.cb_addr_len               = args->callback.cb_location.na_r_addr.len;
+
+    ra.principal.acceptor = req->acceptor_principal;
+
+    /* The record key is the owner scoped by the acceptor, so the same owner
+     * string sent to two server principals names two clients.  Scoped here,
+     * before the registration keys its pending table and the allocator's
+     * context on it.  An owner too long to scope is left with a negative
+     * length, which nfs4_client_reg_begin refuses as NFS4ERR_INVAL. */
+    if (nfs4_client_owner_scope(scoped, &scoped_len, ra.owner, (uint32_t) ra.owner_len,
+                                ra.principal.acceptor) == 0) {
+        ra.owner     = scoped;
+        ra.owner_len = (int) scoped_len;
+    } else {
+        ra.owner_len = -1;
+    }
 
     nfs4_registration_run(thread, req, argop, resop, &ra);
 } /* chimera_nfs4_setclientid */

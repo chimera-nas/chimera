@@ -81,17 +81,20 @@ probe_gss_cred(
 
 /* One NFSv4 compound's per-op statuses and last GETFH. */
 struct v4res {
-    int           done;
-    int           rpc_err;
-    uint32_t      status;
-    int           nres;
-    uint32_t      st[8];
-    struct mbt_fh fh;
-    uint64_t      clientid;
-    uint32_t      eir_seq;
-    uint8_t       sessionid[16];
-    int           nflavors;     /* SECINFO: entries offered ... */
-    int           offers_sys;   /* ... and whether AUTH_SYS is one of them */
+    int             done;
+    int             rpc_err;
+    uint32_t        status;
+    int             nres;
+    uint32_t        st[8];
+    struct mbt_fh   fh;
+    uint64_t        clientid;
+    uint32_t        eir_seq;
+    uint8_t         sessionid[16];
+    int             nflavors;   /* SECINFO: entries offered ... */
+    int             offers_sys; /* ... and whether AUTH_SYS is one of them */
+    uint8_t         confirm[8];
+    struct stateid4 open_sid;   /* of OPEN or OPEN_CONFIRM */
+    uint32_t        rflags;     /* of OPEN */
 };
 
 static void
@@ -162,8 +165,50 @@ v4_cb(
                                16);
                     }
                     break;
+                case OP_BIND_CONN_TO_SESSION:
+                    r->st[i] = op->opbind_conn_to_session.bctsr_status;
+                    break;
+                case OP_DESTROY_SESSION:
+                    r->st[i] = op->opdestroy_session.dsr_status;
+                    break;
+                case OP_DESTROY_CLIENTID:
+                    r->st[i] = op->opdestroy_clientid.dcr_status;
+                    break;
                 case OP_RECLAIM_COMPLETE:
                     r->st[i] = op->opreclaim_complete.rcr_status;
+                    break;
+                case OP_SETCLIENTID:
+                    r->st[i] = op->opsetclientid.status;
+                    if (r->st[i] == NFS4_OK) {
+                        r->clientid = op->opsetclientid.resok4.clientid;
+                        memcpy(r->confirm,
+                               op->opsetclientid.resok4.setclientid_confirm, 8);
+                    }
+                    break;
+                case OP_SETCLIENTID_CONFIRM:
+                    r->st[i] = op->opsetclientid_confirm.status;
+                    break;
+                case OP_RENEW:
+                    r->st[i] = op->oprenew.status;
+                    break;
+                case OP_BACKCHANNEL_CTL:
+                    r->st[i] = op->opbackchannel_ctl.bcr_status;
+                    break;
+                case OP_OPEN:
+                    r->st[i] = op->opopen.status;
+                    if (r->st[i] == NFS4_OK) {
+                        r->open_sid = op->opopen.resok4.stateid;
+                        r->rflags   = op->opopen.resok4.rflags;
+                    }
+                    break;
+                case OP_OPEN_CONFIRM:
+                    r->st[i] = op->opopen_confirm.status;
+                    if (r->st[i] == NFS4_OK) {
+                        r->open_sid = op->opopen_confirm.resok4.open_stateid;
+                    }
+                    break;
+                case OP_CLOSE:
+                    r->st[i] = op->opclose.status;
                     break;
                 default:
                     r->st[i] = 0;
@@ -275,6 +320,488 @@ probe_create_limits(struct mbt_env *env)
                                             &o) == 0, 1);
     chimera_server_remove_export(env->server, "/sys");
 } /* probe_create_limits */
+
+static struct v4res
+v4_exchange_id(
+    struct mbt_env        *env,
+    struct evpl_rpc2_cred *cred,
+    const char            *owner,
+    uint8_t                verifier)
+{
+    struct nfs_argop4 op;
+
+    memset(&op, 0, sizeof(op));
+    op.argop = OP_EXCHANGE_ID;
+    memset(op.opexchange_id.eia_clientowner.co_verifier, verifier, 8);
+    op.opexchange_id.eia_clientowner.co_ownerid.data = (char *) owner;
+    op.opexchange_id.eia_clientowner.co_ownerid.len  = (uint32_t) strlen(owner);
+    op.opexchange_id.eia_state_protect.spa_how       = SP4_NONE;
+    return probe_v4(env, cred, 1, &op, 1);
+} /* v4_exchange_id */
+
+static struct v4res
+v4_create_session(
+    struct mbt_env        *env,
+    struct evpl_rpc2_cred *cred,
+    uint64_t               clientid,
+    uint32_t               seq)
+{
+    struct nfs_argop4                 op;
+    struct channel_attrs4             chan = {
+        .ca_headerpadsize          = 0,
+        .ca_maxrequestsize         = 1048576,
+        .ca_maxresponsesize        = 1048576,
+        .ca_maxresponsesize_cached = 65536,
+        .ca_maxoperations          = 16,
+        .ca_maxrequests            = 8,
+        .num_ca_rdma_ird           = 0,
+    };
+    static struct callback_sec_parms4 sec = { .cb_secflavor = 0 };
+
+    memset(&op, 0, sizeof(op));
+    op.argop                                = OP_CREATE_SESSION;
+    op.opcreate_session.csa_clientid        = clientid;
+    op.opcreate_session.csa_sequence        = seq;
+    op.opcreate_session.csa_fore_chan_attrs = chan;
+    op.opcreate_session.csa_back_chan_attrs = chan;
+    op.opcreate_session.csa_cb_program      = 0x40000000;
+    op.opcreate_session.num_csa_sec_parms   = 1;
+    op.opcreate_session.csa_sec_parms       = &sec;
+    return probe_v4(env, cred, 1, &op, 1);
+} /* v4_create_session */
+
+static uint32_t
+v4_sequence(
+    struct mbt_env        *env,
+    struct evpl_rpc2_cred *cred,
+    const uint8_t         *sessionid,
+    uint32_t              *slot_seq)
+{
+    struct nfs_argop4 op;
+    struct v4res      r;
+
+    memset(&op, 0, sizeof(op));
+    op.argop = OP_SEQUENCE;
+    memcpy(op.opsequence.sa_sessionid, sessionid, 16);
+    op.opsequence.sa_sequenceid = *slot_seq + 1;
+    r                           = probe_v4(env, cred, 1, &op, 1);
+    if (r.st[0] == NFS4_OK) {
+        (*slot_seq)++;
+    }
+    return r.st[0];
+} /* v4_sequence */
+
+/* An NFSv4.0 client: SETCLIENTID and SETCLIENTID_CONFIRM under `cred`.
+ * Returns the confirmed client id. */
+static uint64_t
+v40_client(
+    struct mbt_env        *env,
+    struct evpl_rpc2_cred *cred,
+    const char            *owner)
+{
+    struct nfs_argop4 op;
+    struct v4res      r;
+
+    memset(&op, 0, sizeof(op));
+    op.argop = OP_SETCLIENTID;
+    memset(op.opsetclientid.client.verifier, 3, 8);
+    op.opsetclientid.client.id.data                      = (char *) owner;
+    op.opsetclientid.client.id.len                       = (uint32_t) strlen(owner);
+    op.opsetclientid.callback.cb_program                 = 0x40000000;
+    op.opsetclientid.callback.cb_location.na_r_netid.str = "tcp";
+    op.opsetclientid.callback.cb_location.na_r_netid.len = 3;
+    op.opsetclientid.callback.cb_location.na_r_addr.str  = "0.0.0.0.0.0";
+    op.opsetclientid.callback.cb_location.na_r_addr.len  = 11;
+    op.opsetclientid.callback_ident                      = 1;
+    r                                                    = probe_v4(env, cred, 0, &op, 1);
+    expect_u32("SETCLIENTID under A", r.st[0], NFS4_OK);
+
+    memset(&op, 0, sizeof(op));
+    op.argop                          = OP_SETCLIENTID_CONFIRM;
+    op.opsetclientid_confirm.clientid = r.clientid;
+    memcpy(op.opsetclientid_confirm.setclientid_confirm, r.confirm, 8);
+    expect_u32("SETCLIENTID_CONFIRM under A",
+               probe_v4(env, cred, 0, &op, 1).st[0], NFS4_OK);
+    return r.clientid;
+} /* v40_client */
+
+static uint32_t
+v40_renew(
+    struct mbt_env        *env,
+    struct evpl_rpc2_cred *cred,
+    uint64_t               clientid)
+{
+    struct nfs_argop4 op;
+
+    memset(&op, 0, sizeof(op));
+    op.argop            = OP_RENEW;
+    op.oprenew.clientid = clientid;
+    return probe_v4(env, cred, 0, &op, 1).st[0];
+} /* v40_renew */
+
+/* Two clients send one owner string and one principal name to two server
+ * principals: two records, each session usable only under its own.  An
+ * NFSv4.0 client id is usable only under its own too. */
+static void
+client_records(
+    struct mbt_env            *env,
+    struct evpl_rpc2_cred     *cred_a,
+    struct krb5_local_service *svc_b)
+{
+    struct krb5_local_identity *id;
+    struct evpl_rpc2_cred       cred_b;
+    struct v4res                ea, eb, r;
+    uint8_t                     sess_a[16], sess_b[16];
+    uint32_t                    seq_a = 0, seq_b = 0;
+
+    printf("NFSv4.1 client records scoped by acceptor\n");
+
+    /* The same principal name as the A context, under the second service. */
+    id = krb5_local_identity_create_for(env->krb5, MBT_KRB5_PRINCIPAL, svc_b,
+                                        svc_b);
+    if (!id || probe_gss_cred(env, &env->nfs_v3.rpc2, env->nfs_conn, id,
+                              &cred_b)) {
+        fprintf(stderr, "could not establish the second client's context\n");
+        exit(2);
+    }
+
+    ea = v4_exchange_id(env, cred_a, "probe-node1", 1);
+    expect_u32("EXCHANGE_ID under A", ea.st[0], NFS4_OK);
+    r = v4_create_session(env, cred_a, ea.clientid, ea.eir_seq);
+    expect_u32("CREATE_SESSION under A", r.st[0], NFS4_OK);
+    memcpy(sess_a, r.sessionid, 16);
+    expect_u32("SEQUENCE A's session under A",
+               v4_sequence(env, cred_a, sess_a, &seq_a), NFS4_OK);
+
+    eb = v4_exchange_id(env, &cred_b, "probe-node1", 2);
+    expect_u32("EXCHANGE_ID, same owner and name, under B", eb.st[0], NFS4_OK);
+    expect_u32("B got its own clientid", eb.clientid != ea.clientid, 1);
+    r = v4_create_session(env, &cred_b, eb.clientid, eb.eir_seq);
+    expect_u32("CREATE_SESSION under B", r.st[0], NFS4_OK);
+    memcpy(sess_b, r.sessionid, 16);
+
+    expect_u32("A's session survives B",
+               v4_sequence(env, cred_a, sess_a, &seq_a), NFS4_OK);
+    expect_u32("SEQUENCE B's session under B",
+               v4_sequence(env, &cred_b, sess_b, &seq_b), NFS4_OK);
+    expect_u32("SEQUENCE A's session under B",
+               v4_sequence(env, &cred_b, sess_a, &seq_a), NFS4ERR_WRONG_CRED);
+    expect_u32("SEQUENCE B's session under A",
+               v4_sequence(env, cred_a, sess_b, &seq_b), NFS4ERR_WRONG_CRED);
+
+    printf("NFSv4.1 session operations scoped by acceptor\n");
+    {
+        struct nfs_argop4 op;
+
+        r = v4_create_session(env, &cred_b, ea.clientid, ea.eir_seq + 1);
+        expect_u32("CREATE_SESSION on A's client under B", r.st[0],
+                   NFS4ERR_WRONG_CRED);
+
+        memset(&op, 0, sizeof(op));
+        op.argop = OP_BIND_CONN_TO_SESSION;
+        memcpy(op.opbind_conn_to_session.bctsa_sessid, sess_a, 16);
+        op.opbind_conn_to_session.bctsa_dir = CDFC4_FORE_OR_BOTH;
+        expect_u32("BIND_CONN_TO_SESSION to A's session under B",
+                   probe_v4(env, &cred_b, 1, &op, 1).st[0], NFS4ERR_WRONG_CRED);
+        expect_u32("BIND_CONN_TO_SESSION to A's session under A",
+                   probe_v4(env, cred_a, 1, &op, 1).st[0], NFS4_OK);
+
+        memset(&op, 0, sizeof(op));
+        op.argop = OP_DESTROY_SESSION;
+        memcpy(op.opdestroy_session.dsa_sessionid, sess_a, 16);
+        expect_u32("DESTROY_SESSION of A's session under B",
+                   probe_v4(env, &cred_b, 1, &op, 1).st[0], NFS4ERR_WRONG_CRED);
+        expect_u32("DESTROY_SESSION of A's session under A",
+                   probe_v4(env, cred_a, 1, &op, 1).st[0], NFS4_OK);
+
+        memset(&op, 0, sizeof(op));
+        op.argop                           = OP_DESTROY_CLIENTID;
+        op.opdestroy_clientid.dca_clientid = ea.clientid;
+        expect_u32("DESTROY_CLIENTID of A's client under B",
+                   probe_v4(env, &cred_b, 1, &op, 1).st[0], NFS4ERR_WRONG_CRED);
+        expect_u32("DESTROY_CLIENTID of A's client under A",
+                   probe_v4(env, cred_a, 1, &op, 1).st[0], NFS4_OK);
+    }
+
+    printf("NFSv4.0 client id scoped by acceptor\n");
+    {
+        uint64_t clientid = v40_client(env, cred_a, "probe-node40");
+
+        expect_u32("RENEW A's client id under A",
+                   v40_renew(env, cred_a, clientid), NFS4_OK);
+        expect_u32("RENEW A's client id under B",
+                   v40_renew(env, &cred_b, clientid), NFS4ERR_WRONG_CRED);
+    }
+
+    evpl_rpc2_gss_client_destroy(env->evpl, cred_b.gss.client);
+    krb5_local_identity_destroy(id);
+} /* client_records */
+
+/* A client of the mixed-credential cases, its session on 4.1, and the seqid of
+ * its open owner on 4.0. */
+struct mixed_client {
+    struct mbt_env *env;
+    uint32_t        minor;
+    uint64_t        clientid;
+    uint8_t         sessionid[16];
+    uint32_t        slot_seq;
+    uint32_t        owner_seq;
+};
+
+/* `op` on `fh` (or on none), in a session of the client on 4.1.  The status is
+ * the operation's, or the first one that failed before it. */
+static struct v4res
+mixed_call(
+    struct mixed_client     *mc,
+    struct evpl_rpc2_cred   *cred,
+    const struct mbt_fh     *fh,
+    const struct nfs_argop4 *op)
+{
+    struct nfs_argop4 ops[3];
+    struct v4res      r;
+    int               n = 0, i;
+
+    memset(ops, 0, sizeof(ops));
+    if (mc->minor) {
+        ops[n].argop = OP_SEQUENCE;
+        memcpy(ops[n].opsequence.sa_sessionid, mc->sessionid, 16);
+        ops[n].opsequence.sa_sequenceid = mc->slot_seq + 1;
+        n++;
+    }
+    if (fh) {
+        ops[n].argop               = OP_PUTFH;
+        ops[n].opputfh.object.data = (void *) fh->data;
+        ops[n].opputfh.object.len  = fh->len;
+        n++;
+    }
+    ops[n++] = *op;
+
+    r = probe_v4(mc->env, cred, mc->minor, ops, n);
+    if (mc->minor && r.st[0] == NFS4_OK) {
+        mc->slot_seq++;
+    }
+    for (i = 0; i < n - 1 && r.st[i] == NFS4_OK; i++) {
+    }
+    r.status = r.st[i];
+    return r;
+} /* mixed_call */
+
+/* A client registered under `cred`. */
+static void
+mixed_register(
+    struct mixed_client   *mc,
+    struct mbt_env        *env,
+    uint32_t               minor,
+    struct evpl_rpc2_cred *cred,
+    const char            *owner)
+{
+    struct nfs_argop4 op;
+    struct v4res      e, c;
+
+    memset(mc, 0, sizeof(*mc));
+    mc->env   = env;
+    mc->minor = minor;
+    if (minor == 0) {
+        mc->clientid = v40_client(env, cred, owner);
+        return;
+    }
+    e = v4_exchange_id(env, cred, owner, 7);
+    expect_u32("EXCHANGE_ID", e.st[0], NFS4_OK);
+    c = v4_create_session(env, cred, e.clientid, e.eir_seq);
+    expect_u32("CREATE_SESSION", c.st[0], NFS4_OK);
+    mc->clientid = e.clientid;
+    memcpy(mc->sessionid, c.sessionid, 16);
+
+    /* Until then the server holds its opens in grace. */
+    memset(&op, 0, sizeof(op));
+    op.argop = OP_RECLAIM_COMPLETE;
+    expect_u32("RECLAIM_COMPLETE", mixed_call(mc, cred, NULL, &op).status,
+               NFS4_OK);
+} /* mixed_register */
+
+/* OPEN of the existing file "mixed" in `dir`, confirmed on 4.0 if asked for. */
+static struct v4res
+mixed_open(
+    struct mixed_client   *mc,
+    struct evpl_rpc2_cred *cred,
+    const struct mbt_fh   *dir,
+    const struct mbt_fh   *file,
+    const char            *owner)
+{
+    struct nfs_argop4 op;
+    struct v4res      r, c;
+
+    memset(&op, 0, sizeof(op));
+    op.argop                   = OP_OPEN;
+    op.opopen.seqid            = ++mc->owner_seq;
+    op.opopen.share_access     = OPEN4_SHARE_ACCESS_READ;
+    op.opopen.owner.clientid   = mc->clientid;
+    op.opopen.owner.owner.data = (void *) owner;
+    op.opopen.owner.owner.len  = (uint32_t) strlen(owner);
+    op.opopen.openhow.opentype = OPEN4_NOCREATE;
+    op.opopen.claim.claim      = CLAIM_NULL;
+    op.opopen.claim.file.data  = "mixed";
+    op.opopen.claim.file.len   = 5;
+    r                          = mixed_call(mc, cred, dir, &op);
+    if (r.status == NFS4_OK && mc->minor == 0 &&
+        (r.rflags & OPEN4_RESULT_CONFIRM)) {
+        memset(&op, 0, sizeof(op));
+        op.argop                       = OP_OPEN_CONFIRM;
+        op.opopen_confirm.open_stateid = r.open_sid;
+        op.opopen_confirm.seqid        = ++mc->owner_seq;
+        c                              = mixed_call(mc, cred, file, &op);
+        expect_u32("OPEN_CONFIRM", c.status, NFS4_OK);
+        r.open_sid = c.open_sid;
+    }
+    return r;
+} /* mixed_open */
+
+/* CLOSE of `sid`, whose owner is at `seqid` on 4.0. */
+static uint32_t
+mixed_close(
+    struct mixed_client   *mc,
+    struct evpl_rpc2_cred *cred,
+    const struct mbt_fh   *file,
+    const struct stateid4 *sid,
+    uint32_t               seqid)
+{
+    struct nfs_argop4 op;
+
+    memset(&op, 0, sizeof(op));
+    op.argop                = OP_CLOSE;
+    op.opclose.seqid        = seqid;
+    op.opclose.open_stateid = *sid;
+    return mixed_call(mc, cred, file, &op).status;
+} /* mixed_close */
+
+/*
+ * A client registers with one credential and sends its file operations with
+ * another.  A host with a keytab registers under Kerberos and uses AUTH_SYS on a
+ * sec=sys mount; one without registers under AUTH_SYS, and its users have
+ * tickets.  Both work, and neither opens the Kerberos state to others.
+ *
+ * "/fs0" takes both flavors, and "/ea" is the same directory for acceptor A
+ * alone.
+ */
+static void
+mixed_credentials(
+    struct mbt_env        *env,
+    struct evpl_rpc2_cred *cred_a,
+    struct evpl_rpc2_cred *cred_b,
+    struct evpl_rpc2_cred *cred_sys,
+    const struct mbt_fh   *dir,
+    const struct mbt_fh   *dir_a,
+    const struct mbt_fh   *dir_b)
+{
+    struct mixed_client        krb, sys, other;
+    struct nfs_argop4          op;
+    struct callback_sec_parms4 sec = { .cb_secflavor = 0 };
+    struct mbt_result         *res;
+    struct mbt_fh              file, file_a;
+    struct v4res               r;
+    uint32_t                   minor;
+    char                       owner[32];
+
+    res = mbt_create(env, dir_a, "mixed", 5, UNCHECKED, 0666, NULL);
+    expect_u32("CREATE mixed", res->status, NFS3_OK);
+    file_a = res->obj_fh;
+    res    = mbt_lookup(env, dir, "mixed", 5);
+    expect_u32("LOOKUP mixed", res->status, NFS3_OK);
+    file = res->obj_fh;
+
+    for (minor = 0; minor <= 1; minor++) {
+        printf("NFSv4.%u: registered under Kerberos, files under AUTH_SYS\n",
+               minor);
+        snprintf(owner, sizeof(owner), "mixed-krb-%u", minor);
+        mixed_register(&krb, env, minor, cred_a, owner);
+        if (minor == 0) {
+            expect_u32("RENEW under AUTH_SYS",
+                       v40_renew(env, cred_sys, krb.clientid), NFS4_OK);
+        }
+        r = mixed_open(&krb, cred_sys, dir, &file, "u-sys");
+        expect_u32("OPEN under AUTH_SYS", r.status, NFS4_OK);
+        expect_u32("CLOSE under AUTH_SYS",
+                   mixed_close(&krb, cred_sys, &file, &r.open_sid,
+                               ++krb.owner_seq), NFS4_OK);
+
+        /* Another client: with no session on 4.0, with its own on 4.1. */
+        snprintf(owner, sizeof(owner), "mixed-other-%u", minor);
+        mixed_register(&other, env, minor, cred_sys, owner);
+
+        krb.owner_seq = 0;
+        r             = mixed_open(&krb, cred_a, dir_a, &file_a, "u-krb");
+        expect_u32("OPEN under A", r.status, NFS4_OK);
+        expect_u32("CLOSE of it by another client under AUTH_SYS",
+                   mixed_close(&other, cred_sys, &file, &r.open_sid,
+                               krb.owner_seq + 1), NFS4ERR_BAD_STATEID);
+        if (minor == 0) {
+            struct v4res j = mixed_open(&krb, cred_sys, dir, &file, "u-krb");
+
+            expect_u32("OPEN of it by the same owner under AUTH_SYS", j.status,
+                       NFS4ERR_ACCESS);
+        }
+        expect_u32("CLOSE of it under A",
+                   mixed_close(&krb, cred_a, &file_a, &r.open_sid,
+                               ++krb.owner_seq), NFS4_OK);
+
+        printf("NFSv4.%u: registered under AUTH_SYS, files under Kerberos\n",
+               minor);
+        snprintf(owner, sizeof(owner), "mixed-sys-%u", minor);
+        mixed_register(&sys, env, minor, cred_sys, owner);
+        r = mixed_open(&sys, cred_a, dir_a, &file_a, "u-krb");
+        expect_u32("OPEN under A", r.status, NFS4_OK);
+        expect_u32("CLOSE of it by another client under AUTH_SYS",
+                   mixed_close(&other, cred_sys, &file, &r.open_sid,
+                               sys.owner_seq + 1), NFS4ERR_BAD_STATEID);
+        expect_u32("CLOSE of it by another client under B",
+                   mixed_close(&other, cred_b, dir_b, &r.open_sid,
+                               sys.owner_seq + 1), NFS4ERR_BAD_STATEID);
+        if (minor) {
+            struct mixed_client v40;
+
+            /* A 4.1 open's owner has no seqid of its own: 1 would be next. */
+            memset(&v40, 0, sizeof(v40));
+            v40.env = env;
+            expect_u32("CLOSE of it by a 4.0 request under A",
+                       mixed_close(&v40, cred_a, &file_a, &r.open_sid, 1),
+                       NFS4ERR_BAD_STATEID);
+        }
+        expect_u32("CLOSE of it under A",
+                   mixed_close(&sys, cred_a, &file_a, &r.open_sid,
+                               ++sys.owner_seq), NFS4_OK);
+    }
+
+    printf("AUTH_SYS does not manage a client registered under Kerberos\n");
+    r = v4_create_session(env, cred_sys, krb.clientid, 2);
+    expect_u32("CREATE_SESSION", r.st[0], NFS4ERR_WRONG_CRED);
+    memset(&op, 0, sizeof(op));
+    op.argop                               = OP_BACKCHANNEL_CTL;
+    op.opbackchannel_ctl.bca_cb_program    = 0x40000001;
+    op.opbackchannel_ctl.num_bca_sec_parms = 1;
+    op.opbackchannel_ctl.bca_sec_parms     = &sec;
+    expect_u32("BACKCHANNEL_CTL", mixed_call(&krb, cred_sys, NULL, &op).status,
+               NFS4ERR_WRONG_CRED);
+    expect_u32("BACKCHANNEL_CTL under A",
+               mixed_call(&krb, cred_a, NULL, &op).status, NFS4_OK);
+    memset(&op, 0, sizeof(op));
+    op.argop = OP_BIND_CONN_TO_SESSION;
+    memcpy(op.opbind_conn_to_session.bctsa_sessid, krb.sessionid, 16);
+    op.opbind_conn_to_session.bctsa_dir = CDFC4_FORE_OR_BOTH;
+    expect_u32("BIND_CONN_TO_SESSION", probe_v4(env, cred_sys, 1, &op, 1).st[0],
+               NFS4ERR_WRONG_CRED);
+    memset(&op, 0, sizeof(op));
+    op.argop = OP_DESTROY_SESSION;
+    memcpy(op.opdestroy_session.dsa_sessionid, krb.sessionid, 16);
+    expect_u32("DESTROY_SESSION", probe_v4(env, cred_sys, 1, &op, 1).st[0],
+               NFS4ERR_WRONG_CRED);
+    expect_u32("DESTROY_SESSION under A", probe_v4(env, cred_a, 1, &op, 1).st[0],
+               NFS4_OK);
+    memset(&op, 0, sizeof(op));
+    op.argop                           = OP_DESTROY_CLIENTID;
+    op.opdestroy_clientid.dca_clientid = krb.clientid;
+    expect_u32("DESTROY_CLIENTID", probe_v4(env, cred_sys, 1, &op, 1).st[0],
+               NFS4ERR_WRONG_CRED);
+} /* mixed_credentials */
 
 int
 main(
@@ -477,6 +1004,9 @@ main(
                    mbt_getattr(env, &fh_a)->status, NFS3ERR_ACCES);
         env->cred = cred_a;
     }
+
+    client_records(env, &cred_a, svc_b);
+    mixed_credentials(env, &cred_a, &cred_b, &cred_sys, &fh_open, &fh_a, &fh_b);
 
     printf("PUTROOTFH and LOOKUPP with a \"/\" export\n");
     add_export(env, "/", "/fs0", krb5_local_service_name(svc_a));

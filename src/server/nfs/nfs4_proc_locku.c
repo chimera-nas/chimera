@@ -133,9 +133,9 @@ chimera_nfs4_locku(
     /* NFS4.1 current-stateid substitution (RFC 8881 §16.2.3.1.2). */
     chimera_nfs4_resolve_current_stateid(req, &args->lock_stateid);
 
-    status = nfs_state_table_acquire(table, &args->lock_stateid,
-                                     NFS4_SLOT_TYPE_LOCK,
-                                     &state_void, &state_type);
+    status = chimera_nfs4_state_acquire(req, table, &args->lock_stateid,
+                                        NFS4_SLOT_TYPE_LOCK,
+                                        &state_void, &state_type);
     status = nfs4_stateid_acquire_status(status, req->minorversion);
     if (status != NFS4_OK) {
         res->status = status;

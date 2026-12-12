@@ -647,10 +647,10 @@ chimera_nfs4_lock(
         uint32_t               reuse_slot  = 0, reuse_gen = 0;
 
         /* Validate the supplied open stateid. */
-        status = nfs_state_table_acquire(table,
-                                         &args->locker.open_owner.open_stateid,
-                                         NFS4_SLOT_TYPE_OPEN,
-                                         &state_void, &state_type);
+        status = chimera_nfs4_state_acquire(req, table,
+                                            &args->locker.open_owner.open_stateid,
+                                            NFS4_SLOT_TYPE_OPEN,
+                                            &state_void, &state_type);
         status = nfs4_stateid_acquire_status(status, req->minorversion);
         if (status != NFS4_OK) {
             res->status = status;
@@ -939,10 +939,10 @@ chimera_nfs4_lock(
 
     } else {
         /* Subsequent lock under an existing lock stateid. */
-        status = nfs_state_table_acquire(table,
-                                         &args->locker.lock_owner.lock_stateid,
-                                         NFS4_SLOT_TYPE_LOCK,
-                                         &state_void, &state_type);
+        status = chimera_nfs4_state_acquire(req, table,
+                                            &args->locker.lock_owner.lock_stateid,
+                                            NFS4_SLOT_TYPE_LOCK,
+                                            &state_void, &state_type);
         status = nfs4_stateid_acquire_status(status, req->minorversion);
         if (status != NFS4_OK) {
             res->status = status;

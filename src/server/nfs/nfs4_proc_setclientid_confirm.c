@@ -42,6 +42,7 @@ chimera_nfs4_setclientid_confirm(
     principal.gid             = req->principal_gid;
     principal.machinename     = req->principal_machinename;
     principal.machinename_len = req->principal_machinename_len;
+    principal.acceptor        = req->acceptor_principal;
 
     status = nfs4_client_setclientid_confirm(&shared->nfs4_shared_clients,
                                              args->clientid,

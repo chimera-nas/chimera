@@ -82,6 +82,44 @@ set_target_properties(test_locku_split PROPERTIES ENABLE_EXPORTS ON)
 add_test(NAME chimera/server/nfs/locku_split COMMAND test_locku_split)
 set_tests_properties(chimera/server/nfs/locku_split PROPERTIES TIMEOUT 60)
 
+# A stateid is usable only from requests under the acceptor its client record was
+# created under: real op handlers against fixture client records of two acceptors.
+# chimera_nfs exports only its public symbols, so the state, session and
+# handler sources are compiled in.
+add_executable(test_stateid_scope
+    test_stateid_scope.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_close.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_open_downgrade.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_free_stateid.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_lock.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_locku.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_delegreturn.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_open_confirm.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_session.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_state.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_layout_table.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_lease.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/nsm_renew_stub.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_recovery.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs3_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_v40_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_drc_reply.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_callback.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_peer_probe.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_cb.c)
+target_include_directories(test_stateid_scope PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_SOURCE_DIR}/src
+    ${NFS_COMMON_INCLUDE_DIR})
+target_link_libraries(test_stateid_scope chimera_vfs chimera_vfs_memfs_objs chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
+add_dependencies(test_stateid_scope chimera_nfs_common)
+target_compile_definitions(test_stateid_scope PRIVATE CHIMERA_NFS_BUILD)
+set(CHIMERA_TEST_TIER quick)
+add_test(NAME chimera/server/nfs/stateid_scope COMMAND test_stateid_scope)
+set_tests_properties(chimera/server/nfs/stateid_scope PROPERTIES TIMEOUT 60)
+set(CHIMERA_TEST_TIER extended)
+
 # The layout table's recall barrier: batched holder snapshots, overlapping
 # recalls, waiter withdrawal.  The table's symbols are internal to chimera_nfs,
 # so it is compiled in directly and the test supplies the two layout-state

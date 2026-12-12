@@ -3622,6 +3622,306 @@ test_cb_path_reported_down(void)
     printf("ok: cb_path_reported_down\n");
 } /* test_cb_path_reported_down */
 
+/* ------------------------------------------------------------------ *
+*  Client records scoped by acceptor                                 *
+* ------------------------------------------------------------------ */
+
+#define ACC_A "nfs/a.example@EXAMPLE.COM"
+#define ACC_B "nfs/b.example@EXAMPLE.COM"
+
+static void
+gss_principal(
+    struct nfs4_client_principal*p,
+    const char                  *acceptor)
+{
+    static const char mach[] = "nfs/node1@EXAMPLE.COM";
+
+    memset(p,0,sizeof(*p));
+    p->flavor          = 6; /* RPCSEC_GSS */
+    p->machinename     = mach;
+    p->machinename_len = sizeof(mach) - 1;
+    p->acceptor        = acceptor;
+} /* gss_principal */
+
+static void
+test_owner_scope(void)
+{
+    static const uint8_t owner[] = "Linux NFSv4.1 node1";
+    uint8_t              a[NFS4_OPAQUE_LIMIT],b[NFS4_OPAQUE_LIMIT];
+    uint8_t              big[NFS4_OPAQUE_LIMIT];
+    uint32_t             alen,blen;
+
+    /* No acceptor: the owner itself, so existing records keep their keys. */
+    CHECK(nfs4_client_owner_scope(a,&alen,owner,sizeof(owner) - 1,
+                                  NULL) == 0);
+    CHECK(alen == sizeof(owner) - 1 && memcmp(a,owner,alen) == 0);
+    CHECK(nfs4_client_owner_scope(a,&alen,owner,sizeof(owner) - 1,
+                                  "") == 0);
+    CHECK(alen == sizeof(owner) - 1 && memcmp(a,owner,alen) == 0);
+
+    /* Two acceptors: two keys, both longer than the owner. */
+    CHECK(nfs4_client_owner_scope(a,&alen,owner,sizeof(owner) - 1,
+                                  ACC_A) == 0);
+    CHECK(nfs4_client_owner_scope(b,&blen,owner,sizeof(owner) - 1,
+                                  ACC_B) == 0);
+    CHECK(alen == sizeof(owner) - 1 + strlen(ACC_A) + 4);
+    CHECK(alen != blen || memcmp(a,b,alen) != 0);
+
+    /* An owner too long to scope is refused rather than truncated. */
+    memset(big,'x',sizeof(big));
+    CHECK(nfs4_client_owner_scope(a,&alen,big,sizeof(big),ACC_A) != 0);
+    CHECK(nfs4_client_owner_scope(a,&alen,big,sizeof(big),NULL) == 0);
+
+    /* Without an acceptor, an owner that is another client's scoped key is
+     * refused; one that only ends in the same two bytes is not. */
+    CHECK(nfs4_client_owner_scope(b,&blen,owner,sizeof(owner) - 1,
+                                  ACC_A) == 0);
+    CHECK(nfs4_client_owner_scope(a,&alen,b,blen,NULL) != 0);
+    CHECK(nfs4_client_owner_scope(a,&alen,b,blen,ACC_B) == 0);
+    memset(b + blen - 4,0,2);
+    CHECK(nfs4_client_owner_scope(a,&alen,b,blen,NULL) == 0);
+
+    printf("ok: owner_scope\n");
+} /* test_owner_scope */
+
+/*
+ * Same owner string, same principal name, two acceptors: two records.  Before
+ * scoping, the second EXCHANGE_ID read as a reboot of the first client (case
+ * 5) and its CREATE_SESSION destroyed the first client's state.  The table is
+ * keyed by the scoped owner, which the EXCHANGE_ID handler computes before it
+ * registers; the test scopes it the same way.
+ */
+static void
+test_same_owner_two_acceptors(void)
+{
+    struct nfs4_client_table       table;
+    struct nfs4_client_principal   pa,pb;
+    struct nfs4_exchange_id_result ea,eb;
+    struct nfs_client             *du = NULL;
+    struct nfs4_client            *c;
+    static const uint8_t           owner[] = "Linux NFSv4.1 node1";
+    uint8_t                        key[NFS4_OPAQUE_LIMIT];
+    uint8_t                        key_b[NFS4_OPAQUE_LIMIT];
+    uint32_t                       key_len,key_b_len;
+
+    nfs4_client_table_init(&table);
+    gss_principal(&pa,ACC_A);
+    gss_principal(&pb,ACC_B);
+    CHECK(nfs4_client_owner_scope(key,&key_len,owner,sizeof(owner) - 1,
+                                  ACC_A) == 0);
+    CHECK(nfs4_client_owner_scope(key_b,&key_b_len,owner,sizeof(owner) - 1,
+                                  ACC_B) == 0);
+
+    nfs4_client_exchange_id(&table,key,(int) key_len,0x1111ULL,
+                            &pa,false,1,TEST_CLIENTID(),&ea);
+    CHECK(ea.status == NFS4_OK);
+    CHECK(nfs4_client_confirm(&table,ea.clientid,&du));
+    CHECK(du == NULL);
+
+    nfs4_client_exchange_id(&table,key_b,(int) key_b_len,0x2222ULL,
+                            &pb,false,1,TEST_CLIENTID(),&eb);
+    CHECK(eb.status == NFS4_OK);
+    CHECK(eb.clientid != ea.clientid);
+    CHECK(!eb.confirmed);
+    CHECK(eb.destroy_unified == NULL && eb.destroy_unified2 == NULL);
+    CHECK(nfs4_client_confirm(&table,eb.clientid,&du));
+    CHECK(du == NULL);  /* nothing superseded: A's record is untouched */
+
+    HASH_FIND(nfs4_client_hh_by_owner,table.nfs4_ct_clients_by_owner,
+              key,key_len,c);
+    CHECK(c != NULL && c->nfs4_client_id == ea.clientid);
+    CHECK(nfs4_client_acceptor_ok(c,ACC_A));
+    CHECK(!nfs4_client_acceptor_ok(c,ACC_B));
+    CHECK(!nfs4_client_acceptor_ok(c,NULL));
+
+    /* The lookup by client id the NFSv4.0 operations use. */
+    CHECK(nfs4_clientid_acceptor_check(&table,ea.clientid,ACC_A) ==
+          NFS4_ACCEPTOR_OK);
+    CHECK(nfs4_clientid_acceptor_check(&table,ea.clientid,ACC_B) ==
+          NFS4_ACCEPTOR_WRONG);
+    /* A client registered under Kerberos may use AUTH_SYS on a sec=sys mount. */
+    CHECK(nfs4_clientid_acceptor_check(&table,ea.clientid,NULL) ==
+          NFS4_ACCEPTOR_OK);
+    CHECK(nfs4_clientid_acceptor_check(&table,eb.clientid,ACC_B) ==
+          NFS4_ACCEPTOR_OK);
+    CHECK(nfs4_clientid_acceptor_status(&table,ea.clientid,ACC_B) ==
+          NFS4ERR_WRONG_CRED);
+
+    /* A session whose client record is gone is refused, not let through. */
+    {
+        struct nfs4_session orphan;
+
+        memset(&orphan,0,sizeof(orphan));
+        orphan.nfs4_session_clientid = TEST_T1(1,1,77777);
+        CHECK(nfs4_clientid_acceptor_check(&table,
+                                           orphan.nfs4_session_clientid,
+                                           ACC_A) == NFS4_ACCEPTOR_NO_CLIENT);
+        CHECK(nfs4_clientid_acceptor_status(&table,
+                                            orphan.nfs4_session_clientid,
+                                            ACC_A) == NFS4ERR_STALE_CLIENTID);
+        CHECK(nfs4_session_acceptor_check(&orphan,ACC_A) ==
+              NFS4_ACCEPTOR_NO_CLIENT);
+        CHECK(nfs4_session_acceptor_check(&orphan,NULL) ==
+              NFS4_ACCEPTOR_NO_CLIENT);
+    }
+
+    /* SP4_MACH_CRED: the bound principal includes its acceptor. */
+    c->nfs4_client_sp_how = SP4_MACH_CRED;
+    CHECK(nfs4_client_mach_cred_ok(c,&pa));
+    CHECK(!nfs4_client_mach_cred_ok(c,&pb));
+
+    /* Control: the table itself does not scope.  The same owner, unscoped,
+     * registered under each acceptor in turn names one record, and the second
+     * principal replaces the first one's (RFC 8881 case 3).  So the scoping
+     * above is what keeps the two records apart.  The EXCHANGE_ID handler's
+     * scoping is checked on the wire by the acceptor probe
+     * (nfs_acceptor_probe). */
+    {
+        struct nfs4_exchange_id_result ra,rb;
+        struct nfs4_client            *r;
+
+        nfs4_client_exchange_id(&table,owner,(int) sizeof(owner) - 1,
+                                0x5555ULL,&pa,false,1,TEST_CLIENTID(),&ra);
+        CHECK(ra.status == NFS4_OK);
+        CHECK(nfs4_client_confirm(&table,ra.clientid,&du));
+        CHECK(du == NULL);
+
+        nfs4_client_exchange_id(&table,owner,(int) sizeof(owner) - 1,
+                                0x5555ULL,&pb,false,1,TEST_CLIENTID(),&rb);
+        CHECK(rb.status == NFS4_OK);
+        CHECK(rb.clientid != ra.clientid);
+        CHECK(rb.destroy_unified != NULL);  /* A's record was replaced */
+        CHECK(rb.destroy_unified->client_id == ra.clientid);
+        nfs_client_destroy(rb.destroy_unified,NULL,NULL,true);
+        CHECK(rb.destroy_unified2 == NULL);
+
+        HASH_FIND(nfs4_client_hh_by_owner,table.nfs4_ct_clients_by_owner,
+                  owner,sizeof(owner) - 1,r);
+        CHECK(r != NULL && r->nfs4_client_id == rb.clientid);
+        CHECK(nfs4_clientid_acceptor_check(&table,ra.clientid,ACC_A) ==
+              NFS4_ACCEPTOR_NO_CLIENT);
+
+        /* The scoped records are untouched by it. */
+        CHECK(nfs4_clientid_acceptor_check(&table,ea.clientid,ACC_A) ==
+              NFS4_ACCEPTOR_OK);
+        CHECK(nfs4_clientid_acceptor_check(&table,eb.clientid,ACC_B) ==
+              NFS4_ACCEPTOR_OK);
+    }
+
+    nfs4_client_table_destroy_unified(&table,NULL,NULL);
+    nfs4_client_table_free(&table);
+
+    printf("ok: same_owner_two_acceptors\n");
+} /* test_same_owner_two_acceptors */
+
+/* A record made without an acceptor (AUTH_SYS) refuses nobody, as before. */
+static void
+test_acceptor_ok_without_acceptor(void)
+{
+    struct nfs4_client_table       table;
+    struct nfs4_client_principal   p;
+    struct nfs4_exchange_id_result e;
+    struct nfs4_client            *c;
+    static const uint8_t           owner[] = "sys-owner";
+
+    nfs4_client_table_init(&table);
+    memset(&p,0,sizeof(p));
+    p.flavor = 1; /* AUTH_SYS */
+
+    nfs4_client_exchange_id(&table,owner,(int) sizeof(owner) - 1,0x3333ULL,
+                            &p,false,1,TEST_CLIENTID(),&e);
+    CHECK(e.status == NFS4_OK);
+    HASH_FIND(nfs4_client_hh_by_owner,table.nfs4_ct_clients_by_owner,
+              owner,sizeof(owner) - 1,c);
+    CHECK(c != NULL);
+    CHECK(nfs4_client_acceptor_ok(c,NULL));
+    CHECK(nfs4_client_acceptor_ok(c,ACC_A));
+    CHECK(nfs4_client_acceptor_ok(NULL,ACC_A));
+    CHECK(nfs4_clientid_acceptor_check(&table,e.clientid,NULL) ==
+          NFS4_ACCEPTOR_OK);
+    CHECK(nfs4_clientid_acceptor_check(&table,e.clientid,ACC_A) ==
+          NFS4_ACCEPTOR_OK);
+
+    nfs4_client_table_destroy_unified(&table,NULL,NULL);
+    nfs4_client_table_free(&table);
+
+    printf("ok: acceptor_ok_without_acceptor\n");
+} /* test_acceptor_ok_without_acceptor */
+
+/* The acceptor survives a session record round trip; a record without one
+ * serializes exactly as before. */
+static void
+test_session_record_acceptor(void)
+{
+    struct nfs4_drc_session_record in,out;
+    uint8_t                        buf[4096];
+    uint32_t                       len,plain;
+
+    fill_session_record(&in);
+    plain = nfs4_drc_session_serialize(buf,sizeof(buf),&in);
+    /* 100 is NFS4_DRC_SESSION_HDR_LEN (nfs4_drc.c): the pre-acceptor format. */
+    CHECK(plain == 100u + in.mach_len + in.owner_len);
+    CHECK(nfs4_drc_session_deserialize(buf,plain,&out) == 0);
+    CHECK(out.acceptor_len == 0 && out.acceptor[0] == '\0');
+
+    in.acceptor_len = (uint16_t) strlen(ACC_A);
+    memcpy(in.acceptor,ACC_A,in.acceptor_len + 1);
+    len = nfs4_drc_session_serialize(buf,sizeof(buf),&in);
+    CHECK(len == plain + 2 + in.acceptor_len);
+    CHECK(len == nfs4_drc_session_record_len(&in));
+    CHECK(nfs4_drc_session_deserialize(buf,len,&out) == 0);
+    CHECK(out.acceptor_len == in.acceptor_len);
+    CHECK(strcmp(out.acceptor,ACC_A) == 0);
+
+    /* A truncated acceptor is refused. */
+    CHECK(nfs4_drc_session_deserialize(buf,len - 1,&out) != 0);
+
+    printf("ok: session_record_acceptor\n");
+} /* test_session_record_acceptor */
+
+/* A session restored from its record comes back under its acceptor. */
+static void
+test_hydrated_client_keeps_acceptor(void)
+{
+    struct nfs4_client_table       table;
+    struct nfs4_drc_session_record srec;
+    struct nfs4_client            *c;
+    uint8_t                        sessionid[NFS4_SESSIONID_SIZE];
+    uint8_t                        key[NFS4_OPAQUE_LIMIT];
+    uint32_t                       key_len;
+    static const uint8_t           owner[] = "Linux NFSv4.1 node1";
+
+    nfs4_client_table_init(&table);
+    memset(sessionid,0x6A,NFS4_SESSIONID_SIZE);
+    CHECK(nfs4_client_owner_scope(key,&key_len,owner,sizeof(owner) - 1,
+                                  ACC_A) == 0);
+
+    memset(&srec,0,sizeof(srec));
+    srec.clientid              = TEST_T1(1,1,9);
+    srec.verifier              = 0x4444ULL;
+    srec.princ_flavor          = 6;
+    srec.replay_max_slots      = 8;
+    srec.replay_maxresp_cached = 4096;
+    srec.owner_len             = (uint16_t) key_len;
+    memcpy(srec.owner,key,key_len);
+    srec.acceptor_len = (uint16_t) strlen(ACC_A);
+    memcpy(srec.acceptor,ACC_A,srec.acceptor_len + 1);
+
+    nfs_client_put(nfs4_drc_reconstruct_session(&table,sessionid,&srec,
+                                                0x9999ULL,
+                                                NFS4_MAX_REPLY_CACHE_SLOTS));
+
+    HASH_FIND(nfs4_client_hh_by_owner,table.nfs4_ct_clients_by_owner,
+              key,key_len,c);
+    CHECK(c != NULL);
+    CHECK(strcmp(c->nfs4_client_acceptor,ACC_A) == 0);
+
+    nfs4_client_table_destroy_unified(&table,NULL,NULL);
+    nfs4_client_table_free(&table);
+
+    printf("ok: hydrated_client_keeps_acceptor\n");
+} /* test_hydrated_client_keeps_acceptor */
+
 int
 main(void)
 {
@@ -3649,6 +3949,11 @@ main(void)
     test_failover_client_must_reclaim();
     test_reclaim_complete_not_granted_to_new_clients();
     test_hydrated_client_leaves_owner_table();
+    test_owner_scope();
+    test_same_owner_two_acceptors();
+    test_acceptor_ok_without_acceptor();
+    test_session_record_acceptor();
+    test_hydrated_client_keeps_acceptor();
     test_hydrate_refuses_fenced_client();
     test_hydrate_refuses_held_owner();
     test_hydrate_absent_while_draining();

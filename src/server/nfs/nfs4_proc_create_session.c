@@ -105,9 +105,11 @@ chimera_nfs4_create_session(
     principal.gid             = req->principal_gid;
     principal.machinename     = req->principal_machinename;
     principal.machinename_len = req->principal_machinename_len;
+    principal.acceptor        = req->acceptor_principal;
 
-    /* SP4_MACH_CRED: CREATE_SESSION for this client must use the bound machine
-     * credential (RFC 8881 §2.10.8.3). */
+    /* A client record created under an acceptor gets sessions only from
+     * requests under it; and SP4_MACH_CRED: CREATE_SESSION for this client must
+     * use the bound machine credential (RFC 8881 §2.10.8.3). */
     {
         struct nfs4_client *c;
         bool                wrong_cred = false;
@@ -116,7 +118,8 @@ chimera_nfs4_create_session(
         HASH_FIND(nfs4_client_hh_by_id,
                   shared->nfs4_shared_clients.nfs4_ct_clients_by_id,
                   &args->csa_clientid, sizeof(args->csa_clientid), c);
-        if (c && !nfs4_client_mach_cred_ok(c, &principal)) {
+        if (c && (!nfs4_client_acceptor_ok(c, req->acceptor_principal) ||
+                  !nfs4_client_mach_cred_ok(c, &principal))) {
             wrong_cred = true;
         }
         evpl_mutex_unlock(&shared->nfs4_shared_clients.nfs4_ct_lock);

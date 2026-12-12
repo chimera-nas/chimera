@@ -30,11 +30,11 @@ chimera_nfs4_delegreturn(
     struct nfs_delegation    *deleg;
     nfsstat4                  status;
 
-    status = nfs_state_table_acquire(table,
-                                     &args->deleg_stateid,
-                                     NFS4_SLOT_TYPE_DELEG,
-                                     &state_void,
-                                     &state_type);
+    status = chimera_nfs4_state_acquire(req, table,
+                                        &args->deleg_stateid,
+                                        NFS4_SLOT_TYPE_DELEG,
+                                        &state_void,
+                                        &state_type);
     status = nfs4_stateid_acquire_status(status, req->minorversion);
 
     if (status != NFS4_OK) {
@@ -113,6 +113,7 @@ chimera_nfs4_delegpurge(
             .gid             = req->principal_gid,
             .machinename     = req->principal_machinename,
             .machinename_len = req->principal_machinename_len,
+            .acceptor        = req->acceptor_principal,
         };
 
         if (!nfs4_session_mach_cred_ok(&thread->shared->nfs4_shared_clients,
