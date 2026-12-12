@@ -2237,6 +2237,10 @@ nfs4_range_unlock(
             continue;
         }
 
+        /* An interval the unlock only cuts was counted in n_partial, so the
+         * regrant exists. */
+        chimera_nfs_abort_if(!g, "NFSv4 unlock cut an interval without a regrant");
+
         if (token) {
             chimera_nfs_abort_if(!nfs4_regrant_retire(g, token),
                                  "out of memory retiring an NFSv4 range token");
