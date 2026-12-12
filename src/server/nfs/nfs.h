@@ -409,3 +409,58 @@ chimera_nfs_session_dump_assocs(
     uint32_t      *conn_sessions,
     uint32_t       max,
     uint32_t      *nconn);
+
+#define CHIMERA_NFS_PRINCIPAL_MAX 256
+
+struct chimera_vfs_cred;
+
+struct chimera_nfs_principal_map_entry_info {
+    const char     *acceptor;   /* "" when the entry names none */
+    const char     *principal;
+    uint32_t        uid;
+    uint32_t        gid;
+    uint32_t        num_gids;
+    const uint32_t *gids;
+};
+
+typedef int (*chimera_nfs_principal_map_iter_cb)(
+    const struct chimera_nfs_principal_map_entry_info *entry,
+    void                                              *private_data);
+
+/* Add or replace the entry for (acceptor, principal).  acceptor NULL or ""
+ * makes an entry that applies under any acceptor.  0, or -EINVAL (empty or
+ * over-long name, more than CHIMERA_VFS_CRED_MAX_GIDS groups), -ENOMEM. */
+SYMBOL_EXPORT int chimera_nfs_principal_map_upsert(
+    const char     *acceptor,
+    const char     *principal,
+    uint32_t        uid,
+    uint32_t        gid,
+    uint32_t        num_gids,
+    const uint32_t *gids);
+
+/* 0, or -ENOENT when there is no such entry. */
+SYMBOL_EXPORT int chimera_nfs_principal_map_remove(
+    const char *acceptor,
+    const char *principal);
+
+/* Calls cb for every entry under the writer lock until cb returns non-zero.
+ * Returns the number of entries visited. */
+SYMBOL_EXPORT int chimera_nfs_principal_map_iterate(
+    chimera_nfs_principal_map_iter_cb cb,
+    void                             *private_data);
+
+/* 1 and fills cred when (acceptor, principal) has an entry, else 0.  Lock
+ * free; the caller is an RCU-registered thread (every NFS request thread). */
+SYMBOL_EXPORT int chimera_nfs_principal_map_lookup(
+    const char              *acceptor,
+    const char              *principal,
+    struct chimera_vfs_cred *cred);
+
+SYMBOL_EXPORT void chimera_nfs_principal_map_set_only(
+    int on);
+SYMBOL_EXPORT int chimera_nfs_principal_map_get_only(
+    void);
+
+/* Drop every entry (tests). */
+SYMBOL_EXPORT void chimera_nfs_principal_map_clear(
+    void);

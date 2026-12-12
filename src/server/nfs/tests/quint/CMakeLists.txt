@@ -180,6 +180,22 @@ set_tests_properties(chimera/server/nfs/mbt/acceptor_probe PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 60)
 
+# The runtime principal map from the wire: next-request effect, per-acceptor
+# entries, map-only.
+add_executable(nfs_principal_map_probe nfs_principal_map_probe.c)
+target_include_directories(nfs_principal_map_probe PRIVATE
+    ${CMAKE_BINARY_DIR}/src/nfs_common)
+target_link_libraries(nfs_principal_map_probe
+    chimera_server chimera_nfs_common chimera_metrics jansson)
+mbt_add_krb5(nfs_principal_map_probe)
+add_test(NAME chimera/server/nfs/mbt/principal_map_probe
+    COMMAND $<TARGET_FILE:nfs_principal_map_probe>)
+set_tests_properties(chimera/server/nfs/mbt/principal_map_probe PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs_principal_map_probe"
+    LABELS "functional;probe;nfs3_mbt;memfs;gss"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 60)
+
 add_executable(nfs4_deleg_probe nfs4_deleg_probe.c)
 target_include_directories(nfs4_deleg_probe PRIVATE
     ${CMAKE_BINARY_DIR}/src/nfs_common)

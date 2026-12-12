@@ -54,6 +54,20 @@ set_tests_properties(chimera/server/rest/ctl/smoke_probe PROPERTIES
     LABELS "quint;ctl_mbt;memfs"
     TIMEOUT 120)
 
+# The principal map routes: upsert, replace, delete, list, the limits and every
+# refusal.
+add_executable(ctl_principal_map_probe ctl_principal_map_probe.c)
+target_include_directories(ctl_principal_map_probe PRIVATE
+    ${CMAKE_SOURCE_DIR}/src ${JANSSON_INCLUDE_DIRS})
+target_link_libraries(ctl_principal_map_probe
+    chimera_server chimera_metrics ${JANSSON_LIBRARIES})
+
+add_test(NAME chimera/server/rest/ctl/principal_map_probe
+    COMMAND $<TARGET_FILE:ctl_principal_map_probe>)
+set_tests_properties(chimera/server/rest/ctl/principal_map_probe PROPERTIES
+    LABELS "quint;ctl_mbt;memfs"
+    TIMEOUT 120)
+
 # The control plane's effect on the data protocols: one process running the
 # NFS server, the REST API and the scrape endpoint on inproc, with an rpc2
 # client and an HTTP client on one event loop.  Reuses the NFS harness

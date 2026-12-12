@@ -259,6 +259,7 @@ the blocks `"3"` and `"4"`, with no per-minor-version blocks. The shape:
 |---|---|---|---|
 | `kerberos_enabled` | bool | `false` | Accept RPCSEC_GSS Kerberos (`krb5`, `krb5i`, `krb5p`) from NFS clients; an export's `sec` list decides which flavors it takes. Startup aborts when the keytab cannot be registered or the build has no GSSAPI provider. |
 | `kerberos_keytab` | string | - | Keytab used to accept Kerberos contexts. If unset, the default keytab (`KRB5_KTNAME`) applies. |
+| `principal_map_only` | bool | `false` | Map Kerberos principals only through the runtime principal map (`/api/v1/principal_map`). An unmapped principal gets the anonymous identity; no realm is stripped, a principal with a slash is not root, and the password database is not read. uid 0 comes only from an entry that names it. Off, the runtime map is consulted first and the usual rules follow. Anything but a boolean stops the daemon. |
 
 #### `server.protocols.nfs.versions.3`
 

@@ -135,6 +135,25 @@ parse_nfs_max_exports(
     return CHIMERA_CFG_OK;
 } /* parse_nfs_max_exports */
 
+/* A security setting: a mistyped value must not leave a server that maps
+ * only through the principal map falling back to name lookup, so anything
+ * but a boolean stops the daemon. */
+static enum chimera_cfg_result
+parse_nfs_principal_map_only(
+    struct chimera_cfg_ctx *ctx,
+    const char             *path,
+    json_t                 *value)
+{
+    if (!json_is_boolean(value)) {
+        chimera_cfg_report(ctx, CHIMERA_CFG_FATAL, path,
+                           "expected a boolean, got %s", chimera_cfg_type_name(value));
+        return CHIMERA_CFG_FATAL;
+    }
+    chimera_server_config_set_nfs_principal_map_only(ctx->server_config,
+                                                     json_is_true(value));
+    return CHIMERA_CFG_OK;
+} /* parse_nfs_principal_map_only */
+
 /* Parse a 36-character UUID string into 16 raw bytes; false if malformed. */
 static bool
 parse_uuid_bytes(
@@ -738,6 +757,7 @@ static const struct chimera_cfg_param nfs_auth_params[] = {
     CHIMERA_CFG_STRING("kerberos_keytab",      chimera_server_config_set_nfs_kerberos_keytab),
     CHIMERA_CFG_U32("kerberos_context_idle_s", chimera_server_config_set_nfs_kerberos_context_idle_s,1,    UINT32_MAX),
     CHIMERA_CFG_U32("kerberos_context_max",    chimera_server_config_set_nfs_kerberos_context_max,   1,    UINT32_MAX),
+    CHIMERA_CFG_CUSTOM("principal_map_only",   parse_nfs_principal_map_only),
     CHIMERA_CFG_END
 };
 

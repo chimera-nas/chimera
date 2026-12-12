@@ -249,6 +249,44 @@ test_strict_booleans(void)
     return 0;
 } /* test_strict_booleans */
 
+/* principal_map_only decides who may be root, so anything but a boolean stops
+ * the daemon rather than leaving name lookup in place. */
+static int
+test_principal_map_only(void)
+{
+    static const char *const      values[] = { "\"true\"", "1", "null" };
+    static const char *const      types[]  = { "a string", "an integer", "null" };
+    struct chimera_server_config *config   = chimera_server_config_init();
+    json_t                       *doc;
+    char                          text[256], want[256];
+
+    CHECK(chimera_server_config_get_nfs_principal_map_only(config) == 0);
+    CHECK(apply("{\"server\":{\"protocols\":{\"nfs\":{\"auth\":"
+                "{\"principal_map_only\":true}}}}}", config, &doc) == 0);
+    EXPECT_OK();
+    CHECK(chimera_server_config_get_nfs_principal_map_only(config) == 1);
+    json_decref(doc);
+    CHECK(apply("{\"server\":{\"protocols\":{\"nfs\":{\"auth\":"
+                "{\"principal_map_only\":false}}}}}", config, &doc) == 0);
+    CHECK(chimera_server_config_get_nfs_principal_map_only(config) == 0);
+    json_decref(doc);
+
+    for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        snprintf(text, sizeof(text), "{\"server\":{\"protocols\":{\"nfs\":{\"auth\":"
+                 "{\"principal_map_only\":%s}}}}}", values[i]);
+        snprintf(want, sizeof(want), "config: server.protocols.nfs.auth.principal_map_only: "
+                 "expected a boolean, got %s", types[i]);
+        CHECK(apply(text, config, &doc) == 1);
+        EXPECT_FATAL();
+        CHECK(has_message(want));
+        CHECK(chimera_server_config_get_nfs_principal_map_only(config) == 0);
+        json_decref(doc);
+    }
+
+    free(config);
+    return 0;
+} /* test_principal_map_only */
+
 static int
 test_validate_only_server_rows(void)
 {
@@ -854,6 +892,7 @@ main(void)
     failed |= test_unknown_under_protocols_fatal();
     failed |= test_removed_top_level_sections();
     failed |= test_strict_booleans();
+    failed |= test_principal_map_only();
     failed |= test_validate_only_server_rows();
     failed |= test_export_params();
     failed |= test_max_exports();

@@ -19,6 +19,7 @@
 
 #include "evpl/evpl.h"          /* struct evpl_iovec, for verify_mic_iov */
 #include "nfs_gss.h"
+#include "nfs.h"
 #include "server/server.h"
 #include "nfs_internal.h"
 #include "vfs/sdk/vfs_cred.h"
@@ -499,6 +500,7 @@ chimera_nfs_gss_init(const char *keytab)
 void
 chimera_nfs_gss_map_principal(
     const char              *principal,
+    const char              *acceptor,
     struct chimera_vfs_cred *cred)
 {
     char           user[256];
@@ -509,6 +511,23 @@ chimera_nfs_gss_map_principal(
     char           buf[4096];
 
     if (!principal || !principal[0]) {
+        chimera_vfs_cred_init_anonymous(cred, CHIMERA_VFS_ANON_UID,
+                                        CHIMERA_VFS_ANON_GID);
+        return;
+    }
+
+    /* The runtime map: an entry for this acceptor, then one for any. */
+    if (chimera_nfs_principal_map_lookup(acceptor, principal, cred)) {
+        return;
+    }
+    if (acceptor && acceptor[0] &&
+        chimera_nfs_principal_map_lookup("", principal, cred)) {
+        return;
+    }
+
+    /* Map-only: no realm strip, no static map, no service-principal rule, no
+     * password database.  uid 0 can only have come from an entry above. */
+    if (chimera_nfs_principal_map_get_only()) {
         chimera_vfs_cred_init_anonymous(cred, CHIMERA_VFS_ANON_UID,
                                         CHIMERA_VFS_ANON_GID);
         return;

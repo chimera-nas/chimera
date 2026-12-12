@@ -63,6 +63,7 @@ struct ctl_env_opts {
     int         s3_enabled;
     int         metrics_enabled; /* stand up the scrape endpoint */
     int         max_exports;     /* server.protocols.nfs.max_exports; 0 = default */
+    int         principal_map_only; /* server.protocols.nfs.auth key */
     const char *state_dir;       /* NULL = a fresh mkdtemp */
 };
 
@@ -142,6 +143,9 @@ ctl_env_open(
         chimera_server_config_set_nfs_max_exports(config,
                                                   env->opts.max_exports);
     }
+
+    chimera_server_config_set_nfs_principal_map_only(
+        config, env->opts.principal_map_only);
 
     env->server = chimera_server_init(config, env->registry);
     chimera_server_start(env->server);
