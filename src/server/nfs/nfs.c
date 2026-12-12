@@ -25,6 +25,7 @@
 #include "server/server.h"
 #include "vfs/vfs.h"
 #include "vfs/vfs_mount_table.h"
+#include "vfs/vfs_claim.h"
 #include "evpl/evpl_rpc2.h"
 #include "evpl/evpl_rpc2_gss.h"
 #include "nfs_gss.h"
@@ -701,6 +702,8 @@ nfs_server_init(
     nfs_clientid_metrics_init(shared);
     shared->clientid_metrics_update = nfs_clientid_metrics_update;
     nfs_state_table_init(&shared->nfs4_state_table, shared->node_id);
+    shared->nfs4_state_table.claim_session_end = nfs4_claim_session_end;
+    shared->nfs4_state_table.claim_session_ctx = &shared->nfs4_shared_clients;
     nfs_layout_table_init(&shared->nfs4_layout_table);
     nfs3_drc_init(&shared->nfs3_drc, CHIMERA_KV_TYPE_NFS3_REPLY);
     nfs4_v40_drc_init(&shared->v40_drc);
@@ -737,6 +740,13 @@ nfs_server_init(
     /* A held NFSv3 retransmit may wait out an NFSv4 delegation recall, which
      * lasts up to a lease (nfs3_drc.c). */
     nfs3_drc_set_lease_time(&shared->nfs3_drc, shared->nfs_lease_time_s);
+
+    /* A backend that keeps range claims for a client across a server restart
+     * keeps them for the grace period, no longer. */
+    if (shared->vfs && shared->vfs->vfs_state) {
+        chimera_vfs_claim_set_session_keep_ms(shared->vfs->vfs_state,
+                                              (uint32_t) shared->nfs_grace_time_s * 1000);
+    }
 
     /* Server-reboot recovery / grace window.  Records the VFS, lease and
      * grace times for the cold-start load, which nfs_server_start runs

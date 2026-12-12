@@ -28,7 +28,7 @@ struct chimera_vfs_request;
  * chimera_vfs_register() refuses a module built against a different
  * version, so a stale out-of-tree binary fails loudly at load time
  * instead of corrupting memory. */
-#define CHIMERA_VFS_SDK_VERSION            7
+#define CHIMERA_VFS_SDK_VERSION            8
 
 /* If set, module requires open handles for path operations
  * such as mkdir, remove, open_at, etc.  Equivalent to POSIX open
@@ -387,6 +387,19 @@ struct chimera_vfs_handle_state {
  * AGGREGATE only -- from whatever context it likes (the core marshals). */
 #define CHIMERA_VFS_CAP_CLAIM_AGGREGATE       (1U << 26)
 #define CHIMERA_VFS_CAP_CLAIM_RANGE           (1U << 8)
+
+/* If set (together with CHIMERA_VFS_CAP_CLAIM_RANGE), the module keeps
+ * byte-range claims per claim session.  Every range CLAIM_ACQUIRE then
+ * carries, in the claim_acquire payload, the claim session id (non-zero for
+ * a protocol client that has one), a keep time in milliseconds, and the
+ * CHIMERA_VFS_CLAIM_RECLAIM flag when the claim re-establishes one held
+ * before a restart.  The module is told through CHIMERA_VFS_OP_CLAIM_SESSION_END
+ * when a claim session ends.  When the server shuts down cleanly chimera does
+ * not release the claims of a claim session and does not call the module: it
+ * drops its own records and leaves the module's, so the module can keep them
+ * for the client to reclaim after the restart.  Bit 33: bit 32 is
+ * ACL_WINDOWS. */
+#define CHIMERA_VFS_CAP_CLAIM_SESSION         (1ULL << 33)
 
 /* If set, the module can natively answer a sparse READ_PLUS (RFC 7862 15.10):
  * given an offset it classifies the leading byte-run as DATA or HOLE from its

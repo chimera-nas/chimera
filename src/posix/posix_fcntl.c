@@ -345,7 +345,15 @@ chimera_posix_fcntl(
         /* No local conflict.  Ask the backend, if it arbitrates ranges, so
          * holders outside this process are seen; otherwise the local core
          * is the whole answer and the range is free. */
-        if (chimera_posix_lock_claim_test(posix, handle, &probe, &conf)) {
+        int probe_rc = chimera_posix_lock_claim_test(posix, handle, &probe, &conf);
+
+        if (probe_rc < 0) {
+            chimera_posix_fd_release(entry, 0);
+            errno = -probe_rc;
+            return -1;
+        }
+
+        if (probe_rc > 0) {
             fl->l_type   = (conf.used & CHIMERA_CLAIM_LW) ? F_WRLCK : F_RDLCK;
             fl->l_whence = SEEK_SET;
             fl->l_start  = (chimera_off_t) conf.offset;

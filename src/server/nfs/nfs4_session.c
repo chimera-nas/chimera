@@ -1732,6 +1732,12 @@ nfs4_client_confirm(
 
     c->nfs4_client_confirmed = 1;
 
+    if (c->unified) {
+        /* CREATE_SESSION is the 4.1+ confirmation, so the client's recovery
+         * record is refreshed from here on, as for SETCLIENTID_CONFIRM. */
+        c->unified->confirmed = 1;
+    }
+
     if (c->nfs4_client_supersedes_id) {
         uint64_t oldid = c->nfs4_client_supersedes_id;
 
@@ -2185,6 +2191,9 @@ nfs4_destroy_session(
      * dropped their refs. */
 } /* nfs4_destroy_session */
 
+/* Destroy the unified client of every record in the table, synchronously.
+ * This is the server-shutdown teardown: the range claims of a claim session
+ * are kept in the VFS backend. */
 void
 nfs4_client_table_destroy_unified(
     struct nfs4_client_table  *table,
@@ -2199,7 +2208,8 @@ nfs4_client_table_destroy_unified(
     HASH_ITER(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id, cur, tmp)
     {
         if (cur->unified) {
-            nfs_client_destroy(cur->unified, state_table, vfs_thread, true);
+            nfs_client_destroy_keep_claims(cur->unified, state_table,
+                                           vfs_thread);
             cur->unified = NULL;
         }
     }
@@ -2207,6 +2217,83 @@ nfs4_client_table_destroy_unified(
     evpl_mutex_unlock(&table->nfs4_ct_lock);
 #endif /* ifndef __clang_analyzer__ */
 } /* nfs4_client_table_destroy_unified */
+
+/* True when another unexpired client record carries the claim session id.
+ * The caller holds table->nfs4_ct_lock. */
+static bool
+nfs4_claim_session_live_locked(
+    struct nfs4_client_table *table,
+    uint64_t                  session_id,
+    const struct nfs_client  *skip)
+{
+    bool                live = false;
+
+#ifndef __clang_analyzer__
+    struct nfs4_client *cur, *tmp;
+
+    HASH_ITER(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id, cur, tmp)
+    {
+        struct nfs_client *c = cur->unified;
+
+        if (!c || c == skip || c->claim_session_id != session_id) {
+            continue;
+        }
+
+        evpl_mutex_lock(&c->lock);
+        live = !c->expired;
+        evpl_mutex_unlock(&c->lock);
+
+        if (live) {
+            break;
+        }
+    }
+#endif /* ifndef __clang_analyzer__ */
+
+    return live;
+} /* nfs4_claim_session_live_locked */
+
+bool
+nfs4_client_table_claim_session_live(
+    struct nfs4_client_table *table,
+    uint64_t                  session_id,
+    const struct nfs_client  *skip)
+{
+    bool live;
+
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+    live = nfs4_claim_session_live_locked(table, session_id, skip);
+    evpl_mutex_unlock(&table->nfs4_ct_lock);
+
+    return live;
+} /* nfs4_client_table_claim_session_live */
+
+void
+nfs4_claim_session_end(
+    void                      *ctx,
+    struct chimera_vfs_thread *vfs_thread,
+    struct nfs_client         *client)
+{
+    struct nfs4_client_table *table = ctx;
+
+    if (!vfs_thread || !table) {
+        return;
+    }
+
+    /* The check and the enqueue happen under the table lock.  A client that
+     * reconnects with the same owner and verifier is added to the table
+     * under the same lock, so either the check sees it and the end is
+     * skipped, or its claims are queued behind the end.  Queueing only
+     * appends to the work list, so the lock is not held across the backend. */
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+
+    if (!nfs4_claim_session_live_locked(table, client->claim_session_id,
+                                        client)) {
+        chimera_vfs_claim_backend_session_end(vfs_thread->vfs->vfs_state,
+                                              client->claim_session_id);
+    }
+
+    evpl_mutex_unlock(&table->nfs4_ct_lock);
+} /* nfs4_claim_session_end */
 
 #ifndef NDEBUG
 

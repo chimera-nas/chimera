@@ -50,6 +50,34 @@ set(CHIMERA_TEST_TIER quick)
 add_test(NAME chimera/server/nfs/open_state_lookup COMMAND test_open_state_lookup)
 set(CHIMERA_TEST_TIER extended)
 
+# The state teardown's handling of byte-range claims against a real VFS: a shim
+# module over memfs records the claim releases that reach the backend.  The
+# test binary embeds memfs and exports the shim; ENABLE_EXPORTS lets the VFS
+# find it, as in vfs_claim_session_test.
+add_executable(test_keep_claims test_keep_claims.c)
+target_link_libraries(test_keep_claims chimera_nfs chimera_server chimera_vfs chimera_vfs_memfs_objs chimera_nfs_common chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB})
+target_include_directories(test_keep_claims PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/server/nfs
+    ${NFS_COMMON_INCLUDE_DIR})
+set_target_properties(test_keep_claims PROPERTIES ENABLE_EXPORTS ON)
+add_test(NAME chimera/server/nfs/keep_claims COMMAND test_keep_claims)
+set_tests_properties(chimera/server/nfs/keep_claims PROPERTIES TIMEOUT 60)
+
+# A partial LOCKU against a real VFS: a shim module over memfs logs the range
+# acquires and claim releases that reach the backend, in order, so the test can
+# check that every remainder has a record of its own before the old one is
+# released.  Built like test_keep_claims.
+add_executable(test_locku_split test_locku_split.c)
+target_link_libraries(test_locku_split chimera_nfs chimera_server chimera_vfs chimera_vfs_memfs_objs chimera_nfs_common chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB})
+target_include_directories(test_locku_split PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/server/nfs
+    ${NFS_COMMON_INCLUDE_DIR})
+set_target_properties(test_locku_split PROPERTIES ENABLE_EXPORTS ON)
+add_test(NAME chimera/server/nfs/locku_split COMMAND test_locku_split)
+set_tests_properties(chimera/server/nfs/locku_split PROPERTIES TIMEOUT 60)
+
 # The layout table's recall barrier: batched holder snapshots, overlapping
 # recalls, waiter withdrawal.  The table's symbols are internal to chimera_nfs,
 # so it is compiled in directly and the test supplies the two layout-state

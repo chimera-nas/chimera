@@ -131,7 +131,8 @@ struct chimera_vfs_mount_options {
 #define CHIMERA_VFS_OP_READ_PLUS                44
 #define CHIMERA_VFS_OP_WRITE_SAME               45
 #define CHIMERA_VFS_OP_RENAME_STREAM            46
-#define CHIMERA_VFS_OP_NUM                      47
+#define CHIMERA_VFS_OP_CLAIM_SESSION_END        47
+#define CHIMERA_VFS_OP_NUM                      48
 
 /* chimera_vfs_module.blocking_ops holds one bit per opcode. */
 _Static_assert(CHIMERA_VFS_OP_NUM <= 64,
@@ -258,6 +259,7 @@ _Static_assert(CHIMERA_VFS_OP_NUM <= 64,
 /* RANGE claim flags (claim_acquire.flags) */
 #define CHIMERA_VFS_CLAIM_WAIT                  (1U << 0) /* block until grantable (F_SETLKW) */
 #define CHIMERA_VFS_CLAIM_TEST                  (1U << 1) /* probe only, do not acquire (F_GETLK) */
+#define CHIMERA_VFS_CLAIM_RECLAIM               (1U << 2) /* the claim re-establishes one held before a restart */
 
 /* Readdir flags */
 #define CHIMERA_VFS_READDIR_EMIT_DOT            (1U << 0) /* Emit "." and ".." entries */
@@ -1428,19 +1430,19 @@ struct chimera_vfs_request {
             /* Backend lease acquire (CHIMERA_VFS_OP_CLAIM_ACQUIRE).  Kindless
              * wire: masks + a cluster-meaningful owner, never a protocol
              * construct.  klass selects the claim shape. */
-            uint8_t                    klass;      /* CHIMERA_VFS_CLAIM_KLASS_AGGREGATE
+            uint8_t                         klass; /* CHIMERA_VFS_CLAIM_KLASS_AGGREGATE
                                                     * / CHIMERA_VFS_CLAIM_KLASS_RANGE  */
-            uint8_t                    rev_used;   /* AGGREGATE: revocable use
-                                                    * union (CHIMERA_CLAIM_R|W)  */
-            uint8_t                    bind_deny;  /* AGGREGATE: binding deny
-                                                    * union (R|W|D)              */
-            uint8_t                    exclusive;  /* RANGE only                 */
+            uint8_t                         rev_used; /* AGGREGATE: revocable use
+                                                       * union (CHIMERA_CLAIM_R|W)  */
+            uint8_t                         bind_deny; /* AGGREGATE: binding deny
+                                                        * union (R|W|D)              */
+            uint8_t                         exclusive; /* RANGE only                 */
             /* RANGE only.  CHIMERA_VFS_CLAIM_WAIT: block until grantable
              * (F_SETLKW); the backend may complete asynchronously, and only
              * callers that can wait ask for it.  CHIMERA_VFS_CLAIM_TEST:
              * probe without acquiring (F_GETLK), answered in the r_conflict_*
              * fields. */
-            uint8_t                    flags;
+            uint8_t                         flags;
             /* RANGE only.  SEEK_END is passed through rather than resolved
              * here so the backend resolves EOF atomically with the lock --
              * resolving it locally would reintroduce the fstat TOCTOU.
@@ -1453,43 +1455,58 @@ struct chimera_vfs_request {
              * The two disagree about 0 precisely because one is POSIX's
              * vocabulary and the other is the core's; a backend translating
              * between them must key on whence. */
-            int32_t                    whence;
-            uint64_t                   offset;     /* RANGE only                 */
-            uint64_t                   length;     /* RANGE only; UINT64_MAX =
-                                                    * to-EOF, 0 = zero-byte      */
-            struct chimera_claim_owner owner;      /* AGGREGATE: the node owner;
+            int32_t                         whence;
+            uint64_t                        offset; /* RANGE only                 */
+            uint64_t                        length; /* RANGE only; UINT64_MAX =
+                                                     * to-EOF, 0 = zero-byte      */
+            struct chimera_claim_owner      owner; /* AGGREGATE: the node owner;
                                                     *  RANGE: the lock's cluster-
                                                     *  stable owner identity      */
-            uint64_t                   prev_token; /* AGGREGATE escalate: the
-                                                    * currently held token (0 =
-                                                    * fresh); the backend
-                                                    * replaces it atomically     */
+            uint64_t                        prev_token; /* AGGREGATE escalate: the
+                                                         * currently held token (0 =
+                                                         * fresh); the backend
+                                                         * replaces it atomically     */
             /* Recall path, captured at grant: the backend invokes recall_cb
             * (any thread) to demand the token back down to `retain`; the
             * node's eventual LEASE_RELEASE with that token is the ack.  The
             * core marshals internally; backends store the pair verbatim. */
-            void                       ( *recall_cb )(
+            void                            ( *recall_cb )(
                 void          *recall_arg,
                 const uint8_t *fh,
                 uint8_t        fh_len,
                 uint64_t       fh_hash,
                 uint64_t       token,
                 uint8_t        retain);
-            void                      *recall_arg;
-            uint64_t                   r_token;    /* backend-opaque, 0 = none  */
-            uint8_t                    r_granted;  /* AGGREGATE: granted subset
-                                                    *  of rev_used (deny bits are
-                                                    *  all-or-nothing with the
-                                                    *  grant); RANGE: nonzero =
-                                                    *  granted (all-or-nothing)  */
+            void                           *recall_arg;
+            /* RANGE, CHIMERA_VFS_CAP_CLAIM_SESSION modules only (zero for any
+             * other).  The claim session of the client taking the lock, and
+             * how long, in milliseconds, the module should keep the claim if
+             * the server goes away without releasing it. */
+            uint64_t                        session_id;
+            uint32_t                        keep_ms;
+            /* RANGE only.  The open handle the caller already holds for this
+             * file, or NULL.  Valid until the request completes; the module
+             * must not keep it.  A module that needs a handle and gets NULL
+             * opens the file itself. */
+            struct chimera_vfs_open_handle *open_hint;
+            uint64_t                        r_token; /* backend-opaque, 0 = none  */
+            uint8_t                         r_granted; /* AGGREGATE: granted subset
+                                                        *  of rev_used (deny bits are
+                                                        *  all-or-nothing with the
+                                                        *  grant); RANGE: nonzero =
+                                                        *  granted (all-or-nothing)  */
             /* RANGE refusal detail: who holds the conflicting range, so
              * F_GETLK can describe it.  Filled on TEST, and on a refused
              * acquire when the backend knows; r_conflict_type
-             * CHIMERA_VFS_LOCK_UNLOCK means "no conflict". */
-            uint8_t                    r_conflict_type;
-            uint64_t                   r_conflict_offset;
-            uint64_t                   r_conflict_length;
-            uint32_t                   r_conflict_pid;
+             * CHIMERA_VFS_LOCK_UNLOCK means "no conflict".
+             * A RANGE acquire may instead complete with CHIMERA_VFS_ERETRY
+             * (no decision yet): the claim is denied with the retry flag set,
+             * a blocking acquire is not requeued, and the protocol layer
+             * decides when to ask again. */
+            uint8_t                         r_conflict_type;
+            uint64_t                        r_conflict_offset;
+            uint64_t                        r_conflict_length;
+            uint32_t                        r_conflict_pid;
         } claim_acquire;
 
         struct {
@@ -1514,6 +1531,22 @@ struct chimera_vfs_request {
             uint64_t                   length;
             struct chimera_claim_owner owner;
         } claim_release;
+
+        struct {
+            /* Backend claim session end (CHIMERA_VFS_OP_CLAIM_SESSION_END),
+             * sent only to modules with CHIMERA_VFS_CAP_CLAIM_SESSION.  A
+             * CLAIM_RELEASE for the session can still arrive after this op
+             * and must be tolerated: the core dispatches the session end in
+             * queue order behind the releases already queued, but it does
+             * not wait for those to complete, and a release can reach the
+             * module late (a synchronous flush, several delegation
+             * threads, or a module that lists CLAIM_RELEASE but not this
+             * opcode in its blocking ops).  Ending a session the module
+             * does not know is a success.  The claim session named here
+             * has ended while the server keeps running: every range claim
+             * the module holds for it may be dropped. */
+            uint64_t session_id;
+        } claim_session_end;
 
         struct {
             struct chimera_vfs_open_handle *handle;

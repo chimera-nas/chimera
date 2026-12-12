@@ -112,38 +112,9 @@ chimera_nfs4_lock_finish(
 /* A downgrade leaves the remainder exclusive, but the backend record of the
  * old grant still names all of it, so the shared range keeps denying other
  * nodes' READ.  Each exclusive remainder therefore gets a backend record of
- * its own first, and the old records are released once every one of them is
- * confirmed.  The LOCK reply waits for that, so no byte is ever left without
- * a backend record. */
-struct nfs4_regrant {
-    struct nfs_request       *req;
-    struct chimera_vfs_state *vfs_state;
-    struct nfs4_range_lease  *rl;
-    /* Exclusive remainders that need a backend record of their own. */
-    struct nfs4_range_lease **piece;
-    int                       n_piece;
-    /* Backend records of the exclusive grants the downgrade partly covered. */
-    uint64_t                 *retire;
-    int                       n_retire;
-    /* Projections still in flight, plus a guard held while they start. */
-    int                       pending;
-};
-
-static bool
-chimera_nfs4_regrant_retire(
-    struct nfs4_regrant *g,
-    uint64_t             token)
-{
-    uint64_t *grown = realloc(g->retire,
-                              ((size_t) g->n_retire + 1) * sizeof(*grown));
-
-    if (!grown) {
-        return false;
-    }
-    grown[g->n_retire++] = token;
-    g->retire            = grown;
-    return true;
-} /* chimera_nfs4_regrant_retire */
+ * its own first (nfs4_regrant_start), and the old records are released once
+ * every one of them is confirmed.  The LOCK reply waits for that, so no byte
+ * is ever left without a backend record. */
 
 /*
  * POSIX replace (RFC 7530 section 9.3, and the fcntl semantics that
@@ -160,7 +131,7 @@ chimera_nfs4_regrant_retire(
  * with chimera_vfs_claim_range_replace, the new claim excepted.  The core
  * does it in one step under file->lock, so no waiter can slip into the bytes
  * between the old coverage going and its remainders standing.  The remainders
- * then get their own backend records in place (chimera_nfs4_regrant_start), so
+ * then get their own backend records in place (nfs4_regrant_start), so
  * no waiter can take their bytes while those records are confirmed either.
  *
  * A (lock-owner, file) pair has one lock stateid in every minor version
@@ -260,18 +231,8 @@ chimera_nfs4_lock_replace_coverage(
      * regrant.  Without its arrays the carve falls back to carrying every
      * record, which holds more than asked but never less. */
     if (!(rl->claim.used & CHIMERA_CLAIM_LW)) {
-        g = calloc(1, sizeof(*g));
-        if (g) {
-            g->piece = calloc((size_t) n_spare, sizeof(*g->piece));
-            if (g->piece) {
-                g->req       = req;
-                g->vfs_state = vfs_state;
-                g->rl        = rl;
-            } else {
-                free(g);
-                g = NULL;
-            }
-        }
+        g = nfs4_regrant_new(req->thread->vfs_thread, vfs_state, lock_state,
+                             rl, n_spare);
     }
 
     /* A hit the new range partly covers leaves a remainder, which the core
@@ -292,7 +253,7 @@ chimera_nfs4_lock_replace_coverage(
             uint64_t token = chimera_vfs_claim_backend_take_token(
                 e->file_state, &e->claim);
 
-            if (token && !chimera_nfs4_regrant_retire(g, token)) {
+            if (token && !nfs4_regrant_retire(g, token)) {
                 nfs4_range_lease_adopt(vfs_state, rl, token);
             }
             nfs4_range_lease_carry(vfs_state, rl, e, false);
@@ -304,8 +265,7 @@ chimera_nfs4_lock_replace_coverage(
     /* No backend record was retired: the old coverage held none to keep, so
      * the remainders need none either, and a regrant would only churn them. */
     if (g && g->n_retire == 0) {
-        free(g->piece);
-        free(g);
+        nfs4_regrant_free(g);
         g = NULL;
     }
 
@@ -354,9 +314,7 @@ chimera_nfs4_lock_replace_coverage(
         for (i = 0; i < g->n_retire; i++) {
             nfs4_range_lease_adopt(vfs_state, rl, g->retire[i]);
         }
-        free(g->piece);
-        free(g->retire);
-        free(g);
+        nfs4_regrant_free(g);
         return NULL;
     }
     return g;
@@ -465,117 +423,29 @@ chimera_nfs4_lock_granted(
     chimera_nfs4_lock_finish(req, NFS4_OK);
 } /* chimera_nfs4_lock_granted */
 
-/* Last projection of a downgrade is in: drop the old records (or keep them
- * when a remainder was refused), then reply. */
-static void
-chimera_nfs4_regrant_finish(struct nfs4_regrant *g)
-{
-    struct nfs_request       *req        = g->req;
-    struct nfs_lock_state    *lock_state = req->nfs_state_ref;
-    struct nfs4_range_lease  *rl         = g->rl;
-    struct chimera_vfs_state *vfs_state  = g->vfs_state;
-    bool                      failed     = false;
-    int                       i;
-
-    for (i = 0; i < g->n_piece; i++) {
-        struct nfs4_range_lease  *p = g->piece[i];
-        struct nfs4_range_lease **pp;
-
-        p->regrant = NULL;
-        if (!p->regrant_failed) {
-            continue;
-        }
-
-        /* A refused remainder is no longer held here; its bytes stay covered
-         * by the old record, which is kept below. */
-        failed = true;
-        for (pp = &lock_state->range_leases; *pp; pp = &(*pp)->next) {
-            if (*pp == p) {
-                *pp = p->next;
-                break;
-            }
-        }
-        /* Its claim was released when the regrant started and the acquire
-         * did not insert it again, so only the file reference and the
-         * lease itself go. */
-        chimera_vfs_state_put(vfs_state, p->file_state);
-        free(p);
-    }
-
-    for (i = 0; i < g->n_retire; i++) {
-        if (failed) {
-            nfs4_range_lease_adopt(vfs_state, rl, g->retire[i]);
-        } else {
-            chimera_vfs_claim_backend_release_token(vfs_state, rl->file_state,
-                                                    g->retire[i]);
-        }
-    }
-
-    free(g->piece);
-    free(g->retire);
-    free(g);
-    chimera_nfs4_lock_granted(req, rl);
-} /* chimera_nfs4_regrant_finish */
-
+/* Last projection of a downgrade is in, on any thread.  The reply belongs to
+ * the request's thread. */
 static void
 chimera_nfs4_regrant_finish_run(void *arg)
 {
-    chimera_nfs4_regrant_finish(arg);
+    struct nfs4_regrant     *g   = arg;
+    struct nfs_request      *req = g->done_arg;
+    struct nfs4_range_lease *rl  = g->rl;
+
+    /* Drops the old records, or keeps them when a remainder was refused. */
+    nfs4_regrant_finish(g, NULL);
+    chimera_nfs4_lock_granted(req, rl);
 } /* chimera_nfs4_regrant_finish_run */
 
 static void
-chimera_nfs4_regrant_settle(struct nfs4_regrant *g)
+chimera_nfs4_regrant_done(
+    struct nfs4_regrant *g,
+    void                *arg)
 {
-    /* The last piece to answer may be on any thread; the reply belongs to the
-     * request's thread. */
-    if (chimera_atomic_sub_fetch(&g->pending, 1, CHIMERA_MEMORY_ACQ_REL) == 0) {
-        nfs4_thread_run(g->req->thread, chimera_nfs4_regrant_finish_run, g);
-    }
-} /* chimera_nfs4_regrant_settle */
+    struct nfs_request *req = arg;
 
-static void
-chimera_nfs4_regrant_cb(
-    enum chimera_vfs_claim_result            result,
-    struct chimera_vfs_claim                *granted,
-    const struct chimera_vfs_claim_conflict *conflict,
-    void                                    *private_data)
-{
-    struct nfs4_range_lease *p = private_data;
-    struct nfs4_regrant     *g = p->regrant;
-
-    (void) granted;
-    (void) conflict;
-
-    if (result != CHIMERA_CLAIM_GRANTED) {
-        p->regrant_failed = true;
-    }
-    /* p may be freed by the settle that completes the regrant: do not touch
-     * it afterwards. */
-    chimera_nfs4_regrant_settle(g);
-} /* chimera_nfs4_regrant_cb */
-
-/* Give every exclusive remainder its own backend record.  Each one is
- * confirmed in place: it stays in the core, so no waiter can take its bytes
- * while the backend answers.  The old records stay held until the last one
- * answers. */
-static void
-chimera_nfs4_regrant_start(struct nfs4_regrant *g)
-{
-    struct chimera_vfs_thread *thread = g->req->thread->vfs_thread;
-    int                        i;
-
-    g->pending = g->n_piece + 1;
-    for (i = 0; i < g->n_piece; i++) {
-        struct nfs4_range_lease *p = g->piece[i];
-
-        p->regrant = g;
-        chimera_vfs_claim_project_held(thread, g->vfs_state, p->file_state,
-                                       &p->claim, &p->ticket,
-                                       chimera_nfs4_regrant_cb, p);
-    }
-    chimera_nfs4_regrant_settle(g);
-} /* chimera_nfs4_regrant_start */
-
+    nfs4_thread_run(req->thread, chimera_nfs4_regrant_finish_run, g);
+} /* chimera_nfs4_regrant_done */
 
 /* The claim answer may come from any thread, but the reply is sent on the
 * request's own evpl.  The answer is copied and run on the home thread. */
@@ -607,14 +477,17 @@ chimera_nfs4_lock_complete_run(
 
         if (g) {
             /* The reply waits for the remainders' own records. */
-            chimera_nfs4_regrant_start(g);
+            g->done     = chimera_nfs4_regrant_done;
+            g->done_arg = req;
+            nfs4_regrant_start(g);
         } else {
             chimera_nfs4_lock_granted(req, rl);
         }
         return;
     }
 
-    /* DENIED (or wait=false BREAKING): discard the half-built range claim. */
+    /* DENIED, DELAY (retry) or wait=false BREAKING: discard the half-built
+     * range claim. */
     chimera_vfs_state_put(vfs_state, rl->file_state);
     free(rl);
 
@@ -632,22 +505,26 @@ chimera_nfs4_lock_complete_run(
                                 table, req->thread->vfs_thread);
     req->nfs_state_ref = NULL;
 
-    res->status        = NFS4ERR_DENIED;
-    res->denied.offset = conflict ? conflict->offset : 0;
-    /* conflict->length already uses UINT64_MAX for a to-EOF holder. */
-    res->denied.length = conflict ? conflict->length : UINT64_MAX;
-    /* WRITE_LT iff the holder writes: a write delegation (CW) must report
-     * WRITE_LT though it holds no LW. */
-    res->denied.locktype = (conflict &&
-                            (conflict->used & (CHIMERA_CLAIM_W |
-                                               CHIMERA_CLAIM_CW |
-                                               CHIMERA_CLAIM_LW))) ?
-        WRITE_LT : READ_LT;
-    /* Name the conflicting holder (RFC 7530 §16.10.5): clientid directly,
-     * owner byte-string reconstructed from the claim's owner hash. */
-    nfs4_fill_denied_owner(&req->thread->shared->nfs4_shared_clients,
-                           conflict, &res->denied.owner,
-                           req->encoding->dbuf);
+    res->status = chimera_nfs4_claim_denied_status(conflict);
+
+    /* DELAY carries no holder: nobody holds the range. */
+    if (res->status == NFS4ERR_DENIED) {
+        res->denied.offset = conflict ? conflict->offset : 0;
+        /* conflict->length already uses UINT64_MAX for a to-EOF holder. */
+        res->denied.length = conflict ? conflict->length : UINT64_MAX;
+        /* WRITE_LT iff the holder writes: a write delegation (CW) must
+         * report WRITE_LT though it holds no LW. */
+        res->denied.locktype = (conflict &&
+                                (conflict->used & (CHIMERA_CLAIM_W |
+                                                   CHIMERA_CLAIM_CW |
+                                                   CHIMERA_CLAIM_LW))) ?
+            WRITE_LT : READ_LT;
+        /* Name the conflicting holder (RFC 7530 §16.10.5): clientid directly,
+         * owner byte-string reconstructed from the claim's owner hash. */
+        nfs4_fill_denied_owner(&req->thread->shared->nfs4_shared_clients,
+                               conflict, &res->denied.owner,
+                               req->encoding->dbuf);
+    }
     chimera_nfs4_lock_finish(req, res->status);
 } /* chimera_nfs4_lock_complete_run */
 
@@ -1219,6 +1096,9 @@ chimera_nfs4_lock(
         owner.owner_lo   = XXH3_64bits(lock_state->lock_owner->owner,
                                        lock_state->lock_owner->owner_len);
         owner.owner_hi = 0;
+        nfs_claim_owner_set_session(&owner,
+                                    lock_state->lock_owner->client->claim_session_id,
+                                    args->reclaim != 0);
 
         /* NFSv4 and the claim core share UINT64_MAX as the to-EOF sentinel,
          * so the wire length is stored unchanged. */
@@ -1234,10 +1114,16 @@ chimera_nfs4_lock(
         rl->claim.revoked_cb  = nfs_client_lease_revoked_cb;
         rl->claim.cb_private  = lock_state->lock_owner->client;
 
+        /* The open the lock came in on, for a backend that locks through an
+         * open.  The lock state holds its own reference on the handle and the
+         * request holds the lock state, so it outlives the acquire.  A reclaim
+         * LOCK carries an open stateid too, so it has one as well. */
+        rl->claim.open_hint = handle;
+
         /* Pin the lock_state until chimera_nfs4_lock_granted or the DENIED
-         * path drops it, so a FREE_STATEID cannot destroy it while this
-         * LOCK's claim is in flight: the Linux client reuses a lock-owner as
-         * soon as it frees its stateid, and under nconnect that FREE can land
+         * or DELAY path drops it, so a FREE_STATEID cannot destroy it while
+         * this LOCK's claim is in flight: the Linux client reuses a lock-owner
+         * as soon as it frees its stateid, and under nconnect that FREE can land
          * after this LOCK re-established the same stateid.  The pin also
          * keeps a second LOCK on this state from carving range_leases while
          * this one's carve and regrant are running.  A failed pin means
