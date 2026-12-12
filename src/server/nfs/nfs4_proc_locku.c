@@ -16,8 +16,13 @@
 
 /* LOCKU replies only once the backend has dropped every RANGE record the
  * unlock released: the reply tells the client the bytes are free, and no
- * other node may still see them held.  The wait is armed before the surgery
- * and disarmed after it, so nothing completes during the surgery.  The last
+ * other node may still see them held.  An unlock that cuts a lock in two
+ * leaves remainders that need backend records of their own before the old
+ * record goes (nfs4_range_unlock), so the pin on the lock state and the
+ * seqid advance both wait for that too.
+ *
+ * The release wait is armed before the surgery and disarmed after the last
+ * old record is queued, so nothing completes during the surgery.  The last
  * release to finish (on any thread) hands the reply back to the request's
  * thread. */
 struct chimera_nfs4_locku_finish {
@@ -31,10 +36,37 @@ struct chimera_nfs4_locku_finish {
 static void
 chimera_nfs4_locku_finish_run(void *arg)
 {
-    struct chimera_nfs4_locku_finish *fin = arg;
-    struct nfs_request               *req = fin->req;
+    struct chimera_nfs4_locku_finish *fin        = arg;
+    struct nfs_request               *req        = fin->req;
+    struct LOCKU4args                *args       = &req->args_compound->argarray[req->index].oplocku;
+    struct LOCKU4res                 *res        = &req->res_compound.resarray[req->index].oplocku;
+    struct nfs_lock_state            *lock_state = fin->lock_state;
+    struct nfs_lock_owner            *lock_owner = lock_state->lock_owner;
+    struct nfs_state_table           *table      = fin->table;
 
-    nfs_state_table_release(fin->table, fin->lock_state, NFS4_SLOT_TYPE_LOCK,
+    /* The pin held since dispatch ends here, after the remainders' records
+     * are confirmed: a LOCK or another LOCKU on this state saw it busy until
+     * now. */
+    nfs_lock_state_locku_end(lock_state);
+
+    lock_state->seqid = nfs4_stateid_seqid_next(lock_state->seqid);
+    nfs4_stateid_encode(&res->lock_stateid, lock_state->seqid,
+                        NFS4_STATEID_TYPE_LOCK,
+                        lock_state->shard, lock_state->slot_idx,
+                        lock_state->generation, table->epoch);
+    res->status = NFS4_OK;
+    chimera_nfs4_set_current_stateid(req, &res->lock_stateid);
+
+    /* RFC 7530 §9.1.7: record cached reply for the lock_owner. */
+    if (req->minorversion == 0 && lock_owner) {
+        evpl_mutex_lock(&lock_owner->lock);
+        lock_owner->seqid = args->seqid;
+        nfs4_replay_record(&lock_owner->replay, args->seqid, OP_LOCKU,
+                           NFS4_OK, &res->lock_stateid);
+        evpl_mutex_unlock(&lock_owner->lock);
+    }
+
+    nfs_state_table_release(table, lock_state, NFS4_SLOT_TYPE_LOCK,
                             fin->thread->vfs_thread);
     req->nfs_state_ref = NULL;
     free(fin);
@@ -48,6 +80,28 @@ chimera_nfs4_locku_wait_done(void *private_data)
 
     nfs4_thread_run(fin->thread, chimera_nfs4_locku_finish_run, fin);
 } /* chimera_nfs4_locku_wait_done */
+
+/* Every remainder of the cut has answered.  Release the old records and let
+ * the wait run down. */
+static void
+chimera_nfs4_locku_regrant_run(void *arg)
+{
+    struct nfs4_regrant              *g   = arg;
+    struct chimera_nfs4_locku_finish *fin = g->done_arg;
+
+    nfs4_regrant_finish(g, &fin->wait);
+    chimera_vfs_release_wait_disarm(&fin->wait);
+} /* chimera_nfs4_locku_regrant_run */
+
+static void
+chimera_nfs4_locku_regrant_done(
+    struct nfs4_regrant *g,
+    void                *arg)
+{
+    struct chimera_nfs4_locku_finish *fin = arg;
+
+    nfs4_thread_run(fin->thread, chimera_nfs4_locku_regrant_run, g);
+} /* chimera_nfs4_locku_regrant_done */
 
 void
 chimera_nfs4_locku(
@@ -65,9 +119,8 @@ chimera_nfs4_locku(
     uint8_t                           state_type;
     struct nfs_lock_state            *lock_state;
     struct nfs_lock_owner            *lock_owner;
-    struct nfs4_range_lease          *rl, *match;
     struct chimera_nfs4_locku_finish *fin;
-    uint64_t                          vfs_length;
+    struct nfs4_regrant              *g;
     nfsstat4                          status;
 
     /* RFC 7530 §16.12.3: current filehandle must be set */
@@ -173,121 +226,26 @@ chimera_nfs4_locku(
     fin->lock_state = lock_state;
     chimera_vfs_release_wait_arm(&fin->wait, chimera_nfs4_locku_wait_done, fin);
 
-    /* NFSv4 and the VFS range layer share UINT64_MAX as the to-EOF sentinel. */
-    vfs_length = args->length;
-
     /* RFC 7530 §16.12.4 / POSIX: remove the unlocked region [u_start, u_end)
      * from every interval of this lock-owner that it overlaps, splitting an
      * interval into its left and/or right remainders as needed.  Unlocking a
-     * region that holds no lock is a successful no-op (LOCKU always succeeds). */
-    {
-        uint64_t                  u_start = args->offset;
-        uint64_t                  u_end   =
-            (args->offset + vfs_length < args->offset)
-            ? UINT64_MAX : args->offset + vfs_length;
-        struct nfs4_range_lease  *hits = NULL;
-        struct nfs4_range_lease **pp   = &lock_state->range_leases;
+     * region that holds no lock is a successful no-op (LOCKU always succeeds).
+     * NFSv4 and the VFS range layer share UINT64_MAX as the to-EOF sentinel. */
+    g = nfs4_range_unlock(thread->vfs_thread, vfs_state, lock_state,
+                          args->offset,
+                          (args->offset + args->length < args->offset)
+                          ? UINT64_MAX : args->offset + args->length,
+                          &fin->wait);
 
-        /* Detach all intervals overlapping the unlock range. */
-        while (*pp) {
-            rl = *pp;
-            uint64_t e_start = rl->claim.offset;
-            uint64_t e_end   =
-                (rl->claim.offset + rl->claim.length < rl->claim.offset)
-                ? UINT64_MAX : rl->claim.offset + rl->claim.length;
-
-            if (e_end <= u_start || u_end <= e_start) {
-                pp = &rl->next;
-                continue;
-            }
-            *pp      = rl->next;
-            rl->next = hits;
-            hits     = rl;
-        }
-
-        /* Re-insert the non-unlocked remainder(s) of each detached interval.
-         * Release+reacquire surgery with the result ignored (a later step
-         * moves this to chimera_vfs_claim_range_replace). */
-        while (hits) {
-            uint64_t                       e_start = hits->claim.offset;
-            uint64_t                       e_end   =
-                (hits->claim.offset + hits->claim.length < hits->claim.offset)
-                ? UINT64_MAX : hits->claim.offset + hits->claim.length;
-            bool                           exclusive =
-                (hits->claim.used & CHIMERA_CLAIM_LW) != 0;
-            struct chimera_claim_owner     owner      = hits->claim.owner;
-            void                          *cb_private = hits->claim.cb_private;
-            struct chimera_vfs_file_state *fs         = hits->file_state;
-            bool                           reused     = false;
-
-            match = hits;
-            hits  = hits->next;
-
-            (void) chimera_vfs_claim_release_ranged_wait(vfs_state, fs,
-                                                         &match->claim,
-                                                         &fin->wait);
-            /* The records this lease carried hold bytes of grants it was
-             * built from; the unlock ends them with it. */
-            nfs4_range_lease_drop_carried_wait(vfs_state, match, &fin->wait);
-
-            if (e_start < u_start) {
-                /* Left remainder [e_start, u_start): reuse this entry. */
-                match->claim.offset = e_start;
-                match->claim.length = u_start - e_start;
-                chimera_vfs_claim_try_acquire(vfs_state, fs, &match->claim,
-                                              NULL);
-                match->next              = lock_state->range_leases;
-                lock_state->range_leases = match;
-                reused                   = true;
-            }
-            if (e_end > u_end) {
-                if (!reused) {
-                    /* Right remainder [u_end, e_end): reuse this entry. */
-                    match->claim.offset = u_end;
-                    match->claim.length = (e_end == UINT64_MAX) ? UINT64_MAX :
-                        e_end - u_end;
-                    chimera_vfs_claim_try_acquire(vfs_state, fs, &match->claim,
-                                                  NULL);
-                    match->next              = lock_state->range_leases;
-                    lock_state->range_leases = match;
-                    reused                   = true;
-                } else {
-                    /* Both remainders: the right one needs its own entry and a
-                     * fresh file_state reference. */
-                    struct chimera_vfs_file_state *fs2 =
-                        chimera_vfs_state_get(vfs_state, fs->fh, fs->fh_len,
-                                              fs->fh_hash, true);
-                    if (fs2) {
-                        nfs4_range_lease_insert(vfs_state, lock_state, fs2,
-                                                &owner, exclusive, u_end, e_end,
-                                                cb_private);
-                    }
-                }
-            }
-            if (!reused) {
-                /* Interval fully covered by the unlock: drop it. */
-                chimera_vfs_state_put(vfs_state, fs);
-                free(match);
-            }
-        }
-    }
-    nfs_lock_state_locku_end(lock_state);
-
-    lock_state->seqid = nfs4_stateid_seqid_next(lock_state->seqid);
-    nfs4_stateid_encode(&res->lock_stateid, lock_state->seqid,
-                        NFS4_STATEID_TYPE_LOCK,
-                        lock_state->shard, lock_state->slot_idx,
-                        lock_state->generation, table->epoch);
-    res->status = NFS4_OK;
-    chimera_nfs4_set_current_stateid(req, &res->lock_stateid);
-
-    /* RFC 7530 §9.1.7: record cached reply for the lock_owner. */
-    if (is_v40 && lock_owner) {
-        evpl_mutex_lock(&lock_owner->lock);
-        lock_owner->seqid = args->seqid;
-        nfs4_replay_record(&lock_owner->replay, args->seqid, OP_LOCKU,
-                           NFS4_OK, &res->lock_stateid);
-        evpl_mutex_unlock(&lock_owner->lock);
+    if (g) {
+        /* The cut left remainders that need records of their own.  The wait
+         * stays armed until the old records are released, and the reply, the
+         * seqid and the pin follow it; nothing here touches req after the
+         * start. */
+        g->done     = chimera_nfs4_locku_regrant_done;
+        g->done_arg = fin;
+        nfs4_regrant_start(g);
+        return;
     }
 
     /* The compound completes in chimera_nfs4_locku_finish_run, after the

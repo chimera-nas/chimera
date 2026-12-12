@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <xxhash.h>
 
 #include "nfs4_state.h"
 #include "nfs4_callback.h"
@@ -14,6 +15,7 @@
 #include "nfs4_cb.h"
 #include "nfs_internal.h"
 #include "vfs/vfs_release.h"
+#include "common/atomic.h"
 
 #define NFS4_SHARD_INITIAL_CAPACITY 64
 
@@ -139,6 +141,9 @@ nfs_state_table_init(
 
     table->epoch = ((uint32_t) node_id << 16) |
         ((boot & 0x7FFFu) << 1) | 1u;
+
+    table->claim_session_end = NULL;
+    table->claim_session_ctx = NULL;
 } /* nfs_state_table_init */
 
 void
@@ -649,7 +654,12 @@ nfs_client_alloc(
         owner_len = NFS4_OPAQUE_LIMIT;
     }
     memcpy(c->owner_string, owner_string, owner_len);
-    c->owner_len = owner_len;
+    c->owner_len        = owner_len;
+    c->claim_session_id = XXH3_64bits_withSeed(c->owner_string, c->owner_len,
+                                               verifier);
+    if (c->claim_session_id == 0) {
+        c->claim_session_id = 1;
+    }
     atomic_init(&c->refcount, 1);
     evpl_mutex_init(&c->lock, NULL);
     return c;
@@ -691,14 +701,18 @@ nfs_client_put(struct nfs_client *client)
  *
  * Idempotent: gated by an atomic CAS on `destroyed`.  A losing CAS returns
  * without touching state, so concurrent destroyers (e.g. two CLOSEs on the
- * same stateid, or DESTROY_CLIENTID racing CLOSE) are safe. */
+ * same stateid, or DESTROY_CLIENTID racing CLOSE) are safe.
+ *
+ * keep marks every lock state it tears down so its cleanup keeps the claims
+ * of a claim session (server shutdown only). */
 static void
 open_state_destroy_locked(
     struct nfs_open_owner     *owner,
     struct nfs_open_state     *state,
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread,
-    bool                       expire)
+    bool                       expire,
+    bool                       keep)
 {
     uint8_t prev_destroyed;
 
@@ -742,6 +756,11 @@ open_state_destroy_locked(
             } else {
                 nfs_state_table_free_slot(table, ls->shard, ls->slot_idx);
             }
+            /* Before the reference drop below: whoever drops the last one
+             * runs lock_state_cleanup and reads this. */
+            if (keep) {
+                ls->keep_claims = 1;
+            }
             uint32_t lprev = atomic_fetch_sub_explicit(&ls->refcount, 1,
                                                        memory_order_acq_rel);
             if (lprev == 1) {
@@ -773,12 +792,32 @@ layout_state_destroy_locked(
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread);
 
-void
-nfs_client_destroy(
+/* Tell the claim-session hook this client is gone, once.  The caller holds no
+ * lock: the hook takes the client-table lock. */
+static void
+nfs_client_claim_session_end(
+    struct nfs_client         *client,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread)
+{
+    if (!table || !table->claim_session_end || client->claim_session_id == 0) {
+        return;
+    }
+
+    if (atomic_exchange(&client->claim_session_end_sent, 1)) {
+        return;
+    }
+
+    table->claim_session_end(table->claim_session_ctx, vfs_thread, client);
+} /* nfs_client_claim_session_end */
+
+static void
+nfs_client_destroy_impl(
     struct nfs_client         *client,
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread,
-    bool                       synchronous)
+    bool                       synchronous,
+    bool                       keep)
 {
     if (!client) {
         return;
@@ -802,7 +841,7 @@ nfs_client_destroy(
         {
             /* The whole client is going away (lease expiry / reboot /
              * DESTROY_CLIENTID); mark its stateids EXPIRED, not free. */
-            open_state_destroy_locked(oo, os, table, vfs_thread, true);
+            open_state_destroy_locked(oo, os, table, vfs_thread, true, keep);
         }
         evpl_mutex_unlock(&oo->lock);
 
@@ -851,8 +890,33 @@ nfs_client_destroy(
 
     evpl_mutex_unlock(&client->lock);
 
+    /* The shutdown path (synchronous) keeps the session's claims, see
+     * nfs_client_destroy_keep_claims; every other destroy ends the session. */
+    if (!synchronous) {
+        nfs_client_claim_session_end(client, table, vfs_thread);
+    }
+
     nfs_client_put(client);
+} /* nfs_client_destroy_impl */
+
+void
+nfs_client_destroy(
+    struct nfs_client         *client,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread,
+    bool                       synchronous)
+{
+    nfs_client_destroy_impl(client, table, vfs_thread, synchronous, false);
 } /* nfs_client_destroy */
+
+void
+nfs_client_destroy_keep_claims(
+    struct nfs_client         *client,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread)
+{
+    nfs_client_destroy_impl(client, table, vfs_thread, true, true);
+} /* nfs_client_destroy_keep_claims */
 
 void
 nfs_client_expire_state(
@@ -877,7 +941,7 @@ nfs_client_expire_state(
         struct nfs_open_state *os, *os_tmp;
         HASH_ITER(hh, oo->states_by_fh, os, os_tmp)
         {
-            open_state_destroy_locked(oo, os, table, vfs_thread, true);
+            open_state_destroy_locked(oo, os, table, vfs_thread, true, false);
         }
         evpl_mutex_unlock(&oo->lock);
 
@@ -913,6 +977,8 @@ nfs_client_expire_state(
      * channel free to it rather than freeing in-line. */
     nfs4_cb_path_teardown(&client->cb_path, false);
     evpl_mutex_unlock(&client->lock);
+
+    nfs_client_claim_session_end(client, table, vfs_thread);
 } /* nfs_client_expire_state */
 
 struct nfs_open_owner *
@@ -1390,7 +1456,7 @@ nfs_open_state_destroy(
     evpl_mutex_lock(&owner->lock);
     /* A single open being closed/rolled back -- its stateid becomes invalid
      * (free), not expired. */
-    open_state_destroy_locked(owner, state, table, vfs_thread, false);
+    open_state_destroy_locked(owner, state, table, vfs_thread, false, false);
     evpl_mutex_unlock(&owner->lock);
 } /* nfs_open_state_destroy */
 
@@ -1919,6 +1985,324 @@ nfs4_range_lease_free(
     free(rl);
 } /* nfs4_range_lease_free */
 
+struct nfs4_regrant *
+nfs4_regrant_new(
+    struct chimera_vfs_thread *vfs_thread,
+    struct chimera_vfs_state  *vfs_state,
+    struct nfs_lock_state     *lock_state,
+    struct nfs4_range_lease   *rl,
+    int                        n_piece_max)
+{
+    struct nfs4_regrant *g = calloc(1, sizeof(*g));
+
+    if (!g) {
+        return NULL;
+    }
+    g->piece = calloc((size_t) (n_piece_max > 0 ? n_piece_max : 1),
+                      sizeof(*g->piece));
+    if (!g->piece) {
+        free(g);
+        return NULL;
+    }
+    g->vfs_thread = vfs_thread;
+    g->vfs_state  = vfs_state;
+    g->lock_state = lock_state;
+    g->rl         = rl;
+    return g;
+} /* nfs4_regrant_new */
+
+void
+nfs4_regrant_free(struct nfs4_regrant *g)
+{
+    free(g->piece);
+    free(g->retire);
+    free(g);
+} /* nfs4_regrant_free */
+
+bool
+nfs4_regrant_retire(
+    struct nfs4_regrant *g,
+    uint64_t             token)
+{
+    uint64_t *grown = realloc(g->retire,
+                              ((size_t) g->n_retire + 1) * sizeof(*grown));
+
+    if (!grown) {
+        return false;
+    }
+    grown[g->n_retire++] = token;
+    g->retire            = grown;
+    return true;
+} /* nfs4_regrant_retire */
+
+static void
+nfs4_regrant_settle(struct nfs4_regrant *g)
+{
+    /* The last projection to answer may be on any thread; done decides where
+     * the reply runs. */
+    if (chimera_atomic_sub_fetch(&g->pending, 1, CHIMERA_MEMORY_ACQ_REL) == 0) {
+        g->done(g, g->done_arg);
+    }
+} /* nfs4_regrant_settle */
+
+static void
+nfs4_regrant_cb(
+    enum chimera_vfs_claim_result            result,
+    struct chimera_vfs_claim                *granted,
+    const struct chimera_vfs_claim_conflict *conflict,
+    void                                    *private_data)
+{
+    struct nfs4_range_lease *p = private_data;
+    struct nfs4_regrant     *g = p->regrant;
+
+    (void) granted;
+    (void) conflict;
+
+    if (result != CHIMERA_CLAIM_GRANTED) {
+        p->regrant_failed = true;
+    }
+    /* p may be freed once the settle completes the regrant: do not touch it
+     * afterwards. */
+    nfs4_regrant_settle(g);
+} /* nfs4_regrant_cb */
+
+/* Each remainder is confirmed in place: it stays in the core, so no waiter can
+ * take its bytes while the backend answers.  The old records stay held until
+ * the last one answers. */
+void
+nfs4_regrant_start(struct nfs4_regrant *g)
+{
+    int i;
+
+    g->pending = g->n_piece + 1;
+    for (i = 0; i < g->n_piece; i++) {
+        struct nfs4_range_lease *p = g->piece[i];
+
+        p->regrant = g;
+        chimera_vfs_claim_project_held(g->vfs_thread, g->vfs_state,
+                                       p->file_state, &p->claim, &p->ticket,
+                                       nfs4_regrant_cb, p);
+    }
+    nfs4_regrant_settle(g);
+} /* nfs4_regrant_start */
+
+void
+nfs4_regrant_finish(
+    struct nfs4_regrant             *g,
+    struct chimera_vfs_release_wait *wait)
+{
+    struct nfs_lock_state         *lock_state = g->lock_state;
+    struct nfs4_range_lease       *anchor     = g->rl;
+    struct chimera_vfs_state      *vfs_state  = g->vfs_state;
+    struct chimera_vfs_file_state *fs         = anchor ? anchor->file_state : NULL;
+    bool                           failed     = false;
+    int                            i;
+
+    for (i = 0; i < g->n_piece; i++) {
+        struct nfs4_range_lease  *p = g->piece[i];
+        struct nfs4_range_lease **pp;
+
+        p->regrant = NULL;
+        fs         = p->file_state;
+        if (!p->regrant_failed) {
+            if (!anchor) {
+                anchor = p;
+            }
+            continue;
+        }
+
+        /* A refused remainder is no longer held here; its bytes stay covered
+         * by the old records, which are kept below.  Its claim was unlinked
+         * when the confirmation was refused. */
+        failed = true;
+        for (pp = &lock_state->range_leases; *pp; pp = &(*pp)->next) {
+            if (*pp == p) {
+                *pp = p->next;
+                break;
+            }
+        }
+    }
+
+    for (i = 0; i < g->n_retire; i++) {
+        if (failed && anchor) {
+            nfs4_range_lease_adopt(vfs_state, anchor, g->retire[i]);
+        } else if (wait) {
+            (void) chimera_vfs_claim_backend_release_token_wait(
+                vfs_state, fs, g->retire[i], wait);
+        } else {
+            chimera_vfs_claim_backend_release_token(vfs_state, fs,
+                                                    g->retire[i]);
+        }
+    }
+
+    /* The file references go last: the releases above name the file. */
+    for (i = 0; i < g->n_piece; i++) {
+        struct nfs4_range_lease *p = g->piece[i];
+
+        if (p->regrant_failed) {
+            chimera_vfs_state_put(vfs_state, p->file_state);
+            free(p);
+        }
+    }
+
+    nfs4_regrant_free(g);
+} /* nfs4_regrant_finish */
+
+struct nfs4_regrant *
+nfs4_range_unlock(
+    struct chimera_vfs_thread       *vfs_thread,
+    struct chimera_vfs_state        *vfs_state,
+    struct nfs_lock_state           *lock_state,
+    uint64_t                         start,
+    uint64_t                         end,
+    struct chimera_vfs_release_wait *wait)
+{
+    struct nfs4_range_lease      **pp   = &lock_state->range_leases;
+    struct nfs4_range_lease       *hits = NULL;
+    struct nfs4_range_lease       *e;
+    struct nfs4_range_lease      **rem;
+    struct chimera_vfs_claim     **spare;
+    struct chimera_vfs_file_state *fs;
+    struct nfs4_regrant           *g         = NULL;
+    int                            n_partial = 0;
+    int                            n_spare;
+    int                            spare_used = 0;
+    int                            i;
+
+    /* Detach every interval of this owner that the unlock overlaps. */
+    while (*pp) {
+        uint64_t e_start, e_end;
+
+        e       = *pp;
+        e_start = e->claim.offset;
+        e_end   = (e->claim.offset + e->claim.length < e->claim.offset)
+            ? UINT64_MAX : e->claim.offset + e->claim.length;
+
+        if (e_end <= start || end <= e_start) {
+            pp = &e->next;
+            continue;
+        }
+        *pp = e->next;
+        e->next = hits;
+        hits    = e;
+        if (e_start < start || end < e_end) {
+            n_partial++;
+        }
+    }
+
+    if (!hits) {
+        return NULL;
+    }
+
+    fs = hits->file_state;
+
+    /* An interval the unlock cuts leaves at most a head and a tail.  Each
+     * spare is a whole range lease with its own file_state reference, so a
+     * consumed one only needs linking. */
+    n_spare = 2 * n_partial;
+    rem     = n_spare ? calloc((size_t) n_spare, sizeof(*rem)) : NULL;
+    spare   = n_spare ? calloc((size_t) n_spare, sizeof(*spare)) : NULL;
+    if (n_spare) {
+        g = nfs4_regrant_new(vfs_thread, vfs_state, lock_state, NULL, n_spare);
+        chimera_nfs_abort_if(!rem || !spare || !g,
+                             "out of memory splitting NFSv4 range leases");
+    }
+
+    for (i = 0; i < n_spare; i++) {
+        rem[i] = calloc(1, sizeof(*rem[i]));
+        chimera_nfs_abort_if(!rem[i], "out of memory splitting NFSv4 range leases");
+        rem[i]->file_state = chimera_vfs_state_get(vfs_state, fs->fh,
+                                                   fs->fh_len, fs->fh_hash,
+                                                   true);
+        chimera_nfs_abort_if(!rem[i]->file_state,
+                             "out of memory splitting NFSv4 range leases");
+        spare[i] = &rem[i]->claim;
+    }
+
+    /* The backend records of what the unlock cuts keep holding its bytes until
+     * the remainders have records of their own.  A whole interval inside the
+     * unlock is simply released; a cut one has its records retired once its
+     * remainders are confirmed. */
+    for (e = hits; e; e = e->next) {
+        uint64_t e_start = e->claim.offset;
+        uint64_t e_end   = (e->claim.offset + e->claim.length < e->claim.offset)
+            ? UINT64_MAX : e->claim.offset + e->claim.length;
+        uint64_t token = chimera_vfs_claim_backend_take_token(e->file_state,
+                                                              &e->claim);
+
+        if (start <= e_start && e_end <= end) {
+            (void) chimera_vfs_claim_backend_release_token_wait(
+                vfs_state, e->file_state, token, wait);
+            nfs4_range_lease_drop_carried_wait(vfs_state, e, wait);
+            continue;
+        }
+
+        /* An interval the unlock only cuts was counted in n_partial, so the
+         * regrant exists. */
+        chimera_nfs_abort_if(!g, "NFSv4 unlock cut an interval without a regrant");
+
+        if (token) {
+            chimera_nfs_abort_if(!nfs4_regrant_retire(g, token),
+                                 "out of memory retiring an NFSv4 range token");
+        }
+        for (i = 0; i < (int) e->n_carried; i++) {
+            chimera_nfs_abort_if(!nfs4_regrant_retire(g, e->carried[i]),
+                                 "out of memory retiring an NFSv4 range token");
+        }
+        free(e->carried);
+        e->carried   = NULL;
+        e->n_carried = 0;
+    }
+
+    chimera_vfs_claim_range_replace(vfs_state, fs, &hits->claim.owner,
+                                    /* except   */ NULL,
+                                    start,
+                                    (end == UINT64_MAX) ? UINT64_MAX : end - start,
+                                    /* new_mask */ 0,
+                                    spare, n_spare, &spare_used,
+                                    /* released_cb */ NULL, NULL);
+
+    if (spare_used > n_spare) {
+        spare_used = n_spare;
+    }
+
+    /* A consumed spare is now a linked claim carrying its parent's owner,
+     * mode and courtesy callbacks, with the remainder's geometry. */
+    for (i = 0; i < n_spare; i++) {
+        if (i < spare_used) {
+            rem[i]->next             = lock_state->range_leases;
+            lock_state->range_leases = rem[i];
+            g->piece[g->n_piece++]   = rem[i];
+        } else {
+            chimera_vfs_state_put(vfs_state, rem[i]->file_state);
+            free(rem[i]);
+        }
+    }
+    free(rem);
+    free(spare);
+
+    if (g && g->n_piece == 0) {
+        /* Nothing left to confirm: the retired records have nothing to back.
+         * This runs before the leases below drop their file references, since
+         * the releases name the file. */
+        for (i = 0; i < g->n_retire; i++) {
+            (void) chimera_vfs_claim_backend_release_token_wait(
+                vfs_state, fs, g->retire[i], wait);
+        }
+        nfs4_regrant_free(g);
+        g = NULL;
+    }
+
+    /* The core has unlinked every carved claim, and their records were taken
+     * above, so freeing the leases releases nothing at the backend. */
+    while (hits) {
+        e    = hits;
+        hits = e->next;
+        nfs4_range_lease_free(vfs_state, e);
+    }
+    return g;
+} /* nfs4_range_unlock */
+
 static void
 lock_state_cleanup(
     struct nfs_lock_state     *state,
@@ -1935,8 +2319,22 @@ lock_state_cleanup(
     while (rl) {
         tmp = rl->next;
         if (vfs_state) {
-            nfs4_range_lease_drop_carried(vfs_state, rl);
-            chimera_vfs_claim_release(vfs_state, rl->file_state, &rl->claim);
+            if (state->keep_claims) {
+                /* Server shutdown: a claim of a claim session is dropped
+                 * here and the backend keeps its record, carried tokens
+                 * included (they belong to the same session).  Any other
+                 * claim is released inside release_keep, and then its
+                 * carried tokens are released too. */
+                if (!chimera_vfs_claim_release_keep(vfs_thread, vfs_state,
+                                                    rl->file_state,
+                                                    &rl->claim)) {
+                    nfs4_range_lease_drop_carried(vfs_state, rl);
+                }
+            } else {
+                nfs4_range_lease_drop_carried(vfs_state, rl);
+                chimera_vfs_claim_release(vfs_state, rl->file_state,
+                                          &rl->claim);
+            }
             chimera_vfs_state_put(vfs_state, rl->file_state);
         }
         free(rl->carried);

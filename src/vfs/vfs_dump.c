@@ -68,6 +68,7 @@ chimera_vfs_op_name(unsigned int opcode)
         case CHIMERA_VFS_OP_READ_PLUS: return "ReadPlus";
         case CHIMERA_VFS_OP_WRITE_SAME: return "WriteSame";
         case CHIMERA_VFS_OP_RENAME_STREAM: return "RenameStream";
+        case CHIMERA_VFS_OP_CLAIM_SESSION_END: return "ClaimSessionEnd";
         default: return CHIMERA_VFS_OP_NAME_UNKNOWN;
     } /* switch */
 

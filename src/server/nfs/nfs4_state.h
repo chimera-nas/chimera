@@ -40,9 +40,8 @@ struct nfs4_range_lease {
      * the lease is released or cut. */
     uint64_t                          *carried;
     uint32_t                           n_carried;
-    /* Set while a downgrade gives this remainder its own backend record;
-     * see chimera_nfs4_lock_complete_run and chimera_nfs4_regrant_start in
-     * nfs4_proc_lock.c. */
+    /* Set while a downgrade or a partial unlock gives this remainder its own
+     * backend record; see struct nfs4_regrant. */
     struct nfs4_regrant               *regrant;
     bool                               regrant_failed;
 };
@@ -98,6 +97,88 @@ void
 nfs4_range_lease_drop_carried_wait(
     struct chimera_vfs_state        *vfs_state,
     struct nfs4_range_lease         *rl,
+    struct chimera_vfs_release_wait *wait);
+
+/* A change to an owner's coverage that leaves remainder ranges: a downgrade
+ * (the exclusive remainders of the grants a shared LOCK partly covers) or a
+ * partial LOCKU (every remainder of the intervals the unlock cuts).  The
+ * backend records of the old grants still name the whole old extent, and the
+ * remainders are held node-locally until they have records of their own.  So
+ * each remainder is confirmed with the backend in place, and the old records
+ * are released only once every one of them has answered: no byte is ever left
+ * without a backend record.  The caller replies after nfs4_regrant_finish. */
+struct nfs4_regrant {
+    struct chimera_vfs_thread *vfs_thread;
+    struct chimera_vfs_state  *vfs_state;
+    struct nfs_lock_state     *lock_state;
+    /* Lease that adopts the old records when a remainder is refused.  When
+     * NULL, the first remainder that survives does; with none left they are
+     * released. */
+    struct nfs4_range_lease   *rl;
+    /* Remainders that need a backend record of their own. */
+    struct nfs4_range_lease  **piece;
+    int                        n_piece;
+    /* Old backend records, released once every remainder holds its own. */
+    uint64_t                  *retire;
+    int                        n_retire;
+    /* Projections still in flight, plus a guard held while they start. */
+    int                        pending;
+    /* Called once, on any thread, when every projection has answered. */
+    void                       (                    *done )(
+        struct nfs4_regrant *g,
+        void                *arg);
+    void                      *done_arg;
+};
+
+/* A regrant with room for `n_piece_max` remainders, or NULL when out of memory. */
+SYMBOL_EXPORT struct nfs4_regrant *
+nfs4_regrant_new(
+    struct chimera_vfs_thread *vfs_thread,
+    struct chimera_vfs_state  *vfs_state,
+    struct nfs_lock_state     *lock_state,
+    struct nfs4_range_lease   *rl,
+    int                        n_piece_max);
+
+SYMBOL_EXPORT void
+nfs4_regrant_free(
+    struct nfs4_regrant *g);
+
+/* Queue an old backend record for release at the finish.  False when out of
+ * memory, and the caller keeps the record. */
+SYMBOL_EXPORT bool
+nfs4_regrant_retire(
+    struct nfs4_regrant *g,
+    uint64_t             token);
+
+/* Confirm every remainder with the backend, then call g->done. */
+SYMBOL_EXPORT void
+nfs4_regrant_start(
+    struct nfs4_regrant *g);
+
+/* Run once g->done has fired, on the thread that replies.  Drops a refused
+ * remainder, then releases the old records, counted against `wait` when one
+ * is given, or keeps them when a remainder was refused.  Frees `g`. */
+SYMBOL_EXPORT void
+nfs4_regrant_finish(
+    struct nfs4_regrant             *g,
+    struct chimera_vfs_release_wait *wait);
+
+/* Unlock [start, end) (end == UINT64_MAX => to EOF) from every interval of the
+ * lock-state's owner it overlaps, without leaving a byte unbacked: each
+ * remainder gets a backend record of its own before the old one is released.
+ * The caller holds the LOCKU pin of the lock state.  Backend releases of
+ * wholly unlocked intervals are counted against `wait`.
+ *
+ * Returns NULL when nothing is left to confirm.  Otherwise the caller sets
+ * g->done, calls nfs4_regrant_start, and calls nfs4_regrant_finish when done
+ * has fired. */
+SYMBOL_EXPORT struct nfs4_regrant *
+nfs4_range_unlock(
+    struct chimera_vfs_thread       *vfs_thread,
+    struct chimera_vfs_state        *vfs_state,
+    struct nfs_lock_state           *lock_state,
+    uint64_t                         start,
+    uint64_t                         end,
     struct chimera_vfs_release_wait *wait);
 
 /*
@@ -292,9 +373,20 @@ struct nfs_client {
     uint64_t                 client_id;
     uint64_t                 verifier;
     uint64_t                 boot_id;
+    /* The claim session this client's range claims belong to: a hash of the
+     * owner string and verifier, computed once in nfs_client_alloc.  Stable
+     * for a client that reconnects with the same owner and verifier, new for
+     * one that rebooted.  Never 0. */
+    uint64_t                 claim_session_id;
+    /* Set the first time the claim session end is sent for this record, so a
+     * lease expiry followed by a retire sends it once. */
+    _Atomic uint8_t          claim_session_end_sent;
     uint8_t                  owner_string[NFS4_OPAQUE_LIMIT];
     uint16_t                 owner_len;
-    uint8_t                  confirmed     : 1;
+    /* Not a bitfield: it is set under the client table lock or with no lock
+     * at all and read by the recovery writer without one, while the flags
+     * below share a byte and change under the client lock. */
+    _Atomic uint8_t          confirmed;
     uint8_t                  expired       : 1;
     uint8_t                  recovering    : 1;
     uint8_t                  soft_revoked  : 1;
@@ -354,6 +446,22 @@ struct nfs_client {
     _Atomic uint32_t         refcount;
     evpl_mutex_t             lock;
 };
+
+/* Stamp a claim owner with its client's claim session id and, for a reclaim,
+ * the reclaim bit.  The bit is set or cleared so the caller can reuse an owner. */
+static inline void
+nfs_claim_owner_set_session(
+    struct chimera_claim_owner *owner,
+    uint64_t                    session_id,
+    bool                        reclaim)
+{
+    owner->session_id = session_id;
+    if (reclaim) {
+        owner->flags |= CHIMERA_CLAIM_OWNER_RECLAIM;
+    } else {
+        owner->flags &= (uint8_t) ~CHIMERA_CLAIM_OWNER_RECLAIM;
+    }
+} /* nfs_claim_owner_set_session */
 
 struct nfs_open_owner {
     struct nfs_client       *client;       /* borrowed; client outlives owners */
@@ -487,6 +595,13 @@ struct nfs_lock_state {
      * the utlist. */
     uint8_t                         on_open_list;
     uint8_t                         on_owner_list;
+
+    /* Set by the server-shutdown teardown (nfs_client_destroy_keep_claims)
+     * before this state's lifetime reference is dropped, and read by
+     * lock_state_cleanup on the last reference: the range claims of a claim
+     * session are then dropped from this process without telling the VFS
+     * backend, so it can keep them for the client to reclaim. */
+    uint8_t                         keep_claims;
 
     _Atomic uint32_t                refcount;
     _Atomic uint8_t                 destroyed;
@@ -697,11 +812,21 @@ struct nfs_state_shard {
     uint32_t               free_capacity;
 };
 
+/* Called, outside every state lock, when a running server drops a client whose
+ * claim session may have range claims in the VFS backend.  The server installs
+ * it; unit tests install a counter.  `ctx` is whatever was installed with it. */
+typedef void (*nfs_claim_session_end_fn)(
+    void                      *ctx,
+    struct chimera_vfs_thread *vfs_thread,
+    struct nfs_client         *client);
+
 struct nfs_state_table {
-    struct nfs_state_shard shards[NFS_STATE_NUM_SHARDS];
+    struct nfs_state_shard   shards[NFS_STATE_NUM_SHARDS];
     /* Per-server-instance epoch stamped into every stateid; see
      * nfs4_stateid.h.  Set once at nfs_state_table_init. */
-    uint32_t               epoch;
+    uint32_t                 epoch;
+    nfs_claim_session_end_fn claim_session_end;
+    void                    *claim_session_ctx;
 };
 
 /* Select backend access from the open's retained handles, including after a
@@ -1040,6 +1165,16 @@ nfs_client_destroy(
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread,
     bool                       synchronous);
+
+/* The server-shutdown form of nfs_client_destroy: synchronous, and the range
+ * claims of a claim session are not released through the VFS backend
+ * (chimera_vfs_claim_release_keep).  Only nfs4_client_table_destroy_unified
+ * calls it. */
+SYMBOL_EXPORT void
+nfs_client_destroy_keep_claims(
+    struct nfs_client         *client,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread);
 
 /* Expire all state underneath a client, but keep the client record itself as
  * an expired tombstone so later clientid operations can return EXPIRED. */

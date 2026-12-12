@@ -491,7 +491,7 @@ chimera_posix_lock_probe_exec(
         ctx->handle->fh, (uint8_t) ctx->handle->fh_len, ctx->handle->fh_hash,
         CHIMERA_VFS_CLAIM_KLASS_RANGE, 0, 0,
         ctx->exclusive, ctx->flags, ctx->whence, ctx->offset, ctx->length,
-        &ctx->owner, 0, NULL, NULL,
+        &ctx->owner, 0, NULL, NULL, NULL,
         chimera_posix_lock_probe_cb, ctx);
 } /* chimera_posix_lock_probe_exec */
 
@@ -535,7 +535,7 @@ chimera_posix_lock_probe(
     return true;
 } /* chimera_posix_lock_probe */
 
-bool
+int
 chimera_posix_lock_claim_test(
     struct chimera_posix_client       *posix,
     struct chimera_vfs_open_handle    *handle,
@@ -552,12 +552,16 @@ chimera_posix_lock_claim_test(
     ctx.length    = probe->length;
 
     if (!chimera_posix_lock_probe(posix, handle, &ctx)) {
-        return false;
+        return 0;
+    }
+
+    if (ctx.status == CHIMERA_VFS_ERETRY) {
+        return -EAGAIN;
     }
 
     if (ctx.status != CHIMERA_VFS_OK ||
         ctx.conflict.type == CHIMERA_VFS_LOCK_UNLOCK) {
-        return false;
+        return 0;
     }
 
     memset(conflict, 0, sizeof(*conflict));
@@ -566,7 +570,7 @@ chimera_posix_lock_claim_test(
     conflict->offset         = ctx.conflict.offset;
     conflict->length         = ctx.conflict.length;
     conflict->owner.owner_lo = ctx.conflict.pid;
-    return true;
+    return 1;
 } /* chimera_posix_lock_claim_test */
 
 int

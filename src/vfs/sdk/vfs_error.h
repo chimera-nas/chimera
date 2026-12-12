@@ -35,6 +35,11 @@ enum chimera_vfs_error {
     CHIMERA_VFS_ESTALE       = 116,    /* Stale file handle */
     CHIMERA_VFS_ESYMLINK     = 120,    /* Is a symbolic link */
     CHIMERA_VFS_EBADCOOKIE   = 200,    /* Bad readdir cookie/verifier */
+    /* No decision yet: the caller should try again later.  Only a RANGE claim
+     * acquire may answer it.  The acquire is denied with the retry flag set on
+     * the conflict; a refused blocking acquire is not requeued, so any retry
+     * policy belongs to the protocol layer. */
+    CHIMERA_VFS_ERETRY       = 201,
     CHIMERA_VFS_ENODATA      = 61,     /* No such extended attribute */
     CHIMERA_VFS_ERANGE       = 34,     /* Result too large for buffer */
     CHIMERA_VFS_UNSET        = 100000  /* Unset error code */

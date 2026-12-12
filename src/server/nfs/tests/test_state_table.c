@@ -21,6 +21,7 @@
 #include "nfs4_state.h"
 #include "nfs4_stateid.h"
 #include "nfs4_layout_table.h"
+#include "nfs4_status.h"
 
 /* assert(3) compiles to a no-op under NDEBUG (Release builds), which
  * triggers -Werror=unused-but-set-variable for inputs only consumed by
@@ -702,6 +703,204 @@ test_locku_gate_vs_lock_pin(void)
     printf("ok: locku_gate_vs_lock_pin\n");
 } /* test_locku_gate_vs_lock_pin */
 
+static void
+test_claim_retry_maps_to_delay(void)
+{
+    struct chimera_vfs_claim_conflict c;
+
+    memset(&c, 0, sizeof(c));
+    CHECK(chimera_nfs4_claim_denied_status(&c) == NFS4ERR_DENIED);
+    CHECK(chimera_nfs4_claim_denied_status(NULL) == NFS4ERR_DENIED);
+
+    c.retry = 1;
+    CHECK(chimera_nfs4_claim_denied_status(&c) == NFS4ERR_DELAY);
+
+    /* LOCKT, and every other op, maps the VFS error the same way. */
+    CHECK(chimera_nfs4_errno_to_nfsstat4(CHIMERA_VFS_ERETRY) == NFS4ERR_DELAY);
+    printf("ok: claim_retry_maps_to_delay\n");
+} /* test_claim_retry_maps_to_delay */
+
+static void
+test_claim_session_id(void)
+{
+    struct nfs_client *a = nfs_client_alloc(1, "client-a", 8, 0x1111, 1);
+    struct nfs_client *b = nfs_client_alloc(2, "client-a", 8, 0x1111, 1);
+    struct nfs_client *c = nfs_client_alloc(3, "client-a", 8, 0x2222, 1);
+    struct nfs_client *d = nfs_client_alloc(4, "client-b", 8, 0x1111, 1);
+
+    CHECK(a->claim_session_id != 0);
+    /* Same owner and verifier: the same id, whatever the client id. */
+    CHECK(a->claim_session_id == b->claim_session_id);
+    /* A rebooted client (new verifier) and another client differ. */
+    CHECK(a->claim_session_id != c->claim_session_id);
+    CHECK(a->claim_session_id != d->claim_session_id);
+
+    nfs_client_put(a);
+    nfs_client_put(b);
+    nfs_client_put(c);
+    nfs_client_put(d);
+    printf("ok: claim_session_id\n");
+} /* test_claim_session_id */
+
+static void
+test_claim_owner_set_session(void)
+{
+    struct chimera_claim_owner owner;
+
+    memset(&owner, 0, sizeof(owner));
+
+    nfs_claim_owner_set_session(&owner, 42, true);
+    CHECK(owner.session_id == 42);
+    CHECK((owner.flags & CHIMERA_CLAIM_OWNER_RECLAIM) != 0);
+
+    nfs_claim_owner_set_session(&owner, 42, false);
+    CHECK(owner.session_id == 42);
+    CHECK((owner.flags & CHIMERA_CLAIM_OWNER_RECLAIM) == 0);
+    printf("ok: claim_owner_set_session\n");
+} /* test_claim_owner_set_session */
+
+static int      end_calls;
+static uint64_t end_last_id;
+static void    *end_last_ctx;
+
+static void
+count_session_end(
+    void                      *ctx,
+    struct chimera_vfs_thread *vfs_thread,
+    struct nfs_client         *client)
+{
+    (void) vfs_thread;
+    end_calls++;
+    end_last_id  = client->claim_session_id;
+    end_last_ctx = ctx;
+} /* count_session_end */
+
+static void
+test_claim_session_end_hook(void)
+{
+    struct nfs_state_table table;
+    struct nfs_client     *c;
+    uint64_t               id;
+    int                    token = 0;
+
+    nfs_state_table_init(&table, 1);
+    table.claim_session_end = count_session_end;
+    table.claim_session_ctx = &token;
+    end_calls               = 0;
+
+    /* Lease expiry sends the end once, and the later retire sends nothing. */
+    c  = nfs_client_alloc(1, "owner-a", 7, 0x10, 1);
+    id = c->claim_session_id;
+    nfs_client_expire_state(c, &table, NULL);
+    CHECK(end_calls == 1);
+    CHECK(end_last_id == id);
+    CHECK(end_last_ctx == &token);
+    nfs_client_destroy(c, &table, NULL, false);
+    CHECK(end_calls == 1);
+
+    /* A destroy with no earlier expiry (DESTROY_CLIENTID) sends it once. */
+    c = nfs_client_alloc(2, "owner-b", 7, 0x10, 1);
+    nfs_client_destroy(c, &table, NULL, false);
+    CHECK(end_calls == 2);
+
+    /* A synchronous destroy is the shutdown path and never sends it. */
+    c = nfs_client_alloc(3, "owner-c", 7, 0x10, 1);
+    nfs_client_destroy(c, &table, NULL, true);
+    CHECK(end_calls == 2);
+
+    /* A client with no session id has nothing to end. */
+    c                   = nfs_client_alloc(4, "owner-d", 7, 0x10, 1);
+    c->claim_session_id = 0;
+    nfs_client_destroy(c, &table, NULL, false);
+    CHECK(end_calls == 2);
+
+    /* No hook installed: a plain destroy must not crash. */
+    table.claim_session_end = NULL;
+    c                       = nfs_client_alloc(5, "owner-e", 7, 0x10, 1);
+    nfs_client_destroy(c, &table, NULL, false);
+    CHECK(end_calls == 2);
+
+    nfs_state_table_free(&table, NULL);
+    printf("ok: claim_session_end_hook\n");
+} /* test_claim_session_end_hook */
+
+/* One lock state under a fresh open, with an extra acquire reference held so
+ * the lock state outlives the client teardown and its flag can be read. */
+static struct nfs_lock_state *
+make_held_lock_state(
+    struct nfs_state_table *table,
+    struct nfs_client      *client)
+{
+    struct nfs_open_owner *oo;
+    struct nfs_open_state *os;
+    struct nfs_lock_owner *lo;
+    struct nfs_lock_state *ls;
+    struct stateid4        sid, lock_sid;
+    void                  *acquired;
+    uint8_t                acquired_type;
+    bool                   created;
+    uint8_t                fh[4] = { 0x0F, 0x5E, 0xED, 0x03 };
+
+    oo = nfs_open_owner_find_or_create(client, "owner-K", 7, &created);
+    os = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+                               OPEN4_SHARE_ACCESS_BOTH, OPEN4_SHARE_DENY_NONE,
+                               /*handle_dup*/ NULL, table, &sid);
+    lo = nfs_lock_owner_find_or_create(client, "lockowner-K", 11, &created);
+    ls = nfs_lock_state_create(lo, os, NULL, table, &lock_sid);
+    CHECK(ls != NULL);
+    CHECK(nfs_state_table_acquire(table, &lock_sid, NFS4_SLOT_TYPE_LOCK,
+                                  &acquired, &acquired_type) == NFS4_OK);
+    CHECK(acquired == ls);
+
+    /* The client's hash tables keep their own references to both owners. */
+    nfs_lock_owner_put(lo);
+    nfs_open_owner_put(oo);
+    return ls;
+} /* make_held_lock_state */
+
+static void
+test_keep_claims_on_shutdown(void)
+{
+    struct nfs_state_table table;
+    struct nfs_client     *kept, *plain, *expired;
+    struct nfs_lock_state *ls_kept, *ls_plain, *ls_expired;
+
+    nfs_state_table_init(&table, 1);
+    table.claim_session_end = count_session_end;
+    end_calls               = 0;
+
+    kept       = nfs_client_alloc(21, "client-keep", 11, 0x7931, 1);
+    plain      = nfs_client_alloc(22, "client-plain", 12, 0x7932, 1);
+    expired    = nfs_client_alloc(23, "client-expired", 14, 0x7933, 1);
+    ls_kept    = make_held_lock_state(&table, kept);
+    ls_plain   = make_held_lock_state(&table, plain);
+    ls_expired = make_held_lock_state(&table, expired);
+
+    /* Shutdown: the lock state is marked, and no session end is sent. */
+    nfs_client_destroy_keep_claims(kept, &table, NULL);
+    CHECK(ls_kept->keep_claims == 1);
+    CHECK(end_calls == 0);
+
+    /* A synchronous destroy that is not the shutdown keeps nothing. */
+    nfs_client_destroy(plain, &table, NULL, true);
+    CHECK(ls_plain->keep_claims == 0);
+
+    /* Lease expiry keeps nothing and ends the session once. */
+    nfs_client_expire_state(expired, &table, NULL);
+    CHECK(ls_expired->keep_claims == 0);
+    CHECK(end_calls == 1);
+
+    /* The lease sweep retires the expired record afterwards: no second end. */
+    nfs_client_destroy(expired, &table, NULL, false);
+    CHECK(end_calls == 1);
+
+    nfs_state_table_release(&table, ls_kept, NFS4_SLOT_TYPE_LOCK, NULL);
+    nfs_state_table_release(&table, ls_plain, NFS4_SLOT_TYPE_LOCK, NULL);
+    nfs_state_table_release(&table, ls_expired, NFS4_SLOT_TYPE_LOCK, NULL);
+    nfs_state_table_free(&table, NULL);
+    printf("ok: keep_claims_on_shutdown\n");
+} /* test_keep_claims_on_shutdown */
+
 int
 main(
     int   argc,
@@ -722,6 +921,12 @@ main(
     test_layout_stateid_epoch_and_refcount();
 
     test_locku_gate_vs_lock_pin();
+    test_claim_retry_maps_to_delay();
+    test_claim_session_id();
+    test_claim_owner_set_session();
+    test_claim_session_end_hook();
+    test_keep_claims_on_shutdown();
+
     printf("PASS: all state table tests\n");
     return 0;
 } /* main */

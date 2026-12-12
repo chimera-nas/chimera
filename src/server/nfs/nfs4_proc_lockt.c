@@ -86,6 +86,32 @@ chimera_nfs4_lockt_backend_complete(
     chimera_nfs4_compound_complete(req, res->status);
 } /* chimera_nfs4_lockt_backend_complete */
 
+/* The claim session of the client issuing the LOCKT.  4.1+ names the client
+ * through the session; 4.0 through the clientid in the lock owner, which the
+ * top of chimera_nfs4_lockt already validated.  0 when the client is gone. */
+static uint64_t
+chimera_nfs4_lockt_claim_session(
+    struct nfs_request      *req,
+    const struct LOCKT4args *args)
+{
+    uint64_t             id = 0;
+    struct nfs4_session *s;
+
+    if (req->minorversion > 0 && req->session && req->session->client_unified) {
+        return req->session->client_unified->claim_session_id;
+    }
+
+    s = nfs4_session_find_by_clientid(&req->thread->shared->nfs4_shared_clients,
+                                      args->owner.clientid);
+    if (s) {
+        if (s->client_unified) {
+            id = s->client_unified->claim_session_id;
+        }
+        nfs4_session_put_for(s, NFS4_REF_CALLER);
+    }
+    return id;
+} /* chimera_nfs4_lockt_claim_session */
+
 static void
 chimera_nfs4_lockt_probe(
     enum chimera_vfs_error    error_code,
@@ -142,6 +168,7 @@ chimera_nfs4_lockt_probe(
     owner.owner_lo = XXH3_64bits(args->owner.owner.data,
                                  args->owner.owner.len);
     owner.owner_hi = 0;
+    nfs_claim_owner_set_session(&owner, chimera_nfs4_lockt_claim_session(req, args), false);
 
     chimera_vfs_claim_init_range(&probe,
                                  !(args->locktype == READ_LT ||

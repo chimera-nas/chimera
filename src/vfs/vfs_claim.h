@@ -164,6 +164,12 @@ struct chimera_vfs_state {
      * cache aggregate (a passthrough backend fronting a real OS lock). */
     _Atomic uint8_t                range_capable;
     _Atomic uint8_t                range_probed;
+    /* The same probe for CHIMERA_VFS_CAP_CLAIM_SESSION. */
+    _Atomic uint8_t                session_capable;
+    _Atomic uint8_t                session_probed;
+    /* How long a session-capable backend should keep the claims of a claim
+     * session when the server goes away; set once at start-up. */
+    uint32_t                       keep_ms;
     struct chimera_vfs            *vfs;
     struct chimera_claim_owner     node_owner;       /* this node's wire identity */
     evpl_mutex_t                   service_lock;
@@ -184,8 +190,8 @@ struct chimera_vfs_state {
     struct chimera_vfs_file_state *service_tail;
     struct chimera_vfs_thread     *service_thread;
     struct evpl_doorbell          *service_doorbell;
-    /* ONE ordered FIFO for every backend RANGE operation (acquire confirms
-     * and token releases alike), drained in arrival order on the service
+    /* ONE ordered FIFO for every backend RANGE operation (acquire confirms,
+     * token releases and claim session ends alike), drained in arrival order on the service
      * thread.  Ordering is load-bearing: an unlock's token release queued
      * before a subsequent lock's confirm MUST reach the backend first, or
      * the confirm collides with the stale record (smb2.lock.stacking /
@@ -204,6 +210,7 @@ struct chimera_vfs_state {
 enum chimera_vfs_bl_work_type {
     CHIMERA_VFS_BL_WORK_TICKET = 1, /* deferred RANGE acquire confirm      */
     CHIMERA_VFS_BL_WORK_RELEASE,    /* token release, maybe waited on      */
+    CHIMERA_VFS_BL_WORK_SESSION_END, /* claim session ended; not waited on */
 };
 
 /* Counts the RANGE releases an operation has queued and fires `done` once
@@ -226,6 +233,7 @@ struct chimera_vfs_bl_work {
     uint8_t                             fh_len;
     uint64_t                            fh_hash;
     uint64_t                            token;  /* RELEASE                 */
+    uint64_t                            session_id; /* SESSION_END         */
     struct chimera_vfs_release_wait    *wait;   /* RELEASE, NULL if unwaited */
     struct chimera_vfs_bl_work         *next;
 };
@@ -466,6 +474,21 @@ chimera_vfs_claim_release(
  * claim is still unlinked, so the embedding struct may be freed after. */
 SYMBOL_EXPORT void
 chimera_vfs_claim_release_nopump(
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim);
+
+/* Release a claim at server shutdown.  A claim of a claim session
+ * (owner.session_id != 0) on a module with CHIMERA_VFS_CAP_CLAIM_SESSION is
+ * only dropped from this process: the claim is unlinked and its backend
+ * token forgotten, and the module is not told, so it can keep the range for
+ * the client to reclaim after the restart.  Returns true then.  Any other
+ * claim is released as chimera_vfs_claim_release does, and false is returned.
+ * Waiters are not woken: at shutdown they would complete against a connection
+ * that is already gone. */
+SYMBOL_EXPORT bool
+chimera_vfs_claim_release_keep(
+    struct chimera_vfs_thread     *thread,
     struct chimera_vfs_state      *state,
     struct chimera_vfs_file_state *file,
     struct chimera_vfs_claim      *claim);
@@ -922,6 +945,33 @@ chimera_vfs_claim_backend_capable(
 SYMBOL_EXPORT bool
 chimera_vfs_claim_backend_range_capable(
     struct chimera_vfs_state *state);
+
+/* The same question for per-session range claims: does any registered module
+ * declare CHIMERA_VFS_CAP_CLAIM_SESSION?  The probe is global: it is true when
+ * any module declares the bit, not when the module serving a given file does,
+ * so a session end must still be routed by the file's own module.  The bit is
+ * only meaningful together with CHIMERA_VFS_CAP_CLAIM_RANGE. */
+SYMBOL_EXPORT bool
+chimera_vfs_claim_backend_session_capable(
+    struct chimera_vfs_state *state);
+
+/* A claim session ended while the server keeps running.  Queues one
+ * CLAIM_SESSION_END, for each module with CHIMERA_VFS_CAP_CLAIM_SESSION, on
+ * the ordered work list; it is dispatched in queue order, after the items
+ * queued before it.  That is a dispatch order only: a release for the
+ * session can still reach a module after the session end (a synchronous
+ * flush of releases bypasses the list, and delegation threads can reorder
+ * dispatched requests), so a module must tolerate a late release.  Ignored
+ * when session_id is 0 or no module has the capability. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_session_end(
+    struct chimera_vfs_state *state,
+    uint64_t                  session_id);
+
+SYMBOL_EXPORT void
+chimera_vfs_claim_set_session_keep_ms(
+    struct chimera_vfs_state *state,
+    uint32_t                  keep_ms);
 
 /* Attach the projection service (called once from the close-thread setup):
  * scans the registered modules for CAP_LEASE, mints the node owner, and

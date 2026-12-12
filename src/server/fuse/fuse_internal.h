@@ -1101,6 +1101,8 @@ chimera_fuse_errno(enum chimera_vfs_error error_code)
             return 0;
         case CHIMERA_VFS_EBADCOOKIE:
             return EINVAL;
+        case CHIMERA_VFS_ERETRY:
+            return EAGAIN;
         case CHIMERA_VFS_UNSET:
             return EIO;
         default:

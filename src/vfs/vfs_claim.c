@@ -2108,6 +2108,31 @@ chimera_vfs_claim_release_nopump(
                                             NULL, NULL);
 } /* chimera_vfs_claim_release_nopump */
 
+SYMBOL_EXPORT bool
+chimera_vfs_claim_release_keep(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim)
+{
+    if (claim->owner.session_id == 0 ||
+        !(chimera_vfs_module_capabilities(thread, file->fh, file->fh_len) &
+          CHIMERA_VFS_CAP_CLAIM_SESSION)) {
+        chimera_vfs_claim_release(state, file, claim);
+        return false;
+    }
+
+    evpl_mutex_lock(&file->lock);
+    if (claim->file == file) {
+        chimera_vfs_claim_unlink_locked(file, claim);
+    }
+    claim->backend_token = 0;
+    evpl_mutex_unlock(&file->lock);
+
+    chimera_vfs_claim_backend_reeval(state, file);
+    return true;
+} /* chimera_vfs_claim_release_keep */
+
 SYMBOL_EXPORT void
 chimera_vfs_claim_shrink(
     struct chimera_vfs_file_state *file,
@@ -2294,6 +2319,7 @@ chimera_vfs_claim_range_replace_common(
                 left->offset        = cur_off;
                 left->length        = offset - cur_off;
                 left->backend_token = 0;
+                left->open_hint     = NULL;
                 left->prev          = NULL;
                 left->next          = NULL;
                 chimera_vfs_claim_link_locked(file, left);
@@ -2306,6 +2332,7 @@ chimera_vfs_claim_range_replace_common(
                 right->length = (cur_len == UINT64_MAX) ? UINT64_MAX
                     : (cur_off + cur_len) - carve_end;
                 right->backend_token = 0;
+                right->open_hint     = NULL;
                 right->prev          = NULL;
                 right->next          = NULL;
                 chimera_vfs_claim_link_locked(file, right);
