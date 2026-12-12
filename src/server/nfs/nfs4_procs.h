@@ -749,6 +749,39 @@ chimera_nfs4_clear_current_stateid(struct nfs_request *req)
     req->current_stateid_valid = false;
 } /* chimera_nfs4_clear_current_stateid */
 
+/* What `req` may reach by stateid; see struct nfs_state_scope. */
+static inline struct nfs_state_scope
+chimera_nfs4_request_scope(const struct nfs_request *req)
+{
+    struct nfs_state_scope scope;
+
+    scope.acceptor       = req->acceptor_principal;
+    scope.has_session    = req->minorversion != 0;
+    scope.session_client = NULL;
+    if (scope.has_session && req->session) {
+        scope.session_client = req->session->client_unified;
+    }
+    return scope;
+} /* chimera_nfs4_request_scope */
+
+/* Acquire the state of a stateid that `req` presented.  Every operation that
+ * takes a stateid from the wire comes through here, so none can use state
+ * outside the scope of its request. */
+static inline nfsstat4
+chimera_nfs4_state_acquire(
+    const struct nfs_request *req,
+    struct nfs_state_table   *table,
+    const struct stateid4    *sid,
+    uint8_t                   want_type,
+    void                    **out_state,
+    uint8_t                  *out_type)
+{
+    struct nfs_state_scope scope = chimera_nfs4_request_scope(req);
+
+    return nfs_state_table_acquire_scoped(table, &scope, sid, want_type,
+                                          out_state, out_type);
+} /* chimera_nfs4_state_acquire */
+
 /* If `sid` is the special current-stateid value, replace it in place with the
  * COMPOUND's current stateid (4.1+).  No-op otherwise. */
 static inline void

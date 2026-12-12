@@ -100,6 +100,8 @@ chimera_nfs4_exchange_id(
     struct EXCHANGE_ID4args *args = &argop->opexchange_id;
     struct EXCHANGE_ID4res  *res  = &resop->opexchange_id;
     struct nfs4_reg_args     ra;
+    uint8_t                  scoped[NFS4_OPAQUE_LIMIT];
+    uint32_t                 scoped_len;
 
     /* While the persistent cold-start reconstruction is still in flight, hold
      * the client off so it cannot create a fresh record that races the
@@ -168,6 +170,21 @@ chimera_nfs4_exchange_id(
     ra.update                    = (args->eia_flags & EXCHGID4_FLAG_UPD_CONFIRMED_REC_A) != 0;
     ra.eia_flags                 = args->eia_flags;
     ra.spa_how                   = args->eia_state_protect.spa_how;
+
+    ra.principal.acceptor = req->acceptor_principal;
+
+    /* The record key is the owner scoped by the acceptor, so the same owner
+     * string sent to two server principals names two clients.  Scoped here,
+     * before the registration keys its pending table and the allocator's
+     * context on it.  An owner too long to scope is left with a negative
+     * length, which nfs4_client_reg_begin refuses as NFS4ERR_INVAL. */
+    if (nfs4_client_owner_scope(scoped, &scoped_len, ra.owner, (uint32_t) ra.owner_len,
+                                ra.principal.acceptor) == 0) {
+        ra.owner     = scoped;
+        ra.owner_len = (int) scoped_len;
+    } else {
+        ra.owner_len = -1;
+    }
 
     /* RFC 8881 §18.35.4 record matching.  A fresh client ID comes from the
      * client ID allocator; the reply is sent once it answers

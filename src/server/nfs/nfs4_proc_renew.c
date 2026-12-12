@@ -36,8 +36,16 @@ chimera_nfs4_renew(
         res->status = NFS4ERR_STALE_CLIENTID;
     } else {
         struct nfs_client *client = session->client_unified;
+        nfsstat4           acc;
 
-        if (nfs_client_lease_cancelled(client)) {
+        /* A client record created under a Kerberos acceptor is not renewed
+         * by requests under another one. */
+        acc = nfs4_clientid_acceptor_status(&thread->shared->nfs4_shared_clients,
+                                            args->clientid,
+                                            req->acceptor_principal);
+        if (acc != NFS4_OK) {
+            res->status = acc;
+        } else if (nfs_client_lease_cancelled(client)) {
             /* The lease was reaped, or a conflicting acquirer reclaimed the
              * courtesy client's state (RFC 7530 §16.30). */
             res->status = NFS4ERR_EXPIRED;

@@ -358,8 +358,8 @@ chimera_nfs4_read_plus(
         return;
     }
 
-    status = nfs_state_table_acquire(table, &args->rpa_stateid, 0,
-                                     &state_void, &state_type);
+    status = chimera_nfs4_state_acquire(req, table, &args->rpa_stateid, 0,
+                                        &state_void, &state_type);
     status = nfs4_stateid_acquire_status(status, req->minorversion);
     if (status != NFS4_OK) {
         res->rp_status = status;

@@ -8,6 +8,8 @@
 #include <stdint.h>
 
 #include "nfs4_xdr.h"
+#include "evpl/evpl.h"
+#include "evpl/evpl_rpc2_gss.h"
 
 struct chimera_vfs_thread;
 struct chimera_server_nfs_thread;
@@ -199,7 +201,13 @@ struct nfs4_drc_session_record {
     uint16_t              owner_len;
     uint8_t               mach[NFS4_OPAQUE_LIMIT];
     uint8_t               owner[NFS4_OPAQUE_LIMIT];
+    uint16_t              acceptor_len;    /* 0: none, no trailer */
+    char                  acceptor[EVPL_RPC2_GSS_PRINCIPAL_MAX];
 };
+
+uint32_t
+nfs4_drc_session_record_len(
+    const struct nfs4_drc_session_record *r);
 
 /* Returns bytes written (0 on overflow). */
 uint32_t

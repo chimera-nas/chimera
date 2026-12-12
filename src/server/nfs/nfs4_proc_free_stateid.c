@@ -51,16 +51,18 @@ chimera_nfs4_free_stateid(
         return;
     }
 
-    status = nfs_state_table_acquire(table, &args->fsa_stateid, 0,
-                                     &state_void, &state_type);
+    status = chimera_nfs4_state_acquire(req, table, &args->fsa_stateid, 0,
+                                        &state_void, &state_type);
 
     /* A force-revoked delegation is reported by the lookup as DELEG_REVOKED
      * (the state itself is not handed back); FREE_STATEID is exactly how the
      * client disposes of it. */
     if (status == NFS4ERR_DELEG_REVOKED) {
+        struct nfs_state_scope scope = chimera_nfs4_request_scope(req);
+
         res->fsr_status = nfs4_stateid_acquire_status(
             nfs_state_table_free_revoked_deleg(
-                table, &args->fsa_stateid, thread->vfs_thread),
+                table, &scope, &args->fsa_stateid, thread->vfs_thread),
             req->minorversion);
         chimera_nfs4_compound_complete(req, res->fsr_status);
         return;

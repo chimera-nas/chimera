@@ -432,7 +432,7 @@ make_lock_state(
     uint8_t                fh[4] = { 0x0F, 0x5E, 0xED, 0x04 };
 
     oo = nfs_open_owner_find_or_create(client, "owner-V", 7, &created);
-    os = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+    os = nfs_open_state_create(oo, 0, NULL, 0, NULL, fh, sizeof(fh),
                                OPEN4_SHARE_ACCESS_BOTH, OPEN4_SHARE_DENY_NONE,
                                /*handle_dup*/ NULL, table, &sid);
     CHECK(os != NULL, "open state created");

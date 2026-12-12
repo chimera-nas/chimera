@@ -297,11 +297,15 @@ chimera_nfs4_open_grant_delegation(
         return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
     }
 
-    deleg = nfs_delegation_create(client, deleg_type,
+    deleg = nfs_delegation_create(client, req->acceptor_principal, deleg_type,
                                   req->fh, req->fhlen, fh_hash,
                                   req->export_id,
                                   &thread->shared->nfs4_state_table,
                                   &deleg_stateid);
+    if (!deleg) {
+        /* The client was torn down while this OPEN was running. */
+        return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
+    }
 
     memset(&owner, 0, sizeof(owner));
     owner.proto      = CHIMERA_CLAIM_PROTO_NFSV4;
@@ -520,6 +524,16 @@ chimera_nfs4_open_install_state(
                                     req->thread->vfs_thread);
             goto err_release_handle;
         }
+        /* On 4.0 an open is usable only under the acceptor that made it
+         * (struct nfs_state_scope), so another one may not join it. */
+        if (req->minorversion == 0 &&
+            existing->acceptor_hash != nfs_acceptor_hash(req->acceptor_principal)) {
+            status = NFS4ERR_ACCESS;
+            nfs_state_table_release(&req->thread->shared->nfs4_state_table,
+                                    existing, NFS4_SLOT_TYPE_OPEN,
+                                    req->thread->vfs_thread);
+            goto err_release_handle;
+        }
         nfs_open_state_coalesce(existing,
                                 args->share_access, args->share_deny,
                                 &req->thread->shared->nfs4_state_table,
@@ -555,6 +569,7 @@ chimera_nfs4_open_install_state(
                                           req->principal_flavor,
                                           req->principal_machinename,
                                           req->principal_machinename_len,
+                                          req->acceptor_principal,
                                           handle->fh, handle->fh_len,
                                           args->share_access, args->share_deny,
                                           handle,
@@ -1318,11 +1333,11 @@ chimera_nfs4_open_check_delegate_cur(struct nfs_request *req)
     uint8_t                           state_type;
     nfsstat4                          status;
 
-    status = nfs_state_table_acquire(table,
-                                     &args->claim.delegate_cur_info.delegate_stateid,
-                                     NFS4_SLOT_TYPE_DELEG,
-                                     &state_void,
-                                     &state_type);
+    status = chimera_nfs4_state_acquire(req, table,
+                                        &args->claim.delegate_cur_info.delegate_stateid,
+                                        NFS4_SLOT_TYPE_DELEG,
+                                        &state_void,
+                                        &state_type);
     status = nfs4_stateid_acquire_status(status, req->minorversion);
 
     if (status != NFS4_OK) {
@@ -1873,6 +1888,20 @@ chimera_nfs4_open(
      * req for chimera_nfs4_open_complete to advance + cache the reply. */
     if (req->minorversion == 0) {
         struct nfs_client *client = NULL;
+        nfsstat4           acc;
+
+        /* A client record created under a Kerberos acceptor refuses requests
+         * under another one.  Checked before the connection is
+         * bound to the client below.  A missing record falls through to the
+         * NFS4ERR_STALE_CLIENTID answer. */
+        acc = nfs4_clientid_acceptor_status(&thread->shared->nfs4_shared_clients,
+                                            args->owner.clientid,
+                                            req->acceptor_principal);
+        if (acc == NFS4ERR_WRONG_CRED) {
+            res->status = acc;
+            chimera_nfs4_compound_complete(req, res->status);
+            return;
+        }
 
         /* Resolve the client strictly by the OPEN owner's clientid.  The
          * connection may carry a stale or unrelated implicit session (e.g. a

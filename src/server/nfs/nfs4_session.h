@@ -15,6 +15,8 @@
 #include "common/platform.h"
 #include "nfs4_xdr.h"
 #include "nfs_internal.h"
+#include "evpl/evpl.h"
+#include "evpl/evpl_rpc2_gss.h"
 
 struct evpl_rpc2_conn;
 struct chimera_vfs_thread;
@@ -163,6 +165,7 @@ struct nfs4_client_principal {
     uint32_t    gid;
     const char *machinename;
     uint32_t    machinename_len;
+    const char *acceptor;   /* RPCSEC_GSS acceptor; NULL or "" for none */
 };
 
 /* SP4_MACH_CRED enforcement: 1 if `p` may operate on client `c` (no protection,
@@ -172,6 +175,35 @@ SYMBOL_EXPORT int
 nfs4_client_mach_cred_ok(
     const struct nfs4_client           *c,
     const struct nfs4_client_principal *p);
+
+/* The key a client owner is stored under: the owner itself when there is no
+ * acceptor, else owner || acceptor || be16(len) || 0xA5 0xC3, so two clients
+ * that send the same owner to two server principals get two records.  `out`
+ * holds NFS4_OPAQUE_LIMIT bytes.  Returns 0, or -1 when the result would not
+ * fit: under an acceptor, an owner longer than NFS4_OPAQUE_LIMIT - (acceptor
+ * length + 4) bytes, and without one, an owner that reads as such a key.
+ * SETCLIENTID and EXCHANGE_ID refuse both with NFS4ERR_INVAL. */
+int
+nfs4_client_owner_scope(
+    uint8_t    *out,
+    uint32_t   *out_len,
+    const void *owner,
+    uint32_t    owner_len,
+    const char *acceptor);
+
+/* 1 if a request under `acceptor` may manage client `c`: c is NULL, c has no
+ * acceptor, or the acceptors are equal (nfs_acceptor_may_manage). */
+SYMBOL_EXPORT int
+nfs4_client_acceptor_ok(
+    const struct nfs4_client *c,
+    const char               *acceptor);
+
+/* The answer of nfs4_clientid_acceptor_check. */
+enum nfs4_acceptor_check {
+    NFS4_ACCEPTOR_OK,
+    NFS4_ACCEPTOR_WRONG,
+    NFS4_ACCEPTOR_NO_CLIENT,
+};
 
 struct nfs4_client {
     uint64_t              nfs4_client_id;
@@ -201,6 +233,10 @@ struct nfs4_client {
     uint32_t              nfs4_client_princ_gid;
     uint32_t              nfs4_client_princ_mach_len;
     char                  nfs4_client_princ_mach[NFS4_OPAQUE_LIMIT];
+    /* The RPCSEC_GSS acceptor the record was created under ("" for none).
+     * Part of the record's identity: it scopes the owner (see
+     * nfs4_client_owner_scope) and is compared by nfs4_principal_matches. */
+    char                  nfs4_client_acceptor[EVPL_RPC2_GSS_PRINCIPAL_MAX];
     /* Negotiated state-protection mode (RFC 8881 §2.10.8.3): SP4_NONE (0,
      * default), SP4_MACH_CRED, or SP4_SSV.  When SP4_MACH_CRED, the enforced
      * state-management ops require the bound principal above. */
@@ -1625,6 +1661,58 @@ nfs4_session_may_cache(const struct nfs4_session *session)
 {
     return nfs4_session_state(session) == NFS4_SESSION_ACTIVE;
 } // nfs4_session_may_cache
+
+/* Whether a request under `acceptor` may use client `clientid`:
+ * NFS4_ACCEPTOR_OK when the request or the client record has no acceptor or
+ * both have the same one (nfs_acceptor_may_use), NFS4_ACCEPTOR_WRONG when they
+ * differ (answer NFS4ERR_WRONG_CRED), and
+ * NFS4_ACCEPTOR_NO_CLIENT when there is no record to check against, which
+ * is refused too.  The NFSv4.0 operations that name a client id check it this
+ * way; 4.1 checks it once per compound, in SEQUENCE. */
+SYMBOL_EXPORT enum nfs4_acceptor_check
+nfs4_clientid_acceptor_check(
+    struct nfs4_client_table *table,
+    uint64_t                  clientid,
+    const char               *acceptor);
+
+/* nfs4_clientid_acceptor_check as the status an NFSv4.0 operation answers:
+ * NFS4_OK, NFS4ERR_WRONG_CRED, or NFS4ERR_STALE_CLIENTID when the record is
+ * gone. */
+static inline nfsstat4
+nfs4_clientid_acceptor_status(
+    struct nfs4_client_table *table,
+    uint64_t                  clientid,
+    const char               *acceptor)
+{
+    switch (nfs4_clientid_acceptor_check(table, clientid, acceptor)) {
+        case NFS4_ACCEPTOR_OK:
+            return NFS4_OK;
+        case NFS4_ACCEPTOR_WRONG:
+            return NFS4ERR_WRONG_CRED;
+        default:
+            return NFS4ERR_STALE_CLIENTID;
+    } /* switch */
+} /* nfs4_clientid_acceptor_status */
+
+/* As nfs4_clientid_acceptor_check, for the client record `session` was
+ * created under.  SEQUENCE runs it on every compound, so it takes no lock: it
+ * reads the scope the session's state client carries, which the caller's
+ * session reference keeps alive.  A session whose record is gone is refused
+ * (NFS4_ACCEPTOR_NO_CLIENT): the record is removed before its sessions only
+ * while the client is retired, so SEQUENCE answers NFS4ERR_BADSESSION. */
+enum nfs4_acceptor_check
+nfs4_session_acceptor_check(
+    const struct nfs4_session *session,
+    const char                *acceptor);
+
+/* Whether a request under `acceptor` may bind a connection to `session`,
+ * change its callback channel or destroy it (nfs_acceptor_may_manage).  False is
+ * NFS4ERR_WRONG_CRED.  True when the client record is gone: the acceptor is not
+ * what is wrong then. */
+bool
+nfs4_session_may_manage(
+    const struct nfs4_session *session,
+    const char                *acceptor);
 
 /* A session that has not been retired.  A HYDRATING session counts as live
  * (it is hashed and answers, with DELAY where it must). */

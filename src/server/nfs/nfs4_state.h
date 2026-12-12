@@ -14,6 +14,8 @@
 #include <utlist.h>
 
 #include "nfs4_xdr.h"
+#include "evpl/evpl.h"
+#include "evpl/evpl_rpc2_gss.h"
 #include "nfs4_stateid.h"
 #include "nfs4_lease.h"
 
@@ -390,7 +392,8 @@ struct nfs_client {
     uint8_t                  expired       : 1;
     uint8_t                  recovering    : 1;
     uint8_t                  soft_revoked  : 1;
-    uint8_t                  minor; /* 0/1/2 */
+    /* 0/1/2, 0 once the client has sent SETCLIENTID; read without its lock */
+    _Atomic uint8_t          minor;
     /* Courteous-server state: the lease has lapsed but the client's locks,
      * opens and delegations are retained ("courtesy") rather than revoked, so
      * the client resumes seamlessly if it returns (revive clears this).  While
@@ -405,11 +408,21 @@ struct nfs_client {
      * the next lease sweep tears its state down (tombstoning its stateids).
      * A reclaimed client is not revived by a returning op. */
     _Atomic uint8_t          reclaim_pending;
+    /* Set when the client record lets go of this state client, which sessions
+     * may still name: SEQUENCE then refuses the session as a bad one, without
+     * looking the record up, and no new state is added to the client. */
+    _Atomic uint8_t          record_gone;
     uint64_t                 last_touch_ns;
     /* Monotonic ns of the last time this client's recovery record was written
      * to the KV store (nfs_recovery_persist).  Read by the lease sweeper to
      * decide when the record's renewal stamp is due a refresh. */
     _Atomic uint64_t         recovery_stamp_ns;
+
+    /* The scope of the client record: the RPCSEC_GSS acceptor it was created
+     * under ("" for none).  Copied from the record before the client is
+     * published and never changed, so it is read without a lock by whoever
+     * keeps the client alive. */
+    char                     scope_acceptor[EVPL_RPC2_GSS_PRINCIPAL_MAX];
 
     /* Owners are hashed by their byte string. */
     struct nfs_open_owner   *open_owners_by_str;
@@ -488,6 +501,7 @@ struct nfs_open_state {
     uint32_t                        principal_flavor;
     uint32_t                        principal_machinename_len;
     char                            principal_machinename[NFS4_OPAQUE_LIMIT];
+    uint64_t                        acceptor_hash;      /* nfs_acceptor_hash */
     uint8_t                         fh[NFS4_FHSIZE];
     uint16_t                        fh_len;
     uint32_t                        share_access;       /* OPEN4_SHARE_ACCESS_* */
@@ -800,6 +814,9 @@ struct nfs_state_slot {
     uint8_t                  type;
     uint32_t                 replay_generation;
     struct nfs4_replay_cache replay;
+    /* nfs_acceptor_hash of the request that created the state.  It outlives
+     * the state, for a replay and for an EXPIRED mark. */
+    uint64_t                 acceptor_hash;
 };
 
 struct nfs_state_shard {
@@ -856,6 +873,51 @@ nfs_state_io_handle(
     }
     return open->handle;
 } /* nfs_state_io_handle */
+
+/*
+ * A client registers with one credential and may send its file operations with
+ * another: a host with a keytab registers under Kerberos and then uses AUTH_SYS
+ * on a sec=sys mount, and a host without one registers under AUTH_SYS while its
+ * users have tickets.  So a request with no acceptor is not one with a wrong
+ * acceptor.  NULL and "" both mean none.
+ */
+
+/* May a request under `acceptor` manage a record created under `rec_acceptor`,
+ * that is create, bind, change or destroy its sessions, or destroy it?  These
+ * use the credential the client registered with. */
+static inline bool
+nfs_acceptor_may_manage(
+    const char *rec_acceptor,
+    const char *acceptor)
+{
+    return rec_acceptor[0] == '\0' ||
+           strcmp(rec_acceptor, acceptor ? acceptor : "") == 0;
+} /* nfs_acceptor_may_manage */
+
+/* May it use the record, that is send operations on its sessions or name its
+ * client id?  Only another acceptor is refused. */
+static inline bool
+nfs_acceptor_may_use(
+    const char *rec_acceptor,
+    const char *acceptor)
+{
+    return !acceptor || acceptor[0] == '\0' ||
+           nfs_acceptor_may_manage(rec_acceptor, acceptor);
+} /* nfs_acceptor_may_use */
+
+/*
+ * What a request presents a stateid under.
+ *
+ * On 4.1 and later the session names the client, and a stateid is usable only
+ * by the client it was issued to (RFC 8881 8.2.4).  A 4.0 request names no
+ * client, so what is left to compare is its acceptor with that of the request
+ * that created the state: they must be equal, and none equals only none.
+ */
+struct nfs_state_scope {
+    const char              *acceptor;
+    bool                     has_session;    /* 4.1 and later */
+    const struct nfs_client *session_client; /* with has_session */
+};
 
 static inline struct nfs_client *
 nfs_state_owner_client(
@@ -1062,11 +1124,17 @@ SYMBOL_EXPORT void nfs_state_table_free(
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread);
 
-/* Allocate a slot, returning shard / slot_idx / generation.  Caller fills in
+/* An acceptor as a state and its slot keep it: 0 for none. */
+SYMBOL_EXPORT uint64_t nfs_acceptor_hash(
+    const char *acceptor);
+
+/* Allocate a slot for state created by a request whose acceptor hashes to
+ * `acceptor_hash`, returning shard / slot_idx / generation.  Caller fills in
  * the state pointer via nfs_state_table_install. */
 SYMBOL_EXPORT int nfs_state_table_alloc(
     struct nfs_state_table *table,
     uint8_t                 type,
+    uint64_t                acceptor_hash,
     uint8_t                *out_shard,
     uint32_t               *out_slot_idx,
     uint32_t               *out_generation);
@@ -1103,16 +1171,30 @@ SYMBOL_EXPORT nfsstat4 nfs_state_table_acquire(
     void                  **out_state,
     uint8_t                *out_type);
 
+/* nfs_state_table_acquire for a stateid a request presented.  State outside
+ * `scope` does not exist for the request: the answer is
+ * NFS4ERR_BAD_STATEID, with no reference taken and no lease renewed.  The
+ * compare runs under the shard lock the lookup holds anyway and takes no
+ * other.  The plain acquire is for stateids the server made up itself. */
+SYMBOL_EXPORT nfsstat4 nfs_state_table_acquire_scoped(
+    struct nfs_state_table       *table,
+    const struct nfs_state_scope *scope,
+    const struct stateid4        *sid,
+    uint8_t                       want_type,               /* 0 = ANY */
+    void                        **out_state,
+    uint8_t                      *out_type);
+
 /* Lookup a replay tombstone left by a just-destroyed state slot.  This is
  * intentionally narrow: NFSv4.0 CLOSE retransmits can arrive after the
  * original CLOSE invalidated the stateid, but must still receive the cached
- * owner-seqid reply. */
+ * owner-seqid reply.  Only a request under the acceptor of the open gets it. */
 SYMBOL_EXPORT nfsstat4 nfs_state_table_lookup_replay(
-    struct nfs_state_table   *table,
-    const struct stateid4    *sid,
-    uint32_t                  op,
-    uint32_t                  seqid,
-    struct nfs4_replay_cache *out_replay);
+    struct nfs_state_table       *table,
+    const struct nfs_state_scope *scope,
+    const struct stateid4        *sid,
+    uint32_t                      op,
+    uint32_t                      seqid,
+    struct nfs4_replay_cache     *out_replay);
 
 /* Drop the ref taken by acquire.  If this was the last ref and the state has
  * been marked destroyed, performs cleanup (releases the VFS handle, frees
@@ -1156,6 +1238,12 @@ nfs_client_alloc(
     uint16_t    owner_len,
     uint64_t    verifier,
     uint8_t     minor);
+
+/* Give a new state client the scope of its record, before publishing it. */
+SYMBOL_EXPORT void
+nfs_client_set_scope(
+    struct nfs_client *client,
+    const char        *acceptor);
 
 /* Reference counting.  nfs_client_alloc returns the client with the one
  * reference its nfs4_client record owns, which nfs_client_destroy drops.  Each
@@ -1264,6 +1352,7 @@ nfs_open_state_create(
     uint32_t                        principal_flavor,
     const char                     *principal_machinename,
     uint32_t                        principal_machinename_len,
+    const char                     *acceptor,
     const uint8_t                  *fh,
     uint16_t                        fh_len,
     uint32_t                        share_access,
@@ -1471,10 +1560,12 @@ nfs_lock_state_free(
  * Allocates a NFS4_SLOT_TYPE_DELEG slot, links the deleg onto the client, and
  * writes the encoded stateid to `out_stateid`.  The backing cache claim is
  * the caller's responsibility (so the break_cb closure is wired before the
- * claim becomes visible to conflicting acquirers).  Returns refcount-1. */
+ * claim becomes visible to conflicting acquirers).  Returns refcount-1, or
+ * NULL when the client has been torn down. */
 SYMBOL_EXPORT struct nfs_delegation *
 nfs_delegation_create(
     struct nfs_client      *client,
+    const char             *acceptor,
     uint8_t                 deleg_type,
     const uint8_t          *fh,
     uint16_t                fh_len,
@@ -1522,12 +1613,13 @@ nfs_delegation_lease_alive(
 
 /* FREE_STATEID: free a force-revoked delegation named by `sid`.  Returns
  * NFS4_OK on success, NFS4ERR_LOCKS_HELD for a live state, or a BAD/STALE/
- * EXPIRED stateid error. */
+ * EXPIRED stateid error; a delegation outside `scope` is a BAD stateid. */
 SYMBOL_EXPORT nfsstat4
 nfs_state_table_free_revoked_deleg(
-    struct nfs_state_table    *table,
-    const struct stateid4     *sid,
-    struct chimera_vfs_thread *vfs_thread);
+    struct nfs_state_table       *table,
+    const struct nfs_state_scope *scope,
+    const struct stateid4        *sid,
+    struct chimera_vfs_thread    *vfs_thread);
 
 /* Find an existing layout_state on `client` for `fh`, or NULL.  No ref taken;
  * caller holds no lock (acquires client->lock internally). */
@@ -1547,9 +1639,10 @@ nfs_layout_state_find(
  *   NFS4ERR_STALE            the file's purge has been decided;
  *   NFS4ERR_LAYOUTUNAVAILABLE  the caller's open is the file's last real
  *                            reference on an unlinked file;
- *   NFS4ERR_RECALLCONFLICT   a recall is outstanding on the file.
+ *   NFS4ERR_RECALLCONFLICT   a recall is outstanding on the file;
+ *   NFS4ERR_LAYOUTUNAVAILABLE  the client has been torn down.
  * For the first two *handle is left with the caller, who releases it; for the
- * last the layout had already taken it and has released it, so *handle is
+ * last two the layout had already taken it and has released it, so *handle is
  * cleared there too. */
 SYMBOL_EXPORT struct nfs_layout_state *
 nfs_layout_state_create(

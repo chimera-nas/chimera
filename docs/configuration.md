@@ -702,6 +702,13 @@ decrypted the client's ticket.
   acceptor. The Linux client sends its MOUNT request with AUTH_SYS, so use
   NFSv4 there.
 
+Under Kerberos, NFSv4 client records are kept per acceptor: the server stores
+the client owner a client sends (SETCLIENTID, EXCHANGE_ID) with the acceptor
+appended, so the same owner sent to two server principals names two clients.
+The stored key must fit the protocol's 1024-byte limit, so an owner longer
+than 1024 - (acceptor length + 4) bytes is refused with `NFS4ERR_INVAL`.
+Clients use far shorter owners.
+
 ### `shares`, `buckets`
 
 Each is an object keyed by the published name. Both take a `path` that

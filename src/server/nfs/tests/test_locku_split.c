@@ -52,6 +52,7 @@
 
 #include "nfs_common.h"
 #include "nfs4_procs.h"
+#include "nfs4_session.h"
 #include "nfs4_state.h"
 #include "nfs4_stateid.h"
 #include "nfs4_status.h"
@@ -449,7 +450,7 @@ make_lock_state(
     uint8_t                fh[4] = { 0x0F, 0x5E, 0xED, 0x04 };
 
     oo = nfs_open_owner_find_or_create(client, "owner-U", 7, &created);
-    os = nfs_open_state_create(oo, 0, NULL, 0, fh, sizeof(fh),
+    os = nfs_open_state_create(oo, 0, NULL, 0, NULL, fh, sizeof(fh),
                                OPEN4_SHARE_ACCESS_BOTH, OPEN4_SHARE_DENY_NONE,
                                /*handle_dup*/ NULL, table, &sid);
     CHECK(os != NULL, "open state created");
@@ -945,6 +946,7 @@ run_locku_refused(
     struct nfs_argop4                 argop;
     struct nfs_resop4                *resop;
     struct nfs_client                *client;
+    struct nfs4_session              *session;
     struct nfs_lock_state            *ls;
     struct stateid4                   sid;
     uint32_t                          seqid;
@@ -967,6 +969,11 @@ run_locku_refused(
     thread.evpl       = env.evpl;
     thread.active     = 1;
 
+    /* The request's session, of which only the client is read. */
+    session = calloc(1, sizeof(*session));
+    CHECK(session != NULL, "session allocated");
+    session->client_unified = client;
+
     req = calloc(1, sizeof(*req));
     CHECK(req != NULL, "request allocated");
     memset(&args_compound, 0, sizeof(args_compound));
@@ -981,6 +988,7 @@ run_locku_refused(
     req->thread        = &thread;
     req->args_compound = &args_compound;
     req->minorversion  = 1;
+    req->session       = session;
     req->fhlen         = 4;
     req->index         = 0;
 
@@ -1017,6 +1025,7 @@ run_locku_refused(
     nfs_state_table_free(&shared->nfs4_state_table, env.thread);
     free(req->res_compound.resarray);
     free(req);
+    free(session);
     free(shared);
     env_close(&env);
 } /* run_locku_refused */

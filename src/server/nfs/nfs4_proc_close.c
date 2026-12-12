@@ -33,18 +33,19 @@ chimera_nfs4_close(
     /* NFS4.1 current-stateid substitution (RFC 8881 §16.2.3.1.2). */
     chimera_nfs4_resolve_current_stateid(req, &args->open_stateid);
 
-    status = nfs_state_table_acquire(table,
-                                     &args->open_stateid,
-                                     NFS4_SLOT_TYPE_OPEN,
-                                     &state_void,
-                                     &state_type);
+    status = chimera_nfs4_state_acquire(req, table,
+                                        &args->open_stateid,
+                                        NFS4_SLOT_TYPE_OPEN,
+                                        &state_void,
+                                        &state_type);
     status = nfs4_stateid_acquire_status(status, req->minorversion);
 
     if (status != NFS4_OK) {
         struct nfs4_replay_cache replay;
+        struct nfs_state_scope   scope = chimera_nfs4_request_scope(req);
 
         if (is_v40 &&
-            nfs_state_table_lookup_replay(table, &args->open_stateid,
+            nfs_state_table_lookup_replay(table, &scope, &args->open_stateid,
                                           OP_CLOSE, args->seqid,
                                           &replay) == NFS4_OK) {
             res->status       = replay.status;

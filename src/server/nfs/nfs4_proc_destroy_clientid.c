@@ -47,6 +47,7 @@ chimera_nfs4_destroy_clientid(
             .gid             = req->principal_gid,
             .machinename     = req->principal_machinename,
             .machinename_len = req->principal_machinename_len,
+            .acceptor        = req->acceptor_principal,
         };
 
         evpl_mutex_lock(&shared->nfs4_shared_clients.nfs4_ct_lock);
@@ -54,9 +55,11 @@ chimera_nfs4_destroy_clientid(
                   shared->nfs4_shared_clients.nfs4_ct_clients_by_id,
                   &args->dca_clientid, sizeof(args->dca_clientid), c);
         if (c) {
-            /* SP4_MACH_CRED: only the bound machine credential may destroy
-             * this client (RFC 8881 §2.10.8.3). */
-            if (!nfs4_client_mach_cred_ok(c, &p)) {
+            /* Only a request under the record's acceptor may destroy it; and
+             * SP4_MACH_CRED: only the bound machine credential may (RFC 8881
+             * §2.10.8.3). */
+            if (!nfs4_client_acceptor_ok(c, req->acceptor_principal) ||
+                !nfs4_client_mach_cred_ok(c, &p)) {
                 wrong_cred = true;
             } else {
                 owner_len = c->nfs4_client_owner_len;

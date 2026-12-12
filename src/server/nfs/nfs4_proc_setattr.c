@@ -353,8 +353,8 @@ chimera_nfs4_setattr(
          * leaves the client resending the SETATTR forever.  A delegation
          * stateid is judged by the branch below, an open or lock stateid by
          * nfs_state_check_write_for_fh. */
-        status = nfs_state_table_acquire(table, &args->stateid, 0,
-                                         &state_void, &state_type);
+        status = chimera_nfs4_state_acquire(req, table, &args->stateid, 0,
+                                            &state_void, &state_type);
         status = nfs4_stateid_acquire_status(status, req->minorversion);
         if (status != NFS4_OK) {
             res->status = status;
@@ -464,8 +464,8 @@ chimera_nfs4_setattr(
             void                   *state_void;
             uint8_t                 state_type;
 
-            if (nfs_state_table_acquire(table, &args->stateid, 0,
-                                        &state_void, &state_type) == NFS4_OK) {
+            if (chimera_nfs4_state_acquire(req, table, &args->stateid, 0,
+                                           &state_void, &state_type) == NFS4_OK) {
                 client = nfs_state_owner_client(state_void, state_type);
                 if (client) {
                     req->io_owner_valid     = true;

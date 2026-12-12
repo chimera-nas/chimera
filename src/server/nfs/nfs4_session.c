@@ -46,6 +46,9 @@ struct nfs4_pending_exchange {
     uint32_t               princ_gid;
     uint8_t                princ_mach[NFS4_OPAQUE_LIMIT];
     int                    princ_mach_len;
+    /* The RPCSEC_GSS acceptor, so a record made when the allocator answers
+     * carries it (see nfs4_reg_principal). */
+    char                   princ_acceptor[EVPL_RPC2_GSS_PRINCIPAL_MAX];
     uint8_t                minorversion;
     bool                   update;
     uint32_t               eia_flags;
@@ -399,11 +402,89 @@ nfs4_client_register(
     return id;
 } /* nfs4_client_register */
 
+static inline int
+nfs4_acceptor_eq(
+    const char *a,
+    const char *b)
+{
+    return strcmp(a ? a : "", b ? b : "") == 0;
+} /* nfs4_acceptor_eq */
+
+/* Whether an owner sent without an acceptor reads as a scoped key.  Accepted,
+ * it would name the record of a client under that acceptor. */
+static int
+nfs4_owner_is_scoped_key(
+    const uint8_t *owner,
+    uint32_t       owner_len)
+{
+    uint32_t alen;
+
+    if (owner_len < 4 || owner[owner_len - 2] != 0xA5 ||
+        owner[owner_len - 1] != 0xC3) {
+        return 0;
+    }
+    alen = ((uint32_t) owner[owner_len - 4] << 8) | owner[owner_len - 3];
+    return alen > 0 && alen < EVPL_RPC2_GSS_PRINCIPAL_MAX &&
+           alen <= owner_len - 4;
+} /* nfs4_owner_is_scoped_key */
+
+/* Under an acceptor the key is the owner plus the acceptor and a 4-byte
+ * trailer, and it must fit NFS4_OPAQUE_LIMIT (1024) bytes like any owner, so
+ * an owner longer than 1024 - (acceptor length + 4) bytes cannot be scoped.
+ * Its SETCLIENTID or EXCHANGE_ID is refused with NFS4ERR_INVAL rather than
+ * stored under a truncated key that another client's owner could match. */
+int
+nfs4_client_owner_scope(
+    uint8_t    *out,
+    uint32_t   *out_len,
+    const void *owner,
+    uint32_t    owner_len,
+    const char *acceptor)
+{
+    size_t alen = acceptor ? strlen(acceptor) : 0;
+
+    if (alen == 0) {
+        if (owner_len > NFS4_OPAQUE_LIMIT ||
+            nfs4_owner_is_scoped_key(owner, owner_len)) {
+            return -1;
+        }
+        memcpy(out, owner, owner_len);
+        *out_len = owner_len;
+        return 0;
+    }
+
+    if (alen >= EVPL_RPC2_GSS_PRINCIPAL_MAX ||
+        (size_t) owner_len + alen + 4 > NFS4_OPAQUE_LIMIT) {
+        return -1;
+    }
+
+    memcpy(out, owner, owner_len);
+    memcpy(out + owner_len, acceptor, alen);
+    out[owner_len + alen]     = (uint8_t) (alen >> 8);
+    out[owner_len + alen + 1] = (uint8_t) alen;
+    out[owner_len + alen + 2] = 0xA5;
+    out[owner_len + alen + 3] = 0xC3;
+    *out_len                  = (uint32_t) (owner_len + alen + 4);
+    return 0;
+} /* nfs4_client_owner_scope */
+
+SYMBOL_EXPORT int
+nfs4_client_acceptor_ok(
+    const struct nfs4_client *c,
+    const char               *acceptor)
+{
+    return !c || nfs_acceptor_may_manage(c->nfs4_client_acceptor, acceptor);
+} /* nfs4_client_acceptor_ok */
+
 static int
 nfs4_principal_matches(
     const struct nfs4_client           *c,
     const struct nfs4_client_principal *p)
 {
+    if (!nfs4_acceptor_eq(c->nfs4_client_acceptor, p->acceptor)) {
+        return 0;
+    }
+
     if (c->nfs4_client_princ_flavor != p->flavor ||
         c->nfs4_client_princ_uid != p->uid ||
         c->nfs4_client_princ_gid != p->gid ||
@@ -470,6 +551,56 @@ nfs4_session_mach_cred_ok(
     return ok;
 } /* nfs4_session_mach_cred_ok */
 
+SYMBOL_EXPORT enum nfs4_acceptor_check
+nfs4_clientid_acceptor_check(
+    struct nfs4_client_table *table,
+    uint64_t                  clientid,
+    const char               *acceptor)
+{
+    struct nfs4_client      *c;
+    enum nfs4_acceptor_check rc;
+
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+    HASH_FIND(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id,
+              &clientid, sizeof(clientid), c);
+    if (!c) {
+        rc = NFS4_ACCEPTOR_NO_CLIENT;
+    } else if (nfs_acceptor_may_use(c->nfs4_client_acceptor, acceptor)) {
+        rc = NFS4_ACCEPTOR_OK;
+    } else {
+        rc = NFS4_ACCEPTOR_WRONG;
+    }
+    evpl_mutex_unlock(&table->nfs4_ct_lock);
+    return rc;
+} /* nfs4_clientid_acceptor_check */
+
+enum nfs4_acceptor_check
+nfs4_session_acceptor_check(
+    const struct nfs4_session *session,
+    const char                *acceptor)
+{
+    const struct nfs_client *client = session->client_unified;
+
+    if (!client || atomic_load_explicit(&client->record_gone,
+                                        memory_order_acquire)) {
+        return NFS4_ACCEPTOR_NO_CLIENT;
+    }
+    return nfs_acceptor_may_use(client->scope_acceptor, acceptor) ?
+           NFS4_ACCEPTOR_OK : NFS4_ACCEPTOR_WRONG;
+} /* nfs4_session_acceptor_check */
+
+bool
+nfs4_session_may_manage(
+    const struct nfs4_session *session,
+    const char                *acceptor)
+{
+    const struct nfs_client *client = session->client_unified;
+
+    return !client || atomic_load_explicit(&client->record_gone,
+                                           memory_order_acquire) ||
+           nfs_acceptor_may_manage(client->scope_acceptor, acceptor);
+} /* nfs4_session_may_manage */
+
 /* Caller must hold table->nfs4_ct_lock.  Add a client to the by-owner table
  * unless it is already there. */
 static inline void
@@ -519,12 +650,15 @@ nfs4_client_new_locked(
         memcpy(c->nfs4_client_princ_mach, p->machinename,
                c->nfs4_client_princ_mach_len);
     }
+    snprintf(c->nfs4_client_acceptor, sizeof(c->nfs4_client_acceptor), "%s",
+             p->acceptor ? p->acceptor : "");
 
     strncpy(c->nfs4_client_domain, "unidentified", NFS4_OPAQUE_LIMIT);
     strncpy(c->nfs4_client_name, "unidentified", NFS4_OPAQUE_LIMIT);
 
     c->unified = nfs_client_alloc(c->nfs4_client_id, owner, owner_len,
                                   verifier, minorversion);
+    nfs_client_set_scope(c->unified, c->nfs4_client_acceptor);
 
     /* A by-id-only record (add_to_owner=false) is an unconfirmed superseding
      * (reboot) record -- SETCLIENTID or EXCHANGE_ID -- that coexists with a
@@ -576,6 +710,20 @@ nfs4_client_take_pending_locked(
     return pending;
 } /* nfs4_client_take_pending_locked */
 
+/* Take the state client out of a record that is going away.  Sessions may keep
+ * the client alive; the flag tells them the record is gone. */
+static struct nfs_client *
+nfs4_client_detach_unified(struct nfs4_client *c)
+{
+    struct nfs_client *unified = c->unified;
+
+    if (unified) {
+        atomic_store_explicit(&unified->record_gone, 1, memory_order_release);
+        c->unified = NULL;
+    }
+    return unified;
+} /* nfs4_client_detach_unified */
+
 /* Caller must hold table->nfs4_ct_lock.  Unhashes a record from the tables
  * it is actually a member of and frees the bookkeeping struct, returning its
  * unified state hierarchy for the caller to tear down once the lock is
@@ -586,7 +734,7 @@ nfs4_client_remove_locked(
     struct nfs4_client_table *table,
     struct nfs4_client       *c)
 {
-    struct nfs_client *unified = c->unified;
+    struct nfs_client *unified = nfs4_client_detach_unified(c);
 
     if (!nfs4_client_unhash_owner_locked(table, c)) {
         /* If a confirmed record for this owner names us as its in-flight
@@ -601,7 +749,6 @@ nfs4_client_remove_locked(
         }
     }
     HASH_DELETE(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id, c);
-    c->unified = NULL;
     free(c);
     return unified;
 } /* nfs4_client_remove_locked */
@@ -837,10 +984,9 @@ nfs4_client_remove_byid_locked(
     struct nfs4_client_table *table,
     struct nfs4_client       *c)
 {
-    struct nfs_client *unified = c->unified;
+    struct nfs_client *unified = nfs4_client_detach_unified(c);
 
     HASH_DELETE(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id, c);
-    c->unified = NULL;
     free(c);
     return unified;
 } /* nfs4_client_remove_byid_locked */
@@ -1069,7 +1215,13 @@ nfs4_client_setclientid_locked(
         existing->nfs4_client_verifier == verifier) {
         /* Same verifier + principal: a callback-info update of the confirmed
          * record.  Same clientid, a fresh confirm verifier; the confirmed
-         * record stays usable until (if ever) the update is confirmed. */
+         * record stays usable until (if ever) the update is confirmed.  It may
+         * have been registered with EXCHANGE_ID; from here on its state is
+         * also open to NFSv4.0 requests, which know no session. */
+        if (existing->unified) {
+            atomic_store_explicit(&existing->unified->minor, 0,
+                                  memory_order_relaxed);
+        }
         nfs4_scid_set_confirm(table, existing);
         out->clientid = existing->nfs4_client_id;
         memcpy(out->confirm, existing->nfs4_client_scid_confirm,
@@ -1169,6 +1321,7 @@ nfs4_reg_principal(
     out->gid             = p->princ_gid;
     out->machinename     = (const char *) p->princ_mach;
     out->machinename_len = p->princ_mach_len;
+    out->acceptor        = p->princ_acceptor;
 } /* nfs4_reg_principal */
 
 /* Caller holds the table lock.  Classify the reservation's request with
@@ -1277,6 +1430,8 @@ nfs4_client_reg_begin(
         if (p->princ_mach_len) {
             memcpy(p->princ_mach, a->principal.machinename, p->princ_mach_len);
         }
+        snprintf(p->princ_acceptor, sizeof(p->princ_acceptor), "%s",
+                 a->principal.acceptor ? a->principal.acceptor : "");
         p->minorversion = a->minorversion;
         p->update       = a->update;
         p->eia_flags    = a->eia_flags;
@@ -1470,8 +1625,7 @@ nfs4_client_setclientid_confirm(
                 nfs4_client_unhash_owner_locked(table, old);
                 HASH_DELETE(nfs4_client_hh_by_id,
                             table->nfs4_ct_clients_by_id, old);
-                *destroy_unified = old->unified;
-                old->unified     = NULL;
+                *destroy_unified = nfs4_client_detach_unified(old);
                 free(old);
             }
 
@@ -1800,8 +1954,7 @@ nfs4_client_confirm(
             nfs4_client_unhash_owner_locked(table, old);
             HASH_DELETE(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id,
                         old);
-            *destroy_unified = old->unified;
-            old->unified     = NULL;
+            *destroy_unified = nfs4_client_detach_unified(old);
             free(old);
         }
     }
@@ -2253,9 +2406,8 @@ nfs4_client_table_destroy_unified(
     HASH_ITER(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id, cur, tmp)
     {
         if (cur->unified) {
-            nfs_client_destroy_keep_claims(cur->unified, state_table,
-                                           vfs_thread);
-            cur->unified = NULL;
+            nfs_client_destroy_keep_claims(nfs4_client_detach_unified(cur),
+                                           state_table, vfs_thread);
         }
     }
 

@@ -255,11 +255,22 @@ nfs4_drc_delete_reply(
 *  session metadata persistence                                      *
 * ------------------------------------------------------------------ */
 
+uint32_t
+nfs4_drc_session_record_len(const struct nfs4_drc_session_record *r)
+{
+    return NFS4_DRC_SESSION_HDR_LEN + r->mach_len + r->owner_len +
+           (r->acceptor_len ? 2u + r->acceptor_len : 0u);
+} /* nfs4_drc_session_record_len */
+
 /*
  * Session value layout (all LE): magic(4) clientid(8) verifier(8)
  * princ_flavor/uid/gid(4*3) replay_max_slots(4) replay_maxresp_cached(4)
  * cb_program(4) flags(4) fore[6*4] back[6*4] mach_len(2) owner_len(2)
- * mach[mach_len] owner[owner_len].  The fixed header is NFS4_DRC_SESSION_HDR_LEN.
+ * mach[mach_len] owner[owner_len], then the optional acceptor trailer
+ * acceptor_len(2) acceptor[acceptor_len].  The trailer is written only when
+ * the session's client has an acceptor; a record without one ends at the
+ * owner, as records did before acceptors.  The fixed header is
+ * NFS4_DRC_SESSION_HDR_LEN.
  */
 uint32_t
 nfs4_drc_session_serialize(
@@ -271,7 +282,7 @@ nfs4_drc_session_serialize(
     const struct channel_attrs4 *back = &r->back;
     uint32_t                     p    = 0;
 
-    if (buf_size < NFS4_DRC_SESSION_HDR_LEN + r->mach_len + r->owner_len) {
+    if (buf_size < nfs4_drc_session_record_len(r)) {
         return 0;
     }
 
@@ -307,6 +318,14 @@ nfs4_drc_session_serialize(
     p += r->mach_len;
     memcpy(buf + p, r->owner, r->owner_len);
     p += r->owner_len;
+
+    if (r->acceptor_len) {
+        buf[p]     = r->acceptor_len & 0xff;
+        buf[p + 1] = (r->acceptor_len >> 8) & 0xff;
+        p         += 2;
+        memcpy(buf + p, r->acceptor, r->acceptor_len);
+        p += r->acceptor_len;
+    }
 
     return p;
 } /* nfs4_drc_session_serialize */
@@ -356,6 +375,21 @@ nfs4_drc_session_deserialize(
     memcpy(out->mach, buf + p, out->mach_len);
     p += out->mach_len;
     memcpy(out->owner, buf + p, out->owner_len);
+    p += out->owner_len;
+
+    /* Records written without an acceptor end here. */
+    if (p + 2 <= len) {
+        out->acceptor_len = (uint16_t) buf[p] | ((uint16_t) buf[p + 1] << 8);
+        p                += 2;
+        if (out->acceptor_len >= sizeof(out->acceptor) ||
+            p + out->acceptor_len > len) {
+            return -1;
+        }
+        memcpy(out->acceptor, buf + p, out->acceptor_len);
+        out->acceptor[out->acceptor_len] = '\0';
+    } else if (p != len) {
+        return -1;
+    }
 
     return 0;
 } /* nfs4_drc_session_deserialize */
@@ -397,12 +431,15 @@ nfs4_drc_persist_session(
     }
     rec.owner_len = uc->owner_len;
     memcpy(rec.owner, uc->owner_string, uc->owner_len);
+    /* The record's acceptor, which scoped the owner, not the request's. */
+    rec.acceptor_len = (uint16_t) strlen(uc->scope_acceptor);
+    memcpy(rec.acceptor, uc->scope_acceptor, rec.acceptor_len + 1);
 
     ctx            = calloc(1, sizeof(*ctx));
     ctx->key_len   = nfs_kv_session_key(ctx->key, session->nfs4_session_id);
-    ctx->value     = malloc(NFS4_DRC_SESSION_HDR_LEN + rec.mach_len + rec.owner_len);
+    ctx->value     = malloc(nfs4_drc_session_record_len(&rec));
     ctx->value_len = nfs4_drc_session_serialize(
-        ctx->value, NFS4_DRC_SESSION_HDR_LEN + rec.mach_len + rec.owner_len, &rec);
+        ctx->value, nfs4_drc_session_record_len(&rec), &rec);
 
     chimera_vfs_put_key(vfs_thread, ctx->key, ctx->key_len,
                         ctx->value, ctx->value_len, nfs4_drc_kv_done, ctx);
@@ -504,7 +541,7 @@ nfs4_drc_rc_get_cb(
     }
 
     rec->flags |= NFS4_DRC_SESSION_RECLAIM_COMPLETE;
-    len         = NFS4_DRC_SESSION_HDR_LEN + rec->mach_len + rec->owner_len;
+    len         = nfs4_drc_session_record_len(rec);
     ctx->value  = malloc(len);
     if (!ctx->value) {
         free(rec);
@@ -678,6 +715,7 @@ nfs4_drc_ensure_client(
     uint32_t                  princ_gid,
     const uint8_t            *princ_mach,
     uint16_t                  princ_mach_len,
+    const char               *acceptor,
     uint64_t                  boot_id)
 {
     struct nfs4_client *client, *holder;
@@ -771,12 +809,15 @@ nfs4_drc_ensure_client(
     if (princ_mach_len) {
         memcpy(client->nfs4_client_princ_mach, princ_mach, princ_mach_len);
     }
+    snprintf(client->nfs4_client_acceptor, sizeof(client->nfs4_client_acceptor),
+             "%s", acceptor ? acceptor : "");
     strncpy(client->nfs4_client_domain, "recovered", NFS4_OPAQUE_LIMIT);
     strncpy(client->nfs4_client_name, "recovered", NFS4_OPAQUE_LIMIT);
 
     client->unified            = nfs_client_alloc(client_id, owner, owner_len, verifier, 1);
     client->unified->confirmed = 1;
-    client->unified->boot_id   = boot_id;
+    nfs_client_set_scope(client->unified, client->nfs4_client_acceptor);
+    client->unified->boot_id = boot_id;
 
     HASH_ADD(nfs4_client_hh_by_owner, table->nfs4_ct_clients_by_owner,
              nfs4_client_owner, client->nfs4_client_owner_len, client);
@@ -824,7 +865,8 @@ nfs4_drc_reconstruct_session(
                                      rec->owner, rec->owner_len,
                                      rec->princ_flavor, rec->princ_uid,
                                      rec->princ_gid,
-                                     rec->mach, rec->mach_len, boot_id);
+                                     rec->mach, rec->mach_len,
+                                     rec->acceptor, boot_id);
     if (!unified) {
         return NULL;
     }

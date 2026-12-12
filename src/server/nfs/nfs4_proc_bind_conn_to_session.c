@@ -93,8 +93,9 @@ chimera_nfs4_bind_conn_to_session(
         }
     }
 
-    /* SP4_MACH_CRED: only the bound machine credential may bind a connection
-     * to the session (RFC 8881 §2.10.8.3). */
+    /* Only a request under the acceptor of the session's client may bind a
+     * connection to the session; and SP4_MACH_CRED: only the bound machine
+     * credential may (RFC 8881 §2.10.8.3). */
     {
         const struct nfs4_client_principal p = {
             .flavor          = req->principal_flavor,
@@ -102,8 +103,10 @@ chimera_nfs4_bind_conn_to_session(
             .gid             = req->principal_gid,
             .machinename     = req->principal_machinename,
             .machinename_len = req->principal_machinename_len,
+            .acceptor        = req->acceptor_principal,
         };
-        if (!nfs4_session_mach_cred_ok(&thread->shared->nfs4_shared_clients,
+        if (!nfs4_session_may_manage(session, req->acceptor_principal) ||
+            !nfs4_session_mach_cred_ok(&thread->shared->nfs4_shared_clients,
                                        session, &p)) {
             nfs4_session_put_for(session, NFS4_REF_CALLER);
             res->bctsr_status = NFS4ERR_WRONG_CRED;

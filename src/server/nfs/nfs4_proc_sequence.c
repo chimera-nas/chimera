@@ -128,6 +128,30 @@ chimera_nfs4_sequence(
         return;
     }
 
+    /* A session belongs to the client record it was created under, and a
+     * record created under an acceptor to that server principal: a request
+     * another principal accepted may not use it.  One with no acceptor may: a
+     * client that registered under Kerberos uses AUTH_SYS on a sec=sys mount.
+     * Checked before connection
+     * association: no BIND_CONN_TO_SESSION can make this request acceptable,
+     * so it must not be told to try one.  A session whose record is already
+     * gone is on its way out with its retired client, so it is refused as
+     * a bad session rather than let through unchecked. */
+    switch (nfs4_session_acceptor_check(session, req->acceptor_principal)) {
+        case NFS4_ACCEPTOR_OK:
+            break;
+        case NFS4_ACCEPTOR_NO_CLIENT:
+            nfs4_session_put_for(session, NFS4_REF_CALLER);
+            res->sr_status = NFS4ERR_BADSESSION;
+            chimera_nfs4_compound_complete(req, NFS4ERR_BADSESSION);
+            return;
+        default:
+            nfs4_session_put_for(session, NFS4_REF_CALLER);
+            res->sr_status = NFS4ERR_WRONG_CRED;
+            chimera_nfs4_compound_complete(req, NFS4ERR_WRONG_CRED);
+            return;
+    } /* switch */
+
     /* RFC 8881 Section 18.46.3: with connection association enforced, a
      * SEQUENCE on a connection not associated with the session is refused,
      * and the client associates it with BIND_CONN_TO_SESSION, which checks
