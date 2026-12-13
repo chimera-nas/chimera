@@ -62,6 +62,9 @@ struct shim_rec {
     uint64_t               acq_owner_session_id;
     uint8_t                acq_owner_flags;
     void                  *acq_open_hint;
+    /* The owner session id/flags the most recent CLAIM_RELEASE carried. */
+    _Atomic uint64_t       rel_owner_session_id;
+    _Atomic int            rel_owner_flags;
     /* The status the next acquire returns; CHIMERA_VFS_OK delegates to memfs. */
     enum chimera_vfs_error answer;
     /* The status a claim session end returns. */
@@ -108,6 +111,10 @@ claimmod_dispatch(
          * it knows the backend has finished with the release. */
         uint64_t token = request->claim_release.token;
 
+        atomic_store(&shim.rel_owner_session_id,
+                     request->claim_release.owner.session_id);
+        atomic_store(&shim.rel_owner_flags,
+                     request->claim_release.owner.flags);
         vfs_memfs.dispatch(request, private_data);
         shim_event(EV_RELEASE, token);
         return;
@@ -687,6 +694,68 @@ test_session_end_follows_the_releases(void)
     env_close(&env);
 } /* test_session_end_follows_the_releases */
 
+/* A module that never declares CHIMERA_VFS_CAP_CLAIM_SESSION (CAPS_PLAIN, the
+ * shape of `linux`) must see no trace of session tracking: no session id or
+ * reclaim bit on acquire, none on release either, and no CLAIM_SESSION_END.
+ * Without that, such a module could be handed a session id on CLAIM_RELEASE
+ * with nothing ever telling it the session ended -- a standing invitation to
+ * leak per-session bookkeeping it never asked to keep. */
+static void
+test_range_only_backend_sees_no_session_tracking(void)
+{
+    struct env                         env;
+    struct chimera_claim_owner         owner;
+    struct chimera_vfs_claim           claim;
+    struct chimera_vfs_pending_acquire ticket;
+    struct acq                         a;
+    uint64_t                           token;
+
+    fprintf(stderr,
+            "\ntest_range_only_backend_sees_no_session_tracking\n");
+    env_open(&env, CAPS_PLAIN);
+    CHECK(!chimera_vfs_claim_backend_session_capable(env.vfs->vfs_state),
+          "range-only: not session capable");
+
+    init_nfs_owner(&owner, 1, 1);
+    owner.session_id = 77;
+
+    acquire_range(&env, &claim, &ticket, &owner, 0, 10, &a);
+    CHECK(a.result == CHIMERA_CLAIM_GRANTED, "granted");
+    token = claim.backend_token;
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    wait_events(1);
+    CHECK(atomic_load(&shim.ev_kind[0]) == EV_RELEASE,
+          "the release reached this range-only module");
+    CHECK(atomic_load(&shim.ev_id[0]) == token,
+          "it names the claim's token");
+    CHECK(shim.acq_owner_session_id == 0,
+          "the acquire never carried the session id");
+    CHECK(atomic_load(&shim.rel_owner_session_id) == 0,
+          "the release carries no session id either: a module without the "
+          "capability sees none of it, same as on acquire");
+    env_close(&env);
+
+    /* The client's claim session now ends, exactly as it would when the
+     * client's lease expires or it reconnects on a new boot.  A
+     * session-capable module would be told via CLAIM_SESSION_END and could
+     * drop every claim it still keeps for session 77.  This module declared
+     * no such capability, was never handed the session id to begin with, and
+     * correctly hears nothing about the session ending either: */
+    env_open(&env, CAPS_PLAIN);
+    chimera_vfs_claim_backend_session_end(env.vfs->vfs_state, 77);
+    sentinel_release(&env);
+    settle_events(1, "only the sentinel release reached the backend");
+    CHECK(atomic_load(&shim.ev_kind[0]) == EV_RELEASE,
+          "and it is the sentinel's release, not a session end");
+    for (int i = 0; i < atomic_load(&shim.n_events); i++) {
+        CHECK(atomic_load(&shim.ev_kind[i]) != EV_SESSION_END,
+              "no event delivered to this module is ever a session end");
+    }
+
+    env_close(&env);
+} /* test_range_only_backend_sees_no_session_tracking */
+
 static void
 test_session_end_is_only_for_capable_backends(void)
 {
@@ -848,6 +917,7 @@ main(
 
     test_retry_denies_without_a_holder();
     test_range_only_backend_releases();
+    test_range_only_backend_sees_no_session_tracking();
     test_session_probe();
     test_session_fields_reach_a_capable_backend();
     test_session_end_follows_the_releases();

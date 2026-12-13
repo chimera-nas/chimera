@@ -72,6 +72,13 @@ chimera_vfs_claim_release_backend(
         memset(&request->claim_release.owner, 0,
                sizeof(request->claim_release.owner));
     }
+    /* Mirror chimera_vfs_claim_acquire_backend: a module that does not keep
+     * claims per session (CHIMERA_VFS_CAP_CLAIM_SESSION) must see none of it,
+     * on release same as on acquire, so such a module behaves as before. */
+    if (!(module->capabilities & CHIMERA_VFS_CAP_CLAIM_SESSION)) {
+        request->claim_release.owner.session_id = 0;
+        request->claim_release.owner.flags     &= (uint8_t) ~CHIMERA_CLAIM_OWNER_RECLAIM;
+    }
     request->proto_callback     = callback;
     request->proto_private_data = private_data;
 
