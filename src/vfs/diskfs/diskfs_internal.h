@@ -926,6 +926,12 @@ struct diskfs_block {
     struct diskfs_block        *free_next;     /* free_blocks chain (bufless struct) */
     int                         on_lru;        /* 1 iff linked on the shard LRU */
     int                         clean_queued;  /* 1 iff queued on shard clean queue */
+    /* attach_tag of the transaction that last attached this block (0 = none).
+     * Lets diskfs_txn_add_block skip a repeat attach of a block the same txn
+     * already holds.  Written only by the attaching txn's worker; another txn
+     * attaching a shared block simply overwrites it (a missed skip, never a
+     * false one).  Relaxed atomics. */
+    uint64_t                    attach_tag;
 
     /* Continuations blocked on a LOADING block, woken when the read I/O
      * completes.  Each waiter names its owning worker, so a completion that
@@ -1400,6 +1406,7 @@ struct diskfs_txn {
     uint32_t                 nblocks;      /* count of blocks added (diag tracing) */
     uint32_t                 n_journal;    /* of nblocks, how many are AG-log journal claims */
     uint32_t                 n_reserve_again; /* times the btree RESERVE phase re-drove (SM_AGAIN) */
+    uint64_t                 attach_tag;   /* unique, non-zero per txn lifetime (diskfs_txn_add_block) */
     /* Diag: txn lifecycle stage, to localize a stranded (never-completed) txn at
      * a hang. 1=BEGUN 2=COMMIT_CALLED 3=SUBMITTED 4=PARKED 5=DURABLE 6=COMPLETE. */
     int                      dbg_stage;
@@ -1838,6 +1845,7 @@ struct diskfs_thread {
     struct sm_reservation        meta_resv;        /* per-thread metadata bump reservation */
     struct sm_reservation        data_resv;        /* per-thread file-data bump reservation */
     struct diskfs_txn           *txn_free_list;
+    uint64_t                     txn_tag_seq;      /* per-thread counter behind txn->attach_tag */
     struct diskfs_inode_waiter  *waiter_free_list;
     struct diskfs_iq_channel    *iq_channel;
     struct evpl_poll            *cq_poll;          /* drains this worker's IL completion queue every loop iteration */
@@ -4694,8 +4702,26 @@ diskfs_txn_add_block(
     struct diskfs_txn   *txn,
     struct diskfs_block *block)
 {
-    struct diskfs_txn_block *tb = malloc(sizeof(*tb));
+    struct diskfs_txn_block *tb;
 
+    /* Every attach site takes one claim pin on the block and then attaches it.
+     * A b+tree leaf is re-claimed and re-attached on every modification, so a
+     * long txn (a large ALLOCATE edits the same leaf thousands of times) would
+     * otherwise carry one entry -- a 4 KiB undo copy here and a 4 KiB image in
+     * the redo record -- per edit, not per block.  If this txn already holds
+     * this block, keep the existing entry: its undo is the true pre-txn image,
+     * and at commit every entry for one block snapshots the same buffer, so the
+     * repeats only ever added identical copies.  Drop the pin the caller just
+     * took; the first attach's pin is the one the record releases, so this one
+     * can never be the last (pin_count >= 2 here). */
+    if (chimera_atomic_load_n(&block->attach_tag, CHIMERA_MEMORY_RELAXED) ==
+        txn->attach_tag) {
+        chimera_atomic_sub_fetch(&block->pin_count, 1, CHIMERA_MEMORY_ACQ_REL);
+        return;
+    }
+    chimera_atomic_store_n(&block->attach_tag, txn->attach_tag, CHIMERA_MEMORY_RELAXED);
+
+    tb               = malloc(sizeof(*tb));
     tb->block        = block;
     tb->snap_buf     = NULL;
     tb->snap_csum_lo = 0;
@@ -5306,10 +5332,14 @@ diskfs_txn_begin(
     txn->nblocks         = 0;
     txn->n_journal       = 0;
     txn->n_reserve_again = 0;
-    txn->dbg_stage       = 1;   /* BEGUN */
-    txn->pending_frees   = NULL;
-    txn->space_deltas    = NULL;
-    txn->n_space_deltas  = 0;
+    /* Unique for this txn's lifetime (txn structs are recycled): the worker's
+     * id in the top bits, a per-worker sequence below.  Never 0. */
+    txn->attach_tag = ((uint64_t) (thread->thread_id + 1) << 48) |
+        (++thread->txn_tag_seq & ((1ULL << 48) - 1));
+    txn->dbg_stage      = 1;    /* BEGUN */
+    txn->pending_frees  = NULL;
+    txn->space_deltas   = NULL;
+    txn->n_space_deltas = 0;
     return txn;
 } /* diskfs_txn_begin */
 

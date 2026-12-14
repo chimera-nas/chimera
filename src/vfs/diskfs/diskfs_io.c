@@ -3740,6 +3740,27 @@ diskfs_allocate_alloc_resume(
 } /* diskfs_allocate_alloc_resume */
 
 
+/* Steps one ALLOCATE walk may run before yielding to the event loop.  A step is
+ * one chunk reservation, extent record or gap lookup, i.e. at most a space-map
+ * AG scan plus a few b+tree edits, so this bounds the time a single request
+ * holds the worker to a small multiple of that. */
+#define DISKFS_ALLOCATE_STEP_BUDGET 64
+
+/* Continue a walk that yielded its budget: the step it queued is still in
+ * alloc_step, so re-enter with it (a fresh loop on a fresh stack). */
+static void
+diskfs_allocate_yield_resume(
+    struct diskfs_thread *thread,
+    void                 *arg)
+{
+    struct chimera_vfs_request    *request = arg;
+    struct diskfs_request_private *p       = request->plugin_data;
+
+    (void) thread;
+    diskfs_allocate_run(request, p->alloc_step);
+} /* diskfs_allocate_yield_resume */
+
+
 /*
  * Drive the ALLOCATE walk.  Each step (gap lookup, chunk reservation, extent
  * record) completes synchronously whenever the b+tree blocks and space map are
@@ -3767,6 +3788,7 @@ diskfs_allocate_run(
     int                         step)
 {
     struct diskfs_request_private *p = request->plugin_data;
+    int                            budget;
 
     p->alloc_step = step;
     if (p->alloc_looping) {
@@ -3774,16 +3796,41 @@ diskfs_allocate_run(
     }
 
     p->alloc_looping = 1;
+    budget           = DISKFS_ALLOCATE_STEP_BUDGET;
     for (;;) {
         step          = p->alloc_step;
         p->alloc_step = DISKFS_ALLOC_STEP_NONE;
 
         switch (step) {
             case DISKFS_ALLOC_STEP_RESERVE:
-                diskfs_allocate_reserve_step(request);
-                break;
             case DISKFS_ALLOC_STEP_ALLOC:
-                diskfs_allocate_do_alloc(request);
+                if (step == DISKFS_ALLOC_STEP_RESERVE) {
+                    diskfs_allocate_reserve_step(request);
+                } else {
+                    diskfs_allocate_do_alloc(request);
+                }
+                /* Work budget: a step that completed synchronously queued the
+                 * next one, so a walk over cache-resident metadata (every
+                 * chunk, and every failed per-AG probe on a fragmented pool)
+                 * never returns to the event loop and would hold this worker
+                 * for the whole fallocate.  After a bounded number of steps
+                 * park the queued step on the worker's own resume queue and
+                 * return; other requests run, then the walk continues.  Only a
+                 * RESERVE/ALLOC is parked: DONE/FAIL complete the request now,
+                 * and NONE means the step suspended on I/O. */
+                if (--budget <= 0 &&
+                    (p->alloc_step == DISKFS_ALLOC_STEP_RESERVE ||
+                     p->alloc_step == DISKFS_ALLOC_STEP_ALLOC)) {
+                    struct diskfs_block_waiter *w = diskfs_block_waiter_alloc(p->thread);
+
+                    p->alloc_looping = 0;   /* alloc_step stays queued for the resume */
+                    w->thread        = p->thread;
+                    w->resume        = diskfs_allocate_yield_resume;
+                    w->arg           = request;
+                    w->next          = NULL;
+                    diskfs_block_waiter_dispatch(p->thread, w);
+                    return;
+                }
                 break;
             case DISKFS_ALLOC_STEP_DONE:
                 p->alloc_looping = 0;
@@ -3822,10 +3869,12 @@ diskfs_allocate_next(struct chimera_vfs_request *request)
 
     /* The whole ALLOCATE is one transaction, written at commit as one redo
      * record (diskfs_il_write_redo): a header region of 32 bytes per block
-     * attach and per space-map delta, materialized in a single evpl buffer,
-     * then a 4 KiB image per block attach.  Attaches track b+tree depth per
-     * insert, not distinct blocks, so nearly all of them repeat the same few
-     * hundred leaves and interior nodes.  A record whose header does not fit
+     * and per space-map delta (one delta per chunk), materialized in a single
+     * evpl buffer, then a 4 KiB image per block.  A block is logged once per
+     * transaction however often it is edited (diskfs_txn_add_block), so the
+     * images track the distinct b+tree leaves and interior nodes the walk
+     * dirties, while the deltas grow with the chunk count.  A record whose
+     * header does not fit
      * in one buffer aborts the commit, and one larger than the intent log can
      * never be placed, so its commit and every commit queued behind it wait
      * forever.  Stop before either -- the header at the buffer size, the
