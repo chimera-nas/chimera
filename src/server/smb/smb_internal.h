@@ -652,11 +652,16 @@ struct chimera_smb_request {
              * missing (SMB2_STATUS_SUCCESS: it may be created).  The stream is
              * then opened if it exists, never created (MS-FSA 2.1.5.1.2). */
             uint32_t                        stream_create_status;
-            /* Set, for a MAXIMUM_ALLOWED open, when the parent's descriptor
-             * grants the caller FILE_DELETE_CHILD: the grant then includes
-             * DELETE (MS-FSA 2.1.5.1.2.1). */
+            /* Set when the parent's descriptor grants the caller
+             * FILE_DELETE_CHILD, which grants DELETE on the object (MS-FSA
+             * 2.1.5.1.2.1).  Known only once parent_access_read is set: a
+             * MAXIMUM_ALLOWED open reads the parent before it opens the
+             * object, any other only if the object itself refuses DELETE
+             * (chimera_smb_create_read_parent_access). */
             uint8_t                         r_parent_delete_child;
-            /* Open handle parked across the access-retry getattr. */
+            uint8_t                         parent_access_read;
+            /* Open handle parked across a getattr its access is judged on: the
+             * access retry, the parent's, and the share root's. */
             struct chimera_vfs_open_handle *access_retry_oh;
             /* Bounded retry budget + parked handle for a share conflict against a
              * durable holder whose owning connection is mid-disconnect: the

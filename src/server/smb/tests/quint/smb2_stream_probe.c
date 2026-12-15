@@ -1090,6 +1090,78 @@ cairn_main(void)
 #endif /* ifdef HAVE_CAIRN */
 } /* cairn_main */
 
+/* A FileRenameInformation whose target names a stream, on a server with named
+ * streams off: refused as the CREATE of that name is, which leaves the file as
+ * it was.  An ordinary rename through the same handle still works. */
+static void
+probe_stream_rename_off(struct smb2_conn *c)
+{
+    static const char *const targets[] = { ":x", ":x:$DATA" };
+    struct smb2_create_out   f;
+    uint8_t                  rd[16];
+    uint32_t                 st, cnt = 0, rlen = 0;
+
+    printf("# --- stream rename, named streams off ---\n");
+
+    st = smb2_create(c, "soff.bin", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &f);
+    CHECK(st == ST_SUCCESS, "CREATE soff.bin -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    st = smb2_write(c, f.file_id, 0, "MAIN", 4, &cnt);
+    CHECK(st == ST_SUCCESS && cnt == 4, "WRITE soff.bin -> 0x%08x", st);
+
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        st = smb2_rename(c, f.file_id, targets[i], 0);
+        CHECK(st == ST_OBJECT_NAME_INVALID, "rename soff.bin -> %s -> "
+              "OBJECT_NAME_INVALID (0x%08x)", targets[i], st);
+        rlen = 0;
+        st   = smb2_read(c, f.file_id, 0, sizeof(rd), rd, &rlen);
+        CHECK(st == ST_SUCCESS && rlen == 4 && memcmp(rd, "MAIN", 4) == 0,
+              "  ... and the file is as it was (0x%08x, %u bytes)", st, rlen);
+    }
+
+    st = smb2_rename(c, f.file_id, "::$DATA", 0);
+    CHECK(st == ST_SUCCESS, "rename soff.bin -> ::$DATA, its own stream -> "
+          "0x%08x", st);
+    st = smb2_rename(c, f.file_id, "soff2.bin", 0);
+    CHECK(st == ST_SUCCESS, "rename soff.bin -> soff2.bin -> 0x%08x", st);
+    smb2_close(c, f.file_id);
+
+    st = smb2_create(c, "soff2.bin", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &f);
+    CHECK(st == ST_SUCCESS, "  ... and soff2.bin opens -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        rlen = 0;
+        st   = smb2_read(c, f.file_id, 0, sizeof(rd), rd, &rlen);
+        CHECK(st == ST_SUCCESS && rlen == 4 && memcmp(rd, "MAIN", 4) == 0,
+              "  ... with the data (0x%08x, %u bytes)", st, rlen);
+        smb2_close(c, f.file_id);
+    }
+} /* probe_stream_rename_off */
+
+/* The leg with named streams off, the server's default. */
+static int
+off_main(void)
+{
+    struct smb2_env   env;
+    struct smb2_conn *c;
+
+    smb2_env_start(&env);
+    c = smb2_conn_open(&env);
+    smb2_handshake(c);
+    probe_stream_rename_off(c);
+    smb2_env_stop(&env);
+
+    if (failures) {
+        fprintf(stderr, "%d ADS stream check(s) FAILED\n", failures);
+        return 1;
+    }
+    printf("all SMB2 named-stream checks passed\n");
+    return 0;
+} /* off_main */
+
 int
 main(
     int   argc,
@@ -1106,6 +1178,9 @@ main(
 
     if (argc > 1 && strcmp(argv[1], "cairn") == 0) {
         return cairn_main();
+    }
+    if (argc > 1 && strcmp(argv[1], "off") == 0) {
+        return off_main();
     }
 
     memfs_dispatch     = vfs_memfs.dispatch;

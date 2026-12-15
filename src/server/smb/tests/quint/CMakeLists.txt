@@ -502,6 +502,14 @@ set_tests_properties(chimera/server/smb/mbt/stream_probe_memfs PROPERTIES
     LABELS "functional;probe;smb_mbt;memfs"
     TIMEOUT 120)
 
+# Named streams off, the server's default: a rename may not make one either.
+add_test(NAME chimera/server/smb/mbt/stream_probe_memfs_off
+    COMMAND $<TARGET_FILE:smb2_stream_probe> off)
+set_tests_properties(chimera/server/smb/mbt/stream_probe_memfs_off PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_stream_probe_memfs_off"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 120)
+
 # The cairn leg: what a stream CREATE does to the file it is added to, which
 # each backend's stream ops decide for themselves.  Exits 77 and is reported
 # as skipped where cairn is not built.

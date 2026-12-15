@@ -1065,6 +1065,14 @@ chimera_smb_set_info_rename_stream(struct chimera_smb_request *request)
         chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
         return 1;
     }
+    /* A server or backend without named streams makes none by a rename either:
+     * the name is refused as the CREATE of it is. */
+    if (status == SMB2_STATUS_SUCCESS &&
+        !chimera_smb_named_streams_enabled(
+            open_file->handle->vfs_module->capabilities,
+            request->compound->thread->shared->config.named_streams)) {
+        status = SMB2_STATUS_OBJECT_NAME_INVALID;
+    }
     if (status != SMB2_STATUS_SUCCESS) {
         chimera_smb_open_file_release(request, open_file);
         chimera_smb_complete_request(request, status);
