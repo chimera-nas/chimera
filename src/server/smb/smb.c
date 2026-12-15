@@ -485,14 +485,40 @@ chimera_smb_server_start(void *data)
     }
 } /* smb_server_start */
 
+/* Fill the header of a data-transfer message about to be sent on conn.  The
+ * message grants the peer the receive credits it is short of its target
+ * (MS-SMBD 3.1.5.9): none when it already holds that many, which is what keeps
+ * a peer from collecting more credits than it asked for.
+ *
+ * It also spends one of the send credits the peer granted this side (MS-SMBD
+ * 3.1.5.1), so the caller must have checked there is one.  Because it grants
+ * all the peer is short of, the peer holds its whole target once any message
+ * has gone, the last credit's included, and can always send the message that
+ * grants this side more; and an empty message owed to the peer has nothing
+ * left to say that this one has not. */
 static inline void
 chimera_smb_direct_fill_hdr(
-    struct smb_direct_hdr *hdr,
-    int                    remaining_length,
-    int                    data_length)
+    struct chimera_smb_conn *conn,
+    struct smb_direct_hdr   *hdr,
+    int                      remaining_length,
+    int                      data_length)
 {
+    uint16_t grant = 0;
+
+    if (conn->rdma_recv_credits < conn->rdma_recv_credit_target) {
+        grant                   = conn->rdma_recv_credit_target - conn->rdma_recv_credits;
+        conn->rdma_recv_credits = conn->rdma_recv_credit_target;
+    }
+
+    chimera_smb_abort_if(conn->rdma_send_credits == 0,
+                         "SMB Direct message sent without a send credit");
+
+    conn->rdma_send_credits--;
+    conn->rdma_empty_owed = 0;
+    conn->rdma_msgs_sent++;
+
     hdr->credits_requested = 255;
-    hdr->credits_granted   = 255;
+    hdr->credits_granted   = grant;
     hdr->flags             = 0;
     hdr->reserved          = 0;
     hdr->remaining_length  = remaining_length;
@@ -502,8 +528,10 @@ chimera_smb_direct_fill_hdr(
 
 /* Send an empty SMB Direct data-transfer message (MS-SMBD 3.1.5.4): the bare
  * 20-byte header, no payload, DataOffset and DataLength 0.  This is the
- * answer to a peer's SMB_DIRECT_RESPONSE_REQUESTED; it also grants credits
- * like every message this server sends. */
+ * answer to a peer's SMB_DIRECT_RESPONSE_REQUESTED, and what grants a peer
+ * credits when it runs low with no reply on its way; like every message this
+ * server sends, it grants whatever the peer is short of its target, and it
+ * needs a send credit (chimera_smb_direct_flush sends it when there is one). */
 static void
 chimera_smb_direct_send_empty(
     struct evpl             *evpl,
@@ -515,61 +543,49 @@ chimera_smb_direct_send_empty(
     evpl_iovec_alloc(evpl, sizeof(*hdr), 8, 1, 0, &iov);
 
     hdr = evpl_iovec_data(&iov);
-    chimera_smb_direct_fill_hdr(hdr, 0, 0);
+    chimera_smb_direct_fill_hdr(conn, hdr, 0, 0);
     hdr->data_offset = 0;
 
     evpl_iovec_set_length(&iov, sizeof(*hdr));
     evpl_sendv(evpl, conn->bind, &iov, 1, sizeof(*hdr), EVPL_SEND_FLAG_TAKE_REF);
 } /* chimera_smb_direct_send_empty */
 
-/* Send an SMB Direct reply: payload_length bytes of SMB2 message that start
- * SMB_DIRECT_DATA_OFFSET bytes into reply_iov, whose first iovec reserves
- * that space for the data-transfer header (MS-SMBD 2.2.3).
+/* Send what there are send credits for of an SMB Direct reply's payload:
+ * `length` bytes of SMB2 message that start SMB_DIRECT_DATA_OFFSET bytes into
+ * iov, of which the first `sent` have gone already.  Returns how many more
+ * bytes went this time; the caller keeps iov.
  *
- * Takes ownership of reply_iov[0..reply_niov); the caller must not touch them
- * afterwards.
- *
- * A reply that fits one fragment and one send goes out as is, with the header
- * filled in place, and its iovecs move to evpl in that single send.  Anything
- * else is carved into fragments, each with a header iovec of its own and
- * payload segments CLONED from reply_iov, so every fragment holds its own
+ * The payload is carved into fragments, each with a header iovec of its own
+ * and payload segments CLONED from iov, so every fragment holds its own
  * references and nothing a later fragment needs is moved or released by an
- * earlier send; reply_iov is released once the last fragment is queued.  A
- * fragment carries at most conn->rdma_max_send bytes and at most
- * SMB_DIRECT_FRAGMENT_MAX_IOV iovecs, so one whose payload runs out of iovecs
- * first is shorter than rdma_max_send.  That is legal: the peer reassembles
- * by RemainingDataLength (MS-SMBD), not by fragment size. */
-static void
-chimera_smb_direct_send_reply(
+ * earlier send.  A fragment carries at most conn->rdma_max_send bytes and at
+ * most SMB_DIRECT_FRAGMENT_MAX_IOV iovecs, so one whose payload runs out of
+ * iovecs first is shorter than rdma_max_send.  That is legal: the peer
+ * reassembles by RemainingDataLength (MS-SMBD), not by fragment size. */
+static int
+chimera_smb_direct_send_fragments(
     struct evpl             *evpl,
     struct chimera_smb_conn *conn,
-    struct evpl_iovec       *reply_iov,
-    int                      reply_niov,
-    int                      payload_length)
+    struct evpl_iovec       *iov,
+    int                      niov,
+    int                      length,
+    int                      sent)
 {
     struct evpl_iovec_cursor cursor;
     struct evpl_iovec        frag_iov[SMB_DIRECT_FRAGMENT_MAX_IOV];
     struct smb_direct_hdr   *hdr;
-    int                      left, want, before, moved, n;
+    int                      left = length - sent, want, before, moved, n;
 
-    if (payload_length <= conn->rdma_max_send &&
-        reply_niov <= SMB_DIRECT_FRAGMENT_MAX_IOV) {
-        /* The 4 pad bytes after the header were zeroed when the reply was
-         * started. */
-        hdr = evpl_iovec_data(&reply_iov[0]);
-        chimera_smb_direct_fill_hdr(hdr, 0, payload_length);
-        evpl_sendv(evpl, conn->bind, reply_iov, reply_niov,
-                   payload_length + SMB_DIRECT_DATA_OFFSET, EVPL_SEND_FLAG_TAKE_REF);
-        return;
+    if (!conn->rdma_send_credits) {
+        return 0;
     }
 
-    evpl_iovec_cursor_init(&cursor, reply_iov, reply_niov);
-    /* Step over the header space reserved in place; it goes unused here. */
-    evpl_iovec_cursor_skip(&cursor, SMB_DIRECT_DATA_OFFSET);
+    evpl_iovec_cursor_init(&cursor, iov, niov);
+    /* Step over the header space reserved in place, which goes unused here,
+     * and what earlier calls sent. */
+    evpl_iovec_cursor_skip(&cursor, SMB_DIRECT_DATA_OFFSET + sent);
 
-    left = payload_length;
-
-    while (left) {
+    while (left && conn->rdma_send_credits) {
         want = conn->rdma_max_send;
 
         if (left < want) {
@@ -593,14 +609,130 @@ chimera_smb_direct_send_reply(
 
         hdr = evpl_iovec_data(&frag_iov[0]);
         memset(hdr, 0, SMB_DIRECT_DATA_OFFSET); /* the 4 pad bytes */
-        chimera_smb_direct_fill_hdr(hdr, left, moved);
+        chimera_smb_direct_fill_hdr(conn, hdr, left, moved);
 
         evpl_sendv(evpl, conn->bind, frag_iov, 1 + n, moved + SMB_DIRECT_DATA_OFFSET,
                    EVPL_SEND_FLAG_TAKE_REF);
     }
 
-    evpl_iovecs_release(evpl, reply_iov, reply_niov);
+    return length - sent - left;
+} /* chimera_smb_direct_send_fragments */
+
+/* Send an SMB Direct reply: payload_length bytes of SMB2 message that start
+ * SMB_DIRECT_DATA_OFFSET bytes into reply_iov, whose first iovec reserves
+ * that space for the data-transfer header (MS-SMBD 2.2.3).
+ *
+ * Takes ownership of reply_iov[0..reply_niov); the caller must not touch them
+ * afterwards.
+ *
+ * A reply that fits one fragment and one send goes out as is, with the header
+ * filled in place, and its iovecs move to evpl in that single send.  Anything
+ * else goes out in fragments (chimera_smb_direct_send_fragments).
+ *
+ * Each message needs a send credit from the peer, and a reply can be many
+ * messages: a megabyte read over a signed session, whose data cannot go by
+ * RDMA, is 129 of them, to a Windows client that starts a connection with 15
+ * credits.  What finds no credit waits on conn->rdma_tx, the rest of a reply
+ * that got part way included, and chimera_smb_direct_flush sends it as the
+ * peer grants more.  Replies leave in the order they came: one that arrives
+ * while another waits goes behind it, since the fragments of two messages
+ * must not mix. */
+static void
+chimera_smb_direct_send_reply(
+    struct evpl             *evpl,
+    struct chimera_smb_conn *conn,
+    struct evpl_iovec       *reply_iov,
+    int                      reply_niov,
+    int                      payload_length)
+{
+    struct chimera_smb_direct_tx *tx;
+    struct smb_direct_hdr        *hdr;
+    int                           sent = 0;
+
+    if (!conn->rdma_tx_head) {
+        if (conn->rdma_send_credits &&
+            payload_length <= conn->rdma_max_send &&
+            reply_niov <= SMB_DIRECT_FRAGMENT_MAX_IOV) {
+            /* The 4 pad bytes after the header were zeroed when the reply was
+             * started. */
+            hdr = evpl_iovec_data(&reply_iov[0]);
+            chimera_smb_direct_fill_hdr(conn, hdr, 0, payload_length);
+            evpl_sendv(evpl, conn->bind, reply_iov, reply_niov,
+                       payload_length + SMB_DIRECT_DATA_OFFSET, EVPL_SEND_FLAG_TAKE_REF);
+            return;
+        }
+
+        sent = chimera_smb_direct_send_fragments(evpl, conn, reply_iov, reply_niov,
+                                                 payload_length, 0);
+
+        if (sent == payload_length) {
+            evpl_iovecs_release(evpl, reply_iov, reply_niov);
+            return;
+        }
+    }
+
+    tx = malloc(sizeof(*tx) + reply_niov * sizeof(tx->iov[0]));
+
+    chimera_smb_abort_if(tx == NULL, "out of memory queueing an SMB Direct reply");
+
+    tx->next   = NULL;
+    tx->niov   = reply_niov;
+    tx->length = payload_length;
+    tx->sent   = sent;
+
+    for (int i = 0; i < reply_niov; i++) {
+        evpl_iovec_move(&tx->iov[i], &reply_iov[i]);
+    }
+
+    if (conn->rdma_tx_tail) {
+        conn->rdma_tx_tail->next = tx;
+    } else {
+        conn->rdma_tx_head = tx;
+    }
+
+    conn->rdma_tx_tail = tx;
+    conn->rdma_tx_waits++;
 } /* chimera_smb_direct_send_reply */
+
+/* The peer has just granted send credits, or is owed an empty message: send
+ * what was waiting.  Replies go first, in order and as far as the credits
+ * reach; each of their messages grants the peer its credits and answers a
+ * request for a prompt response as well as an empty one would.  The empty
+ * message goes only when it is still owed after them and a credit is left;
+ * otherwise it waits for the next grant, like everything else. */
+static void
+chimera_smb_direct_flush(
+    struct evpl             *evpl,
+    struct chimera_smb_conn *conn)
+{
+    struct chimera_smb_direct_tx *tx;
+
+    while (conn->rdma_send_credits && (tx = conn->rdma_tx_head)) {
+        tx->sent += chimera_smb_direct_send_fragments(evpl, conn, tx->iov, tx->niov,
+                                                      tx->length, tx->sent);
+
+        if (tx->sent < tx->length) {
+            break;
+        }
+
+        conn->rdma_tx_head = tx->next;
+
+        if (!conn->rdma_tx_head) {
+            conn->rdma_tx_tail = NULL;
+        }
+
+        evpl_iovecs_release(evpl, tx->iov, tx->niov);
+        free(tx);
+    }
+
+    if (conn->rdma_empty_owed && conn->rdma_send_credits) {
+        if (!(conn->rdma_empty_owed & SMB_DIRECT_OWE_RESPONSE)) {
+            conn->rdma_credit_grants++;
+        }
+
+        chimera_smb_direct_send_empty(evpl, conn);
+    }
+} /* chimera_smb_direct_flush */
 
 static inline void
 chimera_smb_compound_advance(
@@ -1735,12 +1867,19 @@ chimera_smb_direct_negotiate(
 
     conn->rdma_max_send = max_send - SMB_DIRECT_DATA_OFFSET;
 
+    /* The peer starts with the credits it asked for, up to what one
+     * connection may hold, and that is its target until a data-transfer
+     * message asks for another (MS-SMBD 3.1.5.8). */
+    conn->rdma_recv_credit_target = request->credits_requested < SMB_DIRECT_RECV_CREDIT_MAX ?
+        request->credits_requested : SMB_DIRECT_RECV_CREDIT_MAX;
+    conn->rdma_recv_credits = conn->rdma_recv_credit_target;
+
     reply->min_version         = 0x100;
     reply->max_version         = 0x100;
     reply->negotiated_version  = 0x100;
     reply->reserved            = 0;
     reply->credits_requested   = request->credits_requested;
-    reply->credits_granted     = request->credits_requested;
+    reply->credits_granted     = conn->rdma_recv_credits;
     reply->status              = SMB2_STATUS_SUCCESS;
     reply->max_readwrite_size  = 8 * 1024 * 1024;
     reply->preferred_send_size = max_send;
@@ -2942,6 +3081,28 @@ chimera_smb_server_handle_rdma(
         goto fail;
     }
 
+    /* The message spent one of the peer's credits and says how many it wants
+     * to be kept at (MS-SMBD 3.1.5.8).  A peer holding none should not have
+     * sent it; nothing is gained by refusing a message already received, so
+     * it is taken and counted for the disconnect log. */
+    if (likely(conn->rdma_recv_credits)) {
+        conn->rdma_recv_credits--;
+    } else {
+        conn->rdma_recv_overdrafts++;
+    }
+
+    conn->rdma_recv_credit_target = direct_hdr->credits_requested < SMB_DIRECT_RECV_CREDIT_MAX ?
+        direct_hdr->credits_requested : SMB_DIRECT_RECV_CREDIT_MAX;
+
+    /* And it grants this side send credits (MS-SMBD 3.1.5.8), one for each
+     * receive buffer the peer has added.  No peer has more buffers than the
+     * field can count, so the sum is held to that. */
+    conn->rdma_send_credits += direct_hdr->credits_granted;
+
+    if (conn->rdma_send_credits > UINT16_MAX) {
+        conn->rdma_send_credits = UINT16_MAX;
+    }
+
     /* The peer wants a prompt answer (MS-SMBD 3.1.5.8): its idle timer sent
      * a keepalive, or put the flag on whatever it was sending anyway, and
      * drops the connection if nothing comes back within a few seconds.
@@ -2949,8 +3110,25 @@ chimera_smb_server_handle_rdma(
      * carries, which may be held for a long time (CHANGE_NOTIFY, a blocked
      * lock) or never be sent at all. */
     if (direct_hdr->flags & SMB_DIRECT_RESPONSE_REQUESTED) {
-        chimera_smb_direct_send_empty(evpl, conn);
+        conn->rdma_empty_owed |= SMB_DIRECT_OWE_RESPONSE;
     }
+
+    /* The peer is down to half its credits or fewer: grant the rest now
+     * (MS-SMBD 3.1.5.9) instead of with the next reply.  There may be no
+     * reply to wait for.  A request split over more messages than the peer
+     * holds credits draws its one reply only after its last fragment, and a
+     * peer with no credit can send neither that fragment nor a keepalive, so
+     * a server that grants only with what it sends anyway leaves the
+     * connection silent for good.  Granting at half the target, not for each
+     * message, keeps this to a few empty messages per long request. */
+    if (conn->rdma_recv_credits <= conn->rdma_recv_credit_target / 2) {
+        conn->rdma_empty_owed |= SMB_DIRECT_OWE_GRANT;
+    }
+
+    /* Send what the new credits allow of the replies that were waiting for
+     * them, then the one empty message that answers both of the above, if
+     * no reply fragment has done so and a credit is left. */
+    chimera_smb_direct_flush(evpl, conn);
 
     /* No payload: a keepalive or a bare credit grant, never part of an SMB2
      * message.  Dispatching it would run an empty compound.  It may also
@@ -3303,6 +3481,21 @@ chimera_smb_server_notify(
             chimera_smb_info("Disconnected %s SMB connection from %s to %s, handled %lu requests",
                              chimera_smb_conn_is_direct(conn) ? "RDMA" : "TCP",
                              conn->remote_addr, conn->local_addr, conn->requests_completed);
+            if (chimera_smb_conn_is_direct(conn)) {
+                /* Where the SMB Direct credits stood, which is what tells a
+                * peer that went quiet out of credits from one that left. */
+                chimera_smb_info("SMB Direct connection from %s: %lu messages sent, %lu of them only to grant "
+                                 "credits; the peer held %u of the %u credits it asked for and sent %lu "
+                                 "messages without one; %lu replies waited for the peer to grant a send "
+                                 "credit, %s",
+                                 conn->remote_addr,
+                                 (unsigned long) conn->rdma_msgs_sent,
+                                 (unsigned long) conn->rdma_credit_grants,
+                                 conn->rdma_recv_credits, conn->rdma_recv_credit_target,
+                                 (unsigned long) conn->rdma_recv_overdrafts,
+                                 (unsigned long) conn->rdma_tx_waits,
+                                 conn->rdma_tx_head ? "and some still were" : "none still was");
+            }
             /* Test hook: delay the START of disconnect processing -- BEFORE the
              * connection is flagged disconnecting -- to deterministically model
              * the PRE-NOTIFY race window.  In this window the server has not yet
@@ -3445,6 +3638,16 @@ chimera_smb_server_accept(
     conn->rdma_reasm_niov           = 0;
     conn->rdma_reasm_length         = 0;
     conn->rdma_reasm_total          = 0;
+    conn->rdma_recv_credits         = 0;
+    conn->rdma_recv_credit_target   = 0;
+    conn->rdma_msgs_sent            = 0;
+    conn->rdma_credit_grants        = 0;
+    conn->rdma_recv_overdrafts      = 0;
+    conn->rdma_send_credits         = 0;
+    conn->rdma_empty_owed           = 0;
+    conn->rdma_tx_head              = NULL;
+    conn->rdma_tx_tail              = NULL;
+    conn->rdma_tx_waits             = 0;
     /* Conns are pooled; clear per-connection negotiate state so the
     * "NEGOTIATE after NEGOTIATE" guard (MS-SMB2 3.3.5.4) does not trip on
     * a dialect inherited from a previously torn-down connection. */

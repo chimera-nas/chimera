@@ -376,6 +376,263 @@ keepalive_answered(struct smb2_conn *c)
     return c->direct_nempty == n0 + 1 && !c->disconnected;
 } /* keepalive_answered */
 
+/* C1: a stream of requests that each take more messages than one reply grants
+ * credits for, which is what a large copy over a signed session is: its WRITE
+ * data cannot go by RDMA, so each megabyte goes inline in 783 messages at
+ * Windows' 1364 bytes.  A client spends a send credit on every message and
+ * stops at none (MS-SMBD 3.1.5.1), so the server has to grant more as the
+ * fragments arrive (3.1.5.8, 3.1.5.9).  Granting only with what it sends
+ * anyway -- one reply per request -- leaves the client fewer credits after
+ * each WRITE, until it can send neither the rest of one nor anything else. */
+#define CREDIT_STREAM_WRITES 8
+static void
+check_credit_stream(struct smb2_env *env)
+{
+    struct smb2_conn      *c = open_session(env);
+    struct smb2_create_out co;
+    const uint32_t         len    = sizeof(fragdata), charge = (len - 1) / 65536 + 1;
+    uint32_t               st, got, off;
+    int                    blen, k, done = 0, nempty0;
+
+    st = smb2_create(c, "credits.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "C1: CREATE credits.bin -> 0x%08x", st);
+    nempty0 = c->direct_nempty;
+
+    c->direct_send_size = 1364;
+    for (k = 0; k < CREDIT_STREAM_WRITES; k++) {
+        for (uint32_t i = 0; i < len; i++) {
+            fragdata[i] = (uint8_t) (i ^ (i >> 8) ^ (i >> 16) ^ (0xc0 + k));
+        }
+        blen = smb2c_build_write(c, co.file_id, 0, fragdata, len);
+        /* Signing happens in smb2c_send, so charge before the transfer. */
+        p16(c->sbuf + 4, 6, charge);
+        st         = smb2c_xfer(c, blen);
+        c->msg_id += charge - 1;
+        if (st != ST_SUCCESS || smb2c_write_count(c) != len || c->direct_last_tx_nfrag != 783) {
+            break;
+        }
+        done++;
+    }
+    c->direct_send_size = 0;
+    CHECK(done == CREDIT_STREAM_WRITES,
+          "C1: %d WRITEs of %u bytes, 783 messages each, back to back (%d done, last 0x%08x)",
+          CREDIT_STREAM_WRITES, len, done, st);
+    /* Credits granted in bulk as the client runs low, not one empty message
+     * for each one received: 783 messages a WRITE against 255 credits is a
+     * handful of grants. */
+    CHECK(c->direct_nempty - nempty0 <= 8 * CREDIT_STREAM_WRITES,
+          "C1: the server granted the credits in a few messages (%d empty ones for %d received)",
+          c->direct_nempty - nempty0, 783 * CREDIT_STREAM_WRITES);
+
+    memset(fragread, 0, len);
+    for (off = 0; off < len; off += 65536) {
+        uint32_t piece = len - off < 65536 ? len - off : 65536;
+
+        got = 0;
+        st  = smb2_read(c, co.file_id, off, piece, fragread + off, &got);
+        if (st != ST_SUCCESS || got != piece) {
+            break;
+        }
+    }
+    CHECK(memcmp(fragread, fragdata, len) == 0, "C1: the last WRITE reads back intact");
+    st = smb2_close(c, co.file_id);
+    CHECK(st == ST_SUCCESS, "C1: CLOSE credits.bin -> 0x%08x", st);
+
+    /* C2: a credit is a receive buffer the server keeps for this client, so
+     * through the handshake, the WRITEs and the fragmented READ replies the
+     * client must never have held more than the 255 it asked for. */
+    CHECK(c->direct_send_credits_peak <= 255,
+          "C2: the client never held more send credits than the 255 it asked for (%u)",
+          c->direct_send_credits_peak);
+} /* check_credit_stream */
+
+/* C3: the server keeps the client at the number of credits its messages ask
+ * for (CreditsRequested, MS-SMBD 3.1.5.8), granting the difference with each
+ * message it sends: a client that starts asking for 8 is granted nothing
+ * until it has spent down to that, and one that asks for 255 again is brought
+ * straight back up. */
+static void
+check_credit_target(struct smb2_env *env)
+{
+    struct smb2_conn *c = open_session(env);
+
+    c->direct_credits_requested = 8;
+    for (int i = 0; i < 150; i++) {
+        smb2_echo_barrier(c);                   /* two round trips each */
+    }
+    CHECK(c->direct_send_credits == 8,
+          "C3: after 300 requests asking for 8 credits the client holds 8 (%u)",
+          c->direct_send_credits);
+
+    c->direct_credits_requested = 0;
+    smb2_echo_barrier(c);
+    CHECK(c->direct_send_credits == 255,
+          "C3: asking for 255 again brings the client back to 255 (%u)",
+          c->direct_send_credits);
+} /* check_credit_target */
+
+/* C5: the server spends a send credit on every message it sends and stops at
+ * none (MS-SMBD 3.1.5.1).  It starts with none, and has only what the client
+ * grants in the CreditsGranted of its own messages, which a Windows client
+ * does a few at a time: 15 with its first message on a connection.  A reply
+ * of more messages than that has to wait part way for the next grant.
+ * Windows drops the connection, as a protocol violation, on the first message
+ * that arrives without a credit, which is what a read of any size over a
+ * signed session ran into: its data comes back inline, a megabyte in 129
+ * messages.  Here the client keeps the server at 4 credits and reads 64 KiB
+ * at a time, 9 messages a reply. */
+static void
+check_send_credits(struct smb2_env *env)
+{
+    struct smb2_conn      *c;
+    struct smb2_create_out co;
+    const uint32_t         len = 4 * 65536;
+    uint32_t               st  = ST_SUCCESS, got, off;
+
+    env->direct_grant_target = 4;
+    c                        = open_session(env);
+
+    st = smb2_create(c, "sendcredits.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "C5: CREATE sendcredits.bin -> 0x%08x", st);
+
+    for (uint32_t i = 0; i < len; i++) {
+        fragdata[i] = (uint8_t) (i ^ (i >> 8) ^ (i >> 16) ^ 0x5c);
+    }
+    for (off = 0; off < len && st == ST_SUCCESS; off += 65536) {
+        got = 0;
+        st  = smb2_write(c, co.file_id, off, fragdata + off, 65536, &got);
+        if (got != 65536) {
+            break;
+        }
+    }
+    CHECK(st == ST_SUCCESS && off == len, "C5: %u bytes written (stopped at %u, 0x%08x)", len, off, st);
+
+    memset(fragread, 0, len);
+    for (off = 0; off < len; off += 65536) {
+        got = 0;
+        st  = smb2_read(c, co.file_id, off, 65536, fragread + off, &got);
+        if (st != ST_SUCCESS || got != 65536 || c->direct_nfrag != 9) {
+            break;
+        }
+    }
+    CHECK(off == len && memcmp(fragread, fragdata, len) == 0,
+          "C5: %u bytes read back intact in replies of 9 messages against 4 credits "
+          "(stopped at %u, 0x%08x, %d messages)", len, off, st, c->direct_nfrag);
+    CHECK(c->direct_rx_overdrafts == 0,
+          "C5: every message the server sent had a send credit (%" PRIu64 " had none)",
+          c->direct_rx_overdrafts);
+
+    st = smb2_close(c, co.file_id);
+    CHECK(st == ST_SUCCESS, "C5: CLOSE sendcredits.bin -> 0x%08x", st);
+
+    env->direct_grant_target = 0;
+} /* check_send_credits */
+
+/* Send a 64 KiB READ of file_id on c without waiting for the reply, then run
+ * the event loop until `want` messages of the reply have arrived and for
+ * `settle_ms` more, so that any the server sends beyond them arrive too.
+ * Returns how many messages of the reply are in. */
+static int
+read_then_pump(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16],
+    int               want,
+    int               settle_ms)
+{
+    int      b        = smb2c_begin(c, SMB2_READ, 0);
+    uint8_t *body     = c->sbuf + b;
+    uint64_t deadline = smb2c_now_ms() + 5000;
+
+    p16(body, 0, 49);                 /* StructureSize */
+    body[2] = SMB2_HDR_SIZE + 16;     /* Padding: desired data offset (80) */
+    p32(body, 4, 65536);              /* Length */
+    p64(body, 8, 0);                  /* Offset */
+    memcpy(body + 16, file_id, 16);   /* FileId */
+    smb2c_send(c, 49);
+
+    while (c->direct_rx_nfrag < want && !c->disconnected && smb2c_now_ms() < deadline) {
+        smb2_pump(c->env);
+    }
+
+    deadline = smb2c_now_ms() + settle_ms;
+    while (!c->disconnected && smb2c_now_ms() < deadline) {
+        smb2_pump(c->env);
+    }
+    return c->direct_rx_nfrag;
+} /* read_then_pump */
+
+/* C7: a server out of send credits waits, for as long as it takes, and what it
+ * was holding does not outlive the connection.  The client grants 4 credits
+ * and then no more: the server sends 4 of a READ reply's 9 messages and
+ * stops; the other 5 follow when the client grants again.  A second READ is
+ * left like that and the client disconnects, which is a Windows client that
+ * dropped the connection for a reason of its own, and the server has to let
+ * go of the 5 messages it never sent (the leak check of a Debug build is what
+ * sees it if not). */
+static void
+check_send_credit_wait(struct smb2_env *env)
+{
+    struct smb2_conn      *c, *c2;
+    struct smb2_create_out co;
+    uint32_t               st, got = 0;
+    int                    n;
+
+    env->direct_grant_target = 4;
+    c                        = open_session(env);
+
+    st = smb2_create(c, "sendwait.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &co);
+    CHECK(st == ST_SUCCESS, "C7: CREATE sendwait.bin -> 0x%08x", st);
+    st = smb2_write(c, co.file_id, 0, fragdata, 65536, &got);
+    CHECK(st == ST_SUCCESS && got == 65536, "C7: WRITE 65536 -> 0x%08x count=%u", st, got);
+
+    env->direct_grant_hold = 1;
+    n                      = read_then_pump(c, co.file_id, 4, 100);
+    CHECK(n == 4 && c->direct_rx_overdrafts == 0,
+          "C7: with 4 credits and no further grant the server sent 4 of a reply's 9 messages "
+          "and stopped (%d sent, %" PRIu64 " without a credit)", n, c->direct_rx_overdrafts);
+
+    env->direct_grant_hold = 0;
+    st                     = smb2c_wait(c);
+    CHECK(st == ST_SUCCESS && c->direct_nfrag == 9 && c->direct_rx_overdrafts == 0,
+          "C7: the other 5 followed once the client granted more (0x%08x, %d messages, "
+          "%" PRIu64 " without a credit)", st, c->direct_nfrag, c->direct_rx_overdrafts);
+
+    env->direct_grant_hold = 1;
+    n                      = read_then_pump(c, co.file_id, 4, 20);
+    smb2_conn_disconnect(c);
+    env->direct_grant_hold   = 0;
+    env->direct_grant_target = 0;
+
+    c2 = open_session(env);
+    smb2_echo_barrier(c2);
+    CHECK(n == 4 && smb2c_check_live(c2),
+          "C7: a client that disconnects with 5 messages of a reply unsent leaves the server "
+          "serving others (%d sent before it left)", n);
+} /* check_send_credit_wait */
+
+/* C4: the negotiate grants what the client asks for, up to the 255 receive
+ * credits the server gives any one connection. */
+static void
+check_credit_negotiate(struct smb2_env *env)
+{
+    struct smb2_conn *c;
+
+    env->direct_negotiate_credits = 1000;
+    c                             = open_direct(env, DIRECT_MAX_RECV);
+    CHECK(c->direct_negotiated && c->direct_negotiate_granted == 255,
+          "C4: a negotiate asking for 1000 credits is granted 255 (%u)", c->direct_negotiate_granted);
+
+    env->direct_negotiate_credits = 16;
+    c                             = open_direct(env, DIRECT_MAX_RECV);
+    CHECK(c->direct_negotiated && c->direct_negotiate_granted == 16,
+          "C4: a negotiate asking for 16 credits is granted 16 (%u)", c->direct_negotiate_granted);
+
+    env->direct_negotiate_credits = 0;
+} /* check_credit_negotiate */
+
 /* D1: the client goes away with a request half sent.  The server must drop
  * the reassembly it had begun, and the checks at exit are what show the
  * buffer was released: libevpl aborts on a buffer still referenced, and in a
@@ -1047,6 +1304,20 @@ main(
     check_read(c4, co4.file_id, 32768, DIRECT_MAX_SEND, 5, 176);
     st = smb2_close(c4, co4.file_id);
     CHECK(st == ST_SUCCESS, "CLOSE on the large-MTU connection -> 0x%08x", st);
+
+    /* Last, on a connection of its own: a server that fails it leaves the
+     * client nothing to wait for but the hang guard. */
+    check_credit_negotiate(&env);                                 /* C4 */
+    check_credit_target(&env);                                    /* C3 */
+    check_credit_stream(&env);                                    /* C1, C2 */
+    check_send_credits(&env);                                     /* C5 */
+    check_send_credit_wait(&env);                                 /* C7 */
+
+    /* C6: and the same for every other connection this probe opened, which
+     * kept the server at 255 credits. */
+    CHECK(env.direct_rx_overdrafts == 0,
+          "C6: no connection received a message the server had no send credit for (%" PRIu64 ")",
+          env.direct_rx_overdrafts);
 
     smb2_env_stop(&env);
 
