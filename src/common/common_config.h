@@ -125,7 +125,8 @@ chimera_parse_size(
  * and the client -- onto an evpl global config, before evpl_init().  Recognised
  * keys: huge_pages (bool), huge_page_size (size), slab_size (size),
  * preallocate_slabs/threads (int), rdmacm_tos (int, RoCEv2 ToS byte =
- * DSCP << 2; e.g. 104 for DSCP 26).  A missing
+ * DSCP << 2; e.g. 104 for DSCP 26), rdmacm_srq_size (int, receive buffers
+ * per thread and RDMA device).  A missing
  * "common" section, missing keys, or malformed values leave the corresponding
  * evpl defaults untouched.  `root` is the parsed top-level config object (may be
  * NULL).
@@ -217,6 +218,15 @@ chimera_apply_common_config(
     val = json_object_get(common, "rdmacm_tos");
     if (json_is_integer(val)) {
         evpl_global_config_set_rdmacm_tos(cfg, (uint8_t) json_integer_value(val));
+    }
+
+    /* Entries in the receive queue that all RDMA connections of one thread
+     * share on one device.  It has to cover the messages their peers may send
+     * at once: 255 for each SMB Direct connection, plus what is waiting to be
+     * reposted.  Each entry holds one receive buffer. */
+    val = json_object_get(common, "rdmacm_srq_size");
+    if (json_is_integer(val) && json_integer_value(val) > 0) {
+        evpl_global_config_set_rdmacm_srq_size(cfg, (unsigned int) json_integer_value(val));
     }
 } /* chimera_apply_common_config */
 
