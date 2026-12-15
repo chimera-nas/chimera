@@ -31,6 +31,8 @@
 #include "smb2_mbt_common.h"
 #include "vfs/vfs.h"
 
+#define ST_INFO_LENGTH_MISMATCH 0xC0000004u
+
 extern struct chimera_vfs_module               vfs_memfs;
 
 static void                                    (*memfs_dispatch)(
@@ -439,6 +441,175 @@ probe_dir_stream(struct smb2_conn *c)
           "%llu, dir %u)", st, (unsigned long long) g64(out, 8), out[21]);
     smb2_close(c, s1.file_id);
 } /* probe_dir_stream */
+
+/* A FileStreamInformation query with OutputBufferLength `buf_len`.  Unlike
+ * smb2_query_info_len(), this returns the data that comes back with a
+ * BUFFER_OVERFLOW, since what a short buffer returns is the point.  An ERROR
+ * response has the QUERY_INFO response's StructureSize (9) and carries its
+ * ByteCount where OutputBufferLength would be, so a dataless overflow reads as
+ * 0 bytes either way. */
+static uint32_t
+query_streams_len(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16],
+    uint32_t          buf_len,
+    uint8_t          *out,
+    uint32_t          out_cap,
+    uint32_t         *out_len)
+{
+    int      b    = smb2c_begin(c, SMB2_QUERY_INFO, 0);
+    uint8_t *body = c->sbuf + b;
+    uint32_t st;
+
+    p16(body, 0, 41);
+    body[2] = SMB2_INFO_FILE_T;
+    body[3] = SMB2_FILE_STREAM_INFO_T;
+    p32(body, 4, buf_len);
+    p16(body, 8, 0);
+    p16(body, 10, 0);
+    p32(body, 12, 0);
+    p32(body, 16, 0);
+    p32(body, 20, 0);
+    memcpy(body + 24, file_id, 16);
+
+    st       = smb2c_xfer(c, 40);
+    *out_len = 0;
+    if (st == ST_SUCCESS || st == ST_BUFFER_OVERFLOW) {
+        const uint8_t *rb   = c->rbuf + 4 + SMB2_HDR_SIZE;
+        uint16_t       doff = g16(rb, 2);
+        uint32_t       dlen = g32(rb, 4);
+
+        if (dlen > out_cap) {
+            dlen = out_cap;
+        }
+        if (dlen) {
+            memcpy(out, c->rbuf + 4 + doff, dlen);
+        }
+        *out_len = dlen;
+    }
+    return st;
+} /* query_streams_len */
+
+/* Walk a FILE_STREAM_INFORMATION chain of `len` bytes.  Returns the number of
+ * whole entries, or -1 if an entry runs past `len`, the chain does not end at
+ * the last entry (NextEntryOffset 0), or `len` goes on past that entry's
+ * name. */
+static int
+stream_chain_entries(
+    const uint8_t *out,
+    uint32_t       len)
+{
+    uint32_t off = 0;
+    int      n   = 0;
+
+    if (len == 0) {
+        return 0;
+    }
+    for (;;) {
+        uint32_t next, nlen;
+
+        if (off + 24 > len) {
+            return -1;
+        }
+        next = g32(out, (int) off);
+        nlen = g32(out, (int) off + 4);
+        if (off + 24 + nlen > len) {
+            return -1;
+        }
+        n++;
+        if (next == 0) {
+            return off + 24 + nlen == len ? n : -1;
+        }
+        off += next;
+    }
+} /* stream_chain_entries */
+
+/* MS-FSA 2.1.5.12.29 FileStreamInformation: an entry goes into the buffer only
+ * if it fits whole (with the padding that aligns it after the previous one);
+ * the first that does not fails the query with STATUS_BUFFER_OVERFLOW, so a
+ * short buffer gets back the whole entries that fit, the last ending the
+ * chain.  Windows' FindFirstStreamW asks with 32 bytes first, which holds no
+ * entry: "::$DATA" alone is 24 + 14 = 38 bytes, and a partial entry back makes
+ * it fail the listing rather than ask again. */
+static void
+probe_stream_info_overflow(struct smb2_conn *c)
+{
+    struct smb2_create_out base, alt;
+    uint8_t                out[512] = { 0 };
+    uint32_t               st, cnt = 0, len = 0, full_len = 0;
+    uint32_t               first_len;
+    int                    n;
+
+    printf("# --- FileStreamInformation with a short buffer ---\n");
+
+    st = smb2_create(c, "ovf.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &base);
+    CHECK(st == ST_SUCCESS, "CREATE base ovf.bin -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    smb2_write(c, base.file_id, 0, "BASEDATA", 8, &cnt);
+    st = smb2_create(c, "ovf.bin:alt", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &alt);
+    CHECK(st == ST_SUCCESS, "CREATE ovf.bin:alt -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        smb2_write(c, alt.file_id, 0, "ALT", 3, &cnt);
+        smb2_close(c, alt.file_id);
+    }
+
+    /* The whole list, to size the short buffers from. */
+    st = query_streams_len(c, base.file_id, sizeof(out), out, sizeof(out),
+                           &full_len);
+    n = stream_chain_entries(out, full_len);
+    CHECK(st == ST_SUCCESS && n == 2,
+          "a large buffer gets both entries (0x%08x, %d entries, %u bytes)",
+          st, n, full_len);
+    if (st != ST_SUCCESS || n != 2) {
+        smb2_close(c, base.file_id);
+        return;
+    }
+    first_len = 24 + g32(out, 4);
+
+    /* Windows' first probe: room for no entry. */
+    st = query_streams_len(c, base.file_id, 32, out, sizeof(out), &len);
+    CHECK(st == ST_BUFFER_OVERFLOW && len == 0,
+          "a 32-byte buffer -> BUFFER_OVERFLOW with no entry (0x%08x, %u bytes)",
+          st, len);
+
+    /* Room for exactly the first entry. */
+    st = query_streams_len(c, base.file_id, first_len, out, sizeof(out), &len);
+    n  = stream_chain_entries(out, len);
+    CHECK(st == ST_BUFFER_OVERFLOW && len == first_len && n == 1,
+          "a %u-byte buffer -> BUFFER_OVERFLOW with the first entry whole "
+          "(0x%08x, %u bytes, %d entries)", first_len, st, len, n);
+
+    /* Room for the first entry and part of the second. */
+    st = query_streams_len(c, base.file_id, full_len - 1, out, sizeof(out), &len);
+    n  = stream_chain_entries(out, len);
+    CHECK(st == ST_BUFFER_OVERFLOW && len == first_len && n == 1,
+          "a %u-byte buffer -> BUFFER_OVERFLOW with only the first entry, its "
+          "chain ended (0x%08x, %u bytes, %d entries)", full_len - 1, st, len, n);
+
+    /* Exactly the whole list. */
+    st = query_streams_len(c, base.file_id, full_len, out, sizeof(out), &len);
+    n  = stream_chain_entries(out, len);
+    CHECK(st == ST_SUCCESS && len == full_len && n == 2,
+          "a %u-byte buffer -> SUCCESS with both entries (0x%08x, %u bytes, "
+          "%d entries)", full_len, st, len, n);
+
+    /* Below sizeof(FILE_STREAM_INFORMATION), 32 bytes with its one-WCHAR
+     * name 8-byte aligned (SMB2_FILE_STREAM_INFO_FIXED_SIZE), the level is not
+     * answered at all: INFO_LENGTH_MISMATCH, as before.  31 is the edge below
+     * the 32 Windows asks with. */
+    st = query_streams_len(c, base.file_id, 31, out, sizeof(out), &len);
+    CHECK(st == ST_INFO_LENGTH_MISMATCH,
+          "a 31-byte buffer -> INFO_LENGTH_MISMATCH (0x%08x)", st);
+    st = query_streams_len(c, base.file_id, 8, out, sizeof(out), &len);
+    CHECK(st == ST_INFO_LENGTH_MISMATCH,
+          "an 8-byte buffer -> INFO_LENGTH_MISMATCH (0x%08x)", st);
+
+    smb2_close(c, base.file_id);
+} /* probe_stream_info_overflow */
 
 /* The base file `name` still opens and reads back the 8 bytes every case
  * below writes to it. */
@@ -1141,6 +1312,46 @@ probe_stream_rename_off(struct smb2_conn *c)
     }
 } /* probe_stream_rename_off */
 
+/* With named streams off, the server's default, FileStreamInformation
+ * answers one synthesized "::$DATA" entry (38 bytes), and Windows' 32-byte
+ * first request must get BUFFER_OVERFLOW with no partial entry there too. */
+static void
+probe_stream_info_overflow_off(struct smb2_conn *c)
+{
+    struct smb2_create_out f;
+    uint8_t                out[128] = { 0 };
+    uint32_t               st, cnt = 0, len = 0;
+    int                    n;
+
+    printf("# --- FileStreamInformation with a short buffer, named streams off ---\n");
+
+    st = smb2_create(c, "soff-ovf.bin", MBT_FILE_OVERWRITE_IF, MBT_FILE_ALL_ACCESS,
+                     MBT_FILE_SHARE_RWD, NULL, &f);
+    CHECK(st == ST_SUCCESS, "CREATE soff-ovf.bin -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    smb2_write(c, f.file_id, 0, "MAIN", 4, &cnt);
+
+    st = query_streams_len(c, f.file_id, 31, out, sizeof(out), &len);
+    CHECK(st == ST_INFO_LENGTH_MISMATCH,
+          "a 31-byte buffer -> INFO_LENGTH_MISMATCH (0x%08x)", st);
+
+    st = query_streams_len(c, f.file_id, 32, out, sizeof(out), &len);
+    CHECK(st == ST_BUFFER_OVERFLOW && len == 0,
+          "a 32-byte buffer -> BUFFER_OVERFLOW with no entry (0x%08x, %u bytes)",
+          st, len);
+
+    st = query_streams_len(c, f.file_id, 38, out, sizeof(out), &len);
+    n  = stream_chain_entries(out, len);
+    CHECK(st == ST_SUCCESS && len == 38 && n == 1 && g32(out, 4) == 14 &&
+          g64(out, 8) == 4,
+          "a 38-byte buffer -> SUCCESS with the whole ::$DATA entry, size 4 "
+          "(0x%08x, %u bytes, %d entries)", st, len, n);
+
+    smb2_close(c, f.file_id);
+} /* probe_stream_info_overflow_off */
+
 /* The leg with named streams off, the server's default. */
 static int
 off_main(void)
@@ -1152,6 +1363,7 @@ off_main(void)
     c = smb2_conn_open(&env);
     smb2_handshake(c);
     probe_stream_rename_off(c);
+    probe_stream_info_overflow_off(c);
     smb2_env_stop(&env);
 
     if (failures) {
@@ -1195,6 +1407,7 @@ main(
     probe_stream_lifecycle(c);
     probe_stream_rename(c);
     probe_dir_stream(c);
+    probe_stream_info_overflow(c);
     probe_stream_create_doc(c);
     probe_stream_create_doc_teardown(&env, c);
     probe_stream_create_doc_cleared(c);

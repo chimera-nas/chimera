@@ -147,18 +147,24 @@ chimera_smb_query_info_check_length(struct chimera_smb_request *request)
  * or emit MS-FSCC 2.4.43 FILE_STREAM_INFORMATION entries.  Each entry is
  *   NextEntryOffset(4) StreamNameLength(4) StreamSize(8) StreamAllocationSize(8)
  *   StreamName(UTF-16LE)
- * where the name is ":<stream>:$DATA" (the default fork is "::$DATA").  Returns
- * the total output byte length. */
+ * where the name is ":<stream>:$DATA" (the default fork is "::$DATA").  The
+ * walk stops before the first entry that does not fit whole in `limit` bytes
+ * after the padding that aligns it (MS-FSA 2.1.5.12.29), and *fit, if given,
+ * gets the number of entries that did.  Returns the output byte length of
+ * those entries. */
 static uint32_t
 chimera_smb_emit_stream_info(
     struct chimera_smb_iconv_ctx *iconv,
     const uint8_t                *records,
     uint32_t                      records_len,
     uint32_t                      count,
-    struct evpl_iovec_cursor     *cursor)
+    uint32_t                      limit,
+    struct evpl_iovec_cursor     *cursor,
+    uint32_t                     *fit)
 {
     uint32_t in      = 0;
-    uint32_t out     = 0;
+    uint32_t base    = 0;
+    uint32_t end     = 0;
     uint32_t emitted = 0;
 
     while (in < records_len && emitted < count) {
@@ -186,6 +192,10 @@ chimera_smb_emit_stream_info(
 
         entry_size = 24 + (uint32_t) name16_len;
         aligned    = (entry_size + 7) & ~7u;
+
+        if (entry_size > limit || base > limit - entry_size) {
+            break;
+        }
 
         emitted++;
         next = (emitted < count) ? aligned : 0;
@@ -215,11 +225,15 @@ chimera_smb_emit_stream_info(
          * length (MS-FSA BVT_AlternateDataStream_ListStreams_File offers 150
          * bytes for a default fork plus two 8-character streams, which is what
          * Windows and Samba's marshall_stream_info return to the byte). */
-        out += next ? aligned : entry_size;
-        in  += (sizeof(entry) + entry.name_len + entry.fh_len + 7) & ~7u;
+        end   = base + entry_size;
+        base += aligned;
+        in   += (sizeof(entry) + entry.name_len + entry.fh_len + 7) & ~7u;
     }
 
-    return out;
+    if (fit) {
+        *fit = emitted;
+    }
+    return end;
 } /* chimera_smb_emit_stream_info */
 
 /* Finish a FileStreamInformation query from `count` packed stream records held
@@ -242,13 +256,27 @@ chimera_smb_query_stream_info_complete(
         request->query_info.stream_records,
         records_len,
         count,
+        UINT32_MAX,
+        NULL,
         NULL);
 
     if (request->query_info.max_response_size < SMB2_FILE_STREAM_INFO_FIXED_SIZE) {
         status = SMB2_STATUS_INFO_LENGTH_MISMATCH;
     } else if (request->query_info.max_response_size < request->query_info.output_length) {
+        /* Only whole entries go back, the last of them ending the chain
+         * (MS-FSA 2.1.5.12.29): none when even the first does not fit.  A
+         * byte cut of the list would leave a partial entry, which Windows
+         * rejects as malformed instead of asking again with a larger
+         * buffer. */
         status                            = SMB2_STATUS_BUFFER_OVERFLOW;
-        request->query_info.output_length = request->query_info.max_response_size;
+        request->query_info.output_length = chimera_smb_emit_stream_info(
+            &request->compound->thread->iconv_ctx,
+            request->query_info.stream_records,
+            records_len,
+            count,
+            request->query_info.max_response_size,
+            NULL,
+            &request->query_info.stream_record_count);
     }
 
     chimera_smb_open_file_release(request, request->query_info.open_file);
@@ -1299,7 +1327,9 @@ chimera_smb_query_info_reply(
                         request->query_info.stream_records,
                         request->query_info.stream_record_len,
                         request->query_info.stream_record_count,
-                        reply_cursor);
+                        UINT32_MAX,
+                        reply_cursor,
+                        NULL);
                     break;
                 default:
                     chimera_smb_abort("%s: unsupported file information class: %d",
