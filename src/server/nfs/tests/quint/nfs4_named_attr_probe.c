@@ -22,6 +22,15 @@
  *   - REMOVE the attribute and confirm FATTR4_NAMED_ATTR is FALSE again and the
  *     attr directory is empty.
  * OPENATTR is gated on the shared server.named_streams knob, enabled here.
+ *
+ * It then runs every operation on an attribute directory as callers the file's
+ * mode or ACL grants both, one or neither of ACE4_READ_NAMED_ATTRS and
+ * ACE4_WRITE_NAMED_ATTRS (RFC 7530 section 6.2.1.3.1), since the lifecycle
+ * above is uid 0, whom every check lets through.  Removing an attribute is
+ * writing the file's named attributes, not unlinking a file: ACE4_DELETE and
+ * ACE4_DELETE_CHILD on the file neither allow it nor, denied, prevent it.
+ *
+ * "-b <backend>" picks the VFS backend, memfs by default.
  */
 
 #include <stdio.h>
@@ -267,6 +276,9 @@ prep_cb(
                 case OP_REMOVE:
                     p->st[i] = r->opremove.status;
                     break;
+                case OP_SETATTR:
+                    p->st[i] = r->opsetattr.status;
+                    break;
                 case OP_EXCHANGE_ID:
                     p->st[i] = r->opexchange_id.eir_status;
                     if (p->st[i] == NFS4_OK) {
@@ -445,13 +457,16 @@ op_openattr(int createdir)
     return a;
 } /* op_openattr */
 
+/* `how` is a createmode4, or NOCREATE for an OPEN4_NOCREATE open. */
+#define NOCREATE (-1)
+
 static struct nfs_argop4
 op_open(
     uint64_t    clientid,
     const char *owner,
     const char *name,
     uint32_t    access,
-    int         create)
+    int         how)
 {
     struct nfs_argop4 a;
 
@@ -463,9 +478,9 @@ op_open(
     a.opopen.owner.clientid   = clientid;
     a.opopen.owner.owner.data = (void *) owner;
     a.opopen.owner.owner.len  = (uint32_t) strlen(owner);
-    if (create) {
+    if (how != NOCREATE) {
         a.opopen.openhow.opentype                      = OPEN4_CREATE;
-        a.opopen.openhow.how.mode                      = UNCHECKED4;
+        a.opopen.openhow.how.mode                      = how;
         a.opopen.openhow.how.createattrs.num_attrmask  = 0;
         a.opopen.openhow.how.createattrs.attr_vals.len = 0;
     } else {
@@ -549,9 +564,11 @@ op_getattr_na(void)
     return a;
 } /* op_getattr_na */
 
+/* READDIR asking for each entry's ACL, which the server takes from the file. */
 static struct nfs_argop4
 op_readdir(void)
 {
+    static uint32_t   acl_mask[1] = { 1U << FATTR4_ACL };
     struct nfs_argop4 a;
 
     memset(&a, 0, sizeof(a));
@@ -559,8 +576,8 @@ op_readdir(void)
     a.opreaddir.cookie           = 0;
     a.opreaddir.dircount         = 65536;
     a.opreaddir.maxcount         = 1048576;
-    a.opreaddir.attr_request     = NULL;
-    a.opreaddir.num_attr_request = 0;
+    a.opreaddir.attr_request     = acl_mask;
+    a.opreaddir.num_attr_request = 1;
     return a;
 } /* op_readdir */
 
@@ -604,26 +621,591 @@ names_contain(
     return 0;
 } /* names_contain */
 
+/* The life of one named attribute, as uid 0. */
+static void
+probe_lifecycle(
+    struct pc           *pc,
+    const struct mbt_fh *root)
+{
+    struct mbt_fh     base_fh, attrdir_fh, stream_fh;
+    struct stateid4   base_sid, stream_sid;
+    struct prep       p;
+    struct evpl_iovec wiov;
+    const char       *owner = "na-open";
+    const char       *aname = "myattr";
+    const char       *adata = "NAMED-ATTRIBUTE-DATA";
+    uint32_t          alen  = (uint32_t) strlen(adata);
+
+    printf("# --- NFSv4 named-attribute lifecycle ---\n");
+
+    /* Create the base file: PUTFH(root) + OPEN(create) + GETFH. */
+    {
+        struct nfs_argop4 ops[3];
+
+        ops[0] = op_putfh(root);
+        ops[1] = op_open(pc->clientid, owner, "basefile", 3 /* BOTH */, UNCHECKED4);
+        ops[2] = op_getfh();
+        p      = pc_compound(pc, ops, 3, 1);
+        expect("create-base", p.status == NFS4_OK && p.fh.has,
+               "OPEN(create) basefile + GETFH");
+        base_fh  = p.fh;
+        base_sid = p.open_sid;
+
+        /* Close the base open; the file persists. */
+        {
+            struct nfs_argop4 cops[2];
+
+            cops[0] = op_putfh(&base_fh);
+            cops[1] = op_close(&base_sid);
+            p       = pc_compound(pc, cops, 2, 1);
+            expect("close-base", p.status == NFS4_OK, "CLOSE basefile");
+        }
+    }
+
+    /* FATTR4_NAMED_ATTR is FALSE on a fresh file. */
+    {
+        struct nfs_argop4 ops[2];
+
+        ops[0] = op_putfh(&base_fh);
+        ops[1] = op_getattr_na();
+        p      = pc_compound(pc, ops, 2, 1);
+        expect("named-attr-false", p.status == NFS4_OK && p.named_attr_valid &&
+               p.named_attr == 0, "GETATTR NAMED_ATTR == FALSE before any attr");
+    }
+
+    /* OPENATTR: reach the synthetic named-attribute directory. */
+    {
+        struct nfs_argop4 ops[3];
+
+        ops[0] = op_putfh(&base_fh);
+        ops[1] = op_openattr(1);
+        ops[2] = op_getfh();
+        p      = pc_compound(pc, ops, 3, 1);
+        expect("openattr", p.status == NFS4_OK && p.fh.has,
+               "OPENATTR + GETFH -> attr directory handle");
+        attrdir_fh = p.fh;
+    }
+
+    /* OPEN(create) a named attribute in the attr directory, then GETFH. */
+    {
+        struct nfs_argop4 ops[3];
+
+        ops[0] = op_putfh(&attrdir_fh);
+        ops[1] = op_open(pc->clientid, owner, aname, 3 /* BOTH */, UNCHECKED4);
+        ops[2] = op_getfh();
+        p      = pc_compound(pc, ops, 3, 1);
+        expect("create-attr", p.status == NFS4_OK && p.fh.has,
+               "OPEN(create) named attribute + GETFH");
+        stream_fh  = p.fh;
+        stream_sid = p.open_sid;
+    }
+
+    /* WRITE then READ the attribute content back byte-identical. */
+    {
+        struct nfs_argop4 ops[2];
+
+        ops[0] = op_putfh(&stream_fh);
+        ops[1] = op_write(pc->env, &stream_sid, 0, adata, alen, &wiov);
+        p      = pc_compound(pc, ops, 2, 1);
+        expect("write-attr", p.status == NFS4_OK && p.write_count == alen,
+               "WRITE the named attribute's content");
+
+        ops[0] = op_putfh(&stream_fh);
+        ops[1] = op_read(&stream_sid, 0, sizeof(p.rdata));
+        p      = pc_compound(pc, ops, 2, 1);
+        expect("read-attr", p.status == NFS4_OK && p.rlen == alen &&
+               memcmp(p.rdata, adata, alen) == 0,
+               "READ returns the attribute content byte-identical");
+
+        ops[0] = op_putfh(&stream_fh);
+        ops[1] = op_close(&stream_sid);
+        p      = pc_compound(pc, ops, 2, 1);
+        expect("close-attr", p.status == NFS4_OK, "CLOSE the named attribute");
+    }
+
+    /* FATTR4_NAMED_ATTR is now TRUE. */
+    {
+        struct nfs_argop4 ops[2];
+
+        ops[0] = op_putfh(&base_fh);
+        ops[1] = op_getattr_na();
+        p      = pc_compound(pc, ops, 2, 1);
+        /* Only memfs reports it; the other backends leave it FALSE. */
+        expect("named-attr-true", p.status == NFS4_OK && p.named_attr_valid &&
+               (p.named_attr == 1 || strcmp(pc->env->module, "memfs") != 0),
+               "GETATTR NAMED_ATTR == TRUE after create");
+    }
+
+    /* READDIR the attr directory lists the attribute; LOOKUP resolves it. */
+    {
+        struct nfs_argop4 ops[2];
+
+        ops[0] = op_putfh(&attrdir_fh);
+        ops[1] = op_readdir();
+        p      = pc_compound(pc, ops, 2, 1);
+        expect("readdir-attr", p.status == NFS4_OK && names_contain(&p, aname),
+               "READDIR the attr directory lists the attribute");
+
+        ops[0] = op_putfh(&attrdir_fh);
+        ops[1] = op_lookup(aname);
+        p      = pc_compound(pc, ops, 2, 1);
+        expect("lookup-attr", p.status == NFS4_OK,
+               "LOOKUP the attribute by name in the attr directory");
+    }
+
+    /* REMOVE the attribute; NAMED_ATTR falls back to FALSE and the dir empties. */
+    {
+        struct nfs_argop4 ops[2];
+
+        ops[0] = op_putfh(&attrdir_fh);
+        ops[1] = op_remove(aname);
+        p      = pc_compound(pc, ops, 2, 1);
+        expect("remove-attr", p.status == NFS4_OK,
+               "REMOVE the named attribute");
+
+        ops[0] = op_putfh(&base_fh);
+        ops[1] = op_getattr_na();
+        p      = pc_compound(pc, ops, 2, 1);
+        expect("named-attr-false-again", p.status == NFS4_OK &&
+               p.named_attr_valid && p.named_attr == 0,
+               "GETATTR NAMED_ATTR == FALSE after remove");
+
+        ops[0] = op_putfh(&attrdir_fh);
+        ops[1] = op_readdir();
+        p      = pc_compound(pc, ops, 2, 1);
+        expect("readdir-empty", p.status == NFS4_OK && !names_contain(&p, aname),
+               "the attr directory no longer lists the attribute");
+    }
+} /* probe_lifecycle */
+
+/* ---- who may use a file's named attributes --------------------------------- */
+
+/* The files belong to OWNER_UID; OTHER_UID is neither their owner nor in their
+ * group. */
+#define OWNER_UID  1000
+#define OTHER_UID  2000
+
+#define ATTR_DATA  "KEEP"
+
+/* A file is readable and writable by its mode, unless it has an `acl`. */
+struct acl_entry {
+    uint32_t type;
+    uint32_t mask;
+};
+
+#define ACL_ANYONE (ACE4_READ_ATTRIBUTES | ACE4_READ_ACL | ACE4_SYNCHRONIZE)
+
+static void
+pack_be32(
+    uint8_t *p,
+    uint32_t v)
+{
+    p[0] = (uint8_t) ((v >> 24) & 0xff);
+    p[1] = (uint8_t) ((v >> 16) & 0xff);
+    p[2] = (uint8_t) ((v >> 8) & 0xff);
+    p[3] = (uint8_t) (v & 0xff);
+} /* pack_be32 */
+
+static uint32_t
+pack_utf8(
+    uint8_t    *p,
+    const char *text)
+{
+    uint32_t len    = (uint32_t) strlen(text);
+    uint32_t padded = (len + 3) & ~3U;
+
+    pack_be32(p, len);
+    memset(p + 4, 0, padded);
+    memcpy(p + 4, text, len);
+    return 4 + padded;
+} /* pack_utf8 */
+
+/* SETATTR of `word0`/`word1`, whose `len` bytes of values are in `blob`. */
+static struct nfs_argop4
+op_setattr(
+    uint32_t word0,
+    uint32_t word1,
+    uint8_t *blob,
+    uint32_t len)
+{
+    static uint32_t   bitmap[2];
+    struct nfs_argop4 a;
+
+    bitmap[0] = word0;
+    bitmap[1] = word1;
+
+    memset(&a, 0, sizeof(a));
+    a.argop                                   = OP_SETATTR;
+    a.opsetattr.obj_attributes.num_attrmask   = word1 ? 2 : 1;
+    a.opsetattr.obj_attributes.attrmask       = bitmap;
+    a.opsetattr.obj_attributes.attr_vals.data = blob;
+    a.opsetattr.obj_attributes.attr_vals.len  = len;
+    return a;
+} /* op_setattr */
+
+/* OPEN of attribute `name` in `attrdir` as `uid`.  Writes `data`, if any, and
+ * closes it again; returns the status of the OPEN. */
+static uint32_t
+attr_open(
+    struct pc           *pc,
+    const struct mbt_fh *attrdir,
+    uint32_t             uid,
+    const char          *name,
+    uint32_t             access,
+    int                  how,
+    const char          *data)
+{
+    static unsigned int seq;
+    char                owner[32];
+    struct nfs_argop4   ops[3];
+    struct evpl_iovec   iov;
+    struct mbt_fh       fh;
+    struct stateid4     sid;
+    struct prep         p;
+    uint32_t            st;
+
+    mbt_cred_set_uid(pc->env, uid);
+
+    snprintf(owner, sizeof(owner), "na-access-%u", seq++);
+    ops[0] = op_putfh(attrdir);
+    ops[1] = op_open(pc->clientid, owner, name, access, how);
+    ops[2] = op_getfh();
+    p      = pc_compound(pc, ops, 3, 1);
+    st     = p.status;
+    if (st == NFS4_OK) {
+        fh  = p.fh;
+        sid = p.open_sid;
+        if (data) {
+            ops[0] = op_putfh(&fh);
+            ops[1] = op_write(pc->env, &sid, 0, data, (uint32_t) strlen(data),
+                              &iov);
+            p = pc_compound(pc, ops, 2, 1);
+            if (p.status != NFS4_OK) {
+                fprintf(stderr, "setup: WRITE attribute %s failed: %u\n", name,
+                        p.status);
+                exit(2);
+            }
+        }
+        ops[0] = op_putfh(&fh);
+        ops[1] = op_close(&sid);
+        pc_compound(pc, ops, 2, 1);
+    }
+    return st;
+} /* attr_open */
+
+/* `op` on `fh` as `uid`. */
+static struct prep
+run_as(
+    struct pc           *pc,
+    const struct mbt_fh *fh,
+    uint32_t             uid,
+    struct nfs_argop4    op)
+{
+    struct nfs_argop4 ops[2];
+
+    mbt_cred_set_uid(pc->env, uid);
+    ops[0] = op_putfh(fh);
+    ops[1] = op;
+    return pc_compound(pc, ops, 2, 1);
+} /* run_as */
+
+/* As uid 0: does `attrdir` hold `name`? */
+static int
+attr_exists(
+    struct pc           *pc,
+    const struct mbt_fh *attrdir,
+    const char          *name)
+{
+    struct prep p = run_as(pc, attrdir, 0, op_readdir());
+
+    if (p.status != NFS4_OK) {
+        fprintf(stderr, "setup: READDIR as uid 0 failed: %u\n", p.status);
+        exit(2);
+    }
+    return names_contain(&p, name);
+} /* attr_exists */
+
+/* As uid 0: does attribute `name` still hold what it was given? */
+static int
+attr_intact(
+    struct pc           *pc,
+    const struct mbt_fh *attrdir,
+    const char          *name)
+{
+    static const struct stateid4 anon;
+    struct nfs_argop4            ops[3];
+    struct prep                  p;
+
+    mbt_cred_set_uid(pc->env, 0);
+    ops[0] = op_putfh(attrdir);
+    ops[1] = op_lookup(name);
+    ops[2] = op_read(&anon, 0, sizeof(p.rdata));
+    p      = pc_compound(pc, ops, 3, 1);
+    return p.status == NFS4_OK && p.rlen == strlen(ATTR_DATA) &&
+           memcmp(p.rdata, ATTR_DATA, p.rlen) == 0;
+} /* attr_intact */
+
+/* Make `name` in `root`, OWNER_UID's, with two attributes, and set its `mode`
+ * or, if it has entries, its `acl` for EVERYONE@. */
+static void
+make_file(
+    struct pc              *pc,
+    const struct mbt_fh    *root,
+    const char             *name,
+    uint32_t                mode,
+    const struct acl_entry *acl,
+    int                     nacl,
+    struct mbt_fh          *r_file,
+    struct mbt_fh          *r_attrdir)
+{
+    struct nfs_argop4 ops[3];
+    struct stateid4   sid;
+    struct prep       p;
+    uint8_t           blob[256];
+    char              idtext[16];
+    uint32_t          len = 0;
+    int               i;
+
+    mbt_cred_set_uid(pc->env, 0);
+
+    ops[0] = op_putfh(root);
+    ops[1] = op_open(pc->clientid, "na-make", name, OPEN4_SHARE_ACCESS_BOTH,
+                     UNCHECKED4);
+    ops[2] = op_getfh();
+    p      = pc_compound(pc, ops, 3, 1);
+    if (p.status != NFS4_OK) {
+        fprintf(stderr, "setup: create %s failed: %u\n", name, p.status);
+        exit(2);
+    }
+    *r_file = p.fh;
+    sid     = p.open_sid;
+    run_as(pc, r_file, 0, op_close(&sid));
+
+    ops[0] = op_putfh(r_file);
+    ops[1] = op_openattr(1);
+    ops[2] = op_getfh();
+    p      = pc_compound(pc, ops, 3, 1);
+    if (p.status != NFS4_OK) {
+        fprintf(stderr, "setup: OPENATTR %s failed: %u\n", name, p.status);
+        exit(2);
+    }
+    *r_attrdir = p.fh;
+
+    if (attr_open(pc, r_attrdir, 0, "keep", OPEN4_SHARE_ACCESS_BOTH, UNCHECKED4,
+                  ATTR_DATA) != NFS4_OK ||
+        attr_open(pc, r_attrdir, 0, "victim", OPEN4_SHARE_ACCESS_BOTH,
+                  UNCHECKED4, ATTR_DATA) != NFS4_OK) {
+        fprintf(stderr, "setup: create the attributes of %s failed\n", name);
+        exit(2);
+    }
+
+    /* Values go in ascending bit order: MODE, OWNER, OWNER_GROUP. */
+    snprintf(idtext, sizeof(idtext), "%u", OWNER_UID);
+    pack_be32(blob, mode);
+    len  = 4;
+    len += pack_utf8(blob + len, idtext);
+    len += pack_utf8(blob + len, idtext);
+    p    = run_as(pc, r_file, 0,
+                  op_setattr(0, (1U << (FATTR4_MODE - 32)) |
+                             (1U << (FATTR4_OWNER - 32)) |
+                             (1U << (FATTR4_OWNER_GROUP - 32)), blob, len));
+    if (p.status == NFS4_OK && nacl) {
+        pack_be32(blob, (uint32_t) nacl);
+        len = 4;
+        for (i = 0; i < nacl; i++) {
+            pack_be32(blob + len, acl[i].type);
+            pack_be32(blob + len + 4, 0);
+            pack_be32(blob + len + 8, acl[i].mask);
+            len += 12;
+            len += pack_utf8(blob + len, "EVERYONE@");
+        }
+        p = run_as(pc, r_file, 0, op_setattr(1U << FATTR4_ACL, 0, blob, len));
+    }
+    if (p.status != NFS4_OK) {
+        fprintf(stderr, "setup: SETATTR %s failed: %u\n", name, p.status);
+        exit(2);
+    }
+} /* make_file */
+
+static void
+expect_status(
+    const char *what,
+    uint32_t    uid,
+    const char *op,
+    uint32_t    got,
+    uint32_t    want)
+{
+    char label[96], detail[128];
+
+    snprintf(label, sizeof(label), "%s, uid %u", what, uid);
+    snprintf(detail, sizeof(detail), "%s -> %u (want %u)", op, got, want);
+    expect(label, got == want, detail);
+} /* expect_status */
+
+/* Every operation on the attribute directory of a file, as `uid`, whom the
+ * file grants `r` (ACE4_READ_NAMED_ATTRS) and `w` (ACE4_WRITE_NAMED_ATTRS).
+ * The directory's handle is uid 0's, so that each operation answers for
+ * itself. */
+static void
+check_access(
+    struct pc              *pc,
+    const struct mbt_fh    *root,
+    const char             *name,
+    uint32_t                mode,
+    const struct acl_entry *acl,
+    int                     nacl,
+    uint32_t                uid,
+    int                     r,
+    int                     w)
+{
+    static unsigned int seq;
+    char                file_name[64];
+    struct mbt_fh       file, attrdir;
+    struct prep         p;
+    uint32_t            st;
+    const uint32_t      rd       = OPEN4_SHARE_ACCESS_READ;
+    const uint32_t      rd_ok    = r ? NFS4_OK : NFS4ERR_ACCESS;
+    const uint32_t      rd_noent = r ? NFS4ERR_NOENT : NFS4ERR_ACCESS;
+    const uint32_t      mk_ok    = r && w ? NFS4_OK : NFS4ERR_ACCESS;
+
+    snprintf(file_name, sizeof(file_name), "na-file-%u", seq++);
+    make_file(pc, root, file_name, mode, acl, nacl, &file, &attrdir);
+
+    /* Reaching and reading the directory. */
+    p = run_as(pc, &file, uid, op_openattr(0));
+    expect_status(name, uid, "OPENATTR", p.status, rd_ok);
+    p = run_as(pc, &file, uid, op_openattr(1));
+    expect_status(name, uid, "OPENATTR createdir", p.status, rd_ok);
+    p = run_as(pc, &attrdir, uid, op_readdir());
+    expect_status(name, uid, "READDIR", p.status, rd_ok);
+    expect(name, names_contain(&p, "keep") == r, "  ... lists the attributes "
+           "to a caller that may read them, and to no other");
+    p = run_as(pc, &attrdir, uid, op_lookup("keep"));
+    expect_status(name, uid, "LOOKUP", p.status, rd_ok);
+    p = run_as(pc, &attrdir, uid, op_lookup("none"));
+    expect_status(name, uid, "LOOKUP of a missing attribute", p.status, rd_noent);
+
+    /* Opening what exists, which a create mode does not make a change. */
+    st = attr_open(pc, &attrdir, uid, "keep", rd, NOCREATE, NULL);
+    expect_status(name, uid, "OPEN", st, rd_ok);
+    st = attr_open(pc, &attrdir, uid, "none", rd, NOCREATE, NULL);
+    expect_status(name, uid, "OPEN of a missing attribute", st, rd_noent);
+    st = attr_open(pc, &attrdir, uid, "keep", rd, UNCHECKED4, NULL);
+    expect_status(name, uid, "OPEN UNCHECKED4 of an existing attribute", st,
+                  rd_ok);
+    st = attr_open(pc, &attrdir, uid, "keep", rd, GUARDED4, NULL);
+    expect_status(name, uid, "OPEN GUARDED4 of an existing attribute", st,
+                  r ? NFS4ERR_EXIST : NFS4ERR_ACCESS);
+
+    /* Creating. */
+    st = attr_open(pc, &attrdir, uid, "new1", rd, UNCHECKED4, NULL);
+    expect_status(name, uid, "OPEN UNCHECKED4 of a new attribute", st, mk_ok);
+    expect(name, attr_exists(pc, &attrdir, "new1") == (r && w),
+           "  ... is there only if it was allowed");
+    st = attr_open(pc, &attrdir, uid, "new2", rd, GUARDED4, NULL);
+    expect_status(name, uid, "OPEN GUARDED4 of a new attribute", st, mk_ok);
+    expect(name, attr_exists(pc, &attrdir, "new2") == (r && w),
+           "  ... is there only if it was allowed");
+
+    /* Removing. */
+    p = run_as(pc, &attrdir, uid, op_remove("none"));
+    expect_status(name, uid, "REMOVE of a missing attribute", p.status,
+                  w ? NFS4ERR_NOENT : NFS4ERR_ACCESS);
+    p = run_as(pc, &attrdir, uid, op_remove("victim"));
+    expect_status(name, uid, "REMOVE", p.status, w ? NFS4_OK : NFS4ERR_ACCESS);
+    expect(name, attr_exists(pc, &attrdir, "victim") == !w,
+           "  ... is gone only if it was allowed");
+    expect(name, w || attr_intact(pc, &attrdir, "victim"),
+           "  ... and otherwise as it was");
+    expect(name, attr_intact(pc, &attrdir, "keep"),
+           "the other attribute is as it was");
+
+    mbt_cred_set_uid(pc->env, 0);
+} /* check_access */
+
+static void
+probe_access(
+    struct pc           *pc,
+    const struct mbt_fh *root)
+{
+    static const struct acl_entry data_only[] = {
+        { ACE4_ACCESS_ALLOWED_ACE_TYPE,
+          ACL_ANYONE | ACE4_READ_DATA | ACE4_WRITE_DATA | ACE4_APPEND_DATA },
+    };
+    static const struct acl_entry named_only[] = {
+        { ACE4_ACCESS_ALLOWED_ACE_TYPE,
+          ACL_ANYONE | ACE4_READ_DATA | ACE4_READ_NAMED_ATTRS |
+          ACE4_WRITE_NAMED_ATTRS },
+    };
+    static const struct acl_entry no_write_named[] = {
+        { ACE4_ACCESS_DENIED_ACE_TYPE,
+          ACE4_WRITE_NAMED_ATTRS },
+        { ACE4_ACCESS_ALLOWED_ACE_TYPE,
+          ACL_ANYONE | ACE4_READ_DATA | ACE4_WRITE_DATA | ACE4_APPEND_DATA |
+          ACE4_READ_NAMED_ATTRS | ACE4_WRITE_NAMED_ATTRS },
+    };
+    static const struct acl_entry delete_only[] = {
+        { ACE4_ACCESS_ALLOWED_ACE_TYPE,
+          ACL_ANYONE | ACE4_READ_DATA | ACE4_READ_NAMED_ATTRS |
+          ACE4_DELETE | ACE4_DELETE_CHILD },
+    };
+    static const struct acl_entry no_delete[] = {
+        { ACE4_ACCESS_DENIED_ACE_TYPE,
+          ACE4_DELETE | ACE4_DELETE_CHILD },
+        { ACE4_ACCESS_ALLOWED_ACE_TYPE,
+          ACL_ANYONE | ACE4_READ_DATA | ACE4_READ_NAMED_ATTRS |
+          ACE4_WRITE_NAMED_ATTRS },
+    };
+
+    printf("# --- who may use a file's named attributes ---\n");
+
+    check_access(pc, root, "mode 0644", 0644, NULL, 0, OWNER_UID, 1, 1);
+    check_access(pc, root, "mode 0644", 0644, NULL, 0, OTHER_UID, 1, 0);
+    check_access(pc, root, "mode 0600", 0600, NULL, 0, OWNER_UID, 1, 1);
+    check_access(pc, root, "mode 0600", 0600, NULL, 0, OTHER_UID, 0, 0);
+    check_access(pc, root, "mode 0600", 0600, NULL, 0, 0, 1, 1);
+    check_access(pc, root, "mode 0666", 0666, NULL, 0, OTHER_UID, 1, 1);
+    check_access(pc, root, "mode 0622", 0622, NULL, 0, OTHER_UID, 0, 1);
+    check_access(pc, root, "mode 0444", 0444, NULL, 0, OWNER_UID, 1, 0);
+
+    /* An ACL grants the named attributes apart from the data. */
+    check_access(pc, root, "ACL without the named-attribute rights", 0666,
+                 data_only, 1, OTHER_UID, 0, 0);
+    check_access(pc, root, "ACL with them and without WRITE_DATA", 0666,
+                 named_only, 1, OTHER_UID, 1, 1);
+    check_access(pc, root, "ACL denying WRITE_NAMED_ATTRS", 0666,
+                 no_write_named, 2, OTHER_UID, 1, 0);
+
+    /* The rights to unlink the file are not rights to its named attributes. */
+    check_access(pc, root, "ACL with DELETE and without WRITE_NAMED_ATTRS", 0666,
+                 delete_only, 1, OTHER_UID, 1, 0);
+    check_access(pc, root, "ACL with WRITE_NAMED_ATTRS and denying DELETE", 0666,
+                 no_delete, 2, OTHER_UID, 1, 1);
+} /* probe_access */
+
 int
-main(void)
+main(
+    int    argc,
+    char **argv)
 {
     struct mbt_env_opts opts = {
         .smb_named_streams = 1,
         .disable_caches    = 1,
     };
-    struct mbt_env     *env = malloc(sizeof(*env));
+    struct mbt_env     *env;
     struct pc           pc;
-    struct mbt_fh       root, base_fh, attrdir_fh, stream_fh;
-    struct stateid4     base_sid, stream_sid;
-    struct prep         p;
-    struct evpl_iovec   wiov;
-    const char         *owner = "na-open";
-    const char         *aname = "myattr";
-    const char         *adata = "NAMED-ATTRIBUTE-DATA";
-    uint32_t            alen  = (uint32_t) strlen(adata);
+    struct mbt_fh       root;
+
+    if (argc == 3 && strcmp(argv[1], "-b") == 0) {
+        opts.module = argv[2];
+    } else if (argc != 1) {
+        fprintf(stderr, "usage: %s [-b backend]\n", argv[0]);
+        return 2;
+    }
 
     setvbuf(stdout, NULL, _IONBF, 0);
     mbt_watchdog_arm(60);
+    env = malloc(sizeof(*env));
     mbt_env_start_opts(env, &opts);
     env->nfs_v4_cb.recv_call_CB_COMPOUND = na_cb_compound;
 
@@ -660,144 +1242,8 @@ main(void)
 
     pc_setup(&pc, env);
 
-    printf("# --- NFSv4 named-attribute lifecycle ---\n");
-
-    /* Create the base file: PUTFH(root) + OPEN(create) + GETFH. */
-    {
-        struct nfs_argop4 ops[3];
-
-        ops[0] = op_putfh(&root);
-        ops[1] = op_open(pc.clientid, owner, "basefile", 3 /* BOTH */, 1);
-        ops[2] = op_getfh();
-        p      = pc_compound(&pc, ops, 3, 1);
-        expect("create-base", p.status == NFS4_OK && p.fh.has,
-               "OPEN(create) basefile + GETFH");
-        base_fh  = p.fh;
-        base_sid = p.open_sid;
-
-        /* Close the base open; the file persists. */
-        {
-            struct nfs_argop4 cops[2];
-
-            cops[0] = op_putfh(&base_fh);
-            cops[1] = op_close(&base_sid);
-            p       = pc_compound(&pc, cops, 2, 1);
-            expect("close-base", p.status == NFS4_OK, "CLOSE basefile");
-        }
-    }
-
-    /* FATTR4_NAMED_ATTR is FALSE on a fresh file. */
-    {
-        struct nfs_argop4 ops[2];
-
-        ops[0] = op_putfh(&base_fh);
-        ops[1] = op_getattr_na();
-        p      = pc_compound(&pc, ops, 2, 1);
-        expect("named-attr-false", p.status == NFS4_OK && p.named_attr_valid &&
-               p.named_attr == 0, "GETATTR NAMED_ATTR == FALSE before any attr");
-    }
-
-    /* OPENATTR: reach the synthetic named-attribute directory. */
-    {
-        struct nfs_argop4 ops[3];
-
-        ops[0] = op_putfh(&base_fh);
-        ops[1] = op_openattr(1);
-        ops[2] = op_getfh();
-        p      = pc_compound(&pc, ops, 3, 1);
-        expect("openattr", p.status == NFS4_OK && p.fh.has,
-               "OPENATTR + GETFH -> attr directory handle");
-        attrdir_fh = p.fh;
-    }
-
-    /* OPEN(create) a named attribute in the attr directory, then GETFH. */
-    {
-        struct nfs_argop4 ops[3];
-
-        ops[0] = op_putfh(&attrdir_fh);
-        ops[1] = op_open(pc.clientid, owner, aname, 3 /* BOTH */, 1);
-        ops[2] = op_getfh();
-        p      = pc_compound(&pc, ops, 3, 1);
-        expect("create-attr", p.status == NFS4_OK && p.fh.has,
-               "OPEN(create) named attribute + GETFH");
-        stream_fh  = p.fh;
-        stream_sid = p.open_sid;
-    }
-
-    /* WRITE then READ the attribute content back byte-identical. */
-    {
-        struct nfs_argop4 ops[2];
-
-        ops[0] = op_putfh(&stream_fh);
-        ops[1] = op_write(env, &stream_sid, 0, adata, alen, &wiov);
-        p      = pc_compound(&pc, ops, 2, 1);
-        expect("write-attr", p.status == NFS4_OK && p.write_count == alen,
-               "WRITE the named attribute's content");
-
-        ops[0] = op_putfh(&stream_fh);
-        ops[1] = op_read(&stream_sid, 0, sizeof(p.rdata));
-        p      = pc_compound(&pc, ops, 2, 1);
-        expect("read-attr", p.status == NFS4_OK && p.rlen == alen &&
-               memcmp(p.rdata, adata, alen) == 0,
-               "READ returns the attribute content byte-identical");
-
-        ops[0] = op_putfh(&stream_fh);
-        ops[1] = op_close(&stream_sid);
-        p      = pc_compound(&pc, ops, 2, 1);
-        expect("close-attr", p.status == NFS4_OK, "CLOSE the named attribute");
-    }
-
-    /* FATTR4_NAMED_ATTR is now TRUE. */
-    {
-        struct nfs_argop4 ops[2];
-
-        ops[0] = op_putfh(&base_fh);
-        ops[1] = op_getattr_na();
-        p      = pc_compound(&pc, ops, 2, 1);
-        expect("named-attr-true", p.status == NFS4_OK && p.named_attr_valid &&
-               p.named_attr == 1, "GETATTR NAMED_ATTR == TRUE after create");
-    }
-
-    /* READDIR the attr directory lists the attribute; LOOKUP resolves it. */
-    {
-        struct nfs_argop4 ops[2];
-
-        ops[0] = op_putfh(&attrdir_fh);
-        ops[1] = op_readdir();
-        p      = pc_compound(&pc, ops, 2, 1);
-        expect("readdir-attr", p.status == NFS4_OK && names_contain(&p, aname),
-               "READDIR the attr directory lists the attribute");
-
-        ops[0] = op_putfh(&attrdir_fh);
-        ops[1] = op_lookup(aname);
-        p      = pc_compound(&pc, ops, 2, 1);
-        expect("lookup-attr", p.status == NFS4_OK,
-               "LOOKUP the attribute by name in the attr directory");
-    }
-
-    /* REMOVE the attribute; NAMED_ATTR falls back to FALSE and the dir empties. */
-    {
-        struct nfs_argop4 ops[2];
-
-        ops[0] = op_putfh(&attrdir_fh);
-        ops[1] = op_remove(aname);
-        p      = pc_compound(&pc, ops, 2, 1);
-        expect("remove-attr", p.status == NFS4_OK,
-               "REMOVE the named attribute");
-
-        ops[0] = op_putfh(&base_fh);
-        ops[1] = op_getattr_na();
-        p      = pc_compound(&pc, ops, 2, 1);
-        expect("named-attr-false-again", p.status == NFS4_OK &&
-               p.named_attr_valid && p.named_attr == 0,
-               "GETATTR NAMED_ATTR == FALSE after remove");
-
-        ops[0] = op_putfh(&attrdir_fh);
-        ops[1] = op_readdir();
-        p      = pc_compound(&pc, ops, 2, 1);
-        expect("readdir-empty", p.status == NFS4_OK && !names_contain(&p, aname),
-               "the attr directory no longer lists the attribute");
-    }
+    probe_lifecycle(&pc, &root);
+    probe_access(&pc, &root);
 
     mbt_env_stop(env);
     free(env);

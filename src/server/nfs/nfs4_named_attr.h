@@ -7,6 +7,8 @@
 #include <stdint.h>
 #include <string.h>
 #include "nfs_common.h"
+#include "vfs/vfs.h"
+#include "vfs/sdk/vfs_attrs.h"
 
 /*
  * NFSv4 named attributes (RFC 7530/8881 sec 5.3) are projected onto the VFS
@@ -68,3 +70,51 @@ chimera_nfs4_attrdir_base(
     *r_base     = fh + CHIMERA_NFS4_ATTRDIR_MAGIC_LEN;
     *r_base_len = fh_len - CHIMERA_NFS4_ATTRDIR_MAGIC_LEN;
 } /* chimera_nfs4_attrdir_base */
+
+struct nfs_request;
+
+/*
+ * Who may use a file's named attributes is decided by the file's ACL, or its
+ * mode (RFC 7530 sec 6.2.1.3.1): ACE4_READ_NAMED_ATTRS to reach, list and look
+ * up, ACE4_WRITE_NAMED_ATTRS to create and remove.
+ *
+ * chimera_nfs4_named_attr_gate() decides it: CHIMERA_VFS_OK if `handle`, the
+ * file, grants req's caller `required` (CHIMERA_ACE_*), CHIMERA_VFS_EACCES if it
+ * does not.  `attr` must have been fetched with the mask
+ * chimera_nfs4_named_attr_gate_mask() returns, which is 0 for a caller that is
+ * exempt: one that needs no ACL is not failed by an ACL that cannot be read.
+ */
+uint64_t
+chimera_nfs4_named_attr_gate_mask(
+    const struct nfs_request             *req,
+    const struct chimera_vfs_open_handle *handle);
+
+enum chimera_vfs_error
+chimera_nfs4_named_attr_gate(
+    const struct nfs_request             *req,
+    const struct chimera_vfs_open_handle *handle,
+    const struct chimera_vfs_attrs       *attr,
+    uint32_t                              required);
+
+/* `attr`, and what it points at, is valid only during the callback.  On an
+ * error `handle` and `attr` are NULL. */
+typedef void (*chimera_nfs4_attrdir_callback_t)(
+    enum chimera_vfs_error          error_code,
+    struct chimera_vfs_open_handle *handle,
+    struct chimera_vfs_attrs       *attr,
+    void                           *private_data);
+
+/*
+ * Open the file behind the attr-dir handle in req->fh for a caller the file
+ * grants `required` (CHIMERA_ACE_*), CHIMERA_VFS_EACCES otherwise, and read its
+ * `attr_mask` attributes.  Every operation on the entries of an attr directory
+ * starts here, so that each is decided by the file as it is now.  The caller
+ * releases the file's handle.
+ */
+void
+chimera_nfs4_attrdir_open(
+    struct nfs_request             *req,
+    uint64_t                        attr_mask,
+    uint32_t                        required,
+    chimera_nfs4_attrdir_callback_t callback,
+    void                           *private_data);

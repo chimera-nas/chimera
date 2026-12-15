@@ -13,6 +13,7 @@
 #include "vfs/vfs_procs.h"
 #include "vfs/vfs_release.h"
 #include "vfs/vfs_claim.h"
+#include "vfs/sdk/vfs_acl.h"
 
 /* REMOVE of a name inside a named-attribute directory deletes the named stream
  * of that name from the base file. */
@@ -49,6 +50,7 @@ static void
 chimera_nfs4_remove_attrdir_open_callback(
     enum chimera_vfs_error          error_code,
     struct chimera_vfs_open_handle *handle,
+    struct chimera_vfs_attrs       *attr,
     void                           *private_data)
 {
     struct nfs_request *req  = private_data;
@@ -230,16 +232,9 @@ chimera_nfs4_remove(
 
     /* REMOVE inside a named-attribute directory: drop the named stream. */
     if (chimera_nfs4_fh_is_attrdir(req->fh, req->fhlen)) {
-        const uint8_t *base;
-        int            base_len;
-
-        chimera_nfs4_attrdir_base(req->fh, req->fhlen, &base, &base_len);
-
-        chimera_vfs_open_fh(thread->vfs_thread, &req->cred,
-                            base, base_len,
-                            CHIMERA_VFS_OPEN_INFERRED | CHIMERA_VFS_OPEN_PATH,
-                            chimera_nfs4_remove_attrdir_open_callback,
-                            req);
+        chimera_nfs4_attrdir_open(req, 0, CHIMERA_ACE_WRITE_NAMED_ATTRS,
+                                  chimera_nfs4_remove_attrdir_open_callback,
+                                  req);
         return;
     }
 

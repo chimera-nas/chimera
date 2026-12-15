@@ -526,13 +526,20 @@ set_tests_properties(chimera/server/nfs/mbt4/cb_path_probe_memfs PROPERTIES
 # lifecycle the corpus never drives -- OPENATTR, OPEN-create/WRITE/READ of an
 # attribute, FATTR4_NAMED_ATTR tracking, READDIR/LOOKUP/REMOVE of the attr
 # directory -- exercising the shared VFS named-stream storage that SMB ADS also
-# projects onto.  Needs no corpus.
-add_test(NAME chimera/server/nfs/mbt4/named_attr_probe_memfs
-    COMMAND $<TARGET_FILE:nfs4_named_attr_probe>)
-set_tests_properties(chimera/server/nfs/mbt4/named_attr_probe_memfs PROPERTIES
-    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_named_attr_probe_memfs"
-    LABELS "functional;probe;nfs4_mbt;multiproto;memfs"
-    TIMEOUT 90)
+# projects onto -- and then who may do each of these, by the file's mode and ACL.
+# Every backend with named streams, whose stream operations are its own.  Needs
+# no corpus.
+foreach(backend memfs diskfs cairn)
+    if(backend STREQUAL "cairn" AND NOT CAIRN_ENABLED)
+        continue()
+    endif()
+    add_test(NAME chimera/server/nfs/mbt4/named_attr_probe_${backend}
+        COMMAND $<TARGET_FILE:nfs4_named_attr_probe> -b ${backend})
+    set_tests_properties(chimera/server/nfs/mbt4/named_attr_probe_${backend} PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_named_attr_probe_${backend}"
+        LABELS "functional;probe;nfs4_mbt;multiproto;${backend}"
+        TIMEOUT 90)
+endforeach()
 # OPEN authorization probe: pins the status of the OPEN operation itself for a
 # non-root caller.  A kernel NFS client defers write-open authorization to the
 # server entirely, so that status is the only check in the path -- and nothing

@@ -8,6 +8,7 @@
 #include "nfs4_named_attr.h"
 #include "vfs/vfs_procs.h"
 #include "vfs/vfs_release.h"
+#include "vfs/sdk/vfs_acl.h"
 
 /* LOOKUP of a name inside a named-attribute directory resolves to the named
  * stream of that name on the base file.  open_stream (no-create) is the lightest
@@ -56,6 +57,7 @@ static void
 chimera_nfs4_lookup_attrdir_open_callback(
     enum chimera_vfs_error          error_code,
     struct chimera_vfs_open_handle *handle,
+    struct chimera_vfs_attrs       *attr,
     void                           *private_data)
 {
     struct nfs_request *req  = private_data;
@@ -199,16 +201,9 @@ chimera_nfs4_lookup(
     /* LOOKUP inside a named-attribute directory: open the base file and resolve
      * the named stream of this name. */
     if (chimera_nfs4_fh_is_attrdir(req->fh, req->fhlen)) {
-        const uint8_t *base;
-        int            base_len;
-
-        chimera_nfs4_attrdir_base(req->fh, req->fhlen, &base, &base_len);
-
-        chimera_vfs_open_fh(thread->vfs_thread, &req->cred,
-                            base, base_len,
-                            CHIMERA_VFS_OPEN_INFERRED | CHIMERA_VFS_OPEN_PATH,
-                            chimera_nfs4_lookup_attrdir_open_callback,
-                            req);
+        chimera_nfs4_attrdir_open(req, 0, CHIMERA_ACE_READ_NAMED_ATTRS,
+                                  chimera_nfs4_lookup_attrdir_open_callback,
+                                  req);
         return;
     }
 
