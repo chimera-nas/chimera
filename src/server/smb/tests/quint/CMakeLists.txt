@@ -439,6 +439,22 @@ set_tests_properties(chimera/server/smb/mbt/rename_recall_probe_cairn PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 120)
 
+# Reserved-name probe: a CREATE that would make an entry named after a DOS
+# device (CON, PRN, AUX, NUL, CLOCK$, COM1-9, LPT1-9) is refused with
+# STATUS_ACCESS_DENIED, as a Windows server does, while the same name with an
+# extension and the look-alikes are created.  The check is in the SMB server,
+# ahead of any backend call, so one backend covers it.
+add_executable(smb2_reserved_name_probe smb2_reserved_name_probe.c)
+target_include_directories(smb2_reserved_name_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(smb2_reserved_name_probe chimera_server chimera_metrics chimera_crypto)
+
+add_test(NAME chimera/server/smb/mbt/reserved_name_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_reserved_name_probe>)
+set_tests_properties(chimera/server/smb/mbt/reserved_name_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_reserved_name_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 60)
+
 # Delete-pending probe: when the open that armed delete-on-close closes while
 # another open still holds the file, the file stays, listed and answering
 # STATUS_DELETE_PENDING to an open by name, until its last open goes away.
