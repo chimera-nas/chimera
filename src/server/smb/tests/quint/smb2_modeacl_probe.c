@@ -470,6 +470,10 @@ static const struct seed_obj objs[] = {
     { "inh_dir",        1,   0777, 0,         0,         SEED_ACL_INHERIT,  0x00120003, 0     },
     { "inh_nosync",     1,   0777, 0,         0,         SEED_ACL_INHERIT,  0x00000003, 0     },
     { "dacl_shape.bin", 0,   0644, 0,         0,         SEED_ACL_EVERYONE, 0x0002009f, 0     },
+    /* Directories every user may write, two of them sticky (S_ISVTX). */
+    { "del_open",       1,   0777, 0,         0,         SEED_ACL_NONE,     0,          0     },
+    { "del_sticky",     1,  01777, 0,         0,         SEED_ACL_NONE,     0,          0     },
+    { "del_mine",       1,  01777, SMB2W_UID, SMB2W_GID, SEED_ACL_NONE,     0,          0     },
 };
 
 #ifdef __linux__
@@ -853,6 +857,152 @@ check_mode_dacl(
           "%s: its everyone entry is FILE_GENERIC_READ (0x%08x)",
           leg, sd.ace[2].access_mask);
 } /* check_mode_dacl */
+
+/* A second account, to own files the first one opens. */
+#define OTHER_USER     "smbother"
+#define OTHER_PASSWORD "Chimera!MBT2"
+#define OTHER_UID      1001u
+
+/* A new connection as that account, which the first call registers. */
+static struct smb2_conn *
+other_conn(struct smb2_env *env)
+{
+    static const struct smb2_wire_profile w = {
+        .name = "modeacl_other", .max_dialect = 0x0300, .ntlmv2 = 1
+    };
+    static int                            registered;
+    const uint32_t                        gids[1] = { OTHER_UID };
+    struct smb2_conn                     *other;
+
+    if (!registered &&
+        chimera_server_add_user(env->server, OTHER_USER, OTHER_PASSWORD,
+                                OTHER_PASSWORD, NULL, OTHER_UID, OTHER_UID, 1,
+                                gids, 1) != 0) {
+        CHECK(0, "setup: register user %s", OTHER_USER);
+        return NULL;
+    }
+    registered  = 1;
+    other       = smb2_conn_open(env);
+    other->wire = &w;
+    smb2_handshake_as(other, OTHER_USER, OTHER_PASSWORD);
+    return other;
+} /* other_conn */
+
+/* Make `name` as `c`, with a DACL of one Everyone entry: `mask`. */
+static int
+make_with_dacl(
+    struct smb2_conn *c,
+    const char       *leg,
+    const char       *name,
+    uint32_t          mask)
+{
+    static const uint8_t   secd_tag[4] = { 'S', 'e', 'c', 'D' };
+    struct smb2_sd_ace     ace;
+    struct smb2_cctx       ctx;
+    struct smb2_create_out co;
+    uint8_t                sd[128];
+    int                    len;
+
+    memset(&ace, 0, sizeof(ace));
+    ace.access_mask = mask;
+    snprintf(ace.sid, sizeof(ace.sid), "S-1-1-0");
+    len = smb2_sd_build(sd, sizeof(sd), NULL, NULL, &ace, 1);
+
+    ctx.name     = secd_tag;
+    ctx.name_len = 4;
+    ctx.data     = sd;
+    ctx.data_len = len > 0 ? len : 0;
+    smb2c_send(c, smb2c_build_create_full(c, name, MBT_FILE_CREATE,
+                                          MBT_MAXIMUM_ALLOWED, MBT_FILE_SHARE_RWD,
+                                          MBT_FILE_NON_DIRECTORY_FILE, 0, NULL,
+                                          &ctx, 1));
+    smb2c_wait(c);
+    smb2c_parse_create(c, &co);
+    CHECK(len > 0 && co.status == ST_SUCCESS,
+          "%s: setup: CREATE %s, Everyone 0x%08x -> 0x%08x", leg, name, mask,
+          co.status);
+    if (co.status != ST_SUCCESS) {
+        return 0;
+    }
+    smb2_close(c, co.file_id);
+    return len > 0;
+} /* make_with_dacl */
+
+/* DELETE of `name`, another user's file the caller may only read, through the
+ * directory it is in (`where`), which grants it or not (`allowed`). */
+static void
+check_parent_delete(
+    struct smb2_conn *c,
+    struct smb2_conn *other,
+    const char       *leg,
+    const char       *name,
+    const char       *where,
+    int               allowed)
+{
+    uint32_t st, granted;
+
+    if (!make_with_dacl(other, leg, name, MASK_GENERIC_R)) {
+        return;
+    }
+    st = open_status(c, name, MBT_FILE_READ_DATA, MBT_FILE_NON_DIRECTORY_FILE);
+    CHECK(st == ST_SUCCESS, "%s: FILE_READ_DATA of another user's readable file "
+          "in %s -> 0x%08x", leg, where, st);
+    st = open_granted(c, name, MBT_MAXIMUM_ALLOWED, &granted);
+    CHECK(st == ST_SUCCESS &&
+          granted == (MASK_GENERIC_R | (allowed ? MASK_DELETE : 0)),
+          "%s: MAXIMUM_ALLOWED of it grants FILE_GENERIC_READ%s (0x%08x) -> "
+          "0x%08x", leg, allowed ? " and DELETE" : " alone", granted, st);
+    st = open_status(c, name, MBT_FILE_READ_DATA | MASK_DELETE,
+                     MBT_FILE_NON_DIRECTORY_FILE);
+    CHECK(st == (allowed ? ST_SUCCESS : ST_ACCESS_DENIED),
+          "%s: FILE_READ_DATA|DELETE of it is %s -> 0x%08x", leg,
+          allowed ? "granted" : "denied", st);
+} /* check_parent_delete */
+
+/* A directory's w and x let the caller delete any file there, but in a sticky
+ * one only the file's owner, the directory's owner and root may, as
+ * chimera_vfs_delete_allowed() decides for the delete itself. */
+static void
+check_delete_access(
+    struct smb2_conn *c,
+    const char       *leg)
+{
+    struct smb2_conn *other = other_conn(c->env);
+    uint32_t          st;
+
+    if (!other) {
+        return;
+    }
+
+    check_parent_delete(c, other, leg, "del_open\\o.bin",
+                        "a 0777 directory", 1);
+    check_parent_delete(c, other, leg, "del_sticky\\o.bin",
+                        "another user's 01777 directory", 0);
+    check_parent_delete(c, other, leg, "del_mine\\o.bin",
+                        "the caller's own 01777 directory", 1);
+
+    /* A file's own descriptor grants DELETE in a sticky directory too. */
+    if (make_with_dacl(other, leg, "del_sticky\\d.bin",
+                       MASK_GENERIC_R | MASK_DELETE)) {
+        st = open_status(c, "del_sticky\\d.bin", MASK_DELETE,
+                         MBT_FILE_NON_DIRECTORY_FILE);
+        CHECK(st == ST_SUCCESS, "%s: DELETE of another user's file in a 01777 "
+              "directory, granted by the file -> 0x%08x", leg, st);
+    }
+    smb2_conn_disconnect(other);
+
+    /* The share root holds these.  The file's mode grants no one but its owner
+     * DELETE, so the root decides. */
+    st = open_status(c, "root_0644.bin", MBT_FILE_READ_DATA | MASK_DELETE,
+                     MBT_FILE_NON_DIRECTORY_FILE);
+    CHECK(st == (parent_delete(c) ? ST_SUCCESS : ST_ACCESS_DENIED),
+          "%s: DELETE of another user's 0644 file follows the share root's "
+          "FILE_DELETE_CHILD (%s) -> 0x%08x", leg,
+          parent_delete(c) ? "granted" : "not granted", st);
+    st = open_status(c, "mine_0644.bin", MBT_FILE_READ_DATA | MASK_DELETE,
+                     MBT_FILE_NON_DIRECTORY_FILE);
+    CHECK(st == ST_SUCCESS, "%s: DELETE of own 0644 file -> 0x%08x", leg, st);
+} /* check_delete_access */
 
 /* The checks on a backend that hands the CREATE check an ACL synthesized
  * from the mode, as SMB2W_USER (uid/gid 1000). */
@@ -1265,6 +1415,8 @@ run_checks(
               "a file whose inherited DACL grants no SYNCHRONIZE -> 0x%08x",
               leg, st);
     }
+
+    check_delete_access(c, leg);
 } /* run_checks */
 
 #ifdef __linux__
@@ -1295,6 +1447,10 @@ run_owner_checks(
           "%s: MAXIMUM_ALLOWED of own 0644 file grants exactly "
           "FILE_GENERIC_READ|FILE_GENERIC_WRITE and the owner's WRITE_DAC, "
           "WRITE_OWNER and DELETE (0x%08x) -> 0x%08x", leg, granted, st);
+
+    st = open_status(c, "mine_0644.bin", MBT_FILE_READ_DATA | MASK_DELETE,
+                     MBT_FILE_NON_DIRECTORY_FILE);
+    CHECK(st == ST_SUCCESS, "%s: DELETE of own 0644 file -> 0x%08x", leg, st);
 
     /* linux synthesizes an ACL from the mode when QUERY security asks for
      * one, and the server returns it in Windows terms. */
@@ -1343,6 +1499,13 @@ run_nonowner_checks(
     CHECK(st == ST_SUCCESS && maximal == MASK_GENERIC_R,
           "%s: maximal access of another user's 0644 file is exactly "
           "FILE_GENERIC_READ (0x%08x) -> 0x%08x", leg, maximal, st);
+
+    st = open_status(c, "root_0644.bin", MBT_FILE_READ_DATA | MASK_DELETE,
+                     MBT_FILE_NON_DIRECTORY_FILE);
+    CHECK(st == (pdel ? ST_SUCCESS : ST_ACCESS_DENIED),
+          "%s: DELETE of another user's 0644 file follows the share root's "
+          "FILE_DELETE_CHILD (%s) -> 0x%08x", leg,
+          pdel ? "granted" : "not granted", st);
 } /* run_nonowner_checks */
 #endif /* ifdef HAVE_IO_URING */
 #endif /* ifdef __linux__ */
@@ -1415,12 +1578,14 @@ passthrough_leg(
  * denies the caller FILE_WRITE_DATA and FILE_WRITE_ATTRIBUTES by name, and
  * cdenywa's FILE_WRITE_ATTRIBUTES alone; both give everyone full control, so
  * the mode, which a named entry does not reach, would grant the caller both,
- * and with them a new stream of either file. */
+ * and with them a new stream of either file.  cadd is a directory whose stored
+ * ACL lets everyone list it and add files, without FILE_DELETE_CHILD. */
 /* *INDENT-OFF* */
 static const struct seed_obj cairn_objs[] = {
     /* name             dir  perm  uid        gid        acl                acl_mask    chmod */
     { "cdeny.bin",      0,   0666, 0,         0,         SEED_ACL_DENY_USER,0x00000102, 0     },
     { "cdenywa.bin",    0,   0666, 0,         0,         SEED_ACL_DENY_USER,0x00000100, 0     },
+    { "cadd",           1,   0777, 0,         0,         SEED_ACL_EVERYONE, 0x0012008b, 0     },
 };
 /* *INDENT-ON* */
 
@@ -1430,6 +1595,7 @@ run_cairn_checks(
     const char       *leg)
 {
     struct smb2_create_out co;
+    struct smb2_conn      *other;
     uint32_t               st, st2, granted = 0;
 
     st = stream_create_set_basic(c, "cdeny.bin:x", &st2);
@@ -1469,6 +1635,24 @@ run_cairn_checks(
           "%s: MAXIMUM_ALLOWED of that stream is granted FILE_WRITE_DATA but "
           "not FILE_WRITE_ATTRIBUTES -> 0x%08x, granted 0x%08x",
           leg, st, granted);
+
+    /* Another user's file in cadd, which the caller may read and write: DELETE
+     * of it, or of its stream, is granted by neither stored ACL. */
+    other = other_conn(c->env);
+    if (other && make_with_dacl(other, leg, "cadd\\w.bin", MASK_GENERIC_RW)) {
+        st = stream_create_status(c, "cadd\\w.bin:s");
+        CHECK(st == ST_SUCCESS, "%s: FILE_CREATE READ_DATA of a new stream of "
+              "another user's writable file -> 0x%08x", leg, st);
+        st = open_status(c, "cadd\\w.bin", MBT_FILE_READ_DATA | MASK_DELETE,
+                         MBT_FILE_NON_DIRECTORY_FILE);
+        CHECK(st == ST_ACCESS_DENIED, "%s: FILE_READ_DATA|DELETE of that file, "
+              "which neither it nor its directory grants, is denied -> 0x%08x",
+              leg, st);
+        st = open_status(c, "cadd\\w.bin:s", MBT_FILE_READ_DATA | MASK_DELETE,
+                         MBT_FILE_NON_DIRECTORY_FILE);
+        CHECK(st == ST_ACCESS_DENIED, "%s: and of its stream -> 0x%08x", leg, st);
+    }
+    smb2_conn_disconnect(other);
 } /* run_cairn_checks */
 
 /* The cairn leg: a filesystem of its own, mounted as the share. */

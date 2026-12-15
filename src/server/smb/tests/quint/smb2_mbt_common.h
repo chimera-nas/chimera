@@ -130,6 +130,7 @@
 #define ST_REQUEST_NOT_ACCEPTED                 0xC00000D0u
 #define ST_END_OF_FILE                          0xC0000011u
 #define ST_ACCESS_DENIED                        0xC0000022u
+#define ST_OBJECT_NAME_INVALID                  0xC0000033u
 #define ST_OBJECT_NAME_NOT_FOUND                0xC0000034u
 #define ST_OBJECT_NAME_COLLISION                0xC0000035u
 #define ST_OBJECT_PATH_NOT_FOUND                0xC000003Au

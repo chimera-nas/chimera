@@ -849,9 +849,9 @@ chimera_smb_create_break_for_open(
  * is delete.  EA and attribute rights do not count.  So a MAXIMUM_ALLOWED open
  * claims what it was granted -- not write, on a READONLY file or a handle
  * re-issued read-only.  An open whose grant is not resolved yet (the open of
- * the share root, which reads the object's attributes after the open) claims
- * from its DesiredAccess, generic rights and MAXIMUM_ALLOWED expanded to the
- * data rights they can imply. */
+ * the share root, chimera_smb_create_open_root) claims from its DesiredAccess,
+ * generic rights and MAXIMUM_ALLOWED expanded to the data rights they can
+ * imply. */
 static inline uint8_t
 chimera_smb_create_claim_access(
     struct chimera_smb_request *request,
@@ -2688,23 +2688,82 @@ chimera_smb_create_collision_symlink_cb(
     chimera_smb_complete_request(request, status);
 } /* chimera_smb_create_collision_symlink_cb */
 
-/* A MAXIMUM_ALLOWED grant includes DELETE when the parent's descriptor grants
- * FILE_DELETE_CHILD (MS-FSA 2.1.5.1.2.1), so such an open reads the parent's
- * attributes first.  A parent whose attributes cannot be read adds nothing:
- * the open goes on without that DELETE. */
+/* An open is granted DELETE when the parent's descriptor grants
+ * FILE_DELETE_CHILD (MS-FSA 2.1.5.1.2.1), so a MAXIMUM_ALLOWED open reads the
+ * parent's attributes first, and one the object itself refuses DELETE reads
+ * them then.  A parent whose attributes cannot be read adds nothing: the open
+ * goes on without that DELETE.
+ *
+ * A sticky parent (S_ISVTX) grants it to its owner and to root alone, as
+ * chimera_vfs_delete_allowed() has it for the removal of the name.  That rule
+ * also lets the object's own owner through, which is not looked at here: the
+ * owner's DELETE comes from the object alone, and an ACL that denies it to the
+ * owner refuses the open. */
 static void
 chimera_smb_create_note_parent_delete_child(
     struct chimera_smb_request *request,
     enum chimera_vfs_error      error_code,
     struct chimera_vfs_attrs   *attr)
 {
-    if (error_code == CHIMERA_VFS_OK) {
-        request->create.r_parent_delete_child =
-            (chimera_vfs_access_check(attr, &request->session_handle->session->cred,
-                                      CHIMERA_ACE_DELETE_CHILD) &
-             CHIMERA_ACE_DELETE_CHILD) ? 1 : 0;
+    const struct chimera_vfs_cred *cred = &request->session_handle->session->cred;
+
+    request->create.parent_access_read = 1;
+
+    if (error_code != CHIMERA_VFS_OK) {
+        return;
     }
+
+    if ((attr->va_set_mask & CHIMERA_VFS_ATTR_MODE) &&
+        (attr->va_mode & S_ISVTX) && cred->uid != 0 &&
+        !((attr->va_set_mask & CHIMERA_VFS_ATTR_UID) &&
+          attr->va_uid == (uint64_t) cred->uid)) {
+        return;
+    }
+
+    request->create.r_parent_delete_child =
+        (chimera_vfs_access_check(attr, cred, CHIMERA_ACE_DELETE_CHILD) &
+         CHIMERA_ACE_DELETE_CHILD) ? 1 : 0;
 } /* chimera_smb_create_note_parent_delete_child */
+
+/* The parent's attributes, read for an open the object refused DELETE: read
+ * the object's again, the first reply's being gone, and judge the open anew. */
+static void
+chimera_smb_create_parent_access_callback(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *attr,
+    void                     *private_data)
+{
+    struct chimera_smb_request *request = private_data;
+
+    chimera_smb_create_note_parent_delete_child(request, error_code, attr);
+
+    chimera_vfs_getattr(
+        request->compound->thread->vfs_thread,
+        &request->session_handle->session->cred,
+        request->create.access_retry_oh,
+        CHIMERA_VFS_ATTR_FH | CHIMERA_VFS_ATTR_MASK_STAT |
+        CHIMERA_VFS_ATTR_ACL | CHIMERA_VFS_ATTR_BTIME,
+        chimera_smb_create_access_retry_callback,
+        request);
+} /* chimera_smb_create_parent_access_callback */
+
+/* Only DELETE is missing from the access the opened object `oh` grants: find
+ * out whether the parent grants it. */
+static void
+chimera_smb_create_read_parent_access(
+    struct chimera_smb_request     *request,
+    struct chimera_vfs_open_handle *oh)
+{
+    request->create.access_retry_oh = oh;
+
+    chimera_vfs_getattr(
+        request->compound->thread->vfs_thread,
+        &request->session_handle->session->cred,
+        request->create.parent_handle,
+        CHIMERA_VFS_ATTR_MASK_STAT | CHIMERA_VFS_ATTR_ACL,
+        chimera_smb_create_parent_access_callback,
+        request);
+} /* chimera_smb_create_read_parent_access */
 
 /* A FILE_OPEN_IF directory create met an existing entry: open it. */
 static void
@@ -3465,22 +3524,88 @@ chimera_smb_create_open_at_callback(
      * gated here.  The FILE_CREATE of a named stream on a file that already
      * exists opens that file (MS-FSA 2.1.5.1.2) and is checked for the rights
      * it asks for like any other open of it, so the new stream's handle holds
-     * no right the file's descriptor refuses the caller, DELETE aside, which
-     * no open checks here (see chimera_smb_create_check_access).  Its refusal
-     * is answered only once the stream is known to be missing
-     * (chimera_smb_create_refuse_existing).  One that also creates the file
-     * makes a new object and is not gated.  An object that
+     * no right the file's descriptor, or for DELETE its parent's, refuses the
+     * caller.  Its refusal is answered only once the stream is known to be
+     * missing (chimera_smb_create_refuse_existing).  One that also creates the
+     * file makes a new object and is not gated.  An object that
      * OPEN_IF, OVERWRITE_IF or SUPERSEDE just created is checked against its
-     * inherited ACL, except for SYNCHRONIZE (oh->r_created; see
+     * inherited ACL, except for SYNCHRONIZE and DELETE (oh->r_created; see
      * chimera_smb_create_check_access). */
     request->create.stream_create_status = SMB2_STATUS_SUCCESS;
 
     if (request->create.create_disposition != SMB2_FILE_CREATE ||
         (request->create.has_stream && !oh->r_created)) {
         uint32_t access_missing = 0;
-        uint32_t access_status  = chimera_smb_create_check_access(request, attr,
-                                                                  oh->r_created,
-                                                                  &access_missing);
+        uint32_t access_status;
+
+        /* MS-FSA 2.1.5.1.2.1 "Algorithm to Check Access to an Existing File"
+         * (MS-FSA_R53 / R2422 / R54): the FILE_ATTRIBUTE_READONLY DOS bit is a
+         * write/delete fence separate from the DACL, and tested before it.  For
+         * an existing non-directory file marked READONLY: a DesiredAccess asking
+         * for WRITE_DATA/APPEND_DATA is denied with ACCESS_DENIED (MS-FSA
+         * applies this to a DesiredAccess whose generic rights are already
+         * mapped; create.desired_access is still in wire form here, so
+         * GENERIC_WRITE and GENERIC_ALL are tested explicitly), a
+         * MAXIMUM_ALLOWED open loses FILE_WRITE_DATA, FILE_APPEND_DATA and
+         * FILE_DELETE_CHILD from its grant (readonly_fenced, see
+         * chimera_smb_max_allowed_trim), and a
+         * FILE_DELETE_ON_CLOSE fails with CANNOT_DELETE (a read-only file
+         * cannot be deleted).  Truncating dispositions are gated earlier, so
+         * this covers the OPEN / OPEN_IF paths and the FILE_CREATE of a named
+         * stream on a file that already exists.  Skipped for a durable
+         * reconnect, whose access was settled at the original open, and when
+         * THIS open just created the file (oh->r_created): the readonly
+         * attribute set by a create does not fence that same creating handle
+         * from writing (smb2.durable-open.read-only).  FSAModel
+         * OpenFileTestCase S44/S46 (write/append) and S48 (delete-on-close).
+         * Only the plain OPEN / OPEN_IF dispositions (and that stream
+         * FILE_CREATE, which opens the file as they do) are fenced: a truncating
+         * disposition (SUPERSEDE/OVERWRITE/OVERWRITE_IF) replaces the file and
+         * the READONLY bit it carries is the NEW state being applied, not a
+         * pre-existing constraint (smb2.openattr trunc-opens a file to set
+         * READONLY); those are gated separately. */
+        request->create.readonly_fenced =
+            (!request->create.reconnect &&
+             !oh->r_created &&
+             request->create.create_disposition != SMB2_FILE_SUPERSEDE &&
+             request->create.create_disposition != SMB2_FILE_OVERWRITE &&
+             request->create.create_disposition != SMB2_FILE_OVERWRITE_IF &&
+             !S_ISDIR(attr->va_mode) &&
+             (attr->va_set_mask & CHIMERA_VFS_ATTR_DOS_ATTRIBUTES) &&
+             (attr->va_dos_attributes & SMB2_FILE_ATTRIBUTE_READONLY)) ? 1 : 0;
+
+        if (request->create.readonly_fenced) {
+
+            if (request->create.desired_access &
+                (SMB2_FILE_WRITE_DATA | SMB2_FILE_APPEND_DATA |
+                 SMB2_GENERIC_WRITE | SMB2_GENERIC_ALL)) {
+                chimera_smb_debug("CREATE access denied: write open of a "
+                                  "FILE_ATTRIBUTE_READONLY file (dos attributes %x)",
+                                  (unsigned) attr->va_dos_attributes);
+                if (chimera_smb_create_refuse_existing(request, oh,
+                                                       SMB2_STATUS_ACCESS_DENIED)) {
+                    return;
+                }
+            }
+
+            if ((request->create.create_options & SMB2_FILE_DELETE_ON_CLOSE) &&
+                chimera_smb_create_refuse_existing(request, oh,
+                                                   SMB2_STATUS_CANNOT_DELETE)) {
+                return;
+            }
+        }
+
+        access_status = chimera_smb_create_check_access(request, attr,
+                                                        oh->r_created,
+                                                        &access_missing);
+
+        /* The parent may grant the DELETE the object does not. */
+        if (access_status == SMB2_STATUS_ACCESS_DENIED &&
+            access_missing == SMB2_DELETE &&
+            !request->create.parent_access_read) {
+            chimera_smb_create_read_parent_access(request, oh);
+            return;
+        }
 
         /* A CREATE that loses a same-name race can observe a half-constructed
          * object: the passthrough backends (linux/io_uring) execute an SMB
@@ -3521,63 +3646,6 @@ chimera_smb_create_open_at_callback(
         if (access_status != SMB2_STATUS_SUCCESS &&
             chimera_smb_create_refuse_existing(request, oh, access_status)) {
             return;
-        }
-
-        /* MS-FSA 2.1.5.1.2.1 "Algorithm to Check Access to an Existing File"
-         * (MS-FSA_R53 / R2422 / R54): the FILE_ATTRIBUTE_READONLY DOS bit is a
-         * write/delete fence separate from the DACL evaluated above.  For an
-         * existing non-directory file marked READONLY: a DesiredAccess asking
-         * for WRITE_DATA/APPEND_DATA is denied with ACCESS_DENIED (MS-FSA
-         * applies this to a DesiredAccess whose generic rights are already
-         * mapped; create.desired_access is still in wire form here, so
-         * GENERIC_WRITE and GENERIC_ALL are tested explicitly), a
-         * MAXIMUM_ALLOWED open loses FILE_WRITE_DATA, FILE_APPEND_DATA and
-         * FILE_DELETE_CHILD from its grant (readonly_fenced, see
-         * chimera_smb_max_allowed_trim), and a
-         * FILE_DELETE_ON_CLOSE fails with CANNOT_DELETE (a read-only file
-         * cannot be deleted).  Truncating dispositions are gated earlier, so
-         * this covers the OPEN / OPEN_IF paths and the FILE_CREATE of a named
-         * stream on a file that already exists.  Skipped for a durable
-         * reconnect, whose access was settled at the original open, and when
-         * THIS open just created the file (oh->r_created): the readonly
-         * attribute set by a create does not fence that same creating handle
-         * from writing (smb2.durable-open.read-only).  FSAModel
-         * OpenFileTestCase S44/S46 (write/append) and S48 (delete-on-close).
-         * Only the plain OPEN / OPEN_IF dispositions (and that stream
-         * FILE_CREATE, which opens the file as they do) are fenced: a truncating
-         * disposition (SUPERSEDE/OVERWRITE/OVERWRITE_IF) replaces the file and
-         * the READONLY bit it carries is the NEW state being applied, not a
-         * pre-existing constraint (smb2.openattr trunc-opens a file to set
-         * READONLY); those are gated separately. */
-        request->create.readonly_fenced =
-            (!request->create.reconnect &&
-             !oh->r_created &&
-             request->create.create_disposition != SMB2_FILE_SUPERSEDE &&
-             request->create.create_disposition != SMB2_FILE_OVERWRITE &&
-             request->create.create_disposition != SMB2_FILE_OVERWRITE_IF &&
-             !S_ISDIR(attr->va_mode) &&
-             (attr->va_set_mask & CHIMERA_VFS_ATTR_DOS_ATTRIBUTES) &&
-             (attr->va_dos_attributes & SMB2_FILE_ATTRIBUTE_READONLY)) ? 1 : 0;
-
-        if (request->create.readonly_fenced) {
-
-            if ((request->create.create_options & SMB2_FILE_DELETE_ON_CLOSE) &&
-                chimera_smb_create_refuse_existing(request, oh,
-                                                   SMB2_STATUS_CANNOT_DELETE)) {
-                return;
-            }
-
-            if (request->create.desired_access &
-                (SMB2_FILE_WRITE_DATA | SMB2_FILE_APPEND_DATA |
-                 SMB2_GENERIC_WRITE | SMB2_GENERIC_ALL)) {
-                chimera_smb_debug("CREATE access denied: write open of a "
-                                  "FILE_ATTRIBUTE_READONLY file (dos attributes %x)",
-                                  (unsigned) attr->va_dos_attributes);
-                if (chimera_smb_create_refuse_existing(request, oh,
-                                                       SMB2_STATUS_ACCESS_DENIED)) {
-                    return;
-                }
-            }
         }
     }
 
@@ -4532,13 +4600,15 @@ chimera_smb_create_resume_parked_broadcast(struct chimera_server_smb_thread *ori
  * right is granted, otherwise SMB2_STATUS_ACCESS_DENIED.  The SMB2 specific +
  * standard access bits share the canonical ACE mask layout exactly, so they map
  * straight through; the four NT generic bits are expanded.  MAXIMUM_ALLOWED /
- * ACCESS_SYSTEM_SECURITY are not gated here.  `created` is set when this CREATE
- * made the object: its open is not required to hold SYNCHRONIZE, which the
- * new object's inherited ACL need not grant.  An overwrite of an existing file's
- * unnamed stream also requires the rights that replacing its attributes needs
+ * ACCESS_SYSTEM_SECURITY are not gated here.  DELETE is granted by the object
+ * or, when r_parent_delete_child says so, by its parent; FILE_DELETE_ON_CLOSE
+ * requires it.  `created` is set when this CREATE made the object: its open is
+ * not required to hold SYNCHRONIZE or DELETE, which the new object's inherited
+ * ACL need not grant.  An overwrite of an existing file's unnamed stream also
+ * requires the rights that replacing its attributes needs
  * (chimera_smb_create_overwrite_access).  `attr` must carry the ACL (request
  * CHIMERA_VFS_ATTR_ACL).  On an access denial, `missing`, when not NULL, is
- * set to the requested rights the object does not grant (0 otherwise).
+ * set to the requested rights the caller is not granted (0 otherwise).
  */
 static inline uint32_t
 chimera_smb_create_check_access(
@@ -4570,18 +4640,11 @@ chimera_smb_create_check_access(
      * (including reserved/undefined ones) stays in `req`, so an open asking for
      * a right the object does not grant is denied -- the SMB2 specific+standard
      * bits share the canonical ACE mask layout exactly. */
-    /* DELETE is a parent-directory operation: deleting a name is governed by
-     * the parent's FILE_DELETE_CHILD (or the file's own DELETE), mirroring POSIX
-     * where directory write/execute governs unlink.  We do not gate DELETE at
-     * the file-open level here -- doing so would wrongly deny an owner removing
-     * a child whose inherited ACL omits DELETE.  (Full parent DELETE_CHILD
-     * evaluation is a follow-up.) */
     /* SYNCHRONIZE, explicit or from a generic right, is required like any
      * other bit (MS-FSA 2.1.5.1): an object whose access comes from its mode
      * is evaluated in Windows terms (chimera_smb_access_check), where every
      * r, w and x grant carries it. */
     req = da & ~(SMB2_MAXIMUM_ALLOWED | SMB2_ACCESS_SYSTEM_SECURITY |
-                 SMB2_DELETE |
                  SMB2_GENERIC_READ | SMB2_GENERIC_WRITE |
                  SMB2_GENERIC_EXECUTE | SMB2_GENERIC_ALL);
 
@@ -4614,11 +4677,19 @@ chimera_smb_create_check_access(
     }
     req |= chimera_smb_create_overwrite_access(request, created);
 
-    /* The open that creates a file is not refused SYNCHRONIZE by the new
-     * file's inherited ACL, whose entries need not carry it: MS-FSA 2.1.5.1.1
-     * does not evaluate that ACL for the open that creates the file. */
+    /* A delete-on-close open deletes as it closes, so it must hold DELETE.  A
+     * MAXIMUM_ALLOWED open need not have named DELETE, so it is required
+     * here. */
+    if (request->create.create_options & SMB2_FILE_DELETE_ON_CLOSE) {
+        req |= SMB2_DELETE;
+    }
+
+    /* The open that creates a file is not refused SYNCHRONIZE or DELETE by the
+     * new file's inherited ACL, whose entries need not carry them: MS-FSA
+     * 2.1.5.1.1 does not evaluate that ACL for the open that creates the
+     * file. */
     if (created) {
-        req &= ~(uint32_t) SMB2_SYNCHRONIZE;
+        req &= ~(uint32_t) (SMB2_SYNCHRONIZE | SMB2_DELETE);
     }
 
     if (!req) {
@@ -4649,6 +4720,10 @@ chimera_smb_create_check_access(
      * undefined specific bit) is therefore denied. */
     granted = chimera_smb_access_check(
         attr, &request->session_handle->session->cred, CHIMERA_ACE_MASK_ALL);
+
+    if (request->create.r_parent_delete_child) {
+        granted |= SMB2_DELETE;
+    }
 
     if (req & ~granted) {
         chimera_smb_debug(
@@ -4771,6 +4846,58 @@ chimera_smb_create_granted_access(
     return g;
 } /* chimera_smb_create_granted_access */
 
+/* The share root is open and `attr` read: judge the access, then register the
+ * open.  In that order, so that a refused open never holds a share mode or a
+ * file id.  Returns false when it has completed the request. */
+static bool
+chimera_smb_create_open_root(
+    struct chimera_smb_request     *request,
+    const struct chimera_vfs_attrs *attr)
+{
+    struct chimera_vfs_thread      *vfs_thread = request->compound->thread->vfs_thread;
+    struct chimera_vfs_open_handle *oh         = request->create.access_retry_oh;
+    struct chimera_smb_open_file   *open_file;
+    uint32_t                        status;
+
+    request->create.access_retry_oh = NULL;
+
+    if (unlikely(chimera_smb_create_conn_gone(request))) {
+        chimera_smb_create_release_handle(vfs_thread, oh);
+        chimera_smb_complete_request(request, SMB2_STATUS_CONNECTION_DISCONNECTED);
+        return false;
+    }
+
+    status = chimera_smb_create_check_access(request, attr, 0, NULL);
+
+    if (status != SMB2_STATUS_SUCCESS) {
+        chimera_smb_create_release_handle(vfs_thread, oh);
+        chimera_smb_complete_request(request, status);
+        return false;
+    }
+
+    open_file = chimera_smb_create_gen_open_file_normal(request,
+                                                        NULL, 0,
+                                                        request->create.name,
+                                                        request->create.name_len * 2,
+                                                        request->create.create_options & SMB2_FILE_DELETE_ON_CLOSE,
+                                                        request->create.create_options & SMB2_FILE_DIRECTORY_FILE,
+                                                        oh);
+
+    if (!open_file) {
+        chimera_smb_create_release_handle(vfs_thread, oh);
+        chimera_smb_complete_request(request, request->create.force_close_status);
+        return false;
+    }
+
+    open_file->maximal_access = chimera_smb_create_max_access(request, attr);
+    open_file->granted_access =
+        chimera_smb_create_granted_access(request, open_file->maximal_access, 0,
+                                          S_ISDIR(attr->va_mode));
+
+    request->create.r_open_file = open_file;
+    return true;
+} /* chimera_smb_create_open_root */
+
 static inline void
 chimera_smb_create_open_getattr_callback(
     enum chimera_vfs_error    error_code,
@@ -4780,35 +4907,28 @@ chimera_smb_create_open_getattr_callback(
     struct chimera_smb_request *request = private_data;
 
     if (error_code != CHIMERA_VFS_OK) {
-        chimera_smb_open_file_release(request, request->create.r_open_file);
-        /* XXX open file */
+        if (request->create.reconnect) {
+            chimera_smb_open_file_release(request, request->create.r_open_file);
+            /* XXX open file */
+        } else {
+            chimera_smb_create_release_handle(request->compound->thread->vfs_thread,
+                                              request->create.access_retry_oh);
+            request->create.access_retry_oh = NULL;
+        }
         chimera_smb_complete_request(request, SMB2_STATUS_OBJECT_NAME_NOT_FOUND);
         return;
-    }
-
-    if (S_ISDIR(attr->va_mode)) {
-        request->create.r_open_file->flags |= CHIMERA_SMB_OPEN_FILE_FLAG_DIRECTORY;
     }
 
     /* A durable reconnect reclaims an already-open handle: access was granted at
      * the original open and the reconnect's DesiredAccess field is ignored
      * (MS-SMB2 3.3.5.9.7/.12), so do not re-run the ACL check or recompute the
      * granted/maximal access — the surviving open carries them already. */
-    if (!request->create.reconnect) {
-        uint32_t access_status = chimera_smb_create_check_access(request, attr, 0, NULL);
+    if (!request->create.reconnect && !chimera_smb_create_open_root(request, attr)) {
+        return;
+    }
 
-        if (access_status != SMB2_STATUS_SUCCESS) {
-            chimera_smb_open_file_release(request, request->create.r_open_file);
-            chimera_smb_complete_request(request, access_status);
-            return;
-        }
-
-        request->create.r_open_file->maximal_access =
-            chimera_smb_create_max_access(request, attr);
-        request->create.r_open_file->granted_access =
-            chimera_smb_create_granted_access(request,
-                                              request->create.r_open_file->maximal_access, 0,
-                                              S_ISDIR(attr->va_mode));
+    if (S_ISDIR(attr->va_mode)) {
+        request->create.r_open_file->flags |= CHIMERA_SMB_OPEN_FILE_FLAG_DIRECTORY;
     }
 
     chimera_smb_open_file_release(request, request->create.r_open_file);
@@ -4831,7 +4951,6 @@ chimera_smb_create_open_callback(
     struct chimera_smb_compound      *compound   = request->compound;
     struct chimera_server_smb_thread *thread     = compound->thread;
     struct chimera_vfs_thread        *vfs_thread = thread->vfs_thread;
-    struct chimera_smb_open_file     *open_file;
 
     if (error_code != CHIMERA_VFS_OK) {
         chimera_smb_complete_request(request, chimera_smb_create_error_status(error_code));
@@ -4844,21 +4963,7 @@ chimera_smb_create_open_callback(
         return;
     }
 
-    open_file = chimera_smb_create_gen_open_file_normal(request,
-                                                        NULL, 0,
-                                                        request->create.name,
-                                                        request->create.name_len * 2,
-                                                        request->create.create_options & SMB2_FILE_DELETE_ON_CLOSE,
-                                                        request->create.create_options & SMB2_FILE_DIRECTORY_FILE,
-                                                        oh);
-
-    if (!open_file) {
-        chimera_smb_create_release_handle(vfs_thread, oh);
-        chimera_smb_complete_request(request, request->create.force_close_status);
-        return;
-    }
-
-    request->create.r_open_file = open_file;
+    request->create.access_retry_oh = oh;
 
     chimera_vfs_getattr(vfs_thread,
                         &request->session_handle->session->cred,
@@ -6194,6 +6299,7 @@ chimera_smb_create(struct chimera_smb_request *request)
     request->create.share_conflict_retries = 0;
     request->create.share_conflict_oh      = NULL;
     request->create.r_parent_delete_child  = 0;
+    request->create.parent_access_read     = 0;
     request->create.pending_link           = NULL;
     request->create.pending_linked         = 0;
     request->create.r_symlink_error        = 0;
@@ -6556,7 +6662,8 @@ chimera_smb_create(struct chimera_smb_request *request)
 
         /* MS-SMB2 3.3.5.9: if FILE_DELETE_ON_CLOSE is set in CreateOptions,
          * the create must also request DELETE access (DELETE, GENERIC_ALL, or
-         * MAXIMUM_ALLOWED, which resolves to a superset). Otherwise fail with
+         * MAXIMUM_ALLOWED; whether the caller is granted it is decided by
+         * chimera_smb_create_check_access). Otherwise fail with
          * STATUS_ACCESS_DENIED rather than silently honoring delete-on-close. */
         if ((request->create.create_options & SMB2_FILE_DELETE_ON_CLOSE) &&
             !(request->create.desired_access &

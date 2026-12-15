@@ -2566,6 +2566,350 @@ probe_stream_create_access(
     }
 } /* probe_stream_create_access */
 
+/* CREATE `name` and, if that succeeds, close the handle; returns the
+ * CREATE's status. */
+static uint32_t
+oa_open_status(
+    struct smb2_conn *c,
+    const char       *name,
+    uint32_t          disp,
+    uint32_t          access,
+    uint32_t          create_options)
+{
+    struct smb2_create_out o;
+    uint32_t               st;
+
+    st = oa_open(c, name, disp, access, create_options, 0, NULL, &o);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    return st;
+} /* oa_open_status */
+
+/* Make `name` as `c`, its descriptor one Everyone entry of `mask`. */
+static int
+oa_make_with_dacl(
+    struct smb2_conn *c,
+    const char       *name,
+    uint32_t          create_options,
+    uint32_t          mask)
+{
+    struct smb2_create_out o;
+    uint32_t               st;
+
+    st = oa_create_with_dacl(c, name, create_options, mask, &o);
+    CHECK(st == ST_SUCCESS, "setup: CREATE %s, Everyone 0x%08x -> 0x%08x",
+          name, mask, st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    return st == ST_SUCCESS;
+} /* oa_make_with_dacl */
+
+/* Directories anyone may read and add to, without FILE_DELETE_CHILD.  The
+ * engine takes FILE_ADD_FILE and FILE_TRAVERSE together, a directory's POSIX w
+ * and x, as FILE_DELETE_CHILD, and a mkdir needs FILE_TRAVERSE: so one mask to
+ * add files and one to add directories. */
+#define OA_ADD_FILE   0x0012008bu  /* FILE_GENERIC_READ | FILE_ADD_FILE */
+#define OA_ADD_SUBDIR 0x001200adu  /* FILE_GENERIC_READ | FILE_ADD_SUBDIRECTORY |
+                                    * FILE_TRAVERSE */
+
+/* A directory (Everyone OA_ADD_FILE) whose files inherit an entry that denies
+ * Everyone DELETE. */
+static int
+oa_make_dir_inherit_deny_delete(
+    struct smb2_conn *c,
+    const char       *name)
+{
+    static const uint8_t   secd_tag[4] = { 'S', 'e', 'c', 'D' };
+    struct smb2_sd_ace     ace[3];
+    struct smb2_cctx       ctx;
+    struct smb2_create_out o;
+    uint8_t                sd[256];
+    uint32_t               st;
+    int                    len;
+
+    memset(ace, 0, sizeof(ace));
+    ace[0].type        = 1;             /* ACCESS_DENIED */
+    ace[0].flags       = 0x01 | 0x08;   /* OBJECT_INHERIT | INHERIT_ONLY */
+    ace[0].access_mask = MBT_DELETE;
+    ace[1].type        = 0;             /* ACCESS_ALLOWED */
+    ace[1].access_mask = OA_ADD_FILE;
+    ace[2].type        = 0;
+    ace[2].flags       = 0x01 | 0x08;
+    ace[2].access_mask = OA_READ_WRITE;
+    for (int i = 0; i < 3; i++) {
+        snprintf(ace[i].sid, sizeof(ace[i].sid), "S-1-1-0");
+    }
+    len = smb2_sd_build(sd, sizeof(sd), NULL, NULL, ace, 3);
+
+    ctx.name     = secd_tag;
+    ctx.name_len = 4;
+    ctx.data     = sd;
+    ctx.data_len = len > 0 ? len : 0;
+    smb2c_send(c, smb2c_build_create_full(c, name, MBT_FILE_CREATE,
+                                          MBT_MAXIMUM_ALLOWED, MBT_FILE_SHARE_RWD,
+                                          MBT_FILE_DIRECTORY_FILE, 0, NULL,
+                                          &ctx, 1));
+    smb2c_wait(c);
+    smb2c_parse_create(c, &o);
+    st = o.status;
+    CHECK(len > 0 && st == ST_SUCCESS, "setup: CREATE directory %s, its files "
+          "inherit a deny of DELETE -> 0x%08x", name, st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+    }
+    return len > 0 && st == ST_SUCCESS;
+} /* oa_make_dir_inherit_deny_delete */
+
+/* An open of the share root that is refused leaves nothing behind: `other` can
+ * still open the root without sharing DELETE. */
+static void
+oa_check_root_refused(
+    struct smb2_conn *c,
+    struct smb2_conn *other,
+    uint32_t          access,
+    uint32_t          create_options,
+    const char       *what)
+{
+    struct smb2_create_out o;
+    uint32_t               st;
+
+    st = oa_open_status(c, "", MBT_FILE_OPEN, access, create_options);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN share root %s -> ACCESS_DENIED (0x%08x)",
+          what, st);
+
+    smb2c_send(other, smb2c_build_create_full(other, "", MBT_FILE_OPEN,
+                                              MBT_FILE_READ_DATA,
+                                              MBT_FILE_SHARE_READ |
+                                              MBT_FILE_SHARE_WRITE,
+                                              0, 0, NULL, NULL, 0));
+    smb2c_wait(other);
+    smb2c_parse_create(other, &o);
+    CHECK(o.status == ST_SUCCESS, "  then OPEN share root not sharing DELETE -> "
+          "0x%08x (the refused open holds no DELETE)", o.status);
+    if (o.status == ST_SUCCESS) {
+        smb2_close(other, o.file_id);
+    }
+} /* oa_check_root_refused */
+
+/* An open that asks for DELETE is granted it by the object's own descriptor,
+ * or by FILE_DELETE_CHILD on the parent directory, and is refused when neither
+ * grants it (MS-FSA 2.1.5.1.2.1).  A second user owns the objects; this
+ * connection's anonymous user opens them.  memfs only: the descriptors are set
+ * by the CREATE's SecD context. */
+static void
+probe_delete_access(
+    struct smb2_env  *env,
+    struct smb2_conn *c,
+    const char       *dir)
+{
+    const uint32_t         rd  = MBT_FILE_READ_ACCESS;
+    const uint32_t         del = MBT_FILE_READ_DATA | MBT_DELETE;
+    struct smb2_conn      *other;
+    struct smb2_create_out o;
+    uint32_t               st, ga;
+
+    printf("# delete_access\n");
+    if (dir && dir[0]) {
+        printf("# skip delete_access: memfs only\n");
+        return;
+    }
+    other = oa_other_conn(env);
+    if (!other) {
+        return;
+    }
+
+    /* dn and ds grant Everyone no FILE_DELETE_CHILD; dp grants everything. */
+    if (!oa_make_with_dacl(c, "dn", MBT_FILE_DIRECTORY_FILE, OA_ADD_FILE) ||
+        !oa_make_with_dacl(c, "ds", MBT_FILE_DIRECTORY_FILE, OA_ADD_SUBDIR) ||
+        !oa_make_with_dacl(c, "dp", MBT_FILE_DIRECTORY_FILE, MBT_FILE_ALL_ACCESS) ||
+        !oa_make_dir_inherit_deny_delete(c, "di") ||
+        !oa_make_with_dacl(other, "dn\\r", MBT_FILE_NON_DIRECTORY_FILE, rd) ||
+        !oa_make_with_dacl(other, "dn\\none", MBT_FILE_NON_DIRECTORY_FILE,
+                           MBT_FILE_READ_ATTRIBUTES) ||
+        !oa_make_with_dacl(other, "dn\\d", MBT_FILE_NON_DIRECTORY_FILE,
+                           rd | MBT_DELETE) ||
+        !oa_make_with_dacl(other, "dn\\w", MBT_FILE_NON_DIRECTORY_FILE,
+                           OA_READ_WRITE) ||
+        !oa_make_with_dacl(other, "dn\\g", MBT_FILE_NON_DIRECTORY_FILE,
+                           MBT_FILE_ALL_ACCESS & ~MBT_DELETE) ||
+        !oa_make_with_dacl(other, "ds\\sub", MBT_FILE_DIRECTORY_FILE, rd) ||
+        !oa_make_with_dacl(other, "dp\\r", MBT_FILE_NON_DIRECTORY_FILE, rd) ||
+        !oa_make_with_dacl(other, "dp\\w", MBT_FILE_NON_DIRECTORY_FILE,
+                           OA_READ_WRITE) ||
+        !oa_make_with_dacl(other, "dp\\g", MBT_FILE_NON_DIRECTORY_FILE,
+                           MBT_FILE_ALL_ACCESS & ~MBT_DELETE) ||
+        !oa_make_with_dacl(other, "dp\\sub", MBT_FILE_DIRECTORY_FILE, rd)) {
+        return;
+    }
+    st = oa_open_status(other, "dn\\w:s", MBT_FILE_CREATE, OA_FILE_WRITE_DATA, 0);
+    CHECK(st == ST_SUCCESS, "setup: CREATE stream dn\\w:s -> 0x%08x", st);
+    st = oa_open_status(other, "dp\\w:s", MBT_FILE_CREATE, OA_FILE_WRITE_DATA, 0);
+    CHECK(st == ST_SUCCESS, "setup: CREATE stream dp\\w:s -> 0x%08x", st);
+
+    /* Neither the file nor its parent grants DELETE. */
+    st = oa_open_status(c, "dn\\r", MBT_FILE_OPEN, MBT_FILE_READ_DATA, 0);
+    CHECK(st == ST_SUCCESS, "OPEN dn\\r READ_DATA as a reader -> 0x%08x", st);
+    st = oa_open_status(c, "dn\\r", MBT_FILE_OPEN, del, 0);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN dn\\r READ_DATA|DELETE, granted by "
+          "neither file nor parent -> ACCESS_DENIED (0x%08x)", st);
+    st = oa_open_status(c, "dn\\r", MBT_FILE_OPEN, MBT_DELETE, 0);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN dn\\r DELETE alone -> ACCESS_DENIED "
+          "(0x%08x)", st);
+    st = oa_open_status(c, "dn\\r", MBT_FILE_OPEN, MBT_DELETE,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN dn\\r DELETE with "
+          "FILE_DELETE_ON_CLOSE -> ACCESS_DENIED (0x%08x)", st);
+    st = oa_open_status(c, "dn\\r", MBT_FILE_OPEN,
+                        MBT_MAXIMUM_ALLOWED | MBT_DELETE, 0);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN dn\\r MAXIMUM_ALLOWED|DELETE -> "
+          "ACCESS_DENIED (0x%08x)", st);
+    /* FILE_DELETE_ON_CLOSE needs DELETE in the access MAXIMUM_ALLOWED resolves
+     * to, not only in what the CREATE could have asked for. */
+    st = oa_open_status(c, "dn\\r", MBT_FILE_OPEN, MBT_MAXIMUM_ALLOWED, 0);
+    CHECK(st == ST_SUCCESS, "OPEN dn\\r MAXIMUM_ALLOWED -> 0x%08x", st);
+    st = oa_open_status(c, "dn\\r", MBT_FILE_OPEN, MBT_MAXIMUM_ALLOWED,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN dn\\r MAXIMUM_ALLOWED with "
+          "FILE_DELETE_ON_CLOSE -> ACCESS_DENIED (0x%08x)", st);
+    st = oa_open_status(c, "dn\\none", MBT_FILE_OPEN, MBT_DELETE, 0);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN dn\\none DELETE, with no access to the "
+          "file -> ACCESS_DENIED (0x%08x)", st);
+    st = oa_open_status(c, "dn\\g", MBT_FILE_OPEN, OA_GENERIC_ALL, 0);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN dn\\g GENERIC_ALL, the file granting "
+          "all but DELETE -> ACCESS_DENIED (0x%08x)", st);
+    st = oa_open_status(c, "ds\\sub", MBT_FILE_OPEN, del, MBT_FILE_DIRECTORY_FILE);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN directory ds\\sub with DELETE -> "
+          "ACCESS_DENIED (0x%08x)", st);
+    st = oa_open_status(c, "ds\\sub", MBT_FILE_OPEN_IF, del,
+                        MBT_FILE_DIRECTORY_FILE);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN_IF directory ds\\sub with DELETE -> "
+          "ACCESS_DENIED (0x%08x)", st);
+
+    /* FILE_ATTRIBUTE_READONLY refuses FILE_DELETE_ON_CLOSE before the
+     * descriptors are read (MS-FSA 2.1.5.1.2.1). */
+    st = oa_create_with_dacl(other, "dn\\ro", MBT_FILE_NON_DIRECTORY_FILE,
+                             rd | OA_FILE_WRITE_ATTRIBUTES, &o);
+    CHECK(st == ST_SUCCESS, "setup: CREATE dn\\ro -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        st = oa_set_attributes(other, o.file_id, MBT_FILE_ATTRIBUTE_READONLY);
+        CHECK(st == ST_SUCCESS, "setup: SET READONLY on dn\\ro -> 0x%08x", st);
+        smb2_close(other, o.file_id);
+    }
+    st = oa_open_status(c, "dn\\ro", MBT_FILE_OPEN, MBT_DELETE, 0);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN READONLY dn\\ro DELETE -> ACCESS_DENIED "
+          "(0x%08x)", st);
+    st = oa_open_status(c, "dn\\ro", MBT_FILE_OPEN, MBT_DELETE,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == OA_ST_CANNOT_DELETE, "OPEN READONLY dn\\ro DELETE with "
+          "FILE_DELETE_ON_CLOSE -> CANNOT_DELETE (0x%08x)", st);
+    st = oa_open_status(c, "dn\\ro", MBT_FILE_OPEN, MBT_DELETE | OA_WRITE_DAC,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == OA_ST_CANNOT_DELETE, "OPEN READONLY dn\\ro DELETE|WRITE_DAC "
+          "with FILE_DELETE_ON_CLOSE -> CANNOT_DELETE (0x%08x)", st);
+
+    st = oa_open_status(c, "dn\\ro:n", MBT_FILE_CREATE, MBT_DELETE,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == OA_ST_CANNOT_DELETE, "FILE_CREATE of a new stream dn\\ro:n "
+          "DELETE with FILE_DELETE_ON_CLOSE -> CANNOT_DELETE (0x%08x)", st);
+    /* Write access to a READONLY file is refused first. */
+    st = oa_open_status(c, "dn\\ro", MBT_FILE_OPEN,
+                        OA_FILE_WRITE_DATA | MBT_DELETE,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN READONLY dn\\ro WRITE_DATA|DELETE with "
+          "FILE_DELETE_ON_CLOSE -> ACCESS_DENIED (0x%08x)", st);
+
+    oa_check_root_refused(c, other, MBT_DELETE, 0, "DELETE");
+    oa_check_root_refused(c, other, MBT_MAXIMUM_ALLOWED,
+                          MBT_FILE_DELETE_ON_CLOSE,
+                          "MAXIMUM_ALLOWED with FILE_DELETE_ON_CLOSE");
+
+    /* A named stream takes its access from its file. */
+    st = oa_open_status(c, "dn\\w:s", MBT_FILE_OPEN, del, 0);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN stream dn\\w:s with DELETE -> "
+          "ACCESS_DENIED (0x%08x)", st);
+    st = oa_open_status(c, "dn\\w:s", MBT_FILE_OPEN, MBT_MAXIMUM_ALLOWED,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN stream dn\\w:s MAXIMUM_ALLOWED with "
+          "FILE_DELETE_ON_CLOSE -> ACCESS_DENIED (0x%08x)", st);
+    CHECK(!oa_stream_absent(c, "dn\\w:s"), "  dn\\w:s is still there");
+    st = oa_open_status(c, "dn\\w:s", MBT_FILE_CREATE, del, 0);
+    CHECK(st == ST_OBJECT_NAME_COLLISION, "FILE_CREATE of the existing stream "
+          "dn\\w:s with DELETE -> OBJECT_NAME_COLLISION (0x%08x)", st);
+    st = oa_open_status(c, "dn\\w:n", MBT_FILE_CREATE, del, 0);
+    CHECK(st == ST_ACCESS_DENIED, "FILE_CREATE of a new stream dn\\w:n with "
+          "DELETE -> ACCESS_DENIED (0x%08x)", st);
+    CHECK(oa_stream_absent(c, "dn\\w:n"), "  dn\\w:n was not created");
+
+    /* The file's own descriptor grants it. */
+    st = oa_open(c, "dn\\d", MBT_FILE_OPEN, del, 0, 0, NULL, &o);
+    CHECK(st == ST_SUCCESS, "OPEN dn\\d with DELETE, granted by the file -> "
+          "0x%08x", st);
+    if (st == ST_SUCCESS) {
+        st = smb2_set_disposition(c, o.file_id, 1);
+        CHECK(st == ST_SUCCESS, "  SET Disposition -> 0x%08x", st);
+        smb2_close(c, o.file_id);
+        st = oa_open_status(c, "dn\\d", MBT_FILE_OPEN, MBT_FILE_READ_DATA, 0);
+        CHECK(st == ST_OBJECT_NAME_NOT_FOUND, "  dn\\d is gone -> 0x%08x", st);
+    }
+
+    /* The parent grants it. */
+    st = oa_open_status(c, "dp\\w:s", MBT_FILE_OPEN, MBT_DELETE,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == ST_SUCCESS, "OPEN stream dp\\w:s DELETE with "
+          "FILE_DELETE_ON_CLOSE, granted by the parent -> 0x%08x", st);
+    CHECK(oa_stream_absent(c, "dp\\w:s"), "  dp\\w:s is gone");
+    st = oa_open_status(c, "dp\\w:n", MBT_FILE_CREATE, del, 0);
+    CHECK(st == ST_SUCCESS, "FILE_CREATE of a new stream dp\\w:n with DELETE "
+          "-> 0x%08x", st);
+    st = oa_open_status(c, "dp\\w:n", MBT_FILE_OPEN, MBT_MAXIMUM_ALLOWED,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == ST_SUCCESS, "OPEN stream dp\\w:n MAXIMUM_ALLOWED with "
+          "FILE_DELETE_ON_CLOSE, granted by the parent -> 0x%08x", st);
+    CHECK(oa_stream_absent(c, "dp\\w:n"), "  dp\\w:n is gone");
+    st = oa_open_status(c, "dp\\sub", MBT_FILE_OPEN, del, MBT_FILE_DIRECTORY_FILE);
+    CHECK(st == ST_SUCCESS, "OPEN directory dp\\sub with DELETE -> 0x%08x", st);
+    st = oa_open_status(c, "dp\\sub", MBT_FILE_OPEN_IF, del,
+                        MBT_FILE_DIRECTORY_FILE);
+    CHECK(st == ST_SUCCESS, "OPEN_IF directory dp\\sub with DELETE -> 0x%08x",
+          st);
+    st = oa_open_status(c, "dp\\g", MBT_FILE_OPEN, OA_GENERIC_ALL, 0);
+    CHECK(st == ST_SUCCESS, "OPEN dp\\g GENERIC_ALL, the file granting all but "
+          "DELETE -> 0x%08x", st);
+    st = oa_open(c, "dp\\r", MBT_FILE_OPEN, del, 0, 0, NULL, &o);
+    CHECK(st == ST_SUCCESS, "OPEN dp\\r READ_DATA|DELETE -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        ga = oa_access_info(c, o.file_id);
+        CHECK(ga == del, "  granted access is what was asked for (0x%08x)", ga);
+        st = smb2_set_disposition(c, o.file_id, 1);
+        CHECK(st == ST_SUCCESS, "  SET Disposition -> 0x%08x", st);
+        smb2_close(c, o.file_id);
+        st = oa_open_status(c, "dp\\r", MBT_FILE_OPEN, MBT_FILE_READ_DATA, 0);
+        CHECK(st == ST_OBJECT_NAME_NOT_FOUND, "  dp\\r is gone -> 0x%08x", st);
+    }
+
+    /* The parent's grant covers DELETE alone. */
+    st = oa_open_status(c, "dp\\sub", MBT_FILE_OPEN, MBT_DELETE | OA_WRITE_DAC,
+                        MBT_FILE_DIRECTORY_FILE);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN dp\\sub DELETE|WRITE_DAC, which the "
+          "parent does not grant -> ACCESS_DENIED (0x%08x)", st);
+    st = oa_open_status(c, "dp\\sub", MBT_FILE_OPEN,
+                        MBT_MAXIMUM_ALLOWED | MBT_DELETE | OA_WRITE_DAC,
+                        MBT_FILE_DIRECTORY_FILE);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN dp\\sub MAXIMUM_ALLOWED|DELETE|"
+          "WRITE_DAC -> ACCESS_DENIED (0x%08x)", st);
+
+    /* The open that makes a file is not refused DELETE by what the file
+     * inherits (MS-FSA 2.1.5.1.1); a later one is. */
+    st = oa_open_status(c, "di\\n", MBT_FILE_OPEN_IF, del, 0);
+    CHECK(st == ST_SUCCESS, "OPEN_IF that makes di\\n, which inherits a deny of "
+          "DELETE, with DELETE -> 0x%08x", st);
+    st = oa_open_status(c, "di\\n", MBT_FILE_OPEN_IF, del, 0);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN_IF of di\\n again -> ACCESS_DENIED "
+          "(0x%08x)", st);
+} /* probe_delete_access */
+
 int
 main(
     int   argc,
@@ -2634,6 +2978,7 @@ main(
     probe_share_mode_on_grant(c);
     probe_exta_existing_open(&env, c, pt_dir);
     probe_stream_create_access(&env, c, pt_dir);
+    probe_delete_access(&env, c, pt_dir);
 
     smb2_env_stop(&env);
 
