@@ -1761,16 +1761,45 @@ chimera_nfs4_open_attrdir_stream_complete(
     chimera_nfs4_open_complete(req, NFS4_OK);
 } /* chimera_nfs4_open_attrdir_stream_complete */
 
+/*
+ * The caller asked to create the attribute and may not, so it was opened
+ * without creating it: one that exists is answered as any caller's create of it
+ * is, and only one that does not is refused.
+ */
+static void
+chimera_nfs4_open_attrdir_no_create_complete(
+    enum chimera_vfs_error          error_code,
+    struct chimera_vfs_open_handle *oh,
+    struct chimera_vfs_attrs       *attr,
+    void                           *private_data)
+{
+    struct nfs_request *req  = private_data;
+    struct OPEN4args   *args = &req->args_compound->argarray[req->index].opopen;
+
+    if (error_code == CHIMERA_VFS_ENOENT) {
+        error_code = CHIMERA_VFS_EACCES;
+    } else if (error_code == CHIMERA_VFS_OK &&
+               args->openhow.how.mode != UNCHECKED4) {
+        chimera_vfs_release(req->thread->vfs_thread, oh);
+        oh         = NULL;
+        error_code = CHIMERA_VFS_EEXIST;
+    }
+
+    chimera_nfs4_open_attrdir_stream_complete(error_code, oh, attr, req);
+} /* chimera_nfs4_open_attrdir_no_create_complete */
+
 static void
 chimera_nfs4_open_attrdir_base_open_callback(
     enum chimera_vfs_error          error_code,
     struct chimera_vfs_open_handle *handle,
+    struct chimera_vfs_attrs       *attr,
     void                           *private_data)
 {
-    struct nfs_request *req   = private_data;
-    struct OPEN4args   *args  = &req->args_compound->argarray[req->index].opopen;
-    struct OPEN4res    *res   = &req->res_compound.resarray[req->index].opopen;
-    uint32_t            flags = 0;
+    struct nfs_request                *req      = private_data;
+    struct OPEN4args                  *args     = &req->args_compound->argarray[req->index].opopen;
+    struct OPEN4res                   *res      = &req->res_compound.resarray[req->index].opopen;
+    uint32_t                           flags    = 0;
+    chimera_vfs_open_stream_callback_t complete = chimera_nfs4_open_attrdir_stream_complete;
 
     if (error_code != CHIMERA_VFS_OK) {
         res->status = chimera_nfs4_errno_to_nfsstat4(error_code);
@@ -1781,11 +1810,17 @@ chimera_nfs4_open_attrdir_base_open_callback(
     req->handle = handle;
 
     if (args->openhow.opentype == OPEN4_CREATE) {
-        flags |= CHIMERA_VFS_OPEN_CREATE;
-        if (args->openhow.how.mode == GUARDED4 ||
-            args->openhow.how.mode == EXCLUSIVE4 ||
-            args->openhow.how.mode == EXCLUSIVE4_1) {
-            flags |= CHIMERA_VFS_OPEN_EXCLUSIVE;
+        if (chimera_nfs4_named_attr_gate(req, handle, attr,
+                                         CHIMERA_ACE_WRITE_NAMED_ATTRS) ==
+            CHIMERA_VFS_OK) {
+            flags |= CHIMERA_VFS_OPEN_CREATE;
+            if (args->openhow.how.mode == GUARDED4 ||
+                args->openhow.how.mode == EXCLUSIVE4 ||
+                args->openhow.how.mode == EXCLUSIVE4_1) {
+                flags |= CHIMERA_VFS_OPEN_EXCLUSIVE;
+            }
+        } else {
+            complete = chimera_nfs4_open_attrdir_no_create_complete;
         }
     }
 
@@ -1797,7 +1832,7 @@ chimera_nfs4_open_attrdir_base_open_callback(
                             flags,
                             NULL,
                             CHIMERA_VFS_ATTR_MASK_STAT,
-                            chimera_nfs4_open_attrdir_stream_complete,
+                            complete,
                             req);
 } /* chimera_nfs4_open_attrdir_base_open_callback */
 
@@ -1994,22 +2029,15 @@ chimera_nfs4_open(
      * directory and the claim names the attribute.  Only CLAIM_NULL is defined
      * inside a named-attr directory. */
     if (chimera_nfs4_fh_is_attrdir(req->fh, req->fhlen)) {
-        const uint8_t *base;
-        int            base_len;
-
         if (args->claim.claim != CLAIM_NULL) {
             res->status = NFS4ERR_NOTSUPP;
             chimera_nfs4_open_complete(req, res->status);
             return;
         }
 
-        chimera_nfs4_attrdir_base(req->fh, req->fhlen, &base, &base_len);
-
-        chimera_vfs_open_fh(thread->vfs_thread, &req->cred,
-                            base, base_len,
-                            CHIMERA_VFS_OPEN_INFERRED | CHIMERA_VFS_OPEN_PATH,
-                            chimera_nfs4_open_attrdir_base_open_callback,
-                            req);
+        chimera_nfs4_attrdir_open(req, 0, CHIMERA_ACE_READ_NAMED_ATTRS,
+                                  chimera_nfs4_open_attrdir_base_open_callback,
+                                  req);
         return;
     }
 

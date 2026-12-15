@@ -9,6 +9,7 @@
 #include "server/server.h"
 #include "vfs/vfs_procs.h"
 #include "vfs/vfs_release.h"
+#include "vfs/sdk/vfs_acl.h"
 
 static int
 chimera_nfs4_readdir_callback(
@@ -333,87 +334,55 @@ chimera_nfs4_readdir_attrdir_list_callback(
 } /* chimera_nfs4_readdir_attrdir_list_callback */
 
 static void
-chimera_nfs4_readdir_attrdir_getattr_callback(
-    enum chimera_vfs_error    error_code,
-    struct chimera_vfs_attrs *attr,
-    void                     *private_data)
+chimera_nfs4_readdir_attrdir_open_callback(
+    enum chimera_vfs_error          error_code,
+    struct chimera_vfs_open_handle *handle,
+    struct chimera_vfs_attrs       *attr,
+    void                           *private_data)
 {
-    struct nfs4_attrdir_readdir_ctx *ctx = private_data;
-    struct nfs_request              *req = ctx->req;
+    struct nfs_request              *req = private_data;
+    struct READDIR4res              *res = &req->res_compound.resarray[req->index].opreaddir;
+    struct nfs4_attrdir_readdir_ctx *ctx;
+    size_t                           acl_size = 0;
+
+    req->handle = handle;
 
     if (error_code != CHIMERA_VFS_OK) {
-        chimera_nfs4_readdir_complete(error_code, req->handle, 0, 0, 0, NULL, req);
-        free(ctx);
+        /* Nothing is open, so there is no handle to release.  Complete the
+         * op directly, as chimera_nfs4_readdir_open_callback does on the same
+         * failure: chimera_nfs4_readdir_complete releases req->handle
+         * unconditionally and would dereference the NULL. */
+        res->status = chimera_nfs4_errno_to_nfsstat4(error_code);
+        chimera_nfs4_compound_complete(req, res->status);
         return;
     }
 
+    if ((attr->va_set_mask & CHIMERA_VFS_ATTR_ACL) && attr->va_acl) {
+        acl_size = chimera_acl_size(attr->va_acl->num_aces);
+    }
+
+    /* Every named attribute inherits the file's owner/group/timestamps
+     * (size/fh/fileid are overridden per stream).  The ACL goes with them, but
+     * `attr` points at one that is gone after this callback: keep a copy behind
+     * the context. */
+    ctx            = calloc(1, sizeof(*ctx) + acl_size);
+    ctx->req       = req;
     ctx->base_attr = *attr;
 
+    if (acl_size) {
+        ctx->base_attr.va_acl = (struct chimera_acl *) (ctx + 1);
+        memcpy(ctx->base_attr.va_acl, attr->va_acl, acl_size);
+    }
+
     chimera_vfs_list_streams(req->thread->vfs_thread, &req->cred,
-                             req->handle,
+                             handle,
                              0,
                              ctx->records,
                              sizeof(ctx->records),
                              1, /* want per-stream file handles */
                              chimera_nfs4_readdir_attrdir_list_callback,
                              ctx);
-} /* chimera_nfs4_readdir_attrdir_getattr_callback */
-
-static void
-chimera_nfs4_readdir_attrdir_open_callback(
-    enum chimera_vfs_error          error_code,
-    struct chimera_vfs_open_handle *handle,
-    void                           *private_data)
-{
-    struct nfs4_attrdir_readdir_ctx *ctx  = private_data;
-    struct nfs_request              *req  = ctx->req;
-    struct READDIR4args             *args = &req->args_compound->argarray[req->index].opreaddir;
-    struct READDIR4res              *res  = &req->res_compound.resarray[req->index].opreaddir;
-
-    if (error_code != CHIMERA_VFS_OK) {
-        /* Nothing was opened, so there is no handle to release.  Complete the
-         * op directly, as chimera_nfs4_readdir_open_callback does on the same
-         * failure: chimera_nfs4_readdir_complete releases req->handle
-         * unconditionally and would dereference the NULL. */
-        req->handle = NULL;
-        res->status = chimera_nfs4_errno_to_nfsstat4(error_code);
-        chimera_nfs4_compound_complete(req, res->status);
-        free(ctx);
-        return;
-    }
-
-    req->handle = handle;
-
-    /* Stat the base file once; every named attribute inherits its
-     * owner/group/timestamps (size/fh/fileid are overridden per stream). */
-    chimera_vfs_getattr(req->thread->vfs_thread, &req->cred,
-                        handle,
-                        chimera_nfs4_attr2mask(args->attr_request,
-                                               args->num_attr_request),
-                        chimera_nfs4_readdir_attrdir_getattr_callback,
-                        ctx);
 } /* chimera_nfs4_readdir_attrdir_open_callback */
-
-static void
-chimera_nfs4_readdir_attrdir(
-    struct chimera_server_nfs_thread *thread,
-    struct nfs_request               *req)
-{
-    struct nfs4_attrdir_readdir_ctx *ctx;
-    const uint8_t                   *base;
-    int                              base_len;
-
-    ctx      = calloc(1, sizeof(*ctx));
-    ctx->req = req;
-
-    chimera_nfs4_attrdir_base(req->fh, req->fhlen, &base, &base_len);
-
-    chimera_vfs_open_fh(thread->vfs_thread, &req->cred,
-                        base, base_len,
-                        CHIMERA_VFS_OPEN_INFERRED | CHIMERA_VFS_OPEN_PATH,
-                        chimera_nfs4_readdir_attrdir_open_callback,
-                        ctx);
-} /* chimera_nfs4_readdir_attrdir */
 
 void
 chimera_nfs4_readdir(
@@ -482,7 +451,12 @@ chimera_nfs4_readdir(
     /* READDIR of a synthetic named-attribute directory: enumerate the base
      * file's named streams instead of a real directory. */
     if (chimera_nfs4_fh_is_attrdir(req->fh, req->fhlen)) {
-        chimera_nfs4_readdir_attrdir(thread, req);
+        chimera_nfs4_attrdir_open(req,
+                                  chimera_nfs4_attr2mask(args->attr_request,
+                                                         args->num_attr_request),
+                                  CHIMERA_ACE_READ_NAMED_ATTRS,
+                                  chimera_nfs4_readdir_attrdir_open_callback,
+                                  req);
         return;
     }
 

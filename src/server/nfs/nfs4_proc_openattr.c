@@ -8,6 +8,7 @@
 #include "server/server.h"
 #include "vfs/vfs_procs.h"
 #include "vfs/vfs_release.h"
+#include "vfs/sdk/vfs_acl.h"
 
 /*
  * OPENATTR (RFC 7530 §16.21 / RFC 8881 §18.17): set the current filehandle to
@@ -21,8 +22,10 @@
  *
  * `createdir` is advisory here: the attr directory is conceptually always
  * present for a streams-capable regular file (entries are created on demand by
- * OPEN), so OPENATTR succeeds regardless and the directory simply enumerates
- * empty until a named attribute is written.
+ * OPEN), so OPENATTR never creates one and the directory simply enumerates
+ * empty until a named attribute is written.  Looking it up takes
+ * ACE4_READ_NAMED_ATTRS on the file, with or without `createdir` (RFC 7530
+ * section 6.2.1.3.1).
  */
 
 static void
@@ -36,19 +39,20 @@ chimera_nfs4_openattr_getattr_complete(
     uint8_t              attrdir_fh[NFS4_FHSIZE];
     int                  attrdir_len;
 
+    /* The VFS named-stream backend attaches streams only to regular files, so a
+     * named-attribute directory exists only for a regular file. */
+    if (error_code == CHIMERA_VFS_OK) {
+        error_code = S_ISREG(attr->va_mode) ?
+            chimera_nfs4_named_attr_gate(req, req->handle, attr,
+                                         CHIMERA_ACE_READ_NAMED_ATTRS) :
+            CHIMERA_VFS_ENOTSUP;
+    }
+
     chimera_vfs_release(req->thread->vfs_thread, req->handle);
     req->handle = NULL;
 
     if (error_code != CHIMERA_VFS_OK) {
         res->status = chimera_nfs4_errno_to_nfsstat4(error_code);
-        chimera_nfs4_compound_complete(req, res->status);
-        return;
-    }
-
-    /* The VFS named-stream backend attaches streams only to regular files, so a
-     * named-attribute directory exists only for a regular file. */
-    if (!S_ISREG(attr->va_mode)) {
-        res->status = NFS4ERR_NOTSUPP;
         chimera_nfs4_compound_complete(req, res->status);
         return;
     }
@@ -81,7 +85,8 @@ chimera_nfs4_openattr_open_callback(
 
     chimera_vfs_getattr(req->thread->vfs_thread, &req->cred,
                         handle,
-                        CHIMERA_VFS_ATTR_MODE,
+                        CHIMERA_VFS_ATTR_MODE |
+                        chimera_nfs4_named_attr_gate_mask(req, handle),
                         chimera_nfs4_openattr_getattr_complete,
                         req);
 } /* chimera_nfs4_openattr_open_callback */
