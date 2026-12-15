@@ -1559,6 +1559,23 @@ struct chimera_smb_lsarpc_pending;
  * the connection holds the iovecs. */
 #define SMB_DIRECT_REASSEMBLY_MAX_IOV            16
 
+/* An SMB Direct reply that is waiting for send credits
+ * (chimera_smb_direct_send_reply): the reply's iovecs, which it owns, its
+ * payload length, and how much of the payload has gone out in fragments
+ * already. */
+struct chimera_smb_direct_tx {
+    struct chimera_smb_direct_tx *next;
+    int                           niov;
+    int                           length;
+    int                           sent;
+    struct evpl_iovec             iov[];
+};
+
+/* Why an empty SMB Direct message is owed to the peer (rdma_empty_owed): it
+ * asked for a prompt response, or it is running low on credits. */
+#define SMB_DIRECT_OWE_RESPONSE 0x01
+#define SMB_DIRECT_OWE_GRANT    0x02
+
 struct chimera_smb_conn {
 #ifdef CHIMERA_HAVE_GSSAPI
     OM_uint32                          gss_major;
@@ -1681,6 +1698,38 @@ struct chimera_smb_conn {
     int                                rdma_reasm_niov;
     uint32_t                           rdma_reasm_length;
     uint32_t                           rdma_reasm_total;
+    /* SMB Direct receive credits (MS-SMBD 3.1.1.1, 3.1.5.9).  A credit lets
+     * the peer send one message.  rdma_recv_credits is how many the peer
+     * holds: granted and not yet spent on a message received.
+     * rdma_recv_credit_target is how many it asked to be kept at: the
+     * CreditsRequested of its last message, cut to
+     * SMB_DIRECT_RECV_CREDIT_MAX.  Every message sent grants the difference
+     * (chimera_smb_direct_fill_hdr), so the peer never holds more than the
+     * target.  The rest are counts for the disconnect log: messages sent,
+     * those among them sent only to grant credits, and messages the peer sent
+     * while holding no credit. */
+    uint16_t                           rdma_recv_credits;
+    uint16_t                           rdma_recv_credit_target;
+    uint64_t                           rdma_msgs_sent;
+    uint64_t                           rdma_credit_grants;
+    uint64_t                           rdma_recv_overdrafts;
+    /* SMB Direct send credits (MS-SMBD 3.1.5.1), the same thing in the other
+     * direction: rdma_send_credits is how many data-transfer messages the
+     * peer has granted and this side has not yet sent.  It starts at zero --
+     * the peer's negotiate request grants nothing -- and grows by the
+     * CreditsGranted of each message received.  Every message sent spends
+     * one, and with none left nothing may be sent: Windows drops the
+     * connection, as a protocol violation, on a message it gave no credit
+     * for.  So a reply, or the rest of one, that finds no credit waits on
+     * the rdma_tx list in order, and an empty message that does is noted in
+     * rdma_empty_owed (SMB_DIRECT_OWE_*); both go out from
+     * chimera_smb_direct_flush as credits arrive.  rdma_tx_waits counts the
+     * replies that had to wait, for the disconnect log. */
+    uint32_t                           rdma_send_credits;
+    uint8_t                            rdma_empty_owed;
+    struct chimera_smb_direct_tx      *rdma_tx_head;
+    struct chimera_smb_direct_tx      *rdma_tx_tail;
+    uint64_t                           rdma_tx_waits;
     /* Algorithms selected at NEGOTIATE time from the client's offer; consumed
      * by Phase 2 (preauth/encryption/signing), Phase 4 (RDMA transform), and
      * Phase 5 (RDMA path). Zero means "not selected / not supported". */
@@ -1784,6 +1833,13 @@ struct chimera_smb_conn {
  * first fragment announces keeps a peer that has not logged on from making
  * the server set aside a MaxFragmentedSize buffer with one small message. */
 #define SMB_DIRECT_MAX_PRESESSION_SIZE (68 * 1024)
+
+/* The most receive credits one connection is granted, whatever its peer asks
+ * for (Connection.ReceiveCreditMax, MS-SMBD 3.1.1.1): 255, which is also what
+ * Windows asks for.  A credit stands for a receive buffer the peer may count
+ * on, and those come from the receive queue every connection of a thread
+ * shares, so what one peer can hold has to be bounded. */
+#define SMB_DIRECT_RECV_CREDIT_MAX     255
 
 /* The smallest MaxReceiveSize a peer may offer: MS-SMBD requires at least
  * 128.  Enforcing it also keeps rdma_max_send (MaxReceiveSize less
@@ -3157,6 +3213,27 @@ chimera_smb_direct_reasm_reset(
     conn->rdma_reasm_total  = 0;
 } /* chimera_smb_direct_reasm_reset */
 
+/* Drop the SMB Direct replies still waiting for send credits on conn, and
+ * forget its send credits: the connection is gone or about to be reused.
+ * Idempotent. */
+static inline void
+chimera_smb_direct_tx_reset(
+    struct evpl             *evpl,
+    struct chimera_smb_conn *conn)
+{
+    struct chimera_smb_direct_tx *tx;
+
+    while ((tx = conn->rdma_tx_head)) {
+        conn->rdma_tx_head = tx->next;
+        evpl_iovecs_release(evpl, tx->iov, tx->niov);
+        free(tx);
+    }
+
+    conn->rdma_tx_tail      = NULL;
+    conn->rdma_send_credits = 0;
+    conn->rdma_empty_owed   = 0;
+} /* chimera_smb_direct_tx_reset */
+
 static inline void
 chimera_smb_conn_free(
     struct chimera_server_smb_thread *thread,
@@ -3389,6 +3466,9 @@ chimera_smb_conn_free(
     /* A peer that went away part way through sending a request over SMB
      * Direct leaves its reassembly buffer behind. */
     chimera_smb_direct_reasm_reset(thread->evpl, conn);
+
+    /* And one that stopped granting send credits leaves replies waiting. */
+    chimera_smb_direct_tx_reset(thread->evpl, conn);
 
     /* Invalidate compounds still in flight for this connection: any whose VFS
      * work completes after this point sees the generation mismatch in

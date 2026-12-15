@@ -553,6 +553,21 @@ struct smb2_env {
     /* Default wire profile for connections opened on this env.  NULL means
      * the harness default: 2.1 + 3.0, anonymous logon, unprotected. */
     const struct smb2_wire_profile *wire;
+    /* CreditsRequested in the SMB Direct negotiate of connections opened from
+     * here on (smb2_conn_open_direct); 0 means 255, what Windows asks for. */
+    uint16_t                        direct_negotiate_credits;
+    /* How many send credits a direct connection opened on this env keeps the
+     * server at (smb2c_direct_grant); 0 means 255.  A small value is a young
+     * Windows connection, which starts the server at 15 and adds a few at a
+     * time.  direct_rx_overdrafts totals, over every connection, the messages
+     * the server sent while it held none, and direct_rx_last_ms is when the
+     * last message on any of them arrived (smb2_pump).  direct_grant_hold
+     * stops smb2_pump granting, which leaves a server that has spent its
+     * credits with only what the next request brings. */
+    uint16_t                        direct_grant_target;
+    int                             direct_grant_hold;
+    uint64_t                        direct_rx_overdrafts;
+    uint64_t                        direct_rx_last_ms;
 };
 
 /* A break notification the server pushed to this connection (the holder). */
@@ -857,6 +872,35 @@ struct smb2_conn {
     /* Requests sent so far: in more than one fragment, and whole. */
     int      direct_tx_nsplit;
     int      direct_tx_nwhole;
+    /* Send credits (MS-SMBD 3.1.5.1): what the server has granted, in its
+     * negotiate response and then in the CreditsGranted of every message it
+     * sends, less one for each message sent to it.  A message is held until
+     * there is a credit to send it with, as a conforming client holds it, and
+     * a credit that never comes is a wedge (smb2c_direct_take_credit).
+     * direct_tx_nmsg counts the messages sent since the negotiate, which is
+     * what places a wedge; direct_tx_held is set while one is held.
+     * direct_send_credits_peak is the most this side ever held, and
+     * direct_negotiate_granted what the negotiate response granted: the
+     * balance cannot stand in for that, because this side spends a credit on
+     * an empty message of its own as soon as the server has been quiet for a
+     * while (smb2_pump). */
+    uint32_t direct_send_credits;
+    uint32_t direct_send_credits_peak;
+    uint32_t direct_negotiate_granted;
+    uint64_t direct_tx_nmsg;
+    int      direct_tx_held;
+    /* CreditsRequested in every data-transfer message sent, which is how many
+     * send credits this side asks the server to keep it at; 0 means 255. */
+    uint16_t direct_credits_requested;
+    /* The other direction (MS-SMBD 3.1.5.1): the server spends one send
+     * credit on every data-transfer message, and has only those this side
+     * granted in the CreditsGranted of its own messages.  It starts with
+     * none; the negotiate request grants nothing.  direct_peer_credits is
+     * how many it holds, and direct_rx_overdrafts counts the messages it
+     * sent while holding none, the first of which makes Windows drop the
+     * connection as a protocol violation. */
+    uint32_t direct_peer_credits;
+    uint64_t direct_rx_overdrafts;
 };
 
 
@@ -1340,6 +1384,25 @@ smb2c_direct_desync(
  * fragment of an SMB2 message announces its total size as DataLength plus
  * RemainingDataLength, and every later fragment has to agree with it; the
  * one with RemainingDataLength 0 completes the message. */
+static inline void smb2_direct_send_empty(
+    struct smb2_conn *c,
+    uint16_t          flags);
+
+static inline uint64_t smb2c_now_ms(
+    void);
+
+/* The send credits a message about to go out grants the server: what it is
+ * short of the target this side keeps it at. */
+static inline uint16_t
+smb2c_direct_grant(struct smb2_conn *c)
+{
+    uint32_t target = c->env->direct_grant_target ? c->env->direct_grant_target : 255;
+    uint32_t grant  = c->direct_peer_credits < target ? target - c->direct_peer_credits : 0;
+
+    c->direct_peer_credits += grant;
+    return (uint16_t) grant;
+} /* smb2c_direct_grant */
+
 static void
 smb2c_direct_recv(
     struct smb2_conn *c,
@@ -1364,8 +1427,11 @@ smb2c_direct_recv(
         c->direct_peer_max_recv  = g32(dg, 24);
         c->direct_peer_max_frag  = g32(dg, 28);
         if (status == 0 && c->direct_peer_pref_send <= c->direct_my_max_recv) {
-            c->direct_negotiated  = 1;
-            c->direct_my_max_recv = c->direct_peer_pref_send > 128 ?
+            c->direct_negotiated        = 1;
+            c->direct_send_credits      = g16(dg, 10);  /* CreditsGranted */
+            c->direct_send_credits_peak = c->direct_send_credits;
+            c->direct_negotiate_granted = c->direct_send_credits;
+            c->direct_my_max_recv       = c->direct_peer_pref_send > 128 ?
                 c->direct_peer_pref_send : 128;
         } else {
             if (status != 0) {
@@ -1394,6 +1460,25 @@ smb2c_direct_recv(
     remaining = g32(dg, 8);
     doff      = g32(dg, 12);
     dlen      = g32(dg, 16);
+
+    /* Every message grants send credits, an empty one included (MS-SMBD
+     * 3.1.5.8). */
+    c->direct_send_credits += g16(dg, 2);
+    if (c->direct_send_credits > c->direct_send_credits_peak) {
+        c->direct_send_credits_peak = c->direct_send_credits;
+    }
+
+    /* And every one cost the server a send credit.  More are granted by
+     * the next message this side sends, or by smb2_pump once the server has
+     * gone quiet; never from here, where a message the server sent before a
+     * grant could have reached it would find the grant already counted. */
+    if (c->direct_peer_credits) {
+        c->direct_peer_credits--;
+    } else {
+        c->direct_rx_overdrafts++;
+        c->env->direct_rx_overdrafts++;
+    }
+    c->env->direct_rx_last_ms = smb2c_now_ms();
 
     /* No payload: a keepalive or a credit grant, never part of a message.
      * Recorded so a probe can tell whether one arrived. */
@@ -1766,10 +1851,40 @@ smb2_env_start(struct smb2_env *env)
     smb2_env_start_opts(env, &opts);
 } /* smb2_env_start */
 
+/* How long the server has to have sent nothing before a direct connection
+ * grants it send credits with a message of their own. */
+#define SMB2C_DIRECT_GRANT_QUIET_MS 5
+
+/* Run the event loop once, then grant send credits to a server that has run
+ * low and gone quiet.  A server part way through a reply of more messages
+ * than it holds credits for has to stop and wait, and nothing is due from
+ * this side to carry the grant, so it goes in an empty message, as a Windows
+ * client sends one.  It goes only once nothing has arrived on any connection
+ * for SMB2C_DIRECT_GRANT_QUIET_MS: a server that does not stop keeps its
+ * messages coming, they find no credit, and smb2c_direct_recv counts them.
+ * A connection with no send credit of its own grants with its next message
+ * instead. */
 static inline void
 smb2_pump(struct smb2_env *env)
 {
+    struct smb2_conn *c;
+    uint32_t          target = env->direct_grant_target ? env->direct_grant_target : 255;
+
     evpl_continue(env->evpl);
+
+    if (env->direct_grant_hold ||
+        smb2c_now_ms() - env->direct_rx_last_ms < SMB2C_DIRECT_GRANT_QUIET_MS) {
+        return;
+    }
+
+    for (int i = 0; i < env->nconns; i++) {
+        c = env->conns[i];
+
+        if (c->direct && c->direct_negotiated && !c->disconnected && !c->closed_by_client &&
+            c->direct_peer_credits <= target / 2 && c->direct_send_credits) {
+            smb2_direct_send_empty(c, 0);
+        }
+    }
 } /* smb2_pump */
 
 /* Allocate a connection and its buffers, unconnected and not yet registered
@@ -2034,6 +2149,9 @@ smb2c_begin(
     return 4 + SMB2_HDR_SIZE;
 } /* smb2c_begin */
 
+static inline void smb2c_direct_take_credit(
+    struct smb2_conn *c);
+
 /* Send an empty data-transfer message (MS-SMBD 3.1.5.4) on a direct
  * connection: the bare 20-byte header with no payload, DataOffset and
  * DataLength 0.  With SMB2C_DIRECT_RESPONSE_REQUESTED in `flags` this is the
@@ -2048,10 +2166,11 @@ smb2_direct_send_empty(
     struct evpl_iovec iov;
     uint8_t          *dt;
 
+    smb2c_direct_take_credit(c);
     evpl_iovec_alloc(c->env->evpl, 20, 8, 1, 0, &iov);
     dt = evpl_iovec_data(&iov);
-    p16(dt, 0, 255);                  /* CreditsRequested */
-    p16(dt, 2, 255);                  /* CreditsGranted */
+    p16(dt, 0, c->direct_credits_requested ? c->direct_credits_requested : 255); /* CreditsRequested */
+    p16(dt, 2, smb2c_direct_grant(c)); /* CreditsGranted */
     p16(dt, 4, flags);                /* Flags */
     p16(dt, 6, 0);                    /* Reserved */
     p32(dt, 8, 0);                    /* RemainingDataLength */
@@ -2103,10 +2222,11 @@ smb2c_xmit(
         if (chunk > size - SMB2C_DIRECT_HDR) {
             chunk = size - SMB2C_DIRECT_HDR;
         }
+        smb2c_direct_take_credit(c);
         evpl_iovec_alloc(c->env->evpl, SMB2C_DIRECT_HDR + chunk, 8, 1, 0, &iov);
         dt = evpl_iovec_data(&iov);
-        p16(dt, 0, 255);                  /* CreditsRequested */
-        p16(dt, 2, 255);                  /* CreditsGranted */
+        p16(dt, 0, c->direct_credits_requested ? c->direct_credits_requested : 255); /* CreditsRequested */
+        p16(dt, 2, smb2c_direct_grant(c)); /* CreditsGranted */
         p16(dt, 4, nfrag == 0 ? c->direct_next_flags : 0); /* Flags */
         p16(dt, 6, 0);                    /* Reserved */
         p32(dt, 8, n - sent - chunk);     /* RemainingDataLength */
@@ -2158,11 +2278,12 @@ smb2_direct_send_raw(
     uint32_t          off   = m->data_offset > 20 ? m->data_offset : 20;
     uint32_t          total = off + payload_len;
 
+    smb2c_direct_take_credit(c);
     evpl_iovec_alloc(c->env->evpl, total, 8, 1, 0, &iov);
     dt = evpl_iovec_data(&iov);
     memset(dt, 0, total);
     p16(dt, 0, m->credits_requested);
-    p16(dt, 2, 255);                  /* CreditsGranted */
+    p16(dt, 2, smb2c_direct_grant(c)); /* CreditsGranted */
     p16(dt, 4, 0);                    /* Flags */
     p16(dt, 6, 0);                    /* Reserved */
     p32(dt, 8, m->remaining);
@@ -2663,6 +2784,50 @@ smb2c_direct_wait(
     }
 } /* smb2c_direct_wait */
 
+/* Spend one send credit on the data-transfer message about to go out, first
+ * waiting for the server to grant one if this side holds none (MS-SMBD
+ * 3.1.5.1).  Every message this side sends grants credits itself, so it may
+ * spend its last one.  With no credit this side can send nothing at all, not
+ * even a keepalive, so only the server can end the wait: a grant that does not
+ * come is a wedge, reported with how many messages had gone out. */
+static inline void
+smb2c_direct_take_credit(struct smb2_conn *c)
+{
+    uint64_t deadline;
+
+    if (c->direct_send_credits == 0) {
+        if (c->direct_tx_held) {
+            fprintf(stderr, "smb2 harness: a message was sent on SMB Direct "
+                    "conn %d from inside the wait for a send credit\n",
+                    c->conn_index);
+            smb2c_exit(1);
+        }
+        c->direct_tx_held = 1;
+        deadline          = smb2c_now_ms() + SMB2C_HANG_MS;
+
+        while (c->direct_send_credits == 0 && !c->disconnected) {
+            smb2_pump(c->env);
+            if (smb2c_now_ms() >= deadline) {
+                fprintf(stderr, "smb2 harness: WEDGED waiting for an SMB "
+                        "Direct send credit on conn %d after %d ms: %" PRIu64
+                        " messages sent since the negotiate, every credit the "
+                        "server granted is spent, and it has sent nothing "
+                        "that grants more\n",
+                        c->conn_index, SMB2C_HANG_MS, c->direct_tx_nmsg);
+                smb2c_exit(4);
+            }
+        }
+        c->direct_tx_held = 0;
+
+        if (c->disconnected) {
+            smb2c_dead(c);
+        }
+    }
+
+    c->direct_send_credits--;
+    c->direct_tx_nmsg++;
+} /* smb2c_direct_take_credit */
+
 /* Open a fresh SMB Direct connection to the in-process server, which needs an
  * env started with opts.smb_direct, and run the SMB Direct negotiate (MS-SMBD
  * 2.2.1) offering `max_receive_size` as this side's MaxReceiveSize -- the
@@ -2723,7 +2888,7 @@ smb2_conn_open_direct(
     p16(req, 0, 0x0100);              /* MinVersion */
     p16(req, 2, 0x0100);              /* MaxVersion */
     p16(req, 4, 0);                   /* Reserved */
-    p16(req, 6, 255);                 /* CreditsRequested */
+    p16(req, 6, env->direct_negotiate_credits ? env->direct_negotiate_credits : 255); /* CreditsRequested */
     p32(req, 8, 1364);                /* PreferredSendSize */
     p32(req, 12, max_receive_size);   /* MaxReceiveSize */
     p32(req, 16, 1048576);            /* MaxFragmentedSize */
