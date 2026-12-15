@@ -102,6 +102,31 @@
  *             FileFullEaInformation: disconnected, freeing the EA buffer the
  *             parse allocated
  *
+ * The R cases put two logons on one connection that requires signing, and
+ * send a compound on the first: a signed ECHO, then a signed TREE_CONNECT
+ * related to it.  A related request runs on the session of the request before
+ * it (MS-SMB2 3.3.5.2.7.2), so that session's key is the one its signature is
+ * checked with, whatever else the connection has seen:
+ *   R1        after the second logon: both elements served, signed replies
+ *   R2        after the second logon logged off again: the same
+ *   R3        the TREE_CONNECT signed with the second logon's key instead:
+ *             a bad signature, the connection is closed
+ *
+ * R4 and R5 are what else a related request must not get past on such a
+ * connection, with one logon:
+ *   R4        an unsigned LOGOFF related to a signed ECHO: every request of
+ *             a compound is checked (MS-SMB2 3.3.5.2.4), so it is answered
+ *             STATUS_ACCESS_DENIED and the session stays
+ *   R5        a TREE_CONNECT related to the SESSION_SETUP leg that completes
+ *             the logon, signed with the all-zero key a session has before
+ *             its own is derived: disconnected, as T10's unsigned one is
+ *
+ * Q1 is a request the parse rejects before it looks up a session, an ECHO
+ * with a NextCommand of 4 as the second element of a compound, sent after a
+ * LOGOFF: it is answered STATUS_INVALID_PARAMETER.  The server takes its
+ * request records from a pool, and the one this element gets last served a
+ * request of the session that logged off.
+ *
  * The C profiles pin cipher selection against
  * server.protocols.smb.encryption_ciphers:
  *   C1-C3     3.1.1 takes the first cipher in the client's list that the
@@ -1878,11 +1903,13 @@ compound_related_tree_connect(
 } /* compound_related_tree_connect */
 
 /* Log on in a compound: the NTLM NEGOTIATE leg alone, then the AUTHENTICATE
- * leg with an unsigned, unencrypted TREE_CONNECT related to it.  The related
- * TREE_CONNECT inherits the session the AUTHENTICATE leg completes. */
+ * leg with an unencrypted TREE_CONNECT related to it, unsigned, or signed
+ * with `key` when one is given.  The related TREE_CONNECT inherits the
+ * session the AUTHENTICATE leg completes. */
 static int
 compound_authenticate_tree_connect(
     struct smb2_conn *c,
+    const uint8_t    *key,
     uint32_t         *status)
 {
     const struct smb2_wire_profile *w = c->wire;
@@ -1920,6 +1947,15 @@ compound_authenticate_tree_connect(
     memset(body + 24 + n, 0, (size_t) (len1 - (SMB2_HDR_SIZE + 24 + n)));
     p32(h1, 20, len1);                       /* NextCommand */
     len2 = append_related_tree_connect(c, h1, h1 + len1);
+
+    if (key) {
+        uint8_t *h2 = h1 + len1;
+        uint8_t  sig[16];
+
+        p32(h2, 16, g32(h2, 16) | SMB2_FLAGS_SIGNED);
+        smb2w_sign(c->dialect, c->signing_alg, key, h2, len2, sig);
+        memcpy(h2 + 48, sig, 16);
+    }
 
     return send_compound_unprotected(c, len1 + len2, status);
 } /* compound_authenticate_tree_connect */
@@ -2234,7 +2270,7 @@ run_tree_connect_related_protected(void)
           "%s: NEGOTIATE -> 0x%08x (0x%04x)", auth.name, st, c->dialect);
 
     st = 0;
-    r  = compound_authenticate_tree_connect(c, &st);
+    r  = compound_authenticate_tree_connect(c, NULL, &st);
     check_tcon(auth.name, "unsigned TREE_CONNECT related to the AUTHENTICATE leg",
                TCON_DISCONNECT, r, st);
 
@@ -2347,6 +2383,362 @@ run_tree_connect_set_ea(void)
     smb2_env_stop(&env);
 } /* run_tree_connect_set_ea */
 
+/* What a request needs to go out as one logon of a connection that carries
+ * several: its session, its tree and its signing key. */
+struct wire_logon {
+    uint64_t session_id;
+    uint32_t tree_id;
+    uint8_t  key[16];
+};
+
+static void
+wire_logon_save(
+    const struct smb2_conn *c,
+    struct wire_logon      *l)
+{
+    l->session_id = c->session_id;
+    l->tree_id    = c->tree_id;
+    memcpy(l->key, c->signing_key, sizeof(l->key));
+} /* wire_logon_save */
+
+static void
+wire_logon_use(
+    struct smb2_conn        *c,
+    const struct wire_logon *l)
+{
+    c->session_id = l->session_id;
+    c->tree_id    = l->tree_id;
+    memcpy(c->signing_key, l->key, sizeof(l->key));
+    c->signing_on = 1;
+} /* wire_logon_use */
+
+/* A compound on the connection's current session: an ECHO signed with the
+ * session's key, then a TREE_CONNECT related to it, signed with `key`.  Each
+ * element of a compound is signed on its own (MS-SMB2 3.2.4.1.1).  On a reply
+ * *lead is the ECHO's status and *status the TREE_CONNECT's. */
+static int
+compound_signed_related_tree_connect(
+    struct smb2_conn *c,
+    const uint8_t     key[16],
+    uint32_t         *lead,
+    uint32_t         *status)
+{
+    int      b          = smb2c_begin(c, SMB2_ECHO, 0);
+    uint8_t *h1         = c->sbuf + 4;
+    int      len1       = SMB2_HDR_SIZE + 8; /* ECHO body 4, padded to 8 */
+    uint8_t *h2         = h1 + len1;
+    int      signing_on = c->signing_on;
+    int      len2, r;
+    uint8_t  sig[16];
+
+    p16(c->sbuf + b, 0, 4);                  /* ECHO StructureSize */
+    p32(h1, 20, len1);                       /* NextCommand */
+    len2 = append_related_tree_connect(c, h1, h2);
+
+    p32(h1, 16, g32(h1, 16) | SMB2_FLAGS_SIGNED);
+    memset(h1 + 48, 0, 16);
+    smb2w_sign(c->dialect, c->signing_alg, c->signing_key, h1, len1, sig);
+    memcpy(h1 + 48, sig, 16);
+
+    p32(h2, 16, g32(h2, 16) | SMB2_FLAGS_SIGNED);
+    memset(h2 + 48, 0, 16);
+    smb2w_sign(c->dialect, c->signing_alg, key, h2, len2, sig);
+    memcpy(h2 + 48, sig, 16);
+
+    /* Both elements are signed already: smb2c_send must not sign them again.
+     * Signing is back on for the wait, so the replies' signatures are checked
+     * with the session's key (check_reply_sigs). */
+    c->signing_on = 0;
+    smb2c_send(c, len1 + len2 - SMB2_HDR_SIZE);
+    c->signing_on = signing_on;
+    c->msg_id++;                             /* the related element's id */
+
+    r = wait_compound_reply_or_drop(c, status);
+    if (r == 1) {
+        *lead = g32(c->rbuf + 4, 8);
+    }
+    return r;
+} /* compound_signed_related_tree_connect */
+
+/* Open a connection with two logons on it, the first saved in *la and the
+ * second in *lb, and leave the second current. */
+static struct smb2_conn *
+two_logons(
+    struct smb2_env   *env,
+    const char        *name,
+    struct wire_logon *la,
+    struct wire_logon *lb)
+{
+    struct smb2_conn *c = smb2_conn_open(env);
+    uint32_t          st;
+
+    c->check_reply_sigs = 1;
+    st                  = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS && c->dialect == 0x0311,
+          "%s: NEGOTIATE -> 0x%08x (0x%04x)", name, st, c->dialect);
+    st = smb2_session_setup(c);
+    CHECK(st == ST_SUCCESS, "%s: first SESSION_SETUP -> 0x%08x", name, st);
+    wire_logon_save(c, la);
+
+    c->session_id = 0;
+    c->signing_on = 0;
+    st            = smb2_session_setup(c);
+    CHECK(st == ST_SUCCESS && c->session_id != la->session_id,
+          "%s: second SESSION_SETUP on the connection -> 0x%08x", name, st);
+    wire_logon_save(c, lb);
+    return c;
+} /* two_logons */
+
+/* R1-R3: a signed related request is checked with the key of the session it
+ * runs on, the one of the request before it in the compound, on a connection
+ * that carries another session as well.  A Windows client puts two sessions on
+ * one connection whenever two of its logon sessions reach the same server. */
+static void
+run_related_signed_two_sessions(void)
+{
+    /* *INDENT-OFF* */
+    static const struct smb2_wire_profile w = {
+        .name = "R 3.1.1 signing required, two sessions on a connection",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
+    /* *INDENT-ON* */
+    struct smb2_env      env;
+    struct smb2_env_opts opts = { .leases = 1, .oplocks = 1 };
+    struct smb2_conn    *c;
+    struct wire_logon    la, lb;
+    uint32_t             st, lead;
+    int                  r;
+
+    printf("# --- %s ---\n", w.name);
+    smb2_env_open_wire(&env, &opts, &w);
+    smb2_env_fs_setup(&env, "fs0");
+
+    /* R1: the second logon is the last session the connection set up. */
+    c = two_logons(&env, "R1", &la, &lb);
+    wire_logon_use(c, &la);
+    st = lead = 0xFFFFFFFF;
+    r  = compound_signed_related_tree_connect(c, la.key, &lead, &st);
+    CHECK(r == 1 && lead == ST_SUCCESS && st == ST_SUCCESS,
+          "R1 a signed related request of the first session, after a second "
+          "session logged on to the connection, is served: %s, ECHO -> "
+          "0x%08x, related TREE_CONNECT -> 0x%08x", tcon_outcome(r), lead, st);
+
+    /* R2: the second logon is gone again, and no session was set up since. */
+    c = two_logons(&env, "R2", &la, &lb);
+    wire_logon_use(c, &lb);
+    st = smb2_logoff(c);
+    CHECK(st == ST_SUCCESS, "R2: LOGOFF of the second session -> 0x%08x", st);
+    wire_logon_use(c, &la);
+    st = lead = 0xFFFFFFFF;
+    r  = compound_signed_related_tree_connect(c, la.key, &lead, &st);
+    CHECK(r == 1 && lead == ST_SUCCESS && st == ST_SUCCESS,
+          "R2 a signed related request of the first session, after the second "
+          "session logged off, is served: %s, ECHO -> 0x%08x, related "
+          "TREE_CONNECT -> 0x%08x", tcon_outcome(r), lead, st);
+
+    /* R3: the other session's key does not sign for this one. */
+    c = two_logons(&env, "R3", &la, &lb);
+    wire_logon_use(c, &la);
+    st = lead = 0xFFFFFFFF;
+    r  = compound_signed_related_tree_connect(c, lb.key, &lead, &st);
+    CHECK(r == 0,
+          "R3 a related request of the first session signed with the second "
+          "session's key is a bad signature, and the connection is closed: "
+          "%s, ECHO -> 0x%08x, related TREE_CONNECT -> 0x%08x",
+          tcon_outcome(r), lead, st);
+
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_related_signed_two_sessions */
+
+/* A compound on the connection's session: an ECHO signed with the session's
+ * key, then a LOGOFF related to it that is not signed.  On a reply *lead is
+ * the ECHO's status and *status the LOGOFF's. */
+static int
+compound_unsigned_related_logoff(
+    struct smb2_conn *c,
+    uint32_t         *lead,
+    uint32_t         *status)
+{
+    int      b          = smb2c_begin(c, SMB2_ECHO, 0);
+    uint8_t *h1         = c->sbuf + 4;
+    int      len1       = SMB2_HDR_SIZE + 8; /* ECHO body 4, padded to 8 */
+    uint8_t *h2         = h1 + len1;
+    int      signing_on = c->signing_on;
+    int      r;
+    uint8_t  sig[16];
+
+    p16(c->sbuf + b, 0, 4);                  /* ECHO StructureSize */
+    p32(h1, 20, len1);                       /* NextCommand */
+
+    memset(h2, 0, SMB2_HDR_SIZE + 8);
+    memcpy(h2, h1, SMB2_HDR_SIZE);
+    p16(h2, 12, SMB2_LOGOFF);
+    p32(h2, 16, SMB2_FLAGS_RELATED_OPERATIONS);
+    p32(h2, 20, 0);                          /* NextCommand: last */
+    p64(h2, 24, c->msg_id + 1);
+    p16(h2 + SMB2_HDR_SIZE, 0, 4);           /* LOGOFF StructureSize */
+
+    p32(h1, 16, g32(h1, 16) | SMB2_FLAGS_SIGNED);
+    memset(h1 + 48, 0, 16);
+    smb2w_sign(c->dialect, c->signing_alg, c->signing_key, h1, len1, sig);
+    memcpy(h1 + 48, sig, 16);
+
+    c->signing_on = 0;                       /* the ECHO is signed already */
+    smb2c_send(c, len1 + 4);
+    c->signing_on = signing_on;
+    c->msg_id++;                             /* the related element's id */
+
+    r = wait_compound_reply_or_drop(c, status);
+    if (r == 1) {
+        *lead = g32(c->rbuf + 4, 8);
+    }
+    return r;
+} /* compound_unsigned_related_logoff */
+
+/* R4, R5: on a connection that requires signing, a related request is held
+ * to what an unrelated one is.  It is refused when it is not signed, and a
+ * signature does not count while the session it will run on has no key of
+ * its own yet. */
+static void
+run_related_protected(void)
+{
+    /* *INDENT-OFF* */
+    static const struct smb2_wire_profile w = {
+        .name = "R 3.1.1 signing required, one session",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
+    /* *INDENT-ON* */
+    static const uint8_t no_key[16];
+    struct smb2_env      env;
+    struct smb2_env_opts opts = { .leases = 1, .oplocks = 1 };
+    struct smb2_conn    *c;
+    uint32_t             st, lead;
+    int                  r;
+
+    /* R5 first, as the server's first logon: the record it keeps of a
+     * connection's session comes from a pool once one has been given back,
+     * and still holds that session's key. */
+    printf("# --- %s ---\n", w.name);
+    smb2_env_open_wire(&env, &opts, &w);
+    smb2_env_fs_setup(&env, "fs0");
+    c  = smb2_conn_open(&env);
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS && c->dialect == 0x0311,
+          "R5: NEGOTIATE -> 0x%08x (0x%04x)", st, c->dialect);
+    st = 0xFFFFFFFF;
+    r  = compound_authenticate_tree_connect(c, no_key, &st);
+    CHECK(r == 0,
+          "R5 a TREE_CONNECT related to the SESSION_SETUP leg that completes "
+          "the logon, signed with an all-zero key, is disconnected: %s, "
+          "0x%08x", tcon_outcome(r), st);
+
+    c  = smb2_conn_open(&env);
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS && c->dialect == 0x0311,
+          "R4: NEGOTIATE -> 0x%08x (0x%04x)", st, c->dialect);
+    st = smb2_session_setup(c);
+    CHECK(st == ST_SUCCESS, "R4: SESSION_SETUP -> 0x%08x", st);
+    c->check_reply_sigs = 1;
+    st                  = lead = 0xFFFFFFFF;
+    r                   = compound_unsigned_related_logoff(c, &lead, &st);
+    CHECK(r == 1 && lead == ST_SUCCESS && st == ST_ACCESS_DENIED,
+          "R4 an unsigned LOGOFF related to a signed ECHO is answered "
+          "ACCESS_DENIED: %s, ECHO -> 0x%08x, related LOGOFF -> 0x%08x",
+          tcon_outcome(r), lead, st);
+    if (r == 1) {
+        st = smb2_tree_connect(c, "\\\\127.0.0.1\\share");
+        CHECK(st == ST_SUCCESS,
+              "R4 and the session is still there: a signed TREE_CONNECT on "
+              "it -> 0x%08x", st);
+    }
+
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_related_protected */
+
+/* Q1: a request rejected for its NextCommand is answered without a session.
+ * The parse rejects it before it looks one up, and the record the server
+ * takes for it from its pool last served a request of a session that has
+ * logged off since.  A two-element compound on the session puts such a
+ * record second in the pool; the LOGOFF, a request on its own, recycles
+ * only the first. */
+static void
+run_recycled_request_session(void)
+{
+    /* *INDENT-OFF* */
+    static const struct smb2_wire_profile w = {
+        .name = "Q1 3.1.1 signing required, a bad NextCommand after a LOGOFF",
+        .max_dialect = 0x0311, .ntlmv2 = 1, .sign = 1,
+        .signing_alg = SMB2W_SIGN_AES_GMAC
+    };
+    /* *INDENT-ON* */
+    static const uint8_t echo_body[4] = { 4, 0, 0, 0 };
+    struct smb2_env      env;
+    struct smb2_env_opts opts = { .leases = 1, .oplocks = 1 };
+    struct smb2_conn    *c;
+    uint8_t             *h1, *h2;
+    uint32_t             st, lead;
+    int                  b, len1, r;
+
+    printf("# --- %s ---\n", w.name);
+    smb2_env_open_wire(&env, &opts, &w);
+    smb2_env_fs_setup(&env, "fs0");
+    c  = smb2_conn_open(&env);
+    st = smb2_negotiate(c);
+    CHECK(st == ST_SUCCESS && c->dialect == 0x0311,
+          "%s: NEGOTIATE -> 0x%08x (0x%04x)", w.name, st, c->dialect);
+    st = smb2_session_setup(c);
+    CHECK(st == ST_SUCCESS, "%s: SESSION_SETUP -> 0x%08x", w.name, st);
+
+    /* Two signed ECHOs of the session in one message. */
+    smb2c_set_next_behind(c, SMB2_ECHO, echo_body, 4);
+    b = smb2c_begin(c, SMB2_ECHO, 0);
+    p16(c->sbuf + b, 0, 4);                  /* StructureSize */
+    smb2c_send(c, 4);
+    c->msg_id++;                             /* the second element's id */
+    st = 0xFFFFFFFF;
+    r  = wait_compound_reply_or_drop(c, &st);
+    CHECK(r == 1 && st == ST_SUCCESS,
+          "%s: two ECHOs of the session in a compound -> %s, 0x%08x", w.name,
+          tcon_outcome(r), st);
+
+    st = smb2_logoff(c);
+    CHECK(st == ST_SUCCESS, "%s: LOGOFF -> 0x%08x", w.name, st);
+
+    /* Two ECHOs of no session, the second with a NextCommand of 4. */
+    c->session_id = 0;
+    c->tree_id    = 0;
+    c->signing_on = 0;
+    b             = smb2c_begin(c, SMB2_ECHO, 0);
+    h1            = c->sbuf + 4;
+    len1          = SMB2_HDR_SIZE + 8;       /* ECHO body 4, padded to 8 */
+    h2            = h1 + len1;
+    p16(c->sbuf + b, 0, 4);                  /* StructureSize */
+    p32(h1, 20, len1);                       /* NextCommand */
+    memset(h2, 0, SMB2_HDR_SIZE + 8);
+    memcpy(h2, h1, SMB2_HDR_SIZE);
+    p32(h2, 20, 4);                          /* NextCommand: inside the header */
+    p64(h2, 24, c->msg_id + 1);
+    p16(h2 + SMB2_HDR_SIZE, 0, 4);           /* StructureSize */
+    smb2c_send(c, len1 + 4);
+    c->msg_id++;                             /* the second element's id */
+    st = lead = 0xFFFFFFFF;
+    r  = wait_compound_reply_or_drop(c, &st);
+    if (r == 1) {
+        lead = g32(c->rbuf + 4, 8);
+    }
+    CHECK(r == 1 && lead == ST_SUCCESS && st == ST_INVALID_PARAMETER,
+          "Q1 an ECHO with a NextCommand of 4, behind another in a compound "
+          "sent after a LOGOFF, is answered INVALID_PARAMETER: %s, first "
+          "ECHO -> 0x%08x, second -> 0x%08x", tcon_outcome(r), lead, st);
+
+    smb2_env_fs_teardown(&env, "fs0");
+    smb2_env_stop(&env);
+} /* run_recycled_request_session */
+
 int
 main(
     int   argc,
@@ -2414,6 +2806,9 @@ main(
         run_tree_connect_related_protected();
         run_tree_connect_recycled_transceive();
         run_tree_connect_set_ea();
+        run_related_signed_two_sessions();
+        run_related_protected();
+        run_recycled_request_session();
         run_steered_logon(&steered_kerberos, spnego_windows_kerberos_first,
                           sizeof(spnego_windows_kerberos_first));
         run_steered_logon(&steered_negoex, spnego_negoex_first,

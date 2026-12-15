@@ -1900,6 +1900,25 @@ enum chimera_smb_tcon_protection {
     CHIMERA_SMB_TCON_DENY,
 };
 
+/* The session a related request appended to `compound` next will run on: the
+ * session of the nearest request before it that is not itself related, which
+ * every related request behind that one inherits (MS-SMB2 3.3.5.2.7.2).  NULL
+ * when the compound holds no such request yet, or when that request's session
+ * did not resolve. */
+static inline struct chimera_smb_session_handle *
+chimera_smb_compound_related_session(const struct chimera_smb_compound *compound)
+{
+    int i;
+
+    for (i = compound->num_requests - 1; i >= 0; i--) {
+        if (!(compound->requests[i]->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS)) {
+            return compound->requests[i]->session_handle;
+        }
+    }
+
+    return NULL;
+} /* chimera_smb_compound_related_session */
+
 /* What MS-SMB2 3.3.5.7's disconnect rule does with an unsigned, unencrypted
  * TREE_CONNECT on a 3.1.1 connection.  The rule covers an established session
  * that is not a null session.
@@ -1979,7 +1998,7 @@ chimera_smb_server_handle_smb2(
 {
     struct chimera_smb_compound       *compound;
     struct chimera_smb_request        *request;
-    struct chimera_smb_session_handle *session_handle;
+    struct chimera_smb_session_handle *session_handle, *run_session;
     struct chimera_smb_session        *session;
     struct evpl_iovec_cursor           signature_cursor;
     /* Snapshot of the cursor at the SMB2 message start, for the 3.1.1
@@ -2353,6 +2372,11 @@ chimera_smb_server_handle_smb2(
             goto next_compound_request;
         }
 
+        /* The session the request will run on, as far as the parse can tell:
+         * its own, or for a related request the one it inherits. */
+        run_session = (request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS) ?
+            chimera_smb_compound_related_session(compound) : request->session_handle;
+
         if ((request->smb2_hdr.flags & SMB2_FLAGS_SIGNED) &&
             !received_encrypted &&
             request->smb2_hdr.command != SMB2_SESSION_SETUP) {
@@ -2367,14 +2391,32 @@ chimera_smb_server_handle_smb2(
             }
 
             if (request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS) {
-                if (unlikely(conn->last_session_handle == NULL)) {
-                    chimera_smb_error("Message contains RELATED_OPERATIONS flag but no last session handle exists");
+                /* The key is the one of the session the request will run on,
+                 * not of the session the connection saw last: a connection
+                 * carries one session per logon of its client. */
+                if (unlikely(run_session == NULL)) {
+                    chimera_smb_error("Received signed related SMB2 message with no session before it in the compound");
                     chimera_smb_request_free(thread, request);
                     chimera_smb_compound_drop_unrun(thread, compound);
                     evpl_close(evpl, conn->bind);
                     return;
                 }
-                signing_key = conn->last_session_handle->signing_key;
+
+                /* A session still in SESSION_SETUP has no key of its own yet:
+                 * its record holds zeroes, or the key of the session the
+                 * record served before.  The SESSION_SETUP ahead of this
+                 * request in the compound may complete the logon by the time
+                 * the request runs, so a signature that such a key happens to
+                 * verify must not let it through (MS-SMB2 3.3.5.7 has the
+                 * unsigned TREE_CONNECT in this place disconnected). */
+                if (unlikely(!(run_session->session->flags & CHIMERA_SMB_SESSION_AUTHORIZED))) {
+                    chimera_smb_error("Received signed related SMB2 message on a session still in SESSION_SETUP");
+                    chimera_smb_request_free(thread, request);
+                    chimera_smb_compound_drop_unrun(thread, compound);
+                    evpl_close(evpl, conn->bind);
+                    return;
+                }
+                signing_key = run_session->signing_key;
             } else {
                 if (unlikely(request->session_handle == NULL)) {
                     /* MS-SMB2 3.3.5.2.4: a signed request whose SessionId names no
@@ -2463,16 +2505,15 @@ chimera_smb_server_handle_smb2(
             return;
         } else if (!received_encrypted &&
                    !(request->smb2_hdr.flags & SMB2_FLAGS_SIGNED) &&
-                   !(request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS) &&
                    request->smb2_hdr.command != SMB2_NEGOTIATE &&
                    request->smb2_hdr.command != SMB2_SESSION_SETUP &&
                    request->smb2_hdr.command != SMB2_ECHO &&
-                   !(request->session_handle && request->session_handle->session &&
-                     (request->session_handle->session->flags &
+                   !(run_session && run_session->session &&
+                     (run_session->session->flags &
                       CHIMERA_SMB_SESSION_NULL)) &&
                    ((conn->flags & CHIMERA_SMB_CONN_FLAG_SIGNING_REQUIRED) ||
-                    (request->session_handle && request->session_handle->session &&
-                     (request->session_handle->session->flags &
+                    (run_session && run_session->session &&
+                     (run_session->session->flags &
                       CHIMERA_SMB_SESSION_ENCRYPT_DATA)))) {
             /* MS-SMB2 §3.3.5.2.9: once a session requires protection —
              * because signing is required, or because global encryption marked
@@ -2485,9 +2526,12 @@ chimera_smb_server_handle_smb2(
              * this connection may carry other, unrelated sessions that a
              * transport teardown would take down collaterally.  SESSION_SETUP
              * is exempt (its signing key is only derived while processing it),
-             * as are NEGOTIATE and ECHO; compound related operations inherit
-             * the lead request's protection so only the unrelated lead is
-             * checked.  A null (anonymous) session is exempt entirely: it has
+             * as are NEGOTIATE and ECHO.  Every request of a compound is
+             * checked, a related one against the session it inherits: each
+             * element is signed on its own (MS-SMB2 3.2.4.1.1), so a signed
+             * lead vouches for nothing behind it, and whoever can alter the
+             * message could otherwise put requests of their own there.  A
+             * null (anonymous) session is exempt entirely: it has
              * no key, so MS-SMB2 3.3.5.5.3 never enforces signing or
              * encryption on it even when the connection negotiated
              * signing-required (the client drops the requirement for the

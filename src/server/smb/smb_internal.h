@@ -2695,6 +2695,11 @@ chimera_smb_request_alloc(struct chimera_server_smb_thread *thread)
     request->async.pipe_read = 0;
     request->async.park_next = NULL;
 
+    /* A request the parse rejects before it looks up a session is answered
+     * with whatever is here: not the session of the request this record
+     * served last, which may have logged off since. */
+    request->session_handle = NULL;
+
     return request;
 } /* chimera_smb_request_alloc */
 
