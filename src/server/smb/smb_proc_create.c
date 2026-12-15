@@ -5762,6 +5762,35 @@ chimera_smb_parse_stream_name(
     return SMB2_STATUS_SUCCESS;
 } /* chimera_smb_parse_stream_name */
 
+/* Return non-zero if a final path component (name_len bytes, not terminated)
+ * is a DOS device name.  MS-SMB2 3.3.5.9 has the server verify the file name
+ * in an implementation-specific manner, and the Windows behavior note on that
+ * sentence says a Windows server fails the CREATE with STATUS_ACCESS_DENIED
+ * for LPT1-LPT9, COM1-COM9, PRN, AUX, NUL, CON and CLOCK$.  Measured against
+ * Windows the match is the whole component, in any case: "CON.txt" and "COM10"
+ * are ordinary names. */
+static int
+chimera_smb_name_is_dos_device(
+    const char *name,
+    uint16_t    name_len)
+{
+    switch (name_len) {
+        case 3:
+            return strncasecmp(name, "CON", 3) == 0 ||
+                   strncasecmp(name, "PRN", 3) == 0 ||
+                   strncasecmp(name, "AUX", 3) == 0 ||
+                   strncasecmp(name, "NUL", 3) == 0;
+        case 4:
+            return (strncasecmp(name, "COM", 3) == 0 ||
+                    strncasecmp(name, "LPT", 3) == 0) &&
+                   name[3] >= '1' && name[3] <= '9';
+        case 6:
+            return strncasecmp(name, "CLOCK$", 6) == 0;
+        default:
+            return 0;
+    } /* switch */
+} /* chimera_smb_name_is_dos_device */
+
 /* Return non-zero if a '/'-separated path contains a ".." component.  After
  * parsing, the CREATE parent path is '/'-separated (the wire backslashes were
  * converted), so this scans for an exact ".." between separators. */
@@ -6216,6 +6245,21 @@ chimera_smb_create(struct chimera_smb_request *request)
                                      begins_dotdot ?
                                      SMB2_STATUS_OBJECT_PATH_SYNTAX_BAD :
                                      SMB2_STATUS_INVALID_PARAMETER);
+        return;
+    }
+
+    /* Refuse to make an entry named after a DOS device, as a Windows server
+     * does.  A Windows client reaches such an entry only through a path form
+     * that skips its own name parsing, so to its user the entry is listed and
+     * can be neither opened nor removed.  FILE_OPEN and FILE_OVERWRITE never
+     * create, so they go on to the lookup: an entry made another way (another
+     * protocol) stays reachable, and removable, over SMB. */
+    if (!is_durable_reconnect &&
+        request->create.create_disposition != SMB2_FILE_OPEN &&
+        request->create.create_disposition != SMB2_FILE_OVERWRITE &&
+        chimera_smb_name_is_dos_device(request->create.name,
+                                       request->create.name_len)) {
+        chimera_smb_complete_request(request, SMB2_STATUS_ACCESS_DENIED);
         return;
     }
 
