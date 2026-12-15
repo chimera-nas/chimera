@@ -410,6 +410,23 @@ build_evpl_global_config(
     evpl_global_config_set_buffer_size(evpl_global_config, 8 * 1024 * 1024);
 
     /*
+     * Receive buffers behind the credits RDMA peers are given.  Every
+     * connection of a thread on one RDMA device draws on a single shared
+     * receive queue, and an SMB Direct peer is granted up to 255 credits, each
+     * a promise that a message it sends will find a buffer.  libevpl's default
+     * queue of 256 covers one such peer with nothing to spare, and the queue
+     * is topped up only after each batch of completions, so a peer that keeps
+     * its window full -- a signed copy to the server, whose data goes inline
+     * -- now and then finds the queue empty.  The adapter then refuses the
+     * message, the peer backs off for the receiver-not-ready timer, and the
+     * copy stops for a second or two each time: one copy went from 180 MiB/s
+     * to 9.  1024 backs three such connections per thread and device with
+     * room for the refill lag, at 8 MiB of receive buffers for each queue.
+     * common.rdmacm_srq_size overrides it.
+     */
+    evpl_global_config_set_rdmacm_srq_size(evpl_global_config, 1024);
+
+    /*
      * State the ceiling one RPC message needs rather than inheriting whatever
      * libevpl derives from the buffer size, so that raising the NFS transfer
      * size cannot silently outgrow what a message can carry.
