@@ -28,13 +28,21 @@ chimera_smb_write_error_status(enum chimera_vfs_error error_code)
     } /* switch */
 } /* chimera_smb_write_error_status */
 
-/* A write-time-sticky handle needs the pre-write mtime back from the VFS so the
- * write callback can restore it; otherwise no pre-attrs are requested. */
+/* A handle that took control of the write time or of the change time needs
+ * the pre-write value back from the VFS so the write callback can restore it;
+ * otherwise no pre-attrs are requested. */
 static inline uint64_t
 chimera_smb_write_pre_attr_mask(const struct chimera_smb_open_file *open_file)
 {
-    return (open_file->flags & CHIMERA_SMB_OPEN_FILE_WRITE_TIME_STICKY)
-           ? CHIMERA_VFS_ATTR_MTIME : 0;
+    uint64_t mask = 0;
+
+    if (open_file->flags & CHIMERA_SMB_OPEN_FILE_WRITE_TIME_STICKY) {
+        mask |= CHIMERA_VFS_ATTR_MTIME;
+    }
+    if (open_file->flags & CHIMERA_SMB_OPEN_FILE_CHANGE_TIME_STICKY) {
+        mask |= CHIMERA_VFS_ATTR_CTIME;
+    }
+    return mask;
 } /* chimera_smb_write_pre_attr_mask */
 
 /* The first write through a handle asks for the file's DOS attributes after
@@ -47,8 +55,8 @@ chimera_smb_write_post_attr_mask(const struct chimera_smb_open_file *open_file)
            ? 0 : CHIMERA_VFS_ATTR_DOS_ATTRIBUTES;
 } /* chimera_smb_write_post_attr_mask */
 
-/* Completion for the setattr issued after a write to restore the mtime of a
- * write-time-sticky handle and/or set ARCHIVE.  The write itself already
+/* Completion for the setattr issued after a write to restore the times a
+ * handle took control of and/or set ARCHIVE.  The write itself already
  * succeeded; a failed setattr leaves a slightly-advanced write time or a clear
  * ARCHIVE bit but is not worth failing the write over, so we always report
  * success. */
@@ -144,6 +152,25 @@ chimera_smb_write_callback(
             request->write.restore_attrs.va_dos_attributes =
                 (post_attr->va_dos_attributes & ~SMB2_FILE_ATTRIBUTE_NORMAL) |
                 SMB2_FILE_ATTRIBUTE_ARCHIVE;
+        }
+    }
+
+    /* The same for a handle that took control of the ChangeTime (MS-FSA
+     * 2.1.4.17 moves it only while Open.UserSetChangeTime is clear).  The
+     * setattr that puts it back is the last word on it: a setattr that does
+     * not carry the ChangeTime makes the backend stamp it, so one going out
+     * for the write time or ARCHIVE alone would move it again.  Without a
+     * pre-write value -- the handle took control while this write was in
+     * flight -- at least keep such a setattr from doing that. */
+    if (!error_code &&
+        (request->write.open_file->flags & CHIMERA_SMB_OPEN_FILE_CHANGE_TIME_STICKY)) {
+        if (pre_attr->va_set_mask & CHIMERA_VFS_ATTR_CTIME) {
+            request->write.restore_attrs.va_set_mask |= CHIMERA_VFS_ATTR_CTIME;
+            request->write.restore_attrs.va_ctime     = pre_attr->va_ctime;
+        } else if (request->write.restore_attrs.va_set_mask) {
+            request->write.restore_attrs.va_set_mask     |= CHIMERA_VFS_ATTR_CTIME;
+            request->write.restore_attrs.va_ctime.tv_sec  = 0;
+            request->write.restore_attrs.va_ctime.tv_nsec = CHIMERA_VFS_TIME_OMIT;
         }
     }
 

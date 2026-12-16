@@ -578,10 +578,12 @@ chimera_smb_unmarshal_basic_info(
     /* MS-FSCC 2.4.7 FileBasicInformation: a non-zero timestamp replaces the
      * stored value; a zero (or freeze/thaw sentinel) means "don't change".
      * Carry every time field through to the backend even when it is omitted,
-     * using the TIME_OMIT sentinel — that way the implicit ctime bump (which
-     * apply_attrs would otherwise stamp because the co-present DOS-attribute
-     * change is a metadata write) is suppressed for the fields the client
-     * asked to leave alone.  apply_attrs treats TIME_OMIT as "preserve". */
+     * using the TIME_OMIT sentinel, which a backend treats as "preserve": a
+     * time field that is absent altogether leaves the backend free to stamp
+     * the ChangeTime, as it does for any other metadata write.  That is right
+     * only when the set is a change the handle has not taken the ChangeTime
+     * away from, which the caller knows and this function does not (see
+     * chimera_smb_set_info_basic_change_time). */
     if (!chimera_smb_time_is_omit(smb_attrs->smb_atime)) {
         chimera_nt_to_epoch(smb_attrs->smb_atime, &attr->va_atime);
     } else {

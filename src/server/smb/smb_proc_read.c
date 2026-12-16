@@ -124,11 +124,15 @@ chimera_smb_read_callback(
 
     /* A handle that explicitly set its access time keeps it: the backend
      * stamped atime on this read, so put the set value back before replying
-     * (MS-FSA Open.UserSetAccessTime; IFSTest FileDirectoryInformationTest). */
+     * (MS-FSA Open.UserSetAccessTime; IFSTest FileDirectoryInformationTest).
+     * The read changed nothing, so the ChangeTime goes along as "preserve":
+     * the backend stamps it for a setattr that does not carry it. */
     if (open_file->flags & CHIMERA_SMB_OPEN_FILE_ACCESS_TIME_STICKY) {
-        request->read.restore_attrs.va_req_mask = 0;
-        request->read.restore_attrs.va_set_mask = CHIMERA_VFS_ATTR_ATIME;
-        request->read.restore_attrs.va_atime    = open_file->sticky_atime;
+        request->read.restore_attrs.va_req_mask      = 0;
+        request->read.restore_attrs.va_set_mask      = CHIMERA_VFS_ATTR_ATIME | CHIMERA_VFS_ATTR_CTIME;
+        request->read.restore_attrs.va_atime         = open_file->sticky_atime;
+        request->read.restore_attrs.va_ctime.tv_sec  = 0;
+        request->read.restore_attrs.va_ctime.tv_nsec = CHIMERA_VFS_TIME_OMIT;
 
         chimera_vfs_setattr_granted(thread->vfs_thread,
                                     &request->session_handle->session->cred,

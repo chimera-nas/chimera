@@ -112,6 +112,12 @@ struct chimera_smb_file_id {
  * when THIS open closes, whatever else holds the file, where an ordinary
  * delete waits for the file's last open. */
 #define CHIMERA_SMB_OPEN_FILE_FLAG_POSIX_DELETE    0x00010000
+/* The client took control of the ChangeTime on this handle: it set a value, or
+ * passed -1 (MS-FSA Open.UserSetChangeTime).  Until the client passes -2, the
+ * handle's FileBasicInformation, EndOfFile and Allocation sets and its writes
+ * no longer move the ChangeTime.  Its other changes (extended attributes,
+ * security descriptor, rename, link, FSCTLs) still do. */
+#define CHIMERA_SMB_OPEN_FILE_CHANGE_TIME_STICKY   0x00020000
 
 /* Bits identifying which CREATE contexts a client supplied on the open. Mirrored
  * from request->create.ctx_present_mask into the open file so later phases

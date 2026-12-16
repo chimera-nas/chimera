@@ -911,9 +911,10 @@ struct chimera_smb_request {
             uint32_t                        r_rdma_status;
             struct chimera_smb_file_id      file_id;
             struct chimera_smb_open_file   *open_file;
-            /* Holds the pre-write mtime restored after a write through a
-             * write-time-sticky handle (chimera_vfs_setattr keeps this pointer
-             * across the async call, so it must live in the request). */
+            /* Holds what is put back after a write: the pre-write mtime and
+             * ctime of a handle that took control of them, and ARCHIVE
+             * (chimera_vfs_setattr keeps this pointer across the async call,
+             * so it must live in the request). */
             struct chimera_vfs_attrs        restore_attrs;
             struct chimera_smb_rdma_element rdma_elements[CHIMERA_SMB_MAX_RDMA_ELEMENTS];
             struct evpl_iovec               iov[256];
@@ -1253,6 +1254,10 @@ struct chimera_smb_request {
              * SIZE_CHANGED|FILE_MODIFIED so a FILE_NOTIFY_CHANGE_SIZE watch
              * fires (smb2.change_notify ChangeSize). */
             uint32_t                           notify_mask;
+            /* FileBasicInformation: this set moves the ChangeTime only if it
+             * really changes the attributes, which is known once the stored
+             * ones are read. */
+            uint8_t                            ctime_follows_attrs;
             /* Rename information */
             struct chimera_smb_rename_info     rename_info;
             /* Destination-parent share check (MS-FSA 2.1.5.15.12
