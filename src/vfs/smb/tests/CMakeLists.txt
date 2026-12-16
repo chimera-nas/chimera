@@ -29,3 +29,15 @@ if(CHIMERA_LIMITS_TESTING)
         COMMAND ${CMAKE_SOURCE_DIR}/scripts/test_limits_wrapper.sh
                 ${CMAKE_CURRENT_BINARY_DIR}/smb_create_gate_test)
 endif()
+
+# The times of a setattr through vfs_smb: one that arrives as TIME_OMIT is left
+# alone on the far server, not written as a time.
+add_executable(smb_setattr_time_test smb_setattr_time_test.c)
+target_link_libraries(smb_setattr_time_test chimera_server chimera_metrics)
+target_include_directories(smb_setattr_time_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+
+if(CHIMERA_LIMITS_TESTING)
+    add_test(NAME chimera/vfs/smb/setattr_time
+        COMMAND ${CMAKE_SOURCE_DIR}/scripts/test_limits_wrapper.sh
+                ${CMAKE_CURRENT_BINARY_DIR}/smb_setattr_time_test)
+endif()
