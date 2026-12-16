@@ -3118,6 +3118,220 @@ probe_link_access(
     CHECK(found == ST_OBJECT_NAME_NOT_FOUND, "  OPEN ln\\s -> 0x%08x", found);
 } /* probe_link_access */
 
+/* Open `name` for `access` and rename it as `new_name`. */
+static uint32_t
+oa_open_rename(
+    struct smb2_conn *c,
+    const char       *name,
+    uint32_t          access,
+    const char       *new_name)
+{
+    struct smb2_create_out o;
+    uint32_t               st;
+
+    st = oa_open(c, name, MBT_FILE_OPEN, access, 0, 0, NULL, &o);
+    CHECK(st == ST_SUCCESS, "  OPEN %s 0x%08x -> 0x%08x", name, access, st);
+    if (st != ST_SUCCESS) {
+        return st;
+    }
+    st = smb2_rename(c, o.file_id, new_name, 0);
+    smb2_close(c, o.file_id);
+    return st;
+} /* oa_open_rename */
+
+/* Make `name` as `c`, with six bytes of data, a stream "s" and a DACL of one
+ * Everyone entry of `mask`.  With `link` not NULL the file gets that name
+ * too. */
+static int
+oa_make_two_names(
+    struct smb2_conn *c,
+    const char       *name,
+    const char       *link,
+    uint32_t          mask)
+{
+    struct smb2_create_out o;
+    char                   stream[64];
+    uint32_t               st, n = 0;
+
+    st = oa_open(c, name, MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS, 0, 0, NULL, &o);
+    if (st == ST_SUCCESS) {
+        st = smb2_write(c, o.file_id, 0, "sixsix", 6, &n);
+        if (st == ST_SUCCESS && link) {
+            st = oa_link(c, o.file_id, link);
+        }
+        smb2_close(c, o.file_id);
+    }
+    if (st == ST_SUCCESS) {
+        snprintf(stream, sizeof(stream), "%s:s", name);
+        st = oa_open_status(c, stream, MBT_FILE_CREATE, OA_FILE_WRITE_DATA, 0);
+    }
+    CHECK(st == ST_SUCCESS && n == 6, "setup: CREATE %s%s%s with a stream -> "
+          "0x%08x", name, link ? ", also named " : "", link ? link : "", st);
+    if (st != ST_SUCCESS) {
+        return 0;
+    }
+    oa_set_dacl(c, name, mask);
+    return 1;
+} /* oa_make_two_names */
+
+/* The size of `name`'s data, or -1 when it cannot be opened. */
+static int64_t
+oa_size(
+    struct smb2_conn *c,
+    const char       *name)
+{
+    struct smb2_create_out o;
+    uint8_t                buf[64];
+    uint32_t               st, len = 0;
+
+    if (oa_open(c, name, MBT_FILE_OPEN, MBT_FILE_READ_ATTRIBUTES, 0, 0, NULL,
+                &o) != ST_SUCCESS) {
+        return -1;
+    }
+    st = smb2_query_info(c, SMB2_INFO_FILE_T, SMB2_FILE_STANDARD_INFO_T,
+                         o.file_id, 0, buf, sizeof(buf), &len);
+    smb2_close(c, o.file_id);
+    return st == ST_SUCCESS && len >= 16 ? (int64_t) g64(buf, 8) : -1;
+} /* oa_size */
+
+/* DELETE that comes from the parent directory's FILE_DELETE_CHILD is for the
+ * name that directory holds.  A file's streams belong to all its names, so on
+ * a file that has more than one, deleting or renaming a stream takes DELETE
+ * from the file's own descriptor.  On a file with one name the parent's grant
+ * covers the streams too, as it covers the whole file.
+ *
+ * Stricter than MS-FSA 2.1.5.1.2.1 and 2.1.5.15.12, and than NTFS.  A second
+ * user owns the files; this connection's anonymous user has DELETE from the
+ * directory "tn" alone. */
+static void
+probe_stream_delete_names(
+    struct smb2_env  *env,
+    struct smb2_conn *c,
+    const char       *dir)
+{
+    const uint32_t         all = MBT_FILE_ALL_ACCESS;
+    struct smb2_conn      *other;
+    struct smb2_create_out o;
+    uint32_t               st, ga;
+    int64_t                size;
+
+    printf("# stream_delete_names\n");
+    if (dir && dir[0]) {
+        printf("# skip stream_delete_names: no named streams\n");
+        return;
+    }
+    other = oa_other_conn(env);
+    if (!other ||
+        !oa_make_with_dacl(other, "to", MBT_FILE_DIRECTORY_FILE, OA_ADD_FILE) ||
+        !oa_make_with_dacl(other, "tn", MBT_FILE_DIRECTORY_FILE, all) ||
+        !oa_make_two_names(other, "to\\two", "tn\\two", OA_READ_WRITE) ||
+        !oa_make_two_names(other, "tn\\one", NULL, OA_READ_WRITE) ||
+        !oa_make_two_names(other, "to\\own", "tn\\own",
+                           OA_READ_WRITE | MBT_DELETE) ||
+        !oa_make_two_names(other, "to\\name", "tn\\name", OA_READ_WRITE)) {
+        return;
+    }
+
+    /* Two names, DELETE from the parent alone: the streams are refused. */
+    st = oa_open_rename(c, "tn\\two", MBT_DELETE, ":r");
+    CHECK(st == ST_ACCESS_DENIED, "RENAME tn\\two to :r -> ACCESS_DENIED "
+          "(0x%08x)", st);
+    size = oa_size(other, "to\\two");
+    CHECK(size == 6, "  to\\two still has its 6 bytes (%lld)", (long long) size);
+    st = oa_open(c, "tn\\two", MBT_FILE_OPEN, MBT_MAXIMUM_ALLOWED, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_SUCCESS, "OPEN tn\\two MAXIMUM_ALLOWED -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        ga = oa_access_info(c, o.file_id);
+        CHECK(ga & MBT_DELETE, "  it is granted DELETE, for its name (0x%08x)",
+              ga);
+        st = smb2_rename(c, o.file_id, ":r", 0);
+        CHECK(st == ST_ACCESS_DENIED, "  RENAME it to :r -> ACCESS_DENIED "
+              "(0x%08x)", st);
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open_status(c, "tn\\two:s", MBT_FILE_OPEN, MBT_DELETE, 0);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN tn\\two:s DELETE -> ACCESS_DENIED "
+          "(0x%08x)", st);
+    st = oa_open_status(c, "tn\\two:s", MBT_FILE_OPEN, MBT_DELETE,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN tn\\two:s DELETE with "
+          "FILE_DELETE_ON_CLOSE -> ACCESS_DENIED (0x%08x)", st);
+    st = oa_open_status(c, "tn\\two:s", MBT_FILE_OPEN, MBT_MAXIMUM_ALLOWED,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == ST_ACCESS_DENIED, "OPEN tn\\two:s MAXIMUM_ALLOWED with "
+          "FILE_DELETE_ON_CLOSE -> ACCESS_DENIED (0x%08x)", st);
+    st = oa_open(c, "tn\\two:s", MBT_FILE_OPEN, MBT_MAXIMUM_ALLOWED, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_SUCCESS, "OPEN tn\\two:s MAXIMUM_ALLOWED -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        ga = oa_access_info(c, o.file_id);
+        CHECK(!(ga & MBT_DELETE) && (ga & OA_FILE_WRITE_DATA),
+              "  it is granted write and no DELETE (0x%08x)", ga);
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open_status(c, "tn\\two:n", MBT_FILE_CREATE,
+                        OA_FILE_WRITE_DATA | MBT_DELETE, 0);
+    CHECK(st == ST_ACCESS_DENIED, "CREATE tn\\two:n WRITE_DATA|DELETE -> "
+          "ACCESS_DENIED (0x%08x)", st);
+    st = oa_open_status(c, "tn\\two:n", MBT_FILE_CREATE, OA_FILE_WRITE_DATA, 0);
+    CHECK(st == ST_SUCCESS, "CREATE tn\\two:n WRITE_DATA -> 0x%08x", st);
+    st = oa_open_status(other, "to\\two:s", MBT_FILE_OPEN,
+                        MBT_FILE_READ_ATTRIBUTES, 0);
+    CHECK(st == ST_SUCCESS, "  to\\two:s is still there (0x%08x)", st);
+
+    /* The name itself can be renamed and deleted. */
+    st = oa_open_rename(c, "tn\\name", MBT_DELETE, "tn\\moved");
+    CHECK(st == ST_SUCCESS, "RENAME tn\\name to tn\\moved -> 0x%08x", st);
+    st = oa_open_status(c, "tn\\moved", MBT_FILE_OPEN, MBT_DELETE,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == ST_SUCCESS, "OPEN tn\\moved DELETE with FILE_DELETE_ON_CLOSE "
+          "-> 0x%08x", st);
+    st = oa_open_status(other, "tn\\moved", MBT_FILE_OPEN,
+                        MBT_FILE_READ_ATTRIBUTES, 0);
+    CHECK(st == ST_OBJECT_NAME_NOT_FOUND, "  tn\\moved is gone (0x%08x)", st);
+    size = oa_size(other, "to\\name");
+    CHECK(size == 6, "  to\\name still has its 6 bytes (%lld)", (long long) size);
+    st = oa_open_status(other, "to\\name:s", MBT_FILE_OPEN,
+                        MBT_FILE_READ_ATTRIBUTES, 0);
+    CHECK(st == ST_SUCCESS, "  to\\name:s is still there (0x%08x)", st);
+
+    /* One name: the parent's grant covers the streams. */
+    st = oa_open_rename(c, "tn\\one:s", MBT_DELETE, ":t");
+    CHECK(st == ST_SUCCESS, "RENAME tn\\one:s to :t, the file having one name "
+          "-> 0x%08x", st);
+    st = oa_open_status(c, "tn\\one:t", MBT_FILE_OPEN, MBT_DELETE,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == ST_SUCCESS, "OPEN tn\\one:t DELETE with FILE_DELETE_ON_CLOSE "
+          "-> 0x%08x", st);
+    st = oa_open_rename(c, "tn\\one", MBT_DELETE, ":r");
+    CHECK(st == ST_SUCCESS, "RENAME tn\\one to :r -> 0x%08x", st);
+
+    /* Two names, DELETE from the file itself. */
+    st = oa_open_rename(c, "tn\\own:s", MBT_DELETE, ":t");
+    CHECK(st == ST_SUCCESS, "RENAME tn\\own:s to :t, the file granting DELETE "
+          "-> 0x%08x", st);
+    st = oa_open_status(c, "tn\\own:t", MBT_FILE_OPEN, MBT_DELETE,
+                        MBT_FILE_DELETE_ON_CLOSE);
+    CHECK(st == ST_SUCCESS, "OPEN tn\\own:t DELETE with FILE_DELETE_ON_CLOSE "
+          "-> 0x%08x", st);
+    st = oa_open_rename(c, "tn\\own", MBT_DELETE, ":r");
+    CHECK(st == ST_SUCCESS, "RENAME tn\\own to :r -> 0x%08x", st);
+
+    /* A directory has one name; its link count counts subdirectories. */
+    if (oa_make_with_dacl(other, "tn\\d", MBT_FILE_DIRECTORY_FILE, all) &&
+        oa_make_with_dacl(other, "tn\\d\\sub", MBT_FILE_DIRECTORY_FILE, all)) {
+        st = oa_open_status(other, "tn\\d:s", MBT_FILE_CREATE,
+                            OA_FILE_WRITE_DATA, 0);
+        CHECK(st == ST_SUCCESS, "setup: CREATE stream tn\\d:s -> 0x%08x", st);
+        oa_set_dacl(other, "tn\\d", OA_READ_WRITE);
+        st = oa_open_status(c, "tn\\d:s", MBT_FILE_OPEN, MBT_DELETE,
+                            MBT_FILE_DELETE_ON_CLOSE);
+        CHECK(st == ST_SUCCESS, "OPEN tn\\d:s, on a directory, DELETE with "
+              "FILE_DELETE_ON_CLOSE -> 0x%08x", st);
+    }
+} /* probe_stream_delete_names */
+
 int
 main(
     int   argc,
@@ -3188,6 +3402,7 @@ main(
     probe_stream_create_access(&env, c, pt_dir);
     probe_delete_access(&env, c, pt_dir);
     probe_link_access(&env, c, pt_dir);
+    probe_stream_delete_names(&env, c, pt_dir);
 
     smb2_env_stop(&env);
 

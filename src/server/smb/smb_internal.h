@@ -660,6 +660,10 @@ struct chimera_smb_request {
              * (chimera_smb_create_read_parent_access). */
             uint8_t                         r_parent_delete_child;
             uint8_t                         parent_access_read;
+            /* Set when the DELETE the parent grants is for the name opened and
+             * not for the file's streams
+             * (chimera_smb_create_note_name_delete). */
+            uint8_t                         r_name_delete;
             /* Open handle parked across a getattr its access is judged on: the
              * access retry, the parent's, and the share root's. */
             struct chimera_vfs_open_handle *access_retry_oh;
