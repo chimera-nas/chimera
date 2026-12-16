@@ -523,11 +523,15 @@ chimera_smb_status_to_errno(uint32_t status)
 
 /* POSIX timespec -> Windows FILETIME (100ns ticks since 1601-01-01).  A zero
  * timespec maps to 0, which SET_INFO FileBasicInformation reads as "don't
- * change", matching the convention the client uses for unset time fields. */
+ * change", matching the convention the client uses for unset time fields.
+ * So does a setattr time that carries CHIMERA_VFS_TIME_OMIT, the caller's way
+ * of naming a time it wants left alone: the sentinel is not a time to
+ * store. */
 static inline uint64_t
 smb_timespec_to_filetime(const struct timespec *ts)
 {
-    if (ts->tv_sec == 0 && ts->tv_nsec == 0) {
+    if ((ts->tv_sec == 0 && ts->tv_nsec == 0) ||
+        ts->tv_nsec == CHIMERA_VFS_TIME_OMIT) {
         return 0;
     }
     return (uint64_t) ts->tv_sec * 10000000ULL +
