@@ -106,8 +106,7 @@ clientid_local_type2_init(
     l->sequence_max         = CLIENTID_T2_SEQUENCE_MAX;
     l->sequence             = l->sequence_first;
 
-    chimera_nfs_info("NFSv4 client IDs: Type 2 (node + epoch) node %u, epoch from %s; "
-                     "uniqueness across restarts relies on the epoch never repeating",
+    chimera_nfs_info("NFSv4 client IDs: Type 2 (node + epoch) node %u, epoch from %s; ",
                      l->node, epoch_source ? "epoch_source" : "a fixed test kwargs epoch");
     return 0;
 } /* clientid_local_type2_init */

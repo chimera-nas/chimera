@@ -345,8 +345,8 @@ nfs4_client_register(
         HASH_ADD(nfs4_client_hh_by_id, table->nfs4_ct_clients_by_id,
                  nfs4_client_id, sizeof(client->nfs4_client_id), client);
 
-        chimera_nfs_info("NFS4 Registered new client %lu (%s %s)",
-                         client->nfs4_client_id,
+        chimera_nfs_info("NFS4 Registered new client 0x%016llx (%s %s)",
+                         (unsigned long long) client->nfs4_client_id,
                          client->nfs4_client_domain,
                          client->nfs4_client_name);
     }
@@ -916,8 +916,8 @@ nfs4_client_fence_locked(
 
     nfs4_client_remove_sessions_locked(table, c->nfs4_client_id, false);
 
-    chimera_nfs_info("NFS4 Client %lu lease cancelled; it must register a new "
-                     "clientid", c->nfs4_client_id);
+    chimera_nfs_info("NFS4 Client 0x%016llx lease cancelled; it must register a new "
+                     "clientid", (unsigned long long) c->nfs4_client_id);
 } /* nfs4_client_fence_locked */
 
 /* Caller holds the table lock.  Drop a fenced record's tombstone once it has
@@ -1940,7 +1940,7 @@ nfs4_client_unregister(
               &client_id, sizeof(client_id), client);
 
     if (client) {
-        chimera_nfs_info("NFS4 Unregistered client %lu", client_id);
+        chimera_nfs_info("NFS4 Unregistered client 0x%016llx", (unsigned long long) client_id);
         unified = nfs4_client_remove_locked(table, client);
     }
 
@@ -2093,8 +2093,8 @@ nfs4_create_session(
 
     chimera_uuid_unparse(session->nfs4_session_id, session_id_str);
 
-    chimera_nfs_info("NFS4 Created new session %s for client %lu",
-                     session_id_str, client_id);
+    chimera_nfs_info("NFS4 Created new session %s for client 0x%016llx",
+                     session_id_str, (unsigned long long) client_id);
 
     return session;
 
