@@ -814,6 +814,17 @@ endfunction()
 # whole matrix.  Registration is additionally gated on /opt/pynfs being present
 # so builds without the pynfs checkout (most non-devcontainer images) skip it.
 option(CHIMERA_ENABLE_PYNFS_TESTS "Register PyNFS test suite ctests" ON)
+# The wrapper's flag handling is plain shell: check it on every Linux host, with
+# no daemon, namespace or pynfs checkout, so it sits outside the /opt/pynfs gate.
+if(NOT DISABLE_TESTS AND CHIMERA_LINUX)
+    set(_pynfs_flags_saved_tier "${CHIMERA_TEST_TIER}")
+    set(CHIMERA_TEST_TIER quick)
+    add_test(NAME chimera/pynfs/wrapper_flags
+        COMMAND bash ${CMAKE_SOURCE_DIR}/scripts/pynfs_test_wrapper_flags_test.sh
+                ${CMAKE_SOURCE_DIR}/scripts/pynfs_test_wrapper.sh)
+    set_tests_properties(chimera/pynfs/wrapper_flags PROPERTIES TIMEOUT 60)
+    set(CHIMERA_TEST_TIER "${_pynfs_flags_saved_tier}")
+endif()
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(NOT DISABLE_TESTS AND CHIMERA_LINUX AND Python3_FOUND)
     # Validate the guest lifecycle even on hosts without /dev/kvm. A completed
