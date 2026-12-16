@@ -2689,10 +2689,11 @@ chimera_smb_create_collision_symlink_cb(
 } /* chimera_smb_create_collision_symlink_cb */
 
 /* An open is granted DELETE when the parent's descriptor grants
- * FILE_DELETE_CHILD (MS-FSA 2.1.5.1.2.1), so a MAXIMUM_ALLOWED open reads the
- * parent's attributes first, and one the object itself refuses DELETE reads
- * them then.  A parent whose attributes cannot be read adds nothing: the open
- * goes on without that DELETE.
+ * FILE_DELETE_CHILD (MS-FSA 2.1.5.1.2.1), except the open of a stream of a
+ * file that has several names (chimera_smb_create_note_name_delete).  So a
+ * MAXIMUM_ALLOWED open reads the parent's attributes first, and one the object
+ * itself refuses DELETE reads them then.  A parent whose attributes cannot be
+ * read adds nothing: the open goes on without that DELETE.
  *
  * A sticky parent (S_ISVTX) grants it to its owner and to root alone, as
  * chimera_vfs_delete_allowed() has it for the removal of the name.  That rule
@@ -2724,6 +2725,32 @@ chimera_smb_create_note_parent_delete_child(
         (chimera_vfs_access_check(attr, cred, CHIMERA_ACE_DELETE_CHILD) &
          CHIMERA_ACE_DELETE_CHILD) ? 1 : 0;
 } /* chimera_smb_create_note_parent_delete_child */
+
+/* A parent's FILE_DELETE_CHILD grants DELETE for the name it holds.  A file's
+ * streams belong to all its names, so when the file has more than one, that
+ * DELETE does not extend to them: deleting or renaming a stream then takes
+ * DELETE from the file's own descriptor.  With one name it does extend to
+ * them, since deleting that name deletes the streams.  A file whose link count
+ * the backend does not report is taken to have several.  Stricter than MS-FSA
+ * 2.1.5.1.2.1 and NTFS.  A directory cannot be linked; its link count is not a
+ * count of names. */
+static inline void
+chimera_smb_create_note_name_delete(
+    struct chimera_smb_request     *request,
+    const struct chimera_vfs_attrs *attr)
+{
+    request->create.r_name_delete =
+        !S_ISDIR(attr->va_mode) &&
+        (!(attr->va_set_mask & CHIMERA_VFS_ATTR_NLINK) || attr->va_nlink > 1);
+} /* chimera_smb_create_note_name_delete */
+
+/* Whether the open is granted DELETE by its parent. */
+static inline bool
+chimera_smb_create_parent_grants_delete(const struct chimera_smb_request *request)
+{
+    return request->create.r_parent_delete_child &&
+           !(request->create.has_stream && request->create.r_name_delete);
+} /* chimera_smb_create_parent_grants_delete */
 
 /* The parent's attributes, read for an open the object refused DELETE: read
  * the object's again, the first reply's being gone, and judge the open anew. */
@@ -3532,6 +3559,7 @@ chimera_smb_create_open_at_callback(
      * inherited ACL, except for SYNCHRONIZE and DELETE (oh->r_created; see
      * chimera_smb_create_check_access). */
     request->create.stream_create_status = SMB2_STATUS_SUCCESS;
+    chimera_smb_create_note_name_delete(request, attr);
 
     if (request->create.create_disposition != SMB2_FILE_CREATE ||
         (request->create.has_stream && !oh->r_created)) {
@@ -4120,6 +4148,11 @@ chimera_smb_create_open_finish(
     open_file->granted_access = request->create.r_granted_access;
     open_file->maximal_access = request->create.r_maximal_access;
 
+    if (request->create.r_name_delete &&
+        !(request->create.r_maximal_access & SMB2_DELETE)) {
+        open_file->flags |= CHIMERA_SMB_OPEN_FILE_FLAG_NAME_DELETE;
+    }
+
     /* Decide up front whether this open must park on a FILE caching break still
      * in flight (a conflicting/overwriting open whose ack-required break has not
      * settled).  Computed here so a content break can be DEFERRED past the park. */
@@ -4601,11 +4634,11 @@ chimera_smb_create_resume_parked_broadcast(struct chimera_server_smb_thread *ori
  * standard access bits share the canonical ACE mask layout exactly, so they map
  * straight through; the four NT generic bits are expanded.  MAXIMUM_ALLOWED /
  * ACCESS_SYSTEM_SECURITY are not gated here.  DELETE is granted by the object
- * or, when r_parent_delete_child says so, by its parent; FILE_DELETE_ON_CLOSE
- * requires it.  `created` is set when this CREATE made the object: its open is
- * not required to hold SYNCHRONIZE or DELETE, which the new object's inherited
- * ACL need not grant.  An overwrite of an existing file's unnamed stream also
- * requires the rights that replacing its attributes needs
+ * or, when chimera_smb_create_parent_grants_delete says so, by its parent;
+ * FILE_DELETE_ON_CLOSE requires it.  `created` is set when this CREATE made the
+ * object: its open is not required to hold SYNCHRONIZE or DELETE, which the new
+ * object's inherited ACL need not grant.  An overwrite of an existing file's
+ * unnamed stream also requires the rights that replacing its attributes needs
  * (chimera_smb_create_overwrite_access).  `attr` must carry the ACL (request
  * CHIMERA_VFS_ATTR_ACL).  On an access denial, `missing`, when not NULL, is
  * set to the requested rights the caller is not granted (0 otherwise).
@@ -4721,7 +4754,7 @@ chimera_smb_create_check_access(
     granted = chimera_smb_access_check(
         attr, &request->session_handle->session->cred, CHIMERA_ACE_MASK_ALL);
 
-    if (request->create.r_parent_delete_child) {
+    if (chimera_smb_create_parent_grants_delete(request)) {
         granted |= SMB2_DELETE;
     }
 
@@ -4838,7 +4871,7 @@ chimera_smb_create_granted_access(
         /* DELETE, when the parent grants FILE_DELETE_CHILD (MS-FSA
          * 2.1.5.1.2.1), as an explicit DELETE open is granted it.  The
          * READONLY trim does not clear DELETE. */
-        if (request->create.r_parent_delete_child) {
+        if (chimera_smb_create_parent_grants_delete(request)) {
             g |= SMB2_DELETE;
         }
     }
@@ -6299,6 +6332,7 @@ chimera_smb_create(struct chimera_smb_request *request)
     request->create.share_conflict_retries = 0;
     request->create.share_conflict_oh      = NULL;
     request->create.r_parent_delete_child  = 0;
+    request->create.r_name_delete          = 0;
     request->create.parent_access_read     = 0;
     request->create.pending_link           = NULL;
     request->create.pending_linked         = 0;

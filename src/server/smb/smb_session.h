@@ -119,6 +119,14 @@ struct chimera_smb_file_id {
  * security descriptor, rename, link, FSCTLs) still do. */
 #define CHIMERA_SMB_OPEN_FILE_CHANGE_TIME_STICKY   0x00020000
 
+/* When this open was made the file had other names, or its backend reported no
+ * link count, and it did not itself grant DELETE.  So a DELETE this open was
+ * granted comes from the parent directory alone: it is for the name that was
+ * opened, and does not extend to the file's streams
+ * (chimera_smb_create_note_name_delete).  Names added or removed later do not
+ * change it. */
+#define CHIMERA_SMB_OPEN_FILE_FLAG_NAME_DELETE     0x00040000
+
 /* Bits identifying which CREATE contexts a client supplied on the open. Mirrored
  * from request->create.ctx_present_mask into the open file so later phases
  * (lease break, durable reconnect) can tell which contracts the client expects. */

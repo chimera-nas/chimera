@@ -1032,6 +1032,13 @@ chimera_smb_set_info_rename_stream(struct chimera_smb_request *request)
         return 0;
     }
 
+    /* The handle's DELETE is for the name it opened, not for the streams. */
+    if (open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_NAME_DELETE) {
+        chimera_smb_open_file_release(request, open_file);
+        chimera_smb_complete_request(request, SMB2_STATUS_ACCESS_DENIED);
+        return 1;
+    }
+
     /* ":<stream>[:<type>]": only a data stream can be renamed. */
     type = memchr(name + 1, ':', len - 1);
     if (type) {
