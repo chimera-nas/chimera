@@ -2050,9 +2050,10 @@ memfs_apply_attrs(
     /* ctime: an SMB SetInfo(FileBasicInformation) carries an explicit
      * change_time and MS-FSCC requires the server to round-trip it (the
      * change is to the caller-supplied value, not "now").  TIME_OMIT means
-     * the caller asked to preserve the stored value — this is how the SMB
-     * layer suppresses the implicit ctime bump on a FileBasicInformation
-     * SetInfo whose ChangeTime field was zero.  POSIX semantics still apply
+     * the caller asked to preserve the stored value -- this is how the SMB
+     * layer suppresses the implicit ctime bump for a set that must not move
+     * the ChangeTime (a handle that took control of it, or a set that
+     * changes nothing).  POSIX semantics still apply
      * to any other metadata change — if the caller did not supply CTIME at
      * all (NFS chmod/chown, etc.), stamp it with `now`. */
     if (set_mask & CHIMERA_VFS_ATTR_CTIME) {

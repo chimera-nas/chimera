@@ -240,6 +240,84 @@ chimera_smb_set_info_link_process(struct chimera_smb_request *request)
     }
 } /* chimera_smb_set_info_link_process */
 
+/* Let the backend stamp the ChangeTime with the current time: it does so for
+ * a set that does not carry the ChangeTime at all. */
+static inline void
+chimera_smb_set_info_stamp_change_time(struct chimera_vfs_attrs *attr)
+{
+    attr->va_req_mask &= ~CHIMERA_VFS_ATTR_CTIME;
+    attr->va_set_mask &= ~CHIMERA_VFS_ATTR_CTIME;
+} /* chimera_smb_set_info_stamp_change_time */
+
+/* A handle that took control of the ChangeTime keeps it through its own size
+ * changes as well (MS-FSA 2.1.4.18 moves it only while Open.UserSetChangeTime
+ * is clear): carry it as "preserve", or the backend stamps it. */
+static inline void
+chimera_smb_set_info_keep_change_time(struct chimera_smb_request *request)
+{
+    struct chimera_vfs_attrs *attr = &request->set_info.vfs_attrs;
+
+    if (request->set_info.open_file->flags & CHIMERA_SMB_OPEN_FILE_CHANGE_TIME_STICKY) {
+        attr->va_ctime.tv_sec  = 0;
+        attr->va_ctime.tv_nsec = CHIMERA_VFS_TIME_OMIT;
+        attr->va_req_mask     |= CHIMERA_VFS_ATTR_CTIME;
+        attr->va_set_mask     |= CHIMERA_VFS_ATTR_CTIME;
+    }
+} /* chimera_smb_set_info_keep_change_time */
+
+/* Decide what a FileBasicInformation set does to the ChangeTime, and keep the
+ * handle's Open.UserSetChangeTime, in the order of MS-FSA 2.1.5.15.2.
+ *
+ * The request's ChangeTime is a value to store, -1 (keep it and take control
+ * of it), -2 (hand control back) or 0 (neither).  A value is already in
+ * vfs_attrs; every other case arrives here as "keep" (TIME_OMIT) and stays so
+ * unless the set changes the file while nothing holds the ChangeTime:
+ *
+ *  - the attributes really change (step 4.5.4), judged with the control the
+ *    handle had BEFORE this request -- a -2 sent with new attributes does not
+ *    move the ChangeTime, the next change does;
+ *  - one of the other three times is set (steps 8.5, 10.1.2.5, 12.1.2.5),
+ *    judged with the control the handle has AFTER it.
+ *
+ * Whether the attributes really change is only known once the stored ones are
+ * read, so that half is left to chimera_smb_set_info_basic_getattr_callback
+ * through ctime_follows_attrs. */
+static void
+chimera_smb_set_info_basic_change_time(struct chimera_smb_request *request)
+{
+    struct chimera_smb_open_file   *open_file = request->set_info.open_file;
+    const struct chimera_smb_attrs *in        = &request->set_info.attrs;
+    struct chimera_vfs_attrs       *attr      = &request->set_info.vfs_attrs;
+    int                             was_sticky;
+    int                             time_set;
+
+    was_sticky = !!(open_file->flags & CHIMERA_SMB_OPEN_FILE_CHANGE_TIME_STICKY);
+    time_set   = !chimera_smb_time_is_omit(in->smb_crttime) ||
+        !chimera_smb_time_is_omit(in->smb_atime) ||
+        !chimera_smb_time_is_omit(in->smb_mtime);
+
+    request->set_info.ctime_follows_attrs = 0;
+
+    if (in->smb_ctime == UINT64_MAX - 1) {
+        open_file->flags &= ~CHIMERA_SMB_OPEN_FILE_CHANGE_TIME_STICKY;
+    } else if (in->smb_ctime != 0) {
+        open_file->flags |= CHIMERA_SMB_OPEN_FILE_CHANGE_TIME_STICKY;
+    }
+
+    /* A value to store, or -1: nothing else in the request moves it. */
+    if (in->smb_ctime != 0 && in->smb_ctime != UINT64_MAX - 1) {
+        return;
+    }
+
+    if (time_set &&
+        !(open_file->flags & CHIMERA_SMB_OPEN_FILE_CHANGE_TIME_STICKY)) {
+        chimera_smb_set_info_stamp_change_time(attr);
+    } else if (!was_sticky &&
+               (attr->va_set_mask & CHIMERA_VFS_ATTR_DOS_ATTRIBUTES)) {
+        request->set_info.ctime_follows_attrs = 1;
+    }
+} /* chimera_smb_set_info_basic_change_time */
+
 /* Merge a FileBasicInformation attribute change into the stored DOS set. */
 static void
 chimera_smb_set_info_basic_getattr_callback(
@@ -248,8 +326,20 @@ chimera_smb_set_info_basic_getattr_callback(
     void                     *private_data)
 {
     struct chimera_smb_request *request = private_data;
+    int                         have    = !error_code &&
+        (attr->va_set_mask & CHIMERA_VFS_ATTR_DOS_ATTRIBUTES);
 
-    if (!error_code && (attr->va_set_mask & CHIMERA_VFS_ATTR_DOS_ATTRIBUTES)) {
+    /* The ChangeTime waited on whether the attributes really change (MS-FSA
+     * 2.1.5.15.2 step 4.5).  A backend that reports none has nothing to
+     * compare with: take the set for a change. */
+    if (request->set_info.ctime_follows_attrs &&
+        !(have &&
+          (attr->va_dos_attributes & SMB_DOS_ATTR_SETTABLE) ==
+          (request->set_info.vfs_attrs.va_dos_attributes & SMB_DOS_ATTR_SETTABLE))) {
+        chimera_smb_set_info_stamp_change_time(&request->set_info.vfs_attrs);
+    }
+
+    if (have) {
         request->set_info.vfs_attrs.va_dos_attributes |=
             attr->va_dos_attributes & ~(SMB_DOS_ATTR_SETTABLE | SMB2_FILE_ATTRIBUTE_NORMAL);
     }
@@ -339,6 +429,8 @@ chimera_smb_set_info_allocation_getattr_callback(
          * ChangeTime without disturbing LastWriteTime. */
         request->set_info.vfs_attrs.va_size = cur_size;
     }
+
+    chimera_smb_set_info_keep_change_time(request);
 
     chimera_smb_set_info_size(request);
 } /* chimera_smb_set_info_allocation_getattr_callback */
@@ -736,6 +828,10 @@ chimera_smb_set_info(struct chimera_smb_request *request)
                         request->set_info.open_file->sticky_atime = request->set_info.vfs_attrs.va_atime;
                     }
 
+                    /* And for the ChangeTime (Open.UserSetChangeTime), which
+                     * this set also moves or keeps. */
+                    chimera_smb_set_info_basic_change_time(request);
+
                     /* New attributes replace only the bits a client may set:
                      * read the stored set first so SPARSE and REPARSE_POINT,
                      * which the FSCTLs own, survive. */
@@ -807,6 +903,8 @@ chimera_smb_set_info(struct chimera_smb_request *request)
                         request->set_info.vfs_attrs.va_req_mask     |= CHIMERA_VFS_ATTR_MTIME;
                         request->set_info.vfs_attrs.va_set_mask     |= CHIMERA_VFS_ATTR_MTIME;
                     }
+
+                    chimera_smb_set_info_keep_change_time(request);
 
                     /* A data file's truncation keeps its clusters until the
                      * handle closes, which needs the size it had. */

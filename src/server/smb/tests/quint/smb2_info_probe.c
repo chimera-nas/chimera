@@ -1232,6 +1232,377 @@ probe_set_info(struct smb2_conn *c)
     smb2_close(c, co.file_id);
 } /* probe_set_info */
 
+/* ---- ChangeTime and Open.UserSetChangeTime -------------------------------
+ *
+ * MS-FSA keeps a flag on each open, Open.UserSetChangeTime: a ChangeTime the
+ * client sets through the open (or the -1 value) sets it, -2 clears it, 0
+ * leaves it.  While it is clear, a change made through the open moves
+ * ChangeTime to the current time; while it is set, ChangeTime stays where the
+ * client put it (MS-FSA 2.1.5.15.2, 2.1.4.17, 2.1.4.18). */
+
+#define CT_OLD  133000000000000000ull        /* an arbitrary NT time */
+#define CT_KEEP UINT64_MAX                   /* -1 */
+#define CT_AUTO (UINT64_MAX - 1)             /* -2 */
+
+/* FileBasicInformation of an open; zeroes if the query failed. */
+static void
+ct_basic(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16],
+    uint8_t           out[40])
+{
+    uint8_t buf[64];
+
+    memset(out, 0, 40);
+    if (query_ok(c, SMB2_INFO_FILE_T, SMB2_FILE_BASIC_INFO_T, file_id,
+                 buf, sizeof(buf), "BasicInformation")) {
+        memcpy(out, buf, 40);
+    }
+} /* ct_basic */
+
+/* ChangeTime of an open, 0 if the query failed. */
+static uint64_t
+ct_query(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16])
+{
+    uint8_t basic[40];
+
+    ct_basic(c, file_id, basic);
+    return g64(basic, 24);
+} /* ct_query */
+
+/* SET FileBasicInformation from the four times and the attributes.  The clock
+ * is given time to move first, so a ChangeTime the set stamps is later than
+ * any read before it. */
+static uint32_t
+ct_set_times(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16],
+    uint64_t          access_time,
+    uint64_t          write_time,
+    uint64_t          change_time,
+    uint32_t          attributes)
+{
+    uint8_t in[40];
+
+    memset(in, 0, sizeof(in));
+    p64(in, 8, access_time);
+    p64(in, 16, write_time);
+    p64(in, 24, change_time);
+    p32(in, 32, attributes);
+    usleep(2000);
+    return smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_BASIC_INFO_T, file_id,
+                         in, sizeof(in));
+} /* ct_set_times */
+
+/* SET FileBasicInformation with only ChangeTime and FileAttributes filled. */
+static uint32_t
+ct_set(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16],
+    uint64_t          change_time,
+    uint32_t          attributes)
+{
+    return ct_set_times(c, file_id, 0, 0, change_time, attributes);
+} /* ct_set */
+
+/* A new file under a new open, so no case inherits another's flag. */
+static int
+ct_open(
+    struct smb2_conn       *c,
+    const char             *name,
+    struct smb2_create_out *out)
+{
+    uint32_t st = smb2_create(c, name, MBT_FILE_OVERWRITE_IF,
+                              MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD, NULL,
+                              out);
+
+    CHECK(st == ST_SUCCESS, "setup: CREATE %s -> 0x%08x", name, st);
+    return st == ST_SUCCESS;
+} /* ct_open */
+
+static void
+probe_change_time(struct smb2_conn *c)
+{
+    struct smb2_create_out a, b;
+    uint8_t                basic[40], out[64], payload[256];
+    uint64_t               t0, t1;
+    uint32_t               st, count = 0;
+
+    memset(payload, 0x5A, sizeof(payload));
+
+    printf("# --- ChangeTime and Open.UserSetChangeTime ---\n");
+
+    /* A: nothing took control of ChangeTime on a new open, so a change of
+     * attributes moves it. */
+    if (ct_open(c, "ct_a.bin", &a)) {
+        t0 = ct_query(c, a.file_id);
+        st = ct_set(c, a.file_id, 0, 0x22);
+        CHECK(st == ST_SUCCESS, "SET attributes on a new open -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) > t0, "an attribute-only set on a new "
+              "open moves ChangeTime");
+        smb2_close(c, a.file_id);
+    }
+
+    /* B: a ChangeTime set through the open stays, whatever follows. */
+    if (ct_open(c, "ct_b.bin", &a)) {
+        st = ct_set(c, a.file_id, CT_OLD, 0);
+        CHECK(st == ST_SUCCESS, "SET ChangeTime -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) == CT_OLD, "an explicit ChangeTime "
+              "round-trips");
+        st = ct_set(c, a.file_id, 0, 0x02);
+        CHECK(st == ST_SUCCESS, "SET attributes after it -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) == CT_OLD, "  ... an attribute set "
+              "through the same open keeps it");
+        smb2_close(c, a.file_id);
+    }
+
+    /* C: a set that changes nothing moves nothing. */
+    if (ct_open(c, "ct_c.bin", &a)) {
+        ct_set(c, a.file_id, 0, 0x22);
+        t1 = ct_query(c, a.file_id);
+        st = ct_set(c, a.file_id, 0, 0x22);
+        CHECK(st == ST_SUCCESS, "SET the attributes the file has -> 0x%08x",
+              st);
+        CHECK(ct_query(c, a.file_id) == t1, "setting the attributes the file "
+              "already has keeps ChangeTime");
+        st = ct_set(c, a.file_id, 0, 0);
+        CHECK(st == ST_SUCCESS, "SET all zeroes -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) == t1, "an all-zero set keeps "
+              "ChangeTime");
+        smb2_close(c, a.file_id);
+    }
+
+    /* D: -1 keeps ChangeTime as it is and takes control of it.
+     * E: -2 hands control back; nothing moves until the next change. */
+    if (ct_open(c, "ct_d.bin", &a)) {
+        t0 = ct_query(c, a.file_id);
+        st = ct_set(c, a.file_id, CT_KEEP, 0);
+        CHECK(st == ST_SUCCESS, "SET ChangeTime -1 -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) == t0, "ChangeTime -1 changes no time");
+        ct_set(c, a.file_id, 0, 0x02);
+        CHECK(ct_query(c, a.file_id) == t0, "  ... and an attribute set after "
+              "it keeps ChangeTime");
+
+        st = ct_set(c, a.file_id, CT_AUTO, 0);
+        CHECK(st == ST_SUCCESS, "SET ChangeTime -2 -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) == t0, "ChangeTime -2 changes no time");
+        ct_set(c, a.file_id, 0, 0x22);
+        CHECK(ct_query(c, a.file_id) > t0, "  ... and an attribute set after "
+              "it moves ChangeTime again");
+        smb2_close(c, a.file_id);
+    }
+
+    /* F: the attributes are applied before ChangeTime is looked at, so a -2
+     * that comes with new attributes still finds the open in control. */
+    if (ct_open(c, "ct_f.bin", &a)) {
+        ct_set(c, a.file_id, CT_OLD, 0);
+        st = ct_set(c, a.file_id, CT_AUTO, 0x02);
+        CHECK(st == ST_SUCCESS, "SET ChangeTime -2 with attributes -> 0x%08x",
+              st);
+        CHECK(ct_query(c, a.file_id) == CT_OLD, "ChangeTime -2 with new "
+              "attributes keeps ChangeTime in that request");
+        ct_set(c, a.file_id, 0, 0x22);
+        CHECK(ct_query(c, a.file_id) > CT_OLD, "  ... and the next attribute "
+              "set moves it");
+        smb2_close(c, a.file_id);
+    }
+
+    /* G: setting another time is a change too. */
+    if (ct_open(c, "ct_g.bin", &a)) {
+        t0 = ct_query(c, a.file_id);
+        st = ct_set_times(c, a.file_id, 0, CT_OLD, 0, 0);
+        CHECK(st == ST_SUCCESS, "SET LastWriteTime alone -> 0x%08x", st);
+        ct_basic(c, a.file_id, basic);
+        CHECK(g64(basic, 16) == CT_OLD, "LastWriteTime round-trips");
+        CHECK(g64(basic, 24) > t0, "setting LastWriteTime on a new open moves "
+              "ChangeTime");
+        smb2_close(c, a.file_id);
+    }
+
+    /* G2: ... unless the same request says -1. */
+    if (ct_open(c, "ct_g2.bin", &a)) {
+        t0 = ct_query(c, a.file_id);
+        st = ct_set_times(c, a.file_id, 0, CT_OLD, CT_KEEP, 0);
+        CHECK(st == ST_SUCCESS, "SET LastWriteTime with ChangeTime -1 -> "
+              "0x%08x", st);
+        CHECK(ct_query(c, a.file_id) == t0, "setting LastWriteTime with "
+              "ChangeTime -1 keeps ChangeTime");
+        smb2_close(c, a.file_id);
+    }
+
+    /* G3: ... or gives ChangeTime a value of its own. */
+    if (ct_open(c, "ct_g3.bin", &a)) {
+        st = ct_set_times(c, a.file_id, 0, CT_OLD + 10000000, CT_OLD, 0x02);
+        CHECK(st == ST_SUCCESS, "SET LastWriteTime, ChangeTime and attributes "
+              "-> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) == CT_OLD, "a ChangeTime sent with "
+              "other changes is the one stored");
+        smb2_close(c, a.file_id);
+    }
+
+    /* G4: the other times are applied after ChangeTime is looked at, so they
+     * go by what the request itself made of the open: one that holds
+     * ChangeTime keeps it when another time is set, and a -2 that comes with
+     * another time hands it back in time for that change to move it. */
+    if (ct_open(c, "ct_g4.bin", &a)) {
+        ct_set(c, a.file_id, CT_OLD, 0);
+        st = ct_set_times(c, a.file_id, 0, CT_OLD, 0, 0);
+        CHECK(st == ST_SUCCESS, "SET LastWriteTime through an open that set "
+              "ChangeTime -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) == CT_OLD, "setting LastWriteTime "
+              "through an open that set ChangeTime keeps it");
+        st = ct_set_times(c, a.file_id, 0, CT_OLD + 10000000, CT_AUTO, 0);
+        CHECK(st == ST_SUCCESS, "SET LastWriteTime with ChangeTime -2 -> "
+              "0x%08x", st);
+        CHECK(ct_query(c, a.file_id) > CT_OLD, "setting LastWriteTime with "
+              "ChangeTime -2 moves ChangeTime in that request");
+        smb2_close(c, a.file_id);
+    }
+
+    /* H: the flag belongs to the open, not to the file. */
+    if (ct_open(c, "ct_h.bin", &a)) {
+        ct_set(c, a.file_id, CT_OLD, 0);
+        st = smb2_create(c, "ct_h.bin", MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS,
+                         MBT_FILE_SHARE_RWD, NULL, &b);
+        CHECK(st == ST_SUCCESS, "setup: second open of ct_h.bin -> 0x%08x",
+              st);
+        if (st == ST_SUCCESS) {
+            ct_set(c, b.file_id, 0, 0x02);
+            CHECK(ct_query(c, b.file_id) > CT_OLD, "an attribute set through "
+                  "another open moves ChangeTime");
+            CHECK(ct_query(c, a.file_id) > CT_OLD, "  ... as read through the "
+                  "open that had set it");
+            smb2_close(c, b.file_id);
+        }
+        smb2_close(c, a.file_id);
+    }
+
+    /* I: a write through an open that set ChangeTime keeps it (MS-FSA 2.1.4.17
+     * updates it only while Open.UserSetChangeTime is clear), the first write,
+     * which also marks the file ARCHIVE, and the ones after it.
+     * M: -2 hands it back to the writes. */
+    if (ct_open(c, "ct_i.bin", &a)) {
+        ct_set(c, a.file_id, CT_OLD, MBT_FILE_ATTRIBUTE_NORMAL);
+        usleep(2000);
+        st = smb2_write(c, a.file_id, 0, payload, 16, &count);
+        CHECK(st == ST_SUCCESS, "WRITE through an open that set ChangeTime -> "
+              "0x%08x", st);
+        ct_basic(c, a.file_id, basic);
+        CHECK(g64(basic, 24) == CT_OLD, "a write through an open that set "
+              "ChangeTime keeps it");
+        CHECK(g32(basic, 32) & 0x20, "  ... and still marks the file ARCHIVE "
+              "(attributes 0x%x)", g32(basic, 32));
+        usleep(2000);
+        st = smb2_write(c, a.file_id, 16, payload, 16, &count);
+        CHECK(st == ST_SUCCESS, "a second WRITE -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) == CT_OLD, "  ... and so does the next "
+              "write");
+
+        ct_set(c, a.file_id, CT_AUTO, 0);
+        usleep(2000);
+        st = smb2_write(c, a.file_id, 32, payload, 16, &count);
+        CHECK(st == ST_SUCCESS, "WRITE after ChangeTime -2 -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) > CT_OLD, "a write after ChangeTime -2 "
+              "moves it again");
+        smb2_close(c, a.file_id);
+    }
+
+    /* J: the same for a change of size, by EndOfFile or by Allocation. */
+    if (ct_open(c, "ct_j.bin", &a)) {
+        smb2_write(c, a.file_id, 0, payload, sizeof(payload), &count);
+        ct_set(c, a.file_id, CT_KEEP, 0);
+        t0 = ct_query(c, a.file_id);
+        usleep(2000);
+        st = smb2_set_eof(c, a.file_id, 64);
+        CHECK(st == ST_SUCCESS, "SET EndOfFile through an open that holds "
+              "ChangeTime -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) == t0, "an EndOfFile set through an open "
+              "that holds ChangeTime keeps it");
+        memset(basic, 0, 8);
+        usleep(2000);
+        st = smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_ALLOCATION_INFO_T,
+                           a.file_id, basic, 8);
+        CHECK(st == ST_SUCCESS, "SET Allocation 0 through it -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) == t0, "  ... and so does an Allocation "
+              "set that truncates");
+        if (query_ok(c, SMB2_INFO_FILE_T, SMB2_FILE_STANDARD_INFO_T, a.file_id,
+                     out, sizeof(out), "StandardInformation")) {
+            CHECK(g64(out, 8) == 0, "  ... which did truncate (EndOfFile "
+                  "%llu)", (unsigned long long) g64(out, 8));
+        }
+        smb2_close(c, a.file_id);
+    }
+
+    /* K: an open can hold the write time and the change time at once. */
+    if (ct_open(c, "ct_k.bin", &a)) {
+        ct_set_times(c, a.file_id, 0, CT_OLD, CT_OLD + 10000000, 0);
+        usleep(2000);
+        st = smb2_write(c, a.file_id, 0, payload, 16, &count);
+        CHECK(st == ST_SUCCESS, "WRITE through an open that set both times -> "
+              "0x%08x", st);
+        ct_basic(c, a.file_id, basic);
+        CHECK(g64(basic, 16) == CT_OLD, "a write keeps the LastWriteTime the "
+              "open set");
+        CHECK(g64(basic, 24) == CT_OLD + 10000000, "  ... and the ChangeTime "
+              "it set");
+        smb2_close(c, a.file_id);
+    }
+
+    /* L: and a write through an open that set nothing moves ChangeTime. */
+    if (ct_open(c, "ct_l.bin", &a)) {
+        t0 = ct_query(c, a.file_id);
+        usleep(2000);
+        st = smb2_write(c, a.file_id, 0, payload, 16, &count);
+        CHECK(st == ST_SUCCESS, "WRITE through a new open -> 0x%08x", st);
+        CHECK(ct_query(c, a.file_id) > t0, "a write through a new open moves "
+              "ChangeTime");
+        smb2_close(c, a.file_id);
+    }
+
+    /* N: a read changes nothing, so it moves no ChangeTime -- including the
+     * read through an open that set LastAccessTime, after which the server
+     * puts that value back. */
+    if (ct_open(c, "ct_n.bin", &a)) {
+        smb2_write(c, a.file_id, 0, payload, 16, &count);
+        ct_set_times(c, a.file_id, CT_OLD, 0, 0, 0);
+        t1 = ct_query(c, a.file_id);
+        usleep(2000);
+        st = smb2_read(c, a.file_id, 0, 16, out, &count);
+        CHECK(st == ST_SUCCESS, "READ through an open that set LastAccessTime "
+              "-> 0x%08x", st);
+        ct_basic(c, a.file_id, basic);
+        CHECK(g64(basic, 8) == CT_OLD, "a read keeps the LastAccessTime the "
+              "open set");
+        CHECK(g64(basic, 24) == t1, "  ... and does not move ChangeTime");
+        smb2_close(c, a.file_id);
+    }
+
+    /* O: neither does a close, including the close of an open that truncated
+     * the file, which gives the clusters past the new end back. */
+    if (ct_open(c, "ct_o.bin", &a)) {
+        for (int i = 0; i < 32; i++) {
+            smb2_write(c, a.file_id, (uint64_t) i * sizeof(payload), payload,
+                       sizeof(payload), &count);
+        }
+        st = smb2_set_eof(c, a.file_id, 100);
+        CHECK(st == ST_SUCCESS, "SET EndOfFile 100 on an 8192-byte file -> "
+              "0x%08x", st);
+        t1 = ct_query(c, a.file_id);
+        usleep(2000);
+        smb2_close(c, a.file_id);
+        st = smb2_create(c, "ct_o.bin", MBT_FILE_OPEN, MBT_FILE_READ_ACCESS,
+                         MBT_FILE_SHARE_RWD, NULL, &a);
+        CHECK(st == ST_SUCCESS, "setup: reopen ct_o.bin -> 0x%08x", st);
+        if (st == ST_SUCCESS) {
+            CHECK(ct_query(c, a.file_id) == t1, "closing an open that "
+                  "truncated the file does not move ChangeTime");
+            smb2_close(c, a.file_id);
+        }
+    }
+} /* probe_change_time */
+
 /* ---- named streams ------------------------------------------------------
  *
  * FILE_STREAM_INFORMATION (MS-FSCC 2.4.40) enumerates a file's data streams as
@@ -3092,6 +3463,7 @@ main(
     probe_agreement(c);
     probe_compressed_size(c);
     probe_set_info(c);
+    probe_change_time(c);
     probe_ntfs_semantics(c);
     probe_rename_dst_parent_share(c);
     probe_ea(c);

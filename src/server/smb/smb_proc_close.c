@@ -890,13 +890,18 @@ chimera_smb_close(struct chimera_smb_request *request)
     }
 
     /* A handle that truncated the file kept its old clusters reserved; give
-     * them back now, before any post-query reads the allocation. */
+     * them back now, before any post-query reads the allocation.  The
+     * truncation was the change; the close is none, so the ChangeTime goes
+     * along as "preserve": the backend stamps it for a setattr that does not
+     * carry it. */
     if ((request->close.open_file->flags & CHIMERA_SMB_OPEN_FILE_TRUNCATED) &&
         request->close.open_file->handle) {
-        request->close.open_file->flags        &= ~CHIMERA_SMB_OPEN_FILE_TRUNCATED;
-        request->close.trim_attrs.va_req_mask   = CHIMERA_VFS_ATTR_ALLOC_SIZE;
-        request->close.trim_attrs.va_set_mask   = CHIMERA_VFS_ATTR_ALLOC_SIZE;
-        request->close.trim_attrs.va_alloc_size = 0;
+        request->close.open_file->flags           &= ~CHIMERA_SMB_OPEN_FILE_TRUNCATED;
+        request->close.trim_attrs.va_req_mask      = CHIMERA_VFS_ATTR_ALLOC_SIZE | CHIMERA_VFS_ATTR_CTIME;
+        request->close.trim_attrs.va_set_mask      = CHIMERA_VFS_ATTR_ALLOC_SIZE | CHIMERA_VFS_ATTR_CTIME;
+        request->close.trim_attrs.va_alloc_size    = 0;
+        request->close.trim_attrs.va_ctime.tv_sec  = 0;
+        request->close.trim_attrs.va_ctime.tv_nsec = CHIMERA_VFS_TIME_OMIT;
         chimera_vfs_setattr(thread->vfs_thread,
                             &request->session_handle->session->cred,
                             request->close.open_file->handle,
