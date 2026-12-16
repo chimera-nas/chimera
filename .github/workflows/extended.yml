@@ -824,7 +824,8 @@ jobs:
                 smbtorture) SEL="-L ^smbtorture$" ;;
                 wpts)       SEL="-L ^wpts$" ;;
                 pjd)        SEL="-L ^pjdfstest$" ;;
-                # pjd tests carry both labels; keep them in one shard only.
+                # pjd tests are labelled pjdfstest and not posix; the -LE keeps
+                # it that way if one ever carries both.
                 posix)      SEL="-L ^posix$ -LE ^pjdfstest$" ;;
                 s3)         SEL="-L ^s3$" ;;
                 # The pnfs MBT batches carry `quint` too, and the KVM pnfs

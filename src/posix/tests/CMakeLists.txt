@@ -1588,8 +1588,11 @@ macro(add_pjd_nfs_test path backend)
     endif()
 endmacro()
 
-# Backends the pjd suite is green on are registered here.  memfs and cairn pass
-# 134/134; diskfs/passthrough/NFS are widened by follow-up PRs as they green.
+# The ordinary PJD_TESTS are registered here on memfs and on every other direct
+# backend the build supports (cairn, diskfs over io_uring or libaio, linux,
+# io_uring), and on the NFSv3 and NFSv4 variants of each.  The specialized
+# PJD_GRANULAR_TESTS and PJD_LOCAL_TESTS lists below have their own backend
+# gates.
 set(_pjd_test_names "")
 foreach(t ${PJD_TESTS})
     add_pjd_testprog(${t})
@@ -1696,9 +1699,11 @@ endforeach()
 # Additionally tag each test with the VFS backend encoded in its name so an
 # entire backend can be run across every suite via e.g. `ctest -L linux`.  The
 # backend list is checked longest-name-first so diskfs_io_uring wins over the
-# io_uring substring; the boundary "($|_)" keeps the match to a whole token and
-# still catches a trailing "_myuser".  Tests with no backend in their name keep
-# only the suite label.
+# io_uring substring.  The backend must be a whole token: preceded by "_" or "/"
+# (the NFS pjd tests are named nfs3_<backend>, the direct ones <path>/<backend>)
+# or the start of the name, and followed by "_" or the end, which still catches
+# a trailing "_myuser".  Tests with no backend in their name keep only the suite
+# label.
 get_property(_posix_tests DIRECTORY PROPERTY TESTS)
 if(_posix_tests)
     foreach(_t IN LISTS _posix_tests)
@@ -1708,7 +1713,7 @@ if(_posix_tests)
             set_property(TEST ${_t} APPEND PROPERTY LABELS posix)
         endif()
         foreach(_be diskfs_io_uring diskfs_aio io_uring memfs linux cairn)
-            if(_t MATCHES "_${_be}($|_)")
+            if(_t MATCHES "(^|[_/])${_be}($|_)")
                 set_property(TEST ${_t} APPEND PROPERTY LABELS ${_be})
                 break()
             endif()
