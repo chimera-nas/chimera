@@ -15,6 +15,11 @@
  * one actor, disarms, and checks the status.  Controls run with the shim
  * disarmed and show what the correct answer is.  The VFS runs with its attr
  * and name caches disabled so every operation reaches the shim.
+ *
+ * The replacing-rename cells use the same shim to model a backend whose
+ * lookup of an existing destination succeeds without a file handle: the
+ * rename must be refused, since the replaced object's delete authorization
+ * cannot be evaluated.
  */
 
 #include <stdio.h>
@@ -249,12 +254,13 @@ mkdir_cb(
 /* Create `name` in `dir` as `cred` (root), owned by 1000:1000 with `mode`;
  * its fh is left in ctx->fh.  Always runs with the shim disarmed. */
 static void
-make_file(
+make_file_uid(
     struct test_ctx                *ctx,
     const struct chimera_vfs_cred  *cred,
     struct chimera_vfs_open_handle *dir,
     const char                     *name,
-    uint32_t                        mode)
+    uint32_t                        mode,
+    uint32_t                        uid)
 {
     struct chimera_vfs_attrs sattr;
 
@@ -262,8 +268,8 @@ make_file(
     sattr.va_set_mask = CHIMERA_VFS_ATTR_MODE | CHIMERA_VFS_ATTR_UID |
         CHIMERA_VFS_ATTR_GID;
     sattr.va_mode = mode;
-    sattr.va_uid  = 1000;
-    sattr.va_gid  = 1000;
+    sattr.va_uid  = uid;
+    sattr.va_gid  = uid;
 
     chimera_vfs_open_at(ctx->vfs_thread, cred, dir, name, strlen(name),
                         CHIMERA_VFS_OPEN_CREATE, &sattr, CHIMERA_VFS_ATTR_FH,
@@ -271,7 +277,71 @@ make_file(
     wait_done(ctx);
     assert(ctx->status == CHIMERA_VFS_OK);
     chimera_vfs_release(ctx->vfs_thread, ctx->handle);
+} /* make_file_uid */
+
+static void
+make_file(
+    struct test_ctx                *ctx,
+    const struct chimera_vfs_cred  *cred,
+    struct chimera_vfs_open_handle *dir,
+    const char                     *name,
+    uint32_t                        mode)
+{
+    make_file_uid(ctx, cred, dir, name, mode, 1000);
 } /* make_file */
+
+static void
+rename_cb(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *fromdir_pre_attr,
+    struct chimera_vfs_attrs *fromdir_post_attr,
+    struct chimera_vfs_attrs *todir_pre_attr,
+    struct chimera_vfs_attrs *todir_post_attr,
+    void                     *private_data)
+{
+    struct test_ctx *ctx = private_data;
+
+    ctx->status = error_code;
+    ctx->done   = 1;
+} /* rename_cb */
+
+/* Rename `name` to `new_name` within the directory `dir_fh`, by name with no
+ * caller-supplied destination handle, as `cred`; return the status. */
+static enum chimera_vfs_error
+rename_as(
+    struct test_ctx               *ctx,
+    const struct chimera_vfs_cred *cred,
+    const uint8_t                 *dir_fh,
+    uint32_t                       dir_fh_len,
+    const char                    *name,
+    const char                    *new_name)
+{
+    chimera_vfs_rename_at(ctx->vfs_thread, cred, dir_fh, dir_fh_len,
+                          name, strlen(name), dir_fh, dir_fh_len,
+                          new_name, strlen(new_name),
+                          NULL, 0, 0, 0, 0, NULL, NULL, rename_cb, ctx);
+    wait_done(ctx);
+    return ctx->status;
+} /* rename_as */
+
+/* Look `name` up in `dir_fh` as root with the shim disarmed; the handle lands
+ * in ctx->fh.  Returns the status. */
+static enum chimera_vfs_error
+lookup_name(
+    struct test_ctx *ctx,
+    const uint8_t   *dir_fh,
+    uint32_t         dir_fh_len,
+    const char      *name)
+{
+    struct chimera_vfs_cred root;
+
+    chimera_vfs_cred_init_unix(&root, 0, 0, 0, NULL);
+    chimera_vfs_lookup(ctx->vfs_thread, &root, dir_fh, dir_fh_len,
+                       name, strlen(name), CHIMERA_VFS_ATTR_FH, 0,
+                       lookup_cb, ctx);
+    wait_done(ctx);
+    return ctx->status;
+} /* lookup_name */
 
 /* open_at `name` in `dir` as `cred` with `flags`; return the status. */
 static enum chimera_vfs_error
@@ -647,6 +717,124 @@ main(
 
         assert(failures == 0);
         TEST_PASS("read: the per-op gate denies on a short GETATTR reply");
+    }
+
+    /*
+     * Replacing rename: the destination exists but a backend lookup of it
+     * replies OK without a file handle.  The replaced object's delete
+     * authorization cannot be evaluated, so the rename is refused rather than
+     * authorized on the directory checks alone.  Controls: the same rename
+     * with the shim disarmed succeeds, a missing destination replaces nothing
+     * and succeeds even with the shim armed, and in a sticky directory a
+     * non-owner is refused when the handle does resolve.
+     */
+    {
+        uint8_t                         rdir_fh[CHIMERA_VFS_FH_SIZE];
+        uint32_t                        rdir_len;
+        uint8_t                         dst_fh[CHIMERA_VFS_FH_SIZE];
+        uint32_t                        dst_len;
+        uint8_t                         src_fh[CHIMERA_VFS_FH_SIZE];
+        uint32_t                        src_len;
+        struct chimera_vfs_open_handle *rdir;
+
+        memset(&sattr, 0, sizeof(sattr));
+        sattr.va_set_mask = CHIMERA_VFS_ATTR_MODE;
+        sattr.va_mode     = 0777;
+        chimera_vfs_mkdir_at(ctx.vfs_thread, &creds[ACTOR_ROOT], dir, "ren", 3,
+                             &sattr, CHIMERA_VFS_ATTR_FH, 0, 0, mkdir_cb, &ctx);
+        wait_done(&ctx);
+        assert(ctx.status == CHIMERA_VFS_OK);
+        memcpy(rdir_fh, ctx.fh, ctx.fh_len);
+        rdir_len = ctx.fh_len;
+
+        chimera_vfs_open_fh(ctx.vfs_thread, &creds[ACTOR_ROOT], rdir_fh, rdir_len,
+                            CHIMERA_VFS_OPEN_INFERRED, openfh_cb, &ctx);
+        wait_done(&ctx);
+        assert(ctx.status == CHIMERA_VFS_OK);
+        rdir = ctx.handle;
+
+        /* Control: handle resolves, replacement succeeds, the source's inode
+         * now answers to the destination name. */
+        make_file(&ctx, &creds[ACTOR_ROOT], rdir, "a_src", 0644);
+        memcpy(src_fh, ctx.fh, ctx.fh_len);
+        src_len = ctx.fh_len;
+        make_file(&ctx, &creds[ACTOR_ROOT], rdir, "a_dst", 0644);
+        st = rename_as(&ctx, &creds[ACTOR_OTHER], rdir_fh, rdir_len, "a_src", "a_dst");
+        if (st != CHIMERA_VFS_OK) {
+            fprintf(stderr, "  FAIL: rename replace, handle resolves: got %d, want OK\n", st);
+            failures++;
+        }
+        assert(lookup_name(&ctx, rdir_fh, rdir_len, "a_dst") == CHIMERA_VFS_OK);
+        assert(ctx.fh_len == src_len && memcmp(ctx.fh, src_fh, src_len) == 0);
+        assert(lookup_name(&ctx, rdir_fh, rdir_len, "a_src") == CHIMERA_VFS_ENOENT);
+
+        /* Armed: the destination's lookup carries no handle -> refused, and
+         * neither name is disturbed. */
+        make_file(&ctx, &creds[ACTOR_ROOT], rdir, "b_src", 0644);
+        memcpy(src_fh, ctx.fh, ctx.fh_len);
+        src_len = ctx.fh_len;
+        make_file(&ctx, &creds[ACTOR_ROOT], rdir, "b_dst", 0644);
+        memcpy(dst_fh, ctx.fh, ctx.fh_len);
+        dst_len = ctx.fh_len;
+        strip_set(CHIMERA_VFS_OP_LOOKUP_AT, CHIMERA_VFS_ATTR_FH);
+        st = rename_as(&ctx, &creds[ACTOR_OTHER], rdir_fh, rdir_len, "b_src", "b_dst");
+        strip_set(0, 0);
+        if (st != CHIMERA_VFS_EACCES) {
+            fprintf(stderr, "  FAIL: rename replace, no handle: got %d, want EACCES\n", st);
+            failures++;
+        }
+        assert(lookup_name(&ctx, rdir_fh, rdir_len, "b_dst") == CHIMERA_VFS_OK);
+        assert(ctx.fh_len == dst_len && memcmp(ctx.fh, dst_fh, dst_len) == 0);
+        assert(lookup_name(&ctx, rdir_fh, rdir_len, "b_src") == CHIMERA_VFS_OK);
+        assert(ctx.fh_len == src_len && memcmp(ctx.fh, src_fh, src_len) == 0);
+
+        /* Armed, but nothing at the destination: nothing is replaced. */
+        make_file(&ctx, &creds[ACTOR_ROOT], rdir, "c_src", 0644);
+        strip_set(CHIMERA_VFS_OP_LOOKUP_AT, CHIMERA_VFS_ATTR_FH);
+        st = rename_as(&ctx, &creds[ACTOR_OTHER], rdir_fh, rdir_len, "c_src", "c_dst");
+        strip_set(0, 0);
+        if (st != CHIMERA_VFS_OK) {
+            fprintf(stderr, "  FAIL: rename to a missing name, shim armed: got %d, want OK\n", st);
+            failures++;
+        }
+
+        chimera_vfs_release(ctx.vfs_thread, rdir);
+
+        /* Sticky directory, handle resolves: a non-owner may not replace a
+         * file it does not own (source is its own, destination is not). */
+        memset(&sattr, 0, sizeof(sattr));
+        sattr.va_set_mask = CHIMERA_VFS_ATTR_MODE;
+        sattr.va_mode     = 01777;
+        chimera_vfs_mkdir_at(ctx.vfs_thread, &creds[ACTOR_ROOT], dir, "sticky", 6,
+                             &sattr, CHIMERA_VFS_ATTR_FH, 0, 0, mkdir_cb, &ctx);
+        wait_done(&ctx);
+        assert(ctx.status == CHIMERA_VFS_OK);
+        memcpy(rdir_fh, ctx.fh, ctx.fh_len);
+        rdir_len = ctx.fh_len;
+        chimera_vfs_open_fh(ctx.vfs_thread, &creds[ACTOR_ROOT], rdir_fh, rdir_len,
+                            CHIMERA_VFS_OPEN_INFERRED, openfh_cb, &ctx);
+        wait_done(&ctx);
+        assert(ctx.status == CHIMERA_VFS_OK);
+        rdir = ctx.handle;
+        make_file_uid(&ctx, &creds[ACTOR_ROOT], rdir, "s_src", 0644, 2000);
+        memcpy(src_fh, ctx.fh, ctx.fh_len);
+        src_len = ctx.fh_len;
+        make_file_uid(&ctx, &creds[ACTOR_ROOT], rdir, "s_dst", 0644, 1000);
+        memcpy(dst_fh, ctx.fh, ctx.fh_len);
+        dst_len = ctx.fh_len;
+        st      = rename_as(&ctx, &creds[ACTOR_OTHER], rdir_fh, rdir_len, "s_src", "s_dst");
+        if (st != CHIMERA_VFS_EACCES) {
+            fprintf(stderr, "  FAIL: sticky non-owner replace: got %d, want EACCES\n", st);
+            failures++;
+        }
+        assert(lookup_name(&ctx, rdir_fh, rdir_len, "s_dst") == CHIMERA_VFS_OK);
+        assert(ctx.fh_len == dst_len && memcmp(ctx.fh, dst_fh, dst_len) == 0);
+        assert(lookup_name(&ctx, rdir_fh, rdir_len, "s_src") == CHIMERA_VFS_OK);
+        assert(ctx.fh_len == src_len && memcmp(ctx.fh, src_fh, src_len) == 0);
+        chimera_vfs_release(ctx.vfs_thread, rdir);
+
+        assert(failures == 0);
+        TEST_PASS("rename: a replace whose destination has no handle is refused");
     }
 
     chimera_vfs_release(ctx.vfs_thread, dir);

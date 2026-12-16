@@ -517,8 +517,9 @@ chimera_vfs_rename_at_gate_dispatch(struct chimera_vfs_rename_at_gate *gate)
  * did not enforce it, so a host passthrough and an in-engine backend gave
  * different answers for the same corpus.
  *
- * Skipped when the source FH never resolved -- the same best-effort fallback
- * the sticky checks above take, for the callers that do not resolve the name.
+ * Skipped when the source FH never resolved -- the source-side sticky check
+ * takes the same best-effort fallback, for the callers that do not resolve the
+ * name.  (A destination that exists but cannot be resolved is refused.)
  */
 static void
 chimera_vfs_rename_at_gate_dotdot_done(
@@ -567,7 +568,8 @@ chimera_vfs_rename_at_gate_target(
 
 /* Destination name resolved -> if it names an existing object, authorize its
  * replacement (delete_allowed on the destination directory, which applies the
- * sticky-bit owner rule); a missing name replaces nothing. */
+ * sticky-bit owner rule); a missing name replaces nothing.  An existing object
+ * whose handle cannot be resolved is refused, as is any other lookup error. */
 static void
 chimera_vfs_rename_at_gate_dst_lookup(
     enum chimera_vfs_error    status,
@@ -599,9 +601,10 @@ chimera_vfs_rename_at_gate_dst_lookup(
         return;
     }
 
-    /* Existing object but no FH resolved: the sticky owner check needs the
-     * object's attrs, so fall back to permitting the replace (best effort). */
-    chimera_vfs_rename_at_gate_dotdot(gate);
+    /* Existing object but no usable FH: delete_allowed cannot be evaluated
+     * against the object being replaced (the sticky owner rule needs its
+     * attrs), so refuse rather than authorize on the directory checks alone. */
+    chimera_vfs_rename_at_gate_fail(gate, CHIMERA_VFS_EACCES);
 } /* chimera_vfs_rename_at_gate_dst_lookup */
 
 /* Step 2 complete: destination ADD authorized -> check replaced target. */
