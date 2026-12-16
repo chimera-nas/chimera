@@ -39,8 +39,8 @@ chimera_nfs4_reclaim_complete_persisted(
      * for as long as the store is failing. */
     if (!ok) {
         chimera_nfs_error("RECLAIM_COMPLETE: could not record it on the session "
-                          "record of clientid %lx; marking it complete here only",
-                          (unsigned long) req->session->nfs4_session_clientid);
+                          "record of clientid 0x%016llx; marking it complete here only",
+                          (unsigned long long) req->session->nfs4_session_clientid);
     }
     res->rcr_status = chimera_nfs4_reclaim_complete_mark(req->thread, req);
     chimera_nfs4_compound_complete(req, res->rcr_status);

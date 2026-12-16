@@ -122,9 +122,9 @@ _nfs4_dump_compound(
                 break;
 
             case OP_DELEGPURGE:
-                chimera_nfs_debug("NFS4 Request %p: %02d/%02d DelegPurge clientid=%llu",
+                chimera_nfs_debug("NFS4 Request %p: %02d/%02d DelegPurge clientid=0x%016llx",
                                   req, i + 1, args->num_argarray,
-                                  args->argarray[i].opdelegpurge.clientid);
+                                  (unsigned long long) args->argarray[i].opdelegpurge.clientid);
                 break;
 
             case OP_DELEGRETURN:

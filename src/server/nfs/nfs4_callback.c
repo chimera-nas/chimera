@@ -103,8 +103,8 @@ nfs4_cb_null_complete(
     } else {
         atomic_store_explicit(&client->cb_path.cb_state, NFS4_CB_DOWN,
                               memory_order_release);
-        chimera_nfs_error("NFS4 callback path probe failed (status %d) for client %lu",
-                          status, client->client_id);
+        chimera_nfs_error("NFS4 callback path probe failed (status %d) for client 0x%016llx",
+                          status, (unsigned long long) client->client_id);
     }
 
     /* Resume any OPENs that parked while the probe was in flight.  Runs on
@@ -262,8 +262,8 @@ nfs4_cb_channel_open(
         struct evpl_endpoint *ep;
 
         if (nfs4_cb_parse_uaddr(cb->cb_addr, host, sizeof(host), &port) != 0) {
-            chimera_nfs_error("NFS4 callback: bad uaddr '%s' for client %lu",
-                              cb->cb_addr, client->client_id);
+            chimera_nfs_error("NFS4 callback: bad uaddr '%s' for client 0x%016llx",
+                              cb->cb_addr, (unsigned long long) client->client_id);
             atomic_store_explicit(&cb->cb_state, NFS4_CB_DOWN,
                                   memory_order_release);
             free(chan);
@@ -441,7 +441,7 @@ nfs4_cb_backchannel_lost(struct nfs4_session *session)
     }
     atomic_store_explicit(&u->cb_path.cb_state, NFS4_CB_DOWN,
                           memory_order_release);
-    chimera_nfs_info("NFS4 callback: client %llx lost its backchannel "
+    chimera_nfs_info("NFS4 callback: client 0x%016llx lost its backchannel "
                      "connection; callback path down until it binds another",
                      (unsigned long long) u->client_id);
 } /* nfs4_cb_backchannel_lost */
