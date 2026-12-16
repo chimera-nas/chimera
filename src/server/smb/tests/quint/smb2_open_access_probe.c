@@ -2910,6 +2910,214 @@ probe_delete_access(
           "(0x%08x)", st);
 } /* probe_delete_access */
 
+/* FileLinkInformation through an open handle (FILE_LINK_INFORMATION_TYPE_2,
+ * MS-FSCC 2.4.28.2), without ReplaceIfExists. */
+static uint32_t
+oa_link(
+    struct smb2_conn *c,
+    const uint8_t     fid[16],
+    const char       *new_name)
+{
+    uint8_t buf[20 + 512];
+    int     nlen = utf16le(new_name, buf + 20);
+
+    memset(buf, 0, 20);
+    p32(buf, 16, (uint32_t) nlen);
+    return smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_LINK_INFO_T, fid,
+                         buf, (uint32_t) (20 + nlen));
+} /* oa_link */
+
+/* Open `name` for `access` and link it as `new_name`. */
+static uint32_t
+oa_open_link(
+    struct smb2_conn *c,
+    const char       *name,
+    uint32_t          access,
+    const char       *new_name)
+{
+    struct smb2_create_out o;
+    uint32_t               st;
+
+    st = oa_open(c, name, MBT_FILE_OPEN, access, 0, 0, NULL, &o);
+    CHECK(st == ST_SUCCESS, "  OPEN %s 0x%08x -> 0x%08x", name, access, st);
+    if (st != ST_SUCCESS) {
+        return st;
+    }
+    st = oa_link(c, o.file_id, new_name);
+    smb2_close(c, o.file_id);
+    return st;
+} /* oa_open_link */
+
+/* Replace the DACL of `name` with one Everyone entry of `mask`. */
+static void
+oa_set_dacl(
+    struct smb2_conn *c,
+    const char       *name,
+    uint32_t          mask)
+{
+    struct smb2_sd_ace     ace[1];
+    struct smb2_create_out o;
+    uint8_t                sd[256];
+    uint32_t               st;
+    int                    len;
+
+    memset(ace, 0, sizeof(ace));
+    ace[0].access_mask = mask;
+    snprintf(ace[0].sid, sizeof(ace[0].sid), "S-1-1-0");
+    len = smb2_sd_build(sd, sizeof(sd), NULL, NULL, ace, 1);
+
+    st = oa_open(c, name, MBT_FILE_OPEN, OA_WRITE_DAC, 0, 0, NULL, &o);
+    if (len > 0 && st == ST_SUCCESS) {
+        st = smb2_set_info_addl(c, SMB2_INFO_SECURITY_T, 0, o.file_id,
+                                OA_DACL_SECURITY_INFO, sd, (uint32_t) len);
+        smb2_close(c, o.file_id);
+    }
+    CHECK(len > 0 && st == ST_SUCCESS,
+          "setup: SET DACL of %s, Everyone 0x%08x -> 0x%08x", name, mask, st);
+} /* oa_set_dacl */
+
+/* A hard link to a file is made by a caller that holds FILE_WRITE_ATTRIBUTES
+ * on it: the handle was granted the right, or the file's descriptor grants it
+ * when the link is made.  MS-FSA 2.1.5.15.7 asks for no right on the file;
+ * this is what NTFS does (Windows Server 2025).  The order of the answers is
+ * NTFS's too: a missing destination directory and a source that is a directory
+ * or a stream come before the right, a name that is taken after it.  A second
+ * user owns the files; this connection's anonymous user links them into a
+ * directory that grants everything. */
+static void
+probe_link_access(
+    struct smb2_env  *env,
+    struct smb2_conn *c,
+    const char       *dir)
+{
+    static const struct {
+        const char *name, *link, *what;
+        uint32_t    mask, access, want;
+    } cases[] = {
+        { "lo\\a",  "ln\\a",  "nothing else",
+          MBT_FILE_READ_ATTRIBUTES,
+          MBT_FILE_READ_ATTRIBUTES, ST_ACCESS_DENIED },
+        { "lo\\r",  "ln\\r",  "read",
+          MBT_FILE_READ_ACCESS,
+          MBT_FILE_READ_ATTRIBUTES, ST_ACCESS_DENIED },
+        { "lo\\m",  "ln\\m",  "read, asking MAXIMUM_ALLOWED",
+          MBT_FILE_READ_ACCESS,
+          MBT_MAXIMUM_ALLOWED, ST_ACCESS_DENIED },
+        { "lo\\w",  "ln\\w",  "read and FILE_WRITE_DATA",
+          MBT_FILE_READ_ACCESS | OA_FILE_WRITE_DATA,
+          MBT_FILE_READ_ATTRIBUTES, ST_ACCESS_DENIED },
+        { "lo\\wa", "ln\\wa", "FILE_WRITE_ATTRIBUTES",
+          MBT_FILE_READ_ATTRIBUTES | OA_FILE_WRITE_ATTRIBUTES,
+          MBT_FILE_READ_ATTRIBUTES, ST_SUCCESS },
+        { "lo\\rw", "ln\\rw", "read and write",
+          OA_READ_WRITE,
+          MBT_FILE_READ_DATA, ST_SUCCESS },
+    };
+    struct smb2_conn      *other;
+    struct smb2_create_out o;
+    uint32_t               st, found;
+
+    printf("# link_access\n");
+    if (dir && dir[0]) {
+#ifndef _WIN32
+        char path[1024];
+
+        /* The owner of an object that has only a mode may change its
+         * attributes whatever the mode, and so may link it. */
+        st = oa_open_status(c, "lm", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS, 0);
+        CHECK(st == ST_SUCCESS, "setup: CREATE lm -> 0x%08x", st);
+        snprintf(path, sizeof(path), "%s/lm", dir);
+        CHECK(chmod(path, 0444) == 0, "setup: chmod 0444 lm");
+        st = oa_open_link(c, "lm", MBT_FILE_READ_ATTRIBUTES, "ll");
+        CHECK(st == ST_SUCCESS, "LINK of the caller's own 0444 file -> 0x%08x",
+              st);
+#endif /* ifndef _WIN32 */
+        return;
+    }
+    other = oa_other_conn(env);
+    if (!other ||
+        !oa_make_with_dacl(c, "lo", MBT_FILE_DIRECTORY_FILE, MBT_FILE_ALL_ACCESS) ||
+        !oa_make_with_dacl(c, "ln", MBT_FILE_DIRECTORY_FILE, MBT_FILE_ALL_ACCESS)) {
+        return;
+    }
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (!oa_make_with_dacl(other, cases[i].name, MBT_FILE_NON_DIRECTORY_FILE,
+                               cases[i].mask)) {
+            continue;
+        }
+        st = oa_open_link(c, cases[i].name, cases[i].access, cases[i].link);
+        CHECK(st == cases[i].want, "LINK of a file that grants the caller %s "
+              "-> 0x%08x, want 0x%08x", cases[i].what, st, cases[i].want);
+        found = oa_open_status(c, cases[i].link, MBT_FILE_OPEN,
+                               MBT_FILE_READ_ATTRIBUTES, 0);
+        CHECK(found == (cases[i].want == ST_SUCCESS ? ST_SUCCESS :
+                        ST_OBJECT_NAME_NOT_FOUND),
+              "  OPEN %s -> 0x%08x", cases[i].link, found);
+    }
+
+    /* The owner holds no FILE_WRITE_ATTRIBUTES that its descriptor leaves
+     * out. */
+    st = oa_open_link(other, "lo\\a", MBT_FILE_READ_ATTRIBUTES, "ln\\own");
+    CHECK(st == ST_ACCESS_DENIED, "LINK by the owner of a file that grants "
+          "FILE_READ_ATTRIBUTES alone -> ACCESS_DENIED (0x%08x)", st);
+
+    /* The right is judged when the link is made, unless the handle holds it. */
+    if (oa_make_with_dacl(other, "lo\\t", MBT_FILE_NON_DIRECTORY_FILE,
+                          MBT_FILE_READ_ATTRIBUTES | OA_FILE_WRITE_ATTRIBUTES)) {
+        struct smb2_create_out h;
+
+        st = oa_open(c, "lo\\t", MBT_FILE_OPEN, MBT_FILE_READ_ATTRIBUTES, 0, 0,
+                     NULL, &o);
+        CHECK(st == ST_SUCCESS, "OPEN lo\\t READ_ATTRIBUTES -> 0x%08x", st);
+        st = oa_open(c, "lo\\t", MBT_FILE_OPEN,
+                     MBT_FILE_READ_ATTRIBUTES | OA_FILE_WRITE_ATTRIBUTES, 0, 0,
+                     NULL, &h);
+        CHECK(st == ST_SUCCESS, "OPEN lo\\t WRITE_ATTRIBUTES -> 0x%08x", st);
+        oa_set_dacl(other, "lo\\t", MBT_FILE_READ_ATTRIBUTES);
+        st = oa_link(c, o.file_id, "ln\\t1");
+        CHECK(st == ST_ACCESS_DENIED, "  LINK once the descriptor no longer "
+              "grants the right -> ACCESS_DENIED (0x%08x)", st);
+        st = oa_link(c, h.file_id, "ln\\t2");
+        CHECK(st == ST_SUCCESS, "  LINK by the handle that was granted it -> "
+              "0x%08x", st);
+        oa_set_dacl(other, "lo\\t", MBT_FILE_READ_ATTRIBUTES |
+                    OA_FILE_WRITE_ATTRIBUTES);
+        st = oa_link(c, o.file_id, "ln\\t3");
+        CHECK(st == ST_SUCCESS, "  LINK once the descriptor grants it again -> "
+              "0x%08x", st);
+        smb2_close(c, h.file_id);
+        smb2_close(c, o.file_id);
+    }
+
+    /* What is answered first. */
+    st = oa_open_link(c, "lo\\a", MBT_FILE_READ_ATTRIBUTES, "ln\\wa");
+    CHECK(st == ST_ACCESS_DENIED, "LINK without the right to a name that is "
+          "taken -> ACCESS_DENIED (0x%08x)", st);
+    st = oa_open_link(c, "lo\\wa", MBT_FILE_READ_ATTRIBUTES, "ln\\rw");
+    CHECK(st == ST_OBJECT_NAME_COLLISION, "LINK with the right to a name that "
+          "is taken -> OBJECT_NAME_COLLISION (0x%08x)", st);
+    st = oa_open_link(c, "lo\\a", MBT_FILE_READ_ATTRIBUTES, "none\\a");
+    CHECK(st == ST_OBJECT_PATH_NOT_FOUND, "LINK without the right into a "
+          "missing directory -> OBJECT_PATH_NOT_FOUND (0x%08x)", st);
+    if (oa_make_with_dacl(other, "lo\\d", MBT_FILE_DIRECTORY_FILE,
+                          MBT_FILE_READ_ACCESS)) {
+        st = oa_open_link(c, "lo\\d", MBT_FILE_READ_ATTRIBUTES, "ln\\d");
+        CHECK(st == OA_ST_FILE_IS_A_DIRECTORY, "LINK of a directory, without "
+              "the right -> FILE_IS_A_DIRECTORY (0x%08x)", st);
+    }
+
+    /* A named stream has no name of its own to add (MS-FSA 2.1.5.15.7),
+     * whatever its file grants. */
+    st = oa_open_status(c, "lo\\rw:s", MBT_FILE_CREATE, OA_FILE_WRITE_DATA, 0);
+    CHECK(st == ST_SUCCESS, "setup: CREATE stream lo\\rw:s -> 0x%08x", st);
+    st = oa_open_link(c, "lo\\rw:s", OA_READ_WRITE, "ln\\s");
+    CHECK(st == ST_INVALID_PARAMETER, "LINK of a named stream -> "
+          "INVALID_PARAMETER (0x%08x)", st);
+    found = oa_open_status(c, "ln\\s", MBT_FILE_OPEN, MBT_FILE_READ_ATTRIBUTES, 0);
+    CHECK(found == ST_OBJECT_NAME_NOT_FOUND, "  OPEN ln\\s -> 0x%08x", found);
+} /* probe_link_access */
+
 int
 main(
     int   argc,
@@ -2979,6 +3187,7 @@ main(
     probe_exta_existing_open(&env, c, pt_dir);
     probe_stream_create_access(&env, c, pt_dir);
     probe_delete_access(&env, c, pt_dir);
+    probe_link_access(&env, c, pt_dir);
 
     smb2_env_stop(&env);
 

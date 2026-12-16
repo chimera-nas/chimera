@@ -141,6 +141,69 @@ chimera_smb_set_info_link_callback(
                                  chimera_smb_set_info_error_status(error_code));
 } /* chimera_smb_set_info_link_callback */
 
+/* The destination directory is open and the caller may link the file. */
+static void
+chimera_smb_set_info_link_dispatch(struct chimera_smb_request *request)
+{
+    struct chimera_smb_open_file   *open_file   = request->set_info.open_file;
+    struct chimera_smb_rename_info *rename_info = &request->set_info.rename_info;
+    struct chimera_vfs_open_handle *oh          = rename_info->new_parent_len ?
+        rename_info->new_parent_handle : request->set_info.parent_handle;
+
+    chimera_vfs_link_at(
+        request->compound->thread->vfs_thread,
+        &request->session_handle->session->cred,
+        open_file->handle->fh,
+        open_file->handle->fh_len,
+        oh->fh,
+        oh->fh_len,
+        rename_info->new_name,
+        rename_info->new_name_len,
+        rename_info->replace_if_exist,
+        0,
+        0,
+        0,
+        /* SMB rename via link: self-exempt the directory lease named by the
+         * operating open's ParentLeaseKey (dirlease.rename correct-parent case). */
+        open_file->parent_lease_key,
+        /* ...and self-exempt the linker's own file lease from the source recall. */
+        open_file->handle,
+        chimera_smb_set_info_link_callback,
+        request);
+} /* chimera_smb_set_info_link_dispatch */
+
+/* The file's attributes are read: judge whether the caller may link it. */
+static void
+chimera_smb_set_info_link_getattr_callback(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *attr,
+    void                     *private_data)
+{
+    struct chimera_smb_request    *request   = private_data;
+    struct chimera_smb_open_file  *open_file = request->set_info.open_file;
+    const struct chimera_vfs_cred *cred      = &request->session_handle->session->cred;
+
+    if (error_code == CHIMERA_VFS_OK && cred->uid != 0 &&
+        chimera_vfs_gate_attrs_missing(attr,
+                                       open_file->handle->vfs_module->capabilities)) {
+        error_code = CHIMERA_VFS_EIO;
+    }
+
+    if (error_code == CHIMERA_VFS_OK &&
+        !chimera_smb_access_check(attr, cred, SMB2_FILE_WRITE_ATTRIBUTES)) {
+        /* No directory can be linked, and that is answered first. */
+        error_code = (open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_DIRECTORY) ?
+            CHIMERA_VFS_EISDIR : CHIMERA_VFS_EACCES;
+    }
+
+    if (error_code != CHIMERA_VFS_OK) {
+        chimera_smb_set_info_link_callback(error_code, NULL, NULL, NULL, request);
+        return;
+    }
+
+    chimera_smb_set_info_link_dispatch(request);
+} /* chimera_smb_set_info_link_getattr_callback */
+
 static void
 chimera_smb_set_info_link_open_dir_callback(
     enum chimera_vfs_error          error_code,
@@ -163,25 +226,20 @@ chimera_smb_set_info_link_open_dir_callback(
         return;
     }
 
-    chimera_vfs_link_at(
+    /* Linking a file takes FILE_WRITE_ATTRIBUTES on it, as on NTFS: held by
+     * the handle, or granted by the file's descriptor as it is now.  MS-FSA
+     * 2.1.5.15.7 names no right on the file. */
+    if (open_file->granted_access & SMB2_FILE_WRITE_ATTRIBUTES) {
+        chimera_smb_set_info_link_dispatch(request);
+        return;
+    }
+
+    chimera_vfs_getattr(
         request->compound->thread->vfs_thread,
         &request->session_handle->session->cred,
-        open_file->handle->fh,
-        open_file->handle->fh_len,
-        oh->fh,
-        oh->fh_len,
-        rename_info->new_name,
-        rename_info->new_name_len,
-        rename_info->replace_if_exist,
-        0,
-        0,
-        0,
-        /* SMB rename via link: self-exempt the directory lease named by the
-         * operating open's ParentLeaseKey (dirlease.rename correct-parent case). */
-        open_file->parent_lease_key,
-        /* ...and self-exempt the linker's own file lease from the source recall. */
         open_file->handle,
-        chimera_smb_set_info_link_callback,
+        CHIMERA_VFS_ATTR_MASK_STAT | CHIMERA_VFS_ATTR_ACL,
+        chimera_smb_set_info_link_getattr_callback,
         request);
 } /* chimera_smb_set_info_link_open_dir_callback */
 
@@ -215,6 +273,13 @@ chimera_smb_set_info_link_process(struct chimera_smb_request *request)
     struct chimera_vfs_thread      *vfs_thread  = request->compound->thread->vfs_thread;
     struct chimera_smb_tree        *tree        = request->tree;
     struct chimera_smb_rename_info *rename_info = &request->set_info.rename_info;
+
+    /* A named stream has no directory entry to add (MS-FSA 2.1.5.15.7). */
+    if (request->set_info.open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_STREAM) {
+        chimera_smb_open_file_release(request, request->set_info.open_file);
+        chimera_smb_complete_request(request, SMB2_STATUS_INVALID_PARAMETER);
+        return;
+    }
 
     if (rename_info->new_parent_len) {
         chimera_vfs_lookup(
