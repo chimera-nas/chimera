@@ -894,6 +894,21 @@ void
 nfs4_compound_gate_thread_destroy(
     struct chimera_server_nfs_thread *thread);
 
+/* True if the WRITE's payload is the RFC 8166 Read chunk the rpc2 request still
+ * owns, rather than XDR clones the WRITE handler would have taken over (see the
+ * take_read_chunk call in chimera_nfs4_write).  Releasing those drops a
+ * reference the request frees again. */
+static inline bool
+nfs4_write_data_in_read_chunk(
+    const struct nfs_request *req,
+    const struct nfs_argop4  *ap)
+{
+    const struct evpl_rpc2_rdma_chunk *rc = req->encoding ?
+        req->encoding->read_chunk : NULL;
+
+    return rc && rc->niov && ap->opwrite.data.iov == rc->iov;
+} /* nfs4_write_data_in_read_chunk */
+
 static inline void
 chimera_nfs4_compound_complete(
     struct nfs_request *req,
@@ -912,11 +927,14 @@ chimera_nfs4_compound_complete(
          * +1 refcount that is normally dropped by chimera_nfs4_write_complete.
          * When a prior op fails and the compound is truncated, those
          * WRITE ops never dispatch and their clones would leak.  Release
-         * the unmarshalled iovecs of every WRITE past the failed op. */
+         * the unmarshalled iovecs of every WRITE past the failed op.  Over RDMA
+         * a WRITE's payload is the Read chunk the rpc2 request still owns and
+         * frees itself (see nfs4_write_data_in_read_chunk), so that one is left alone. */
         for (uint32_t i = req->index + 1; i < req->args_compound->num_argarray;
              i++) {
             struct nfs_argop4 *ap = &req->args_compound->argarray[i];
-            if (ap->argop == OP_WRITE && ap->opwrite.data.niov) {
+            if (ap->argop == OP_WRITE && ap->opwrite.data.niov &&
+                !nfs4_write_data_in_read_chunk(req, ap)) {
                 evpl_iovecs_release(thread->evpl,
                                     ap->opwrite.data.iov,
                                     ap->opwrite.data.niov);

@@ -184,7 +184,10 @@ nfs4_drc_persist_reply(
     struct nfs4_drc_kv_ctx *ctx;
     unsigned int            delay_ms;
 
-    if (!buf || len == 0 || len > session->replay_maxresp_cached) {
+    /* The record may be an over-limit reply kept on purpose (see
+     * NFS4_REPLAY_OVERSIZE_SLACK); a longer one never reaches here. */
+    if (!buf || len == 0 ||
+        len > session->replay_maxresp_cached + NFS4_REPLAY_OVERSIZE_SLACK) {
         if (done) {
             done(-1, private_data);
         }
@@ -966,8 +969,9 @@ nfs4_drc_repopulate_slot(
      * re-emit, or whose bytes cannot be allocated, keeps its seqid as
      * COMPLETED, so a retransmit gets NFS4ERR_RETRY_UNCACHED_REP and seqid+1
      * still advances. */
-    if (len == 0 || len > session->replay_maxresp_cached ||
-        len > NFS4_MAX_CACHED_RESPONSE_SIZE) {
+    if (len == 0 ||
+        len > session->replay_maxresp_cached + NFS4_REPLAY_OVERSIZE_SLACK ||
+        len > NFS4_MAX_CACHED_RESPONSE_SIZE + NFS4_REPLAY_OVERSIZE_SLACK) {
         chimera_nfs_error("NFS4.1 DRC: unreplayable hydrated reply slot=%u "
                           "seqid=%u len=%u kept uncached", slotid, seqid, len);
     } else {

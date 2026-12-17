@@ -214,6 +214,11 @@ chimera_nfs4_open_grant_delegation(
     if (!client) {
         return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
     }
+    /* The reply is being cached and has room for the OPEN without a delegation
+     * but not for one: answer with the reason, the OPEN still succeeds. */
+    if (req->reply_room >= 0 && req->reply_room < NFS4_OPEN_DELEG_EXTRA_BYTES) {
+        return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
+    }
     if (args->claim.claim != CLAIM_NULL && args->claim.claim != CLAIM_FH) {
         return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
     }
