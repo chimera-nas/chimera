@@ -19,12 +19,28 @@
  *   retransmit         a retransmit of n is answered with the original results
  *                      when cachethis was set, and with
  *                      NFS4ERR_RETRY_UNCACHED_REP after the SEQUENCE result
- *                      when it was clear.  Not asserted: the retransmit of a
- *                      reply larger than the session's cached-reply size.
- *                      RFC 8881 2.10.6.4 requires NFS4ERR_REP_TOO_BIG_TO_CACHE
- *                      on the operation that overflows, with that reply cached;
- *                      the server does not do that yet, and this probe is about
- *                      when a slot becomes final, not about that limit.
+ *                      when it was clear.  A reply too big to cache is cut
+ *                      at the operation that made it so, with
+ *                      NFS4ERR_REP_TOO_BIG_TO_CACHE, and that cut reply is the
+ *                      one cached and replayed; the largest reply that fits is
+ *                      cached whole.
+ *   cache_limit_no_side_effect_on_overflow
+ *                      an operation that changes state (CREATE, OPEN, WRITE) whose
+ *                      worst-case result would not fit is refused and does not run;
+ *                      with room it runs.
+ *   cache_limit_getfh_reserve
+ *                      a CREATE followed by GETFH is refused unrun when the
+ *                      reply has room for the CREATE but not for the GETFH.
+ *   cache_limit_backstop
+ *                      an executed operation whose result outgrew its size-table
+ *                      bound keeps its result; the reply is cached a few bytes
+ *                      over the limit and a retransmit is answered from it.
+ *   cache_limit_after_write
+ *                      the same, for a reply that overflows after an operation
+ *                      with a side effect: the WRITE ran once, a retransmit
+ *                      with other bytes is answered from the cache and does not
+ *                      write, and an operation after the overflowing one does
+ *                      not run.
  *   close_retry        a WRITE is parked, its connection closed and the WRITE
  *                      released; the retry of the same slot and sequence id
  *                      over a new connection bound to the session is answered
@@ -51,6 +67,8 @@
 #define PB_FILE_LEN    4096
 #define PB_SMALL_READ  16
 #define PB_WRITE_LEN   64
+#define PB_RPC_HDR     24
+#define PB_EDGE_READ   (PB_CACHED_CAP - 80 - PB_RPC_HDR)
 
 static int failures = 0;
 
@@ -155,6 +173,12 @@ pb_reply_cb(
                     break;
                 case OP_CLOSE:
                     r->st[i] = op->opclose.status;
+                    break;
+                case OP_CREATE:
+                    r->st[i] = op->opcreate.status;
+                    break;
+                case OP_LOOKUP:
+                    r->st[i] = op->oplookup.status;
                     break;
                 case OP_WRITE:
                     r->st[i] = op->opwrite.status;
@@ -513,6 +537,32 @@ op_write(
 } /* op_write */
 
 static struct nfs_argop4
+op_lookup(const char *name)
+{
+    struct nfs_argop4 a;
+
+    memset(&a, 0, sizeof(a));
+    a.argop                 = OP_LOOKUP;
+    a.oplookup.objname.data = (void *) name;
+    a.oplookup.objname.len  = (uint32_t) strlen(name);
+    return a;
+} /* op_lookup */
+
+static struct nfs_argop4
+op_create_dir(const char *name)
+{
+    struct nfs_argop4 a;
+
+    memset(&a, 0, sizeof(a));
+    a.argop                             = OP_CREATE;
+    a.opcreate.objtype.type             = NF4DIR;
+    a.opcreate.objname.data             = (void *) name;
+    a.opcreate.objname.len              = (uint32_t) strlen(name);
+    a.opcreate.createattrs.num_attrmask = 0;
+    return a;
+} /* op_create_dir */
+
+static struct nfs_argop4
 op_read(uint32_t len)
 {
     struct nfs_argop4 a;
@@ -611,6 +661,8 @@ pb_status_name(uint32_t st)
             return "NFS4ERR_DELAY";
         case NFS4ERR_RETRY_UNCACHED_REP:
             return "NFS4ERR_RETRY_UNCACHED_REP";
+        case NFS4ERR_REP_TOO_BIG_TO_CACHE:
+            return "NFS4ERR_REP_TOO_BIG_TO_CACHE";
         case NFS4ERR_BADSESSION:
             return "NFS4ERR_BADSESSION";
         default:
@@ -620,10 +672,9 @@ pb_status_name(uint32_t st)
 
 /* PB_LOOP_ROUNDS COMPOUNDs on one slot, each sent the instant the previous
  * reply arrives.  A MISORDERED answer is counted and the same sequence id is
- * sent again (a bounded number of times).  With check_result clear only the
- * SEQUENCE status and the sequence-id progression are checked, not the
- * COMPOUND status or the READ result (used where the reply may exceed the
- * session's cached-reply size). */
+ * sent again (a bounded number of times).  With overcap set the reply is
+ * expected to be cut at the READ with NFS4ERR_REP_TOO_BIG_TO_CACHE, and that
+ * cut reply is checked; otherwise the READ must succeed in full. */
 static void
 loop_phase(
     struct mbt_env        *env,
@@ -632,7 +683,7 @@ loop_phase(
     const struct mbt_fh   *fh,
     int                    cachethis,
     uint32_t               readlen,
-    int                    check_result,
+    int                    overcap,
     const char            *label)
 {
     int      i, tries, misordered = 0, badslot = 0, other = 0, first = -1;
@@ -666,9 +717,18 @@ loop_phase(
             break;
         }
         sess->seq++;
-        if (check_result &&
-            (scratch_reply.status != NFS4_OK || scratch_reply.st[1] != NFS4_OK ||
-             scratch_reply.read_len != readlen)) {
+        /* A reply over the cache size is cut at the READ and says so; that
+         * is the answer, not a failure. */
+        if (overcap) {
+            if (scratch_reply.status != NFS4ERR_REP_TOO_BIG_TO_CACHE ||
+                scratch_reply.st[1] != NFS4_OK ||
+                scratch_reply.st[2] != NFS4ERR_REP_TOO_BIG_TO_CACHE) {
+                other++;
+                break;
+            }
+        } else if (scratch_reply.status != NFS4_OK ||
+                   scratch_reply.st[1] != NFS4_OK ||
+                   scratch_reply.read_len != readlen) {
             other++;
             break;
         }
@@ -701,9 +761,11 @@ check_seq_loop(struct mbt_env *env)
     fh = pb_make_file(env, a, &s1, clientid, "pb-seq-loop-file", 'A',
                       PB_FILE_LEN);
 
-    loop_phase(env, a, &s1, &fh, 1, PB_SMALL_READ, 1, "cachethis set");
-    loop_phase(env, a, &s1, &fh, 0, PB_SMALL_READ, 1, "cachethis clear");
-    loop_phase(env, a, &s1, &fh, 1, PB_FILE_LEN, 0, "reply over the cache size");
+    loop_phase(env, a, &s1, &fh, 1, PB_SMALL_READ, 0,
+               "cachethis set");
+    loop_phase(env, a, &s1, &fh, 0, PB_SMALL_READ, 0, "cachethis clear");
+    loop_phase(env, a, &s1, &fh, 1, PB_FILE_LEN, 1,
+               "reply over the cache size");
     evpl_rpc2_client_disconnect(env->rpc2_thread, a);
 } /* check_seq_loop */
 
@@ -728,6 +790,17 @@ same_results(
     return 1;
 } /* same_results */
 
+/* What a retransmit of a COMPOUND whose original was answered is answered with:
+ * RT_UNCACHED  NFS4ERR_RETRY_UNCACHED_REP after the SEQUENCE result
+ * RT_CACHED    the original results
+ * RT_TOO_BIG   the original results, which end in NFS4ERR_REP_TOO_BIG_TO_CACHE
+ *              on the READ */
+enum rt_answer {
+    RT_UNCACHED,
+    RT_CACHED,
+    RT_TOO_BIG
+};
+
 static void
 retransmit_case(
     struct mbt_env        *env,
@@ -736,7 +809,7 @@ retransmit_case(
     const struct mbt_fh   *fh,
     int                    cachethis,
     uint32_t               readlen,
-    int                    replayed,
+    enum rt_answer         answer,
     const char            *label)
 {
     static struct pb_reply first;
@@ -747,21 +820,33 @@ retransmit_case(
     ops[1] = op_read(readlen);
     pb_send(env, conn, sess, cachethis, ops, 2, &first);
     pb_wait(env, &first);
-    expect(label, first.status == NFS4_OK && first.nres == 3 &&
-           first.st[0] == NFS4_OK && first.st[2] == NFS4_OK &&
-           first.read_len == readlen,
-           "the original: %u, SEQUENCE %u, READ %u bytes", first.status,
-           first.st[0], first.read_len);
+    if (answer == RT_TOO_BIG) {
+        expect(label, first.status == NFS4ERR_REP_TOO_BIG_TO_CACHE &&
+               first.nres == 3 && first.st[0] == NFS4_OK &&
+               first.st[1] == NFS4_OK &&
+               first.st[2] == NFS4ERR_REP_TOO_BIG_TO_CACHE,
+               "the original: %u (%s), SEQUENCE %u, READ %u (%s)",
+               first.status, pb_status_name(first.status), first.st[0],
+               first.st[2], pb_status_name(first.st[2]));
+    } else {
+        expect(label, first.status == NFS4_OK && first.nres == 3 &&
+               first.st[0] == NFS4_OK && first.st[2] == NFS4_OK &&
+               first.read_len == readlen,
+               "the original: %u, SEQUENCE %u, READ %u bytes", first.status,
+               first.st[0], first.read_len);
+    }
 
     /* The same slot and sequence id, same operations. */
     ops[0] = op_putfh(fh);
     ops[1] = op_read(readlen);
     pb_send(env, conn, sess, cachethis, ops, 2, &retry_reply);
     pb_wait(env, &retry_reply);
-    if (replayed) {
+    if (answer != RT_UNCACHED) {
         expect(label, same_results(&first, &retry_reply),
-               "the retransmit: %u, SEQUENCE %u, READ %u bytes, the original "
-               "results", retry_reply.status, retry_reply.st[0],
+               "the retransmit: %u (%s), SEQUENCE %u, READ %u (%s) %u bytes, "
+               "the original results", retry_reply.status,
+               pb_status_name(retry_reply.status), retry_reply.st[0],
+               retry_reply.st[2], pb_status_name(retry_reply.st[2]),
                retry_reply.read_len);
     } else {
         expect(label, retry_reply.status == NFS4ERR_RETRY_UNCACHED_REP &&
@@ -790,8 +875,20 @@ check_retransmit(struct mbt_env *env)
     fh = pb_make_file(env, a, &s1, clientid, "pb-retransmit-file", 'A',
                       PB_FILE_LEN);
 
-    retransmit_case(env, a, &s1, &fh, 1, PB_SMALL_READ, 1, "cachethis set");
-    retransmit_case(env, a, &s1, &fh, 0, PB_SMALL_READ, 0, "cachethis clear");
+    retransmit_case(env, a, &s1, &fh, 1, PB_SMALL_READ, RT_CACHED,
+                    "cachethis set");
+    retransmit_case(env, a, &s1, &fh, 0, PB_SMALL_READ, RT_UNCACHED,
+                    "cachethis clear");
+    retransmit_case(env, a, &s1, &fh, 1, PB_FILE_LEN, RT_TOO_BIG,
+                    "reply over the cache size");
+    /* The reply is the encoded COMPOUND4res, 12 bytes of status, empty tag and
+     * result count, SEQUENCE 44, PUTFH 8, and READ 16 + data padded to four,
+     * plus the 24-byte RPC reply header.  PB_EDGE_READ makes it exactly
+     * PB_CACHED_CAP; one byte more pads to four more. */
+    retransmit_case(env, a, &s1, &fh, 1, PB_EDGE_READ, RT_CACHED,
+                    "largest reply that fits");
+    retransmit_case(env, a, &s1, &fh, 1, PB_EDGE_READ + 1, RT_TOO_BIG,
+                    "one byte more");
     evpl_rpc2_client_disconnect(env->rpc2_thread, a);
 } /* check_retransmit */
 
@@ -822,6 +919,418 @@ expect_one_write(
            "the file holds %u bytes, %s the original's", r.read_len,
            ok ? "all" : "not all");
 } /* expect_one_write */
+
+/* One pass over the first PB_WRITE_LEN bytes of the file: byte i is fill + i,
+ * and the rest is still the original fill of pb_make_file. */
+static void
+expect_file_prefix(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct pb_session     *sess,
+    const struct mbt_fh   *fh,
+    uint8_t                fill,
+    const char            *label)
+{
+    static struct pb_reply r;
+    struct nfs_argop4      ops[2];
+    uint32_t               i;
+    int                    ok = 1;
+
+    ops[0] = op_putfh(fh);
+    ops[1] = op_read(PB_WRITE_LEN + 16);
+    pb_compound(env, conn, sess, ops, 2, &r);
+    for (i = 0; i < r.read_len; i++) {
+        uint8_t want = i < PB_WRITE_LEN ? (uint8_t) (fill + i) :
+            (uint8_t) ('A' + i);
+
+        if (r.read_buf[i] != want) {
+            ok = 0;
+        }
+    }
+    expect(label, r.status == NFS4_OK && r.read_len == PB_WRITE_LEN + 16 && ok,
+           "the file holds %u bytes, %s as the one write left them",
+           r.read_len, ok ? "all" : "not all");
+} /* expect_file_prefix */
+
+static void
+check_cache_limit_after_write(struct mbt_env *env)
+{
+    static struct pb_reply first;
+    struct evpl_rpc2_conn *a = pb_connect(env);
+    struct evpl_rpc2_conn *c = pb_connect(env);
+    struct pb_session      s1, s2;
+    struct nfs_argop4      ops[4];
+    struct mbt_fh          fh;
+    uint64_t               clientid;
+    uint32_t               csa_seq, seq0;
+    const char            *tag = "cache_limit_after_write";
+
+    printf("cache_limit_after_write: WRITE, then a READ that overflows the "
+           "cached-reply size\n");
+    clientid = pb_exchange_id(env, a, tag, &csa_seq);
+    pb_create_session(env, a, clientid, &csa_seq, &s1);
+    pb_create_session(env, c, clientid, &csa_seq, &s2);
+    fh = pb_make_file(env, c, &s2, clientid, tag, 'A', PB_FILE_LEN);
+
+    /* SEQUENCE PUTFH WRITE PUTFH READ, the READ over the cache size. */
+    seq0   = s1.seq;
+    ops[0] = op_putfh(&fh);
+    ops[1] = op_write(env->evpl, 'a', PB_WRITE_LEN);
+    ops[2] = op_putfh(&fh);
+    ops[3] = op_read(PB_FILE_LEN);
+    pb_send(env, a, &s1, 1, ops, 4, &first);
+    pb_wait(env, &first);
+    expect(tag, first.status == NFS4ERR_REP_TOO_BIG_TO_CACHE &&
+           first.nres == 5 && first.st[0] == NFS4_OK && first.st[1] == NFS4_OK &&
+           first.st[2] == NFS4_OK && first.write_count == PB_WRITE_LEN &&
+           first.st[3] == NFS4_OK &&
+           first.st[4] == NFS4ERR_REP_TOO_BIG_TO_CACHE,
+           "the original: %u (%s), %d results, WRITE %u count %u, READ %u (%s)",
+           first.status, pb_status_name(first.status), first.nres, first.st[2],
+           first.write_count, first.st[4], pb_status_name(first.st[4]));
+
+    /* The same slot and sequence id with other bytes: answered from the cache,
+     * not run. */
+    s1.seq = seq0;
+    ops[0] = op_putfh(&fh);
+    ops[1] = op_write(env->evpl, 'k', PB_WRITE_LEN);
+    ops[2] = op_putfh(&fh);
+    ops[3] = op_read(PB_FILE_LEN);
+    pb_send(env, a, &s1, 1, ops, 4, &retry_reply);
+    pb_wait(env, &retry_reply);
+    expect(tag, same_results(&first, &retry_reply) &&
+           retry_reply.st[4] == NFS4ERR_REP_TOO_BIG_TO_CACHE,
+           "the retransmit: %u (%s), %d results, READ %u (%s), the original "
+           "results", retry_reply.status, pb_status_name(retry_reply.status),
+           retry_reply.nres, retry_reply.st[4],
+           pb_status_name(retry_reply.st[4]));
+    s1.seq = seq0 + 1;
+    expect_file_prefix(env, c, &s2, &fh, 'a', tag);
+
+    /* An operation after the one that overflows does not run: SEQUENCE PUTFH
+     * READ WRITE.  Its result is absent and the file is as it was. */
+    seq0   = s1.seq;
+    ops[0] = op_putfh(&fh);
+    ops[1] = op_read(PB_FILE_LEN);
+    ops[2] = op_write(env->evpl, 'q', PB_WRITE_LEN);
+    pb_send(env, a, &s1, 1, ops, 3, &first);
+    pb_wait(env, &first);
+    expect(tag, first.status == NFS4ERR_REP_TOO_BIG_TO_CACHE &&
+           first.nres == 3 && first.st[1] == NFS4_OK &&
+           first.st[2] == NFS4ERR_REP_TOO_BIG_TO_CACHE,
+           "the original: %u (%s), %d results, READ %u (%s), the WRITE after "
+           "it has no result", first.status, pb_status_name(first.status),
+           first.nres, first.st[2], pb_status_name(first.st[2]));
+    s1.seq = seq0;
+    ops[0] = op_putfh(&fh);
+    ops[1] = op_read(PB_FILE_LEN);
+    ops[2] = op_write(env->evpl, 'q', PB_WRITE_LEN);
+    pb_send(env, a, &s1, 1, ops, 3, &retry_reply);
+    pb_wait(env, &retry_reply);
+    expect(tag, same_results(&first, &retry_reply),
+           "the retransmit: %u (%s), %d results, the original results",
+           retry_reply.status, pb_status_name(retry_reply.status),
+           retry_reply.nres);
+    s1.seq = seq0 + 1;
+    expect_file_prefix(env, c, &s2, &fh, 'a', tag);
+
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, c);
+} /* check_cache_limit_after_write */
+
+/* The export's root directory, as a handle. */
+static struct mbt_fh
+pb_dir_fh(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct pb_session     *sess)
+{
+    static struct pb_reply r;
+    struct nfs_argop4      ops[3];
+
+    memset(ops, 0, sizeof(ops));
+    ops[0].argop                 = OP_PUTROOTFH;
+    ops[1].argop                 = OP_LOOKUP;
+    ops[1].oplookup.objname.data = "fs0";
+    ops[1].oplookup.objname.len  = 3;
+    ops[2].argop                 = OP_GETFH;
+    pb_compound(env, conn, sess, ops, 3, &r);
+    if (r.status != NFS4_OK || !r.fh.has) {
+        fprintf(stderr, "no handle for the export: %u\n", r.status);
+        exit(2);
+    }
+    return r.fh;
+} /* pb_dir_fh */
+
+enum se_kind {
+    SE_CREATE,
+    SE_OPEN,
+    SE_WRITE
+};
+
+/* SEQUENCE(cachethis) PUTFH(file) READ(readlen) PUTFH(target) OP, where OP
+ * changes state.  With a READ large enough that the reply before OP leaves room
+ * for OP's result but not for the most it can be (a WRITE's result is always
+ * its bound, so for WRITE the reply simply does not fit), OP is refused unrun with
+ * NFS4ERR_REP_TOO_BIG_TO_CACHE and the reply, cut there, is what a retransmit
+ * gets; with a smaller READ OP runs. */
+static void
+side_effect_round(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *a,
+    struct evpl_rpc2_conn *c,
+    struct pb_session     *s1,
+    struct pb_session     *s2,
+    uint64_t               clientid,
+    const struct mbt_fh   *file,
+    const struct mbt_fh   *dir,
+    enum se_kind           kind,
+    uint32_t               readlen,
+    int                    refused,
+    const char            *name,
+    const char            *tag)
+{
+    static struct pb_reply first;
+    struct nfs_argop4      ops[4];
+    uint32_t               seq0 = s1->seq;
+    int                    pass;
+
+    for (pass = 0; pass < (refused ? 2 : 1); pass++) {
+        struct pb_reply *r = pass == 0 ? &first : &retry_reply;
+
+        s1->seq = seq0;
+        ops[0]  = op_putfh(file);
+        ops[1]  = op_read(readlen);
+        ops[2]  = op_putfh(kind == SE_WRITE ? file : dir);
+        if (kind == SE_CREATE) {
+            ops[3] = op_create_dir(name);
+        } else if (kind == SE_OPEN) {
+            ops[3] = op_open_create(clientid, name, name);
+        } else {
+            /* The retransmit carries other bytes: a retransmit that ran
+             * would show. */
+            ops[3] = op_write(env->evpl, pass == 0 ? 'w' : 'z', PB_WRITE_LEN);
+        }
+        pb_send(env, a, s1, 1, ops, 4, r);
+        pb_wait(env, r);
+
+        if (refused) {
+            expect(tag, r->status == NFS4ERR_REP_TOO_BIG_TO_CACHE &&
+                   r->nres == 5 && r->st[0] == NFS4_OK && r->st[2] == NFS4_OK &&
+                   r->read_len == readlen && r->st[3] == NFS4_OK &&
+                   r->st[4] == NFS4ERR_REP_TOO_BIG_TO_CACHE,
+                   "%s: %u (%s), %d results, READ %u bytes, the operation %u "
+                   "(%s)", pass == 0 ? "the original" : "the retransmit",
+                   r->status, pb_status_name(r->status), r->nres, r->read_len,
+                   r->st[4], pb_status_name(r->st[4]));
+        } else {
+            expect(tag, r->status == NFS4_OK && r->nres == 5 &&
+                   r->st[4] == NFS4_OK,
+                   "control, READ %u: %u (%s), %d results, the operation %u "
+                   "(%s)", readlen, r->status, pb_status_name(r->status),
+                   r->nres, r->st[4], pb_status_name(r->st[4]));
+        }
+    }
+    if (refused) {
+        expect(tag, same_results(&first, &retry_reply),
+               "the retransmit is the original's reply");
+    }
+    s1->seq = seq0 + 1;
+
+    if (kind == SE_WRITE) {
+        expect_file_prefix(env, c, s2, file, refused ? 'A' : 'w', tag);
+    } else {
+        static struct pb_reply l;
+
+        ops[0] = op_putfh(dir);
+        ops[1] = op_lookup(name);
+        pb_compound(env, c, s2, ops, 2, &l);
+        expect(tag, l.nres == 3 && l.st[2] == (refused ? NFS4ERR_NOENT : NFS4_OK),
+               "LOOKUP afterwards: %u, the object %s", l.st[2],
+               refused ? "was not created" : "exists");
+    }
+} /* side_effect_round */
+
+static void
+check_cache_limit_no_side_effect_on_overflow(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = pb_connect(env);
+    struct evpl_rpc2_conn *c = pb_connect(env);
+    struct pb_session      s1, s2;
+    struct mbt_fh          file, dir;
+    uint64_t               clientid;
+    uint32_t               csa_seq;
+    const char            *tag = "cache_limit_no_side_effect_on_overflow";
+
+    printf("cache_limit_no_side_effect_on_overflow: an operation that changes "
+           "state is refused, not run, when its result might not fit\n");
+    clientid = pb_exchange_id(env, a, tag, &csa_seq);
+    pb_create_session(env, a, clientid, &csa_seq, &s1);
+    pb_create_session(env, c, clientid, &csa_seq, &s2);
+    file = pb_make_file(env, c, &s2, clientid, tag, 'A', PB_FILE_LEN);
+    dir  = pb_dir_fh(env, c, &s2);
+
+    /* The reply before the operation is 88 bytes and the READ data, with the 24
+     * bytes of RPC header; CREATE's bound is 44 and its result 40 at most, OPEN's
+     * bound 80 (a delegation is declined when the room left is under 296) and its
+     * result at most that, WRITE's both 24. */
+    side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_CREATE,
+                      1000, 0, "se-dir-control", tag);
+    side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_CREATE,
+                      1896, 1, "se-dir", tag);
+    side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_OPEN,
+                      1000, 0, "se-open-control", tag);
+    side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_OPEN,
+                      1860, 1, "se-open", tag);
+    side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_WRITE,
+                      1916, 1, "se-write", tag);
+    side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_WRITE,
+                      1000, 0, "se-write-control", tag);
+
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, c);
+} /* check_cache_limit_no_side_effect_on_overflow */
+
+/* A state-changing result that turns out larger than the bound the size table
+ * gave it.  The result of an executed operation is never replaced by an error,
+ * so the reply is kept, cached a few bytes over the session's cached-reply size,
+ * and a retransmit is answered from it: the CREATE ran once and the retransmit
+ * does not run it again.  CREATE's bound is set to 4 through the test hook so
+ * the pre-dispatch check lets it run; its result is 40. */
+static void
+check_cache_limit_backstop(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = pb_connect(env);
+    struct evpl_rpc2_conn *c = pb_connect(env);
+    struct pb_session      s1, s2;
+    struct mbt_fh          file, dir;
+    uint64_t               clientid;
+    uint32_t               csa_seq, seq0;
+    const char            *tag = "cache_limit_backstop";
+    static struct pb_reply first, again, l;
+    struct nfs_argop4      ops[5];
+    int                    pass;
+
+    printf("cache_limit_backstop: an executed operation whose result outgrew "
+           "its bound keeps its result, and the reply is cached over the limit\n");
+    clientid = pb_exchange_id(env, a, tag, &csa_seq);
+    pb_create_session(env, a, clientid, &csa_seq, &s1);
+    pb_create_session(env, c, clientid, &csa_seq, &s2);
+    file = pb_make_file(env, c, &s2, clientid, tag, 'A', PB_FILE_LEN);
+    dir  = pb_dir_fh(env, c, &s2);
+
+    atomic_store(&chimera_nfs4_reply_bound_test_hook.override_len, 4);
+    atomic_store(&chimera_nfs4_reply_bound_test_hook.override_op, OP_CREATE);
+    atomic_store(&chimera_nfs4_reply_bound_test_hook.expect_backstop, 1);
+    atomic_store(&chimera_nfs4_reply_bound_test_hook.backstop_hits, 0);
+
+    seq0 = s1.seq;
+    for (pass = 0; pass < 2; pass++) {
+        struct pb_reply *r = pass == 0 ? &first : &again;
+
+        s1.seq = seq0;
+        ops[0] = op_putfh(&file);
+        ops[1] = op_read(1932);
+        ops[2] = op_putfh(&dir);
+        ops[3] = op_create_dir("bs-dir");
+        ops[4] = op_putfh(&dir);
+        pb_send(env, a, &s1, 1, ops, 5, r);
+        pb_wait(env, r);
+
+        expect(tag, r->status == NFS4_OK && r->nres == 6 &&
+               r->st[4] == NFS4_OK && r->st[5] == NFS4_OK &&
+               r->read_len == 1932,
+               "%s: %u (%s), %d results, READ %u bytes, the operation %u (%s), the PUTFH after it %u",
+               pass == 0 ? "the original" : "the retransmit", r->status,
+               pb_status_name(r->status), r->nres, r->read_len, r->st[4],
+               pb_status_name(r->st[4]));
+    }
+    expect(tag, same_results(&first, &again),
+           "the retransmit is the original's reply, cached over the limit");
+    expect(tag, atomic_load(&chimera_nfs4_reply_bound_test_hook.backstop_hits) == 1,
+           "the backstop was reached once (%d)",
+           atomic_load(&chimera_nfs4_reply_bound_test_hook.backstop_hits));
+    s1.seq = seq0 + 1;
+
+    atomic_store(&chimera_nfs4_reply_bound_test_hook.override_op, 0);
+    atomic_store(&chimera_nfs4_reply_bound_test_hook.expect_backstop, 0);
+
+    ops[0] = op_putfh(&dir);
+    ops[1] = op_lookup("bs-dir");
+    pb_compound(env, c, &s2, ops, 2, &l);
+    expect(tag, l.nres == 3 && l.st[2] == NFS4_OK,
+           "LOOKUP afterwards: %u, the object exists", l.st[2]);
+
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, c);
+} /* check_cache_limit_backstop */
+
+/* RFC 8881 2.10.6.4: a CREATE followed by the GETFH the client must send is
+ * refused before it runs when the reply has room for the CREATE but not for the
+ * GETFH after it.  With the same READ and no GETFH the CREATE runs (see
+ * cache_limit_no_side_effect_on_overflow); with a smaller READ both run. */
+static void
+check_cache_limit_getfh_reserve(struct mbt_env *env)
+{
+    struct evpl_rpc2_conn *a = pb_connect(env);
+    struct evpl_rpc2_conn *c = pb_connect(env);
+    struct pb_session      s1, s2;
+    struct mbt_fh          file, dir;
+    uint64_t               clientid;
+    uint32_t               csa_seq, seq0;
+    const char            *tag = "cache_limit_getfh_reserve";
+    static struct pb_reply r, l;
+    struct nfs_argop4      ops[5];
+
+    printf("cache_limit_getfh_reserve: a CREATE is refused unrun when the "
+           "GETFH after it would not fit\n");
+    clientid = pb_exchange_id(env, a, tag, &csa_seq);
+    pb_create_session(env, a, clientid, &csa_seq, &s1);
+    pb_create_session(env, c, clientid, &csa_seq, &s2);
+    file = pb_make_file(env, c, &s2, clientid, tag, 'A', PB_FILE_LEN);
+    dir  = pb_dir_fh(env, c, &s2);
+
+    seq0 = s1.seq;
+
+    /* READ 1860: 88 + 24 + 1860 + 44 fits, with the 88 the GETFH reserves it
+     * does not. */
+    ops[0] = op_putfh(&file);
+    ops[1] = op_read(1860);
+    ops[2] = op_putfh(&dir);
+    ops[3] = op_create_dir("gr-refused");
+    memset(&ops[4], 0, sizeof(ops[4]));
+    ops[4].argop = OP_GETFH;
+    pb_send(env, a, &s1, 1, ops, 5, &r);
+    pb_wait(env, &r);
+    expect(tag, r.status == NFS4ERR_REP_TOO_BIG_TO_CACHE && r.nres == 5 &&
+           r.st[3] == NFS4_OK && r.st[4] == NFS4ERR_REP_TOO_BIG_TO_CACHE,
+           "READ 1860, CREATE, GETFH: %u (%s), %d results, the CREATE %u (%s)",
+           r.status, pb_status_name(r.status), r.nres, r.st[4],
+           pb_status_name(r.st[4]));
+    s1.seq = seq0 + 1;
+
+    ops[0] = op_putfh(&dir);
+    ops[1] = op_lookup("gr-refused");
+    pb_compound(env, c, &s2, ops, 2, &l);
+    expect(tag, l.nres == 3 && l.st[2] == NFS4ERR_NOENT,
+           "LOOKUP afterwards: %u, the directory was not created", l.st[2]);
+
+    ops[0] = op_putfh(&file);
+    ops[1] = op_read(1000);
+    ops[2] = op_putfh(&dir);
+    ops[3] = op_create_dir("gr-control");
+    memset(&ops[4], 0, sizeof(ops[4]));
+    ops[4].argop = OP_GETFH;
+    pb_send(env, a, &s1, 1, ops, 5, &r);
+    pb_wait(env, &r);
+    expect(tag, r.status == NFS4_OK && r.nres == 6 && r.st[4] == NFS4_OK &&
+           r.st[5] == NFS4_OK,
+           "control, READ 1000: %u (%s), %d results, CREATE %u, GETFH %u",
+           r.status, pb_status_name(r.status), r.nres, r.st[4], r.st[5]);
+
+    evpl_rpc2_client_disconnect(env->rpc2_thread, a);
+    evpl_rpc2_client_disconnect(env->rpc2_thread, c);
+} /* check_cache_limit_getfh_reserve */
 
 /* A WRITE parked on a, a closed, the WRITE released, then the same slot and
  * sequence id retried over a new connection bound to the session. */
@@ -1029,7 +1538,7 @@ main(
     }
     if (!check) {
         fprintf(stderr,
-                "usage: %s --check seq_loop|retransmit|close_retry|retry_in_progress\n",
+                "usage: %s --check seq_loop|retransmit|cache_limit_after_write|cache_limit_no_side_effect_on_overflow|cache_limit_getfh_reserve|cache_limit_backstop|close_retry|retry_in_progress\n",
                 argv[0]);
         free(env);
         return 2;
@@ -1043,6 +1552,14 @@ main(
         check_seq_loop(env);
     } else if (strcmp(check, "retransmit") == 0) {
         check_retransmit(env);
+    } else if (strcmp(check, "cache_limit_getfh_reserve") == 0) {
+        check_cache_limit_getfh_reserve(env);
+    } else if (strcmp(check, "cache_limit_backstop") == 0) {
+        check_cache_limit_backstop(env);
+    } else if (strcmp(check, "cache_limit_after_write") == 0) {
+        check_cache_limit_after_write(env);
+    } else if (strcmp(check, "cache_limit_no_side_effect_on_overflow") == 0) {
+        check_cache_limit_no_side_effect_on_overflow(env);
     } else if (strcmp(check, "close_retry") == 0) {
         check_close_retry(env);
     } else if (strcmp(check, "retry_in_progress") == 0) {
