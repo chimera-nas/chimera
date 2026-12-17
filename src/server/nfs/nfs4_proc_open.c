@@ -1010,11 +1010,17 @@ chimera_nfs4_open_at_complete(
              args->openhow.how.mode == EXCLUSIVE4_1)) {
             set_attr->va_set_mask = 0;
             set_attr->va_req_mask = 0;
+            /* Re-open the name itself to read its verifier, never what it
+             * points at: a symlink cannot hold the verifier of an earlier
+             * create, so it must answer ELOOP (NFS4ERR_EXIST below).
+             * Following it lets a passthrough backend resolve the target on
+             * the host, and a dangling link then answers ENOENT. */
             chimera_vfs_open_at(req->thread->vfs_thread, &req->cred,
                                 parent_handle,
                                 args->claim.file.data,
                                 args->claim.file.len,
-                                CHIMERA_VFS_OPEN_INFERRED,
+                                CHIMERA_VFS_OPEN_INFERRED |
+                                CHIMERA_VFS_OPEN_NOFOLLOW,
                                 set_attr,
                                 CHIMERA_VFS_ATTR_FH | CHIMERA_VFS_ATTR_ATIME | CHIMERA_VFS_ATTR_MTIME,
                                 CHIMERA_VFS_ATTR_CHANGE | CHIMERA_VFS_ATTR_CTIME,
