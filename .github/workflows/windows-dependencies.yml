@@ -6,12 +6,13 @@ name: Publish Windows dependencies
 
 # Build the native MSVC dependencies separately from Chimera's test matrix.
 # Consumers use this same manifest/baseline and restore with --only-binarycaching.
-# Hosted runner images are mutable ABI inputs, so refresh the package set daily
-# as well as after changes to the manifest or either side of the cache contract.
+# Hosted runner images are mutable ABI inputs, so refresh the package set every
+# six hours as well as after changes to the manifest or either side of the cache
+# contract.
 on:
   workflow_dispatch:
   schedule:
-    - cron: '15 22 * * *'
+    - cron: '15 4,10,16,22 * * *'
   push:
     branches: [main]
     paths:
@@ -29,7 +30,7 @@ concurrency:
 
 jobs:
   publish:
-    name: Publish ${{ matrix.triplet }} (Debug and Release)
+    name: Publish ${{ matrix.triplet }} (Debug and Release, sample ${{ matrix.sample }})
     # Automatic publication is confined to the default branch by the triggers
     # above. A maintainer may dispatch a reviewed branch to stage packages for
     # an ABI-changing dependency PR before its read-only Windows checks run.
@@ -41,10 +42,18 @@ jobs:
       packages: write
     strategy:
       fail-fast: false
+      # While GitHub rolls out a new ARM64 image, a job gets the old or the new
+      # one at random, and the test jobs that get the new one fail until its
+      # packages exist. Several ARM64 samples per run make it likely that one of
+      # them lands on the new image. Samples that share an image may build the
+      # same packages twice; vcpkg does not fail on the refused duplicate upload,
+      # and each sample still verifies a full restore from the feed.
       matrix:
         include:
-          - {runner: windows-2022, triplet: x64-windows, vs: '[17.0,18.0)', arch: x64, generator: 'Visual Studio 17 2022'}
-          - {runner: windows-11-vs2026-arm, triplet: arm64-windows, vs: '[18.0,19.0)', arch: ARM64, generator: 'Visual Studio 18 2026'}
+          - {runner: windows-2022, triplet: x64-windows, sample: 1, vs: '[17.0,18.0)', arch: x64, generator: 'Visual Studio 17 2022'}
+          - {runner: windows-11-vs2026-arm, triplet: arm64-windows, sample: 1, vs: '[18.0,19.0)', arch: ARM64, generator: 'Visual Studio 18 2026'}
+          - {runner: windows-11-vs2026-arm, triplet: arm64-windows, sample: 2, vs: '[18.0,19.0)', arch: ARM64, generator: 'Visual Studio 18 2026'}
+          - {runner: windows-11-vs2026-arm, triplet: arm64-windows, sample: 3, vs: '[18.0,19.0)', arch: ARM64, generator: 'Visual Studio 18 2026'}
     defaults:
       run:
         shell: pwsh
@@ -182,7 +191,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: windows-dependencies-${{ matrix.triplet }}
+          name: windows-dependencies-${{ matrix.triplet }}-${{ matrix.sample }}
           retention-days: 14
           if-no-files-found: ignore
           path: |

@@ -18,18 +18,26 @@ builds of missing packages.
 
 ## Publishing
 
-After merging the workflow, run it from the default branch:
+The workflow runs on the default branch every six hours, and after a change to
+`vcpkg.json` or to either Windows workflow. To run it by hand:
 
 ```sh
 gh workflow run windows-dependencies.yml --ref main
 ```
 
-It runs two jobs:
+It runs four jobs:
 
-| Runner | Visual Studio | Target and host triplet | Configurations |
-| --- | --- | --- | --- |
-| `windows-2022` | 2022 | `x64-windows` | Debug and Release |
-| `windows-11-vs2026-arm` | 2026 | `arm64-windows` | Debug and Release |
+| Runner | Visual Studio | Target and host triplet | Configurations | Jobs |
+| --- | --- | --- | --- | --- |
+| `windows-2022` | 2022 | `x64-windows` | Debug and Release | 1 |
+| `windows-11-vs2026-arm` | 2026 | `arm64-windows` | Debug and Release | 3 |
+
+The three ARM64 jobs are identical. While GitHub rolls out a new runner image, a
+job gets the old or the new image at random, and the new one needs packages of
+its own when its compiler changed. Three jobs per run make it likely that one of
+them gets the new image and publishes those packages. Jobs that share an image
+may build the same packages twice, which is harmless: the feed keeps the first
+upload and vcpkg does not fail on the refused second one.
 
 Each job checks out the vcpkg revision in `vcpkg.json`'s `builtin-baseline`,
 selects the matrix's Visual Studio version, and installs that manifest. The standard triplets
@@ -50,8 +58,8 @@ The workflow uses its short-lived `GITHUB_TOKEN` with `contents: read` and
 `packages: write`. Packages are associated with this repository through their
 repository metadata. The organization must permit package creation, and the
 packages must grant this repository's Actions workflows access. No personal
-access token is required for this same-repository workflow. Publishing runs
-only on manual dispatch of the default branch, not on pull requests.
+access token is required for this same-repository workflow. Publishing never
+runs on pull requests.
 
 The temporary NuGet config sets `defaultPushSource` to the authenticated feed,
 because vcpkg's config-based publisher does not pass `-Source` to `nuget push`.
