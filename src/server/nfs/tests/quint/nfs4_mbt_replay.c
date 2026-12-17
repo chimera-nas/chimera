@@ -2881,6 +2881,8 @@ struct v4_ctx {
     int64_t cur;      /* current-FH ino per the model's own threading */
     int64_t saved;
     int     abort;
+    /* this result is an error the model's stAccept listed */
+    int     accepted_err;
 };
 
 static void
@@ -3226,6 +3228,31 @@ v4_accept_bool(
     return 0;
 } /* v4_accept_bool */
 
+/* An error the model's stAccept listed at result i waives the result-count
+ * and compound-status comparisons in run_compound, so hold the reply to what
+ * makes that safe: the error must be the last result, and the compound status
+ * must be that error (RFC 7530 15.2.4 / RFC 8881 16.2.3: "if an operation
+ * incurred an error then the status value will be the same error value").
+ * Without this, an accepted refusal followed by more results -- PUTFH STALE
+ * and then a GETATTR that also answers STALE -- would pass. */
+static void
+check_accepted_error_ends(
+    const struct v4_reply *rep,
+    int                    i,
+    struct mism           *m)
+{
+    uint32_t ast = rep->res[i].status;
+
+    if (i != rep->nres - 1) {
+        mism_add(m, "result %d answered accepted error %u and the compound "
+                 "went on: %d results", i, ast, rep->nres);
+    }
+    if (rep->status != ast) {
+        mism_add(m, "result %d answered accepted error %u, compound status "
+                 "%u", i, ast, rep->status);
+    }
+} /* check_accepted_error_ends */
+
 /* Compare one expected OpRes against the wire result summary. */
 static void
 check_result(
@@ -3248,6 +3275,9 @@ check_result(
          * way an accepted status deviation is recorded. */
         if (v4_accept_i64(v, "st", (int64_t) ast, 1)) {
             o->status_dev = ast;
+            if (ast != NFS4_OK) {
+                ctx->accepted_err = 1;
+            }
             return;
         }
         classify_status_mismatch(o, tag, req, est, ast, m);
@@ -4257,9 +4287,13 @@ run_compound(
         } else if (strcmp(eop, "RRestorefh") == 0) {
             ctx.cur = ctx.saved;
         }
+        ctx.accepted_err = 0;
         check_result(o, json_array_get(results, i),
                      i < (size_t) nops ? json_array_get(ops, i) : NULL,
                      &rep.res[i], &ctx, m);
+        if (ctx.accepted_err && !o->skip) {
+            check_accepted_error_ends(&rep, (int) i, m);
+        }
         /* A capability mismatch (o->skip) abandons the trace, but keep
          * consuming this compound's remaining results so their filehandles and
          * stateids are still learned -- the teardown sweep needs the GETFH of
