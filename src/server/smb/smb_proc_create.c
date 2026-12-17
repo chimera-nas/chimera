@@ -7644,8 +7644,10 @@ chimera_smb_parse_create(
     if (request->create.name_len > 2 * SMB_PATH_MAX) {
         chimera_smb_error("Create request: UTF-16 name too long (%u bytes)",
                           request->create.name_len);
-        request->status = SMB2_STATUS_NAME_TOO_LONG;
-        return -1;
+        /* Windows Server answers an over-long name component with
+         * OBJECT_NAME_INVALID.  Only this request fails; the rest of the
+         * compound is parsed and the connection stays open. */
+        return chimera_smb_parse_reject(request, SMB2_STATUS_OBJECT_NAME_INVALID);
     }
 
     if (unlikely(evpl_iovec_cursor_try_copy(request_cursor, name16, request->create.name_len) != 0)) {
@@ -7660,8 +7662,7 @@ chimera_smb_parse_create(
                                             sizeof(request->create.parent_path));
     if (name_size < 0) {
         chimera_smb_error("Failed to convert CREATE name from UTF-16LE to UTF-8");
-        request->status = SMB2_STATUS_OBJECT_NAME_INVALID;
-        return -1;
+        return chimera_smb_parse_reject(request, SMB2_STATUS_OBJECT_NAME_INVALID);
     }
     request->create.parent_path_len = name_size;
 

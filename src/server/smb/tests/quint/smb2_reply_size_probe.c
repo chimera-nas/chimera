@@ -11,7 +11,8 @@
  * or the server allows, and checks the content of every reply: its status, its
  * exact length, its data, and its place in the compound (NextCommand,
  * MessageId, 8-byte alignment).  An ECHO after each case shows the connection
- * still serves.
+ * still serves.  The last row, toolong, is of requests the server refuses
+ * instead: a CREATE whose name is too long, or is not UTF-16.
  *
  * usage: smb2_reply_size_probe [profile] [row]
  *
@@ -554,6 +555,19 @@ row_compound_sd(struct smb2_conn *c)
     smb2_close(c, f.file_id);
 } /* row_compound_sd */
 
+/* Append a CLOSE of fid, which a related request takes from the one before. */
+static void
+add_close_related(
+    struct smb2_conn *c,
+    struct compound  *cp,
+    const uint8_t     fid[16])
+{
+    uint8_t *body = compound_add(c, cp, SMB2_CLOSE, SMB2_FLAGS_RELATED_OPERATIONS, 24);
+
+    p16(body, 0, 24);                 /* StructureSize */
+    memcpy(body + 8, fid, 16);
+} /* add_close_related */
+
 /* What a client sends to stat a path: CREATE, QUERY_INFO and CLOSE, related, so
  * that the last two work on the file the first one opens. */
 static void
@@ -581,9 +595,7 @@ row_create_compound(struct smb2_conn *c)
 
     add_query(c, &cp, SMB2_FLAGS_RELATED_OPERATIONS, SMB2_INFO_FILE_T, SMB2_FILE_ALL_INFO_T, related, 0, 65536);
 
-    body = compound_add(c, &cp, SMB2_CLOSE, SMB2_FLAGS_RELATED_OPERATIONS, 24);
-    p16(body, 0, 24);                 /* StructureSize */
-    memcpy(body + 8, related, 16);
+    add_close_related(c, &cp, related);
 
     ok = compound_send(c, &cp);
     CHECK(ok, "CREATE + QUERY_INFO + CLOSE of a %d-character path is answered in full", PATH_LEN_MAX);
@@ -1380,6 +1392,103 @@ row_utf8(struct smb2_conn *c)
     check_units(c, SMB2_FILE_NORMALIZED_NAME_T, NULL, 0, NULL, 0, "the share root");
 } /* row_utf8 */
 
+/* Append a CREATE that opens, and creates nothing, a name of the n UTF-16
+ * code units in units[], sent as they are. */
+static void
+add_create_units(
+    struct smb2_conn *c,
+    struct compound  *cp,
+    const uint16_t   *units,
+    int               n)
+{
+    uint8_t *body = compound_add(c, cp, SMB2_CREATE, 0, 56 + 2 * n);
+
+    p16(body, 0, 57);                 /* StructureSize */
+    p32(body, 4, 2);                  /* ImpersonationLevel */
+    p32(body, 24, MBT_FILE_READ_ACCESS);
+    p32(body, 28, MBT_FILE_ATTRIBUTE_NORMAL);
+    p32(body, 32, MBT_FILE_SHARE_RWD);
+    p32(body, 36, MBT_FILE_OPEN);
+    p16(body, 44, SMB2_HDR_SIZE + 56); /* NameOffset */
+    p16(body, 46, (uint16_t) (2 * n)); /* NameLength */
+    for (int i = 0; i < n; i++) {
+        p16(body, 56 + 2 * i, units[i]);
+    }
+} /* add_create_units */
+
+/* An open of the n code units in units[] must get status want, in a message of
+ * its own, and the connection must go on serving. */
+static void
+check_open_refused(
+    struct smb2_conn *c,
+    const uint16_t   *units,
+    int               n,
+    uint32_t          want,
+    const char       *what)
+{
+    struct compound cp = { 0 };
+    int             ok = 0;
+
+    add_create_units(c, &cp, units, n);
+    if (compound_send(c, &cp)) {
+        ok = g32(rsp[0].hdr, 8) == want;
+        CHECK(ok, "CREATE of %s -> 0x%08x", what, g32(rsp[0].hdr, 8));
+    } else {
+        CHECK(0, "CREATE of %s is not answered", what);
+    }
+    if (ok) {
+        smb2_echo_barrier(c);
+    }
+} /* check_open_refused */
+
+/* A name of n code units: components of 200 characters, which are not there. */
+static void
+fill_missing(
+    uint16_t *units,
+    int       n)
+{
+    for (int i = 0; i < n; i++) {
+        units[i] = (i % 201) == 200 ? '\\' : 'a';
+    }
+} /* fill_missing */
+
+/* A CREATE with a name too long, or that is not UTF-16, is refused with
+ * OBJECT_NAME_INVALID: that request only, so the rest of its compound is
+ * answered and the connection goes on serving. */
+static void
+row_toolong(struct smb2_conn *c)
+{
+    static uint16_t       units[PATH_LEN_MAX + 2];
+    static const uint16_t bad[2] = { 0xD800, 'a' };
+    struct compound       cp     = { 0 };
+    uint8_t               related[16];
+    int                   ok;
+
+    memset(related, 0xFF, sizeof(related));
+
+    fill_missing(units, PATH_LEN_MAX);
+    check_open_refused(c, units, PATH_LEN_MAX, ST_OBJECT_PATH_NOT_FOUND, "a missing 4095-character path");
+    fill_missing(units, PATH_LEN_MAX + 1);
+    check_open_refused(c, units, PATH_LEN_MAX + 1, ST_OBJECT_NAME_INVALID, "a 4096-character path");
+    fill_missing(units, PATH_LEN_MAX + 2);
+    check_open_refused(c, units, PATH_LEN_MAX + 2, ST_OBJECT_NAME_INVALID, "a 4097-character path");
+    check_open_refused(c, bad, 2, ST_OBJECT_NAME_INVALID, "a name that is not UTF-16");
+
+    add_create_units(c, &cp, units, PATH_LEN_MAX + 2);
+    add_query(c, &cp, SMB2_FLAGS_RELATED_OPERATIONS, SMB2_INFO_FILE_T, SMB2_FILE_ALL_INFO_T, related, 0, 65536);
+    add_close_related(c, &cp, related);
+    ok = compound_send(c, &cp);
+    CHECK(ok, "CREATE + QUERY_INFO + CLOSE of a 4097-character path is answered in full");
+    if (ok) {
+        /* MS-SMB2 3.3.5.2.7.2: a related request after a failed CREATE fails
+         * with the same error. */
+        CHECK(g32(rsp[0].hdr, 8) == ST_OBJECT_NAME_INVALID, "  the CREATE -> 0x%08x", g32(rsp[0].hdr, 8));
+        CHECK(g32(rsp[1].hdr, 8) == ST_OBJECT_NAME_INVALID, "  the QUERY_INFO -> 0x%08x", g32(rsp[1].hdr, 8));
+        CHECK(g32(rsp[2].hdr, 8) == ST_OBJECT_NAME_INVALID, "  the CLOSE -> 0x%08x", g32(rsp[2].hdr, 8));
+        smb2_echo_barrier(c);
+    }
+} /* row_toolong */
+
 typedef void (*row_fn)(
     struct smb2_conn *);
 
@@ -1446,6 +1555,7 @@ main(
     run_row(&env, row, "setup_refused", row_setup_refused);
     run_row(&env, row, "before_logon", row_before_logon);
     run_row(&env, row, "utf8", row_utf8);
+    run_row(&env, row, "toolong", row_toolong);
 
     smb2_env_stop(&env);
 
