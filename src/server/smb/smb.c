@@ -1676,11 +1676,12 @@ chimera_smb_complete_request(
     chimera_smb_compound_advance(compound);
 } /* chimera_smb_complete_request */
 
-/* Clear the fields that record a request's parse-time buffers, before
- * anything can mark the request failed: requests are pooled and the
- * per-command fields are a union, so until its parse sets them they hold
- * what an earlier request left there.  Called as soon as the header names
- * the command. */
+/* Clear the parse-time buffers of a request and the flags that choose the
+ * body of its reply: requests are pooled and the per-command fields are a
+ * union, so until its parse sets them they hold what an earlier request left
+ * there.  Called as soon as the header names the command, so a request that
+ * is refused, or that takes the status of the one before it, gets a plain
+ * error response. */
 static inline void
 chimera_smb_request_clear_input(struct chimera_smb_request *request)
 {
@@ -1689,7 +1690,11 @@ chimera_smb_request_clear_input(struct chimera_smb_request *request)
             request->write.niov = 0;
             break;
         case SMB2_IOCTL:
-            request->ioctl.input_niov = 0;
+            request->ioctl.input_niov        = 0;
+            request->ioctl.cc_limit_response = 0;
+            break;
+        case SMB2_CREATE:
+            request->create.r_symlink_error = 0;
             break;
         case SMB2_SESSION_SETUP:
             request->session_setup.input_niov = 0;

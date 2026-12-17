@@ -11,8 +11,10 @@
  * or the server allows, and checks the content of every reply: its status, its
  * exact length, its data, and its place in the compound (NextCommand,
  * MessageId, 8-byte alignment).  An ECHO after each case shows the connection
- * still serves.  The last row, toolong, is of requests the server refuses
- * instead: a CREATE whose name is too long, or is not UTF-16.
+ * still serves.  The last two rows are of requests the server refuses
+ * instead: toolong, a CREATE whose name is too long or is not UTF-16, and
+ * refused, an IOCTL too short to parse and a CREATE that takes the status of the
+ * one before it.
  *
  * usage: smb2_reply_size_probe [profile] [row]
  *
@@ -815,6 +817,26 @@ make_link(
     return 8 + len;
 } /* make_link */
 
+/* Write the error response to a CREATE of a name behind a link to target: the
+ * body of the response, which carries the target for the client to resolve
+ * (MS-SMB2 2.2.2.2.1).  Returns the length of the target's part, 24 less than
+ * the body. */
+static int
+put_link_error(uint8_t *want)
+{
+    int len = put_link_names(want + 24);
+
+    p16(want, 0, 9);                  /* StructureSize */
+    p16(want, 2, 0);                  /* ErrorContextCount, Reserved */
+    p32(want, 4, (uint32_t) (16 + len)); /* ByteCount */
+    p32(want, 8, (uint32_t) (12 + len)); /* SymLinkLength */
+    p32(want, 12, 0x4C4D5953);        /* SymLinkErrorTag */
+    p32(want, 16, SMB2_IO_REPARSE_TAG_SYMLINK);
+    p16(want, 20, (uint16_t) len);    /* ReparseDataLength */
+    p16(want, 22, 4);                 /* UnparsedPathLength: "\x" */
+    return len;
+} /* put_link_error */
+
 /* A CREATE of a name behind the link stops on it.  The error response carries
  * the target, for the client to resolve (MS-SMB2 2.2.2.2.1). */
 static void
@@ -830,16 +852,7 @@ check_symlink_open(
 
     make_link(c, name);
 
-    len = put_link_names(want + 24);
-    p16(want, 0, 9);                  /* StructureSize */
-    p16(want, 2, 0);                  /* ErrorContextCount, Reserved */
-    p32(want, 4, (uint32_t) (16 + len)); /* ByteCount */
-    p32(want, 8, (uint32_t) (12 + len)); /* SymLinkLength */
-    p32(want, 12, 0x4C4D5953);        /* SymLinkErrorTag */
-    p32(want, 16, SMB2_IO_REPARSE_TAG_SYMLINK);
-    p16(want, 20, (uint16_t) len);    /* ReparseDataLength */
-    p16(want, 22, 4);                 /* UnparsedPathLength: "\x" */
-
+    len = put_link_error(want);
     snprintf(behind, sizeof(behind), "%s\\x", name);
     st = smb2_create(c, behind, MBT_FILE_OPEN, MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD, NULL, &f);
     CHECK(st == ST_STOPPED_ON_SYMLINK && c->rlen == 4 + SMB2_HDR_SIZE + 24 + len &&
@@ -1489,6 +1502,114 @@ row_toolong(struct smb2_conn *c)
     }
 } /* row_toolong */
 
+/* Append a CREATE that opens, and creates nothing, the file called name. */
+static void
+add_create_path(
+    struct smb2_conn *c,
+    struct compound  *cp,
+    uint32_t          flags,
+    const char       *name)
+{
+    int      n    = (int) strlen(name);
+    uint8_t *body = compound_add(c, cp, SMB2_CREATE, flags, 56 + 2 * n);
+
+    p16(body, 0, 57);                 /* StructureSize */
+    p32(body, 4, 2);                  /* ImpersonationLevel */
+    p32(body, 24, MBT_FILE_READ_ACCESS);
+    p32(body, 28, MBT_FILE_ATTRIBUTE_NORMAL);
+    p32(body, 32, MBT_FILE_SHARE_RWD);
+    p32(body, 36, MBT_FILE_OPEN);
+    p16(body, 44, SMB2_HDR_SIZE + 56); /* NameOffset */
+    p16(body, 46, (uint16_t) (2 * n)); /* NameLength */
+    utf16le(name, body + 56);
+} /* add_create_path */
+
+/* Is reply i the error response of a CREATE behind a link to target? */
+static int
+is_link_error(int i)
+{
+    static uint8_t want[8 + 16 + 12 + 4 * 4096];
+    int            len = put_link_error(want);
+
+    if (g32(rsp[i].hdr, 8) != ST_STOPPED_ON_SYMLINK || !ends_at(&rsp[i], SMB2_HDR_SIZE + 24 + len) ||
+        memcmp(rsp[i].hdr + SMB2_HDR_SIZE, want, (size_t) (24 + len)) != 0) {
+        printf("       reply %d: status 0x%08x, %u bytes; wanted the target of %d characters\n",
+               i, g32(rsp[i].hdr, 8), rsp[i].len, target.len);
+        return 0;
+    }
+    return 1;
+} /* is_link_error */
+
+/* Is reply i an error response with that status and nothing in its body? */
+static int
+is_plain_error(
+    int      i,
+    uint32_t status)
+{
+    const uint8_t *body = rsp[i].hdr + SMB2_HDR_SIZE;
+
+    if (g32(rsp[i].hdr, 8) != status || rsp[i].len < SMB2_HDR_SIZE + 9 || g16(body, 0) != 9 ||
+        g32(body, 4) != 0 || !ends_at(&rsp[i], SMB2_HDR_SIZE + 9)) {
+        printf("       reply %d: status 0x%08x, %u bytes; wanted 0x%08x and a body of nothing\n",
+               i, g32(rsp[i].hdr, 8), rsp[i].len, status);
+        return 0;
+    }
+    return 1;
+} /* is_plain_error */
+
+/* A request that is refused, or that takes the status of the one before it,
+ * gets a plain error response. */
+static void
+row_refused(struct smb2_conn *c)
+{
+    struct smb2_create_out f;
+    struct compound        cp     = { 0 };
+    uint8_t                in[56] = { 0 };
+    uint8_t               *body;
+    int                    ok;
+
+    /* A COPYCHUNK over the limit, and then a COPYCHUNK too short to parse. */
+    open_file(c, "chunks", MBT_FILE_NON_DIRECTORY_FILE, &f);
+    p32(in, 24, 1);                   /* ChunkCount */
+    p32(in, 48, 8u << 20);            /* Length: over the limit */
+    add_ioctl(c, &cp, SMB2_FSCTL_SRV_COPYCHUNK, f.file_id, in, sizeof(in), 65536);
+    ok = compound_send(c, &cp);
+    CHECK(ok && g32(rsp[0].hdr, 8) == ST_INVALID_PARAMETER && g16(rsp[0].hdr, SMB2_HDR_SIZE) == 49 &&
+          rsp[0].len == SMB2_HDR_SIZE + 49 + 11, "a COPYCHUNK over the limit -> 0x%08x, %u bytes",
+          ok ? g32(rsp[0].hdr, 8) : 0, ok ? rsp[0].len : 0);
+
+    memset(&cp, 0, sizeof(cp));
+    body = compound_add(c, &cp, SMB2_IOCTL, 0, 20);
+    p16(body, 0, 57);                 /* StructureSize */
+    p32(body, 4, SMB2_FSCTL_SRV_COPYCHUNK);
+    ok = compound_send(c, &cp);
+    CHECK(ok && is_plain_error(0, ST_INVALID_PARAMETER), "  then one cut to 20 bytes gets a plain error");
+    smb2_echo_barrier(c);
+    smb2_close(c, f.file_id);
+
+    /* A request related to a CREATE that stopped on a link. */
+    set_target(20, 'S', 0);
+    make_link(c, "long20");
+    set_target(6, 'p', 0);
+    make_link(c, "short6");
+
+    memset(&cp, 0, sizeof(cp));
+    set_target(20, 'S', 0);
+    add_create_path(c, &cp, 0, "long20\\x");
+    add_create_path(c, &cp, 0, "long20\\y");
+    ok = compound_send(c, &cp) && is_link_error(0) && is_link_error(1);
+    CHECK(ok, "two CREATEs through a link to a 20-character target");
+
+    memset(&cp, 0, sizeof(cp));
+    add_create_path(c, &cp, 0, "short6\\x");
+    add_create_path(c, &cp, SMB2_FLAGS_RELATED_OPERATIONS, "other");
+    set_target(6, 'p', 0);
+    ok = compound_send(c, &cp);
+    CHECK(ok && is_link_error(0), "then one through a link to a 6-character target");
+    CHECK(ok && is_plain_error(1, ST_STOPPED_ON_SYMLINK), "  and a related CREATE after it gets a plain error");
+    smb2_echo_barrier(c);
+} /* row_refused */
+
 typedef void (*row_fn)(
     struct smb2_conn *);
 
@@ -1556,6 +1677,7 @@ main(
     run_row(&env, row, "before_logon", row_before_logon);
     run_row(&env, row, "utf8", row_utf8);
     run_row(&env, row, "toolong", row_toolong);
+    run_row(&env, row, "refused", row_refused);
 
     smb2_env_stop(&env);
 
