@@ -222,6 +222,20 @@ chimera_smb_emit_stream_info(
     return out;
 } /* chimera_smb_emit_stream_info */
 
+/* The bytes chimera_smb_query_info_reply emits for a FileStreamInformation
+ * query.  The whole list is emitted even where output_length then cuts it to
+ * OutputBufferLength, so output_length does not tell. */
+uint32_t
+chimera_smb_query_stream_info_size(const struct chimera_smb_request *request)
+{
+    return chimera_smb_emit_stream_info(
+        &request->compound->thread->iconv_ctx,
+        request->query_info.stream_records,
+        request->query_info.stream_record_len,
+        request->query_info.stream_record_count,
+        NULL);
+} /* chimera_smb_query_stream_info_size */
+
 /* Finish a FileStreamInformation query from `count` packed stream records held
  * in request->query_info.stream_records: measure the wire form, apply the
  * MS-SMB2 3.3.5.20.1 buffer-length rules, and complete.  The records stay put
