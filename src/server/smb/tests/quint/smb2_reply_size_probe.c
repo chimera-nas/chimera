@@ -11,10 +11,11 @@
  * or the server allows, and checks the content of every reply: its status, its
  * exact length, its data, and its place in the compound (NextCommand,
  * MessageId, 8-byte alignment).  An ECHO after each case shows the connection
- * still serves.  The last two rows are of requests the server refuses
- * instead: toolong, a CREATE whose name is too long or is not UTF-16, and
+ * still serves.  The last three rows are of requests the server refuses
+ * instead: toolong, a CREATE whose name is too long or is not UTF-16;
  * refused, an IOCTL too short to parse and a CREATE that takes the status of the
- * one before it.
+ * one before it; and copychunk_ahead, a COPYCHUNK over the limit ahead of other
+ * requests.
  *
  * usage: smb2_reply_size_probe [profile] [row]
  *
@@ -1610,6 +1611,45 @@ row_refused(struct smb2_conn *c)
     smb2_echo_barrier(c);
 } /* row_refused */
 
+/* A COPYCHUNK over the limit, whose error response carries 12 bytes of limits,
+ * ahead of a query and a CLOSE.  That response is 124 bytes long, so it is
+ * padded to put the next header where NextCommand says, 8-byte aligned. */
+static void
+row_copychunk_ahead(struct smb2_conn *c)
+{
+    struct smb2_create_out f;
+    struct compound        cp     = { 0 };
+    uint8_t                in[56] = { 0 };
+    uint8_t               *body;
+    const uint8_t         *rb;
+    int                    ok;
+
+    open_file(c, "ahead", MBT_FILE_NON_DIRECTORY_FILE, &f);
+    p32(in, 24, 1);                   /* ChunkCount */
+    p32(in, 48, 8u << 20);            /* Length: over the limit */
+    add_ioctl(c, &cp, SMB2_FSCTL_SRV_COPYCHUNK, f.file_id, in, sizeof(in), 65536);
+    add_query(c, &cp, 0, SMB2_INFO_FILE_T, SMB2_FILE_ALL_INFO_T, f.file_id, 0, 65536);
+    body = compound_add(c, &cp, SMB2_CLOSE, 0, 24);
+    p16(body, 0, 24);                 /* StructureSize */
+    memcpy(body + 8, f.file_id, 16);
+
+    ok = compound_send(c, &cp);
+    CHECK(ok, "a COPYCHUNK over the limit, a query and a CLOSE are answered at the offsets NextCommand gives");
+    if (ok) {
+        rb = rsp[0].hdr + SMB2_HDR_SIZE;
+        CHECK(g32(rsp[0].hdr, 8) == ST_INVALID_PARAMETER && g16(rb, 0) == 49 && g32(rb, 36) == 12 &&
+              g32(rb, 48) == 256 && g32(rb, 52) == 1u << 20 && g32(rb, 56) == 16u << 20 &&
+              ends_at(&rsp[0], SMB2_HDR_SIZE + 48 + 12),
+              "  the COPYCHUNK -> 0x%08x and the limits, %u bytes", g32(rsp[0].hdr, 8), rsp[0].len);
+        CHECK(is_all_info(1, "ahead"), "  the query returns the name");
+        /* The server ends a CLOSE response with 4 bytes more than its 60. */
+        CHECK(g32(rsp[2].hdr, 8) == ST_SUCCESS && g16(rsp[2].hdr, SMB2_HDR_SIZE) == 60 &&
+              rsp[2].len >= SMB2_HDR_SIZE + 60, "  the CLOSE -> 0x%08x, %u bytes",
+              g32(rsp[2].hdr, 8), rsp[2].len);
+    }
+    smb2_echo_barrier(c);
+} /* row_copychunk_ahead */
+
 typedef void (*row_fn)(
     struct smb2_conn *);
 
@@ -1678,6 +1718,7 @@ main(
     run_row(&env, row, "utf8", row_utf8);
     run_row(&env, row, "toolong", row_toolong);
     run_row(&env, row, "refused", row_refused);
+    run_row(&env, row, "copychunk_ahead", row_copychunk_ahead);
 
     smb2_env_stop(&env);
 

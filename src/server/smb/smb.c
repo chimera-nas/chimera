@@ -1267,15 +1267,12 @@ chimera_smb_compound_reply_send_iov(
          * which ends at its natural length: a lone NEGOTIATE or SESSION_SETUP
          * is hashed (SMB 3.1.1 preauth integrity) as the client receives it.
          *
-         * The over-limit FSCTL_SRV_COPYCHUNK error response is also emitted
-         * unpadded: smbtorture's smb2_ioctl_is_failure() only parses the
+         * A lone over-limit FSCTL_SRV_COPYCHUNK relies on that too:
+         * smbtorture's smb2_ioctl_is_failure() only parses the
          * SRV_COPYCHUNK_RESPONSE on a STATUS_INVALID_PARAMETER reply when the
          * dynamic data size is exactly sizeof(srv_copychunk_rsp) (12 bytes), so
-         * trailing alignment padding would hide the limit body.  Such a reply is
-         * never compounded after. */
-        if (i != last_emitted &&
-            !(request->smb2_hdr.command == SMB2_IOCTL &&
-              request->ioctl.cc_limit_response)) {
+         * trailing alignment padding would hide the limit body. */
+        if (i != last_emitted) {
             evpl_iovec_cursor_zero(&reply_cursor, (8 - (evpl_iovec_cursor_consumed(&reply_cursor) & 7)) & 7);
         }
 
