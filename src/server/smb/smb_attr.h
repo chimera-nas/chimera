@@ -863,6 +863,31 @@ chimera_smb_append_null_network_open_info_null(struct evpl_iovec_cursor *cursor)
     evpl_iovec_cursor_append_uint32(cursor, 0);     /* Reserved */
 } // chimera_smb_append_null_network_open_info_null
 
+/* Append a FILE_NAME_INFORMATION: FileNameLength and the UTF-8 name converted
+ * to UTF-16LE.  The conversion is bounded by the bytes left in the current
+ * iovec (less one, so the cursor never lands exactly on its end), and the
+ * length is the number of bytes written. */
+static inline void
+chimera_smb_append_name(
+    struct evpl_iovec_cursor     *cursor,
+    struct chimera_smb_iconv_ctx *iconv_ctx,
+    const char                   *name,
+    uint32_t                      name_len)
+{
+    uint32_t len = chimera_smb_utf16le_len(name, name_len);
+    uint32_t room;
+    int      rc;
+
+    evpl_iovec_cursor_zero(cursor, (4 - (cursor->consumed & 3)) & 3);
+    room = cursor->iov->length - cursor->offset - 4;
+    rc   = chimera_smb_utf8_to_utf16le(iconv_ctx, name, name_len,
+                                       (uint16_t *) ((char *) evpl_iovec_cursor_data(cursor) + 4),
+                                       len < room ? len : (room ? room - 1 : 0));
+    len = rc > 0 ? (uint32_t) rc : 0;
+    evpl_iovec_cursor_append_uint32(cursor, len);
+    evpl_iovec_cursor_skip(cursor, len);
+} /* chimera_smb_append_name */
+
 /* Append for FileAllInformation using the other append functions */
 static inline void
 chimera_smb_append_all_info(
@@ -909,12 +934,8 @@ chimera_smb_append_all_info(
             nb[0] = (uint16_t) '\\';
             evpl_iovec_cursor_skip(cursor, 2);
         } else {
-            evpl_iovec_cursor_append_uint32(cursor, open_file->full_path_len * 2);
-            nb = evpl_iovec_cursor_data(cursor);
-            chimera_smb_utf8_to_utf16le(iconv_ctx,
-                                        open_file->full_path, open_file->full_path_len,
-                                        nb, SMB_PATH_MAX * 2);
-            evpl_iovec_cursor_skip(cursor, open_file->full_path_len * 2);
+            chimera_smb_append_name(cursor, iconv_ctx,
+                                    open_file->full_path, open_file->full_path_len);
         }
     }
 

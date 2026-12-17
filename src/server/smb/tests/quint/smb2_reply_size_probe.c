@@ -1284,6 +1284,101 @@ row_before_logon(struct smb2_conn *c)
     }
 } /* row_before_logon */
 
+/* Open the file whose name is the n UTF-16 code units in units[], sent as
+ * they are; the probe ends if it cannot. */
+static void
+open_units(
+    struct smb2_conn *c,
+    const uint16_t   *units,
+    int               n,
+    uint8_t           fid[16])
+{
+    struct compound cp = { 0 };
+    uint8_t        *body;
+
+    body = compound_add(c, &cp, SMB2_CREATE, 0, 56 + 2 * n);
+    p16(body, 0, 57);                 /* StructureSize */
+    p32(body, 4, 2);                  /* ImpersonationLevel */
+    p32(body, 24, n ? MBT_FILE_ALL_ACCESS : MBT_FILE_READ_ACCESS);
+    p32(body, 28, MBT_FILE_ATTRIBUTE_NORMAL);
+    p32(body, 32, MBT_FILE_SHARE_RWD);
+    p32(body, 36, n ? MBT_FILE_OPEN_IF : MBT_FILE_OPEN);
+    p32(body, 40, n ? MBT_FILE_NON_DIRECTORY_FILE : MBT_FILE_DIRECTORY_FILE);
+    p16(body, 44, SMB2_HDR_SIZE + 56); /* NameOffset */
+    p16(body, 46, 2 * n);             /* NameLength */
+    for (int i = 0; i < n; i++) {
+        p16(body, 56 + 2 * i, units[i]);
+    }
+
+    if (!compound_send(c, &cp) || g32(rsp[0].hdr, 8) != ST_SUCCESS) {
+        fprintf(stderr, "CREATE of a name of %d code units -> 0x%08x\n", n, g32(rsp[0].hdr, 8));
+        smb2c_exit(1);
+    }
+    memcpy(fid, rsp[0].hdr + SMB2_HDR_SIZE + 64, 16);
+} /* open_units */
+
+/* The name of a file given as UTF-16 code units, asked for with
+ * OutputBufferLength exactly the size of the reply; want_len is the length it
+ * must report and exp[] the code units it must carry (want_len / 2 of them). */
+static void
+check_units(
+    struct smb2_conn *c,
+    uint8_t           cls,
+    const uint16_t   *units,
+    int               n,
+    const uint16_t   *exp,
+    uint32_t          want_len,
+    const char       *what)
+{
+    struct compound cp = { 0 };
+    uint8_t         fid[16];
+    uint32_t        fixed = cls == SMB2_FILE_ALL_INFO_T ? ALL_INFO_NAME : 4;
+    uint32_t        out_len;
+    const uint8_t  *d;
+    int             ok = 0;
+
+    open_units(c, units, n, fid);
+    /* FileAllInformation needs a buffer of at least 104 bytes, the fixed part
+     * and the FileNameLength field; the name of the root is only 2 bytes
+     * beyond the 100, so for it ask for the 104. */
+    out_len = fixed + want_len;
+    if (cls == SMB2_FILE_ALL_INFO_T && out_len < ALL_INFO_NAME + 4) {
+        out_len = ALL_INFO_NAME + 4;
+    }
+    add_query(c, &cp, 0, SMB2_INFO_FILE_T, cls, fid, 0, out_len);
+    if (compound_send(c, &cp) && (d = query_data(0, ST_SUCCESS, fixed + want_len)) != NULL &&
+        g32(d, fixed - 4) == want_len) {
+        ok = 1;
+        for (uint32_t i = 0; i < want_len / 2; i++) {
+            ok = ok && g16(d, fixed + 2 * i) == exp[i];
+        }
+    }
+    CHECK(ok, "class 0x%02x of %s: FileNameLength %u", cls, what, want_len);
+    smb2_echo_barrier(c);
+    smb2_close(c, fid);
+} /* check_units */
+
+/* Names with characters of 2, 3 and 4 bytes in UTF-8, and the share root. */
+static void
+row_utf8(struct smb2_conn *c)
+{
+    static const uint16_t e8[8]   = { 0x00E9, 0x00E9, 0x00E9, 0x00E9, 0x00E9, 0x00E9, 0x00E9, 0x00E9 };
+    static const uint16_t j8[8]   = { 0x65E5, 0x65E5, 0x65E5, 0x65E5, 0x65E5, 0x65E5, 0x65E5, 0x65E5 };
+    static const uint16_t s4[8]   = { 0xD83D, 0xDE00, 0xD83D, 0xDE00, 0xD83D, 0xDE00, 0xD83D, 0xDE00 };
+    static const uint16_t mix[5]  = { 0x0061, 0x00E9, 0x65E5, 0xD83D, 0xDE00 };
+    static const uint16_t root[1] = { 0x005C };
+
+    for (int cls = 0; cls < 2; cls++) {
+        uint8_t k = cls ? SMB2_FILE_NORMALIZED_NAME_T : SMB2_FILE_ALL_INFO_T;
+
+        check_units(c, k, e8, 8, e8, 16, "8 characters of 2 bytes");
+        check_units(c, k, j8, 8, j8, 16, "8 characters of 3 bytes");
+        check_units(c, k, s4, 8, s4, 16, "4 characters of 4 bytes");
+        check_units(c, k, mix, 5, mix, 10, "one character of each size");
+    }
+    check_units(c, SMB2_FILE_ALL_INFO_T, NULL, 0, root, 2, "the share root");
+    check_units(c, SMB2_FILE_NORMALIZED_NAME_T, NULL, 0, NULL, 0, "the share root");
+} /* row_utf8 */
 
 typedef void (*row_fn)(
     struct smb2_conn *);
@@ -1350,6 +1445,7 @@ main(
     run_row(&env, row, "setup_ahead", row_setup_ahead);
     run_row(&env, row, "setup_refused", row_setup_refused);
     run_row(&env, row, "before_logon", row_before_logon);
+    run_row(&env, row, "utf8", row_utf8);
 
     smb2_env_stop(&env);
 

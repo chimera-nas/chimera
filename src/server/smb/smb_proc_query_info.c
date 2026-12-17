@@ -905,7 +905,8 @@ chimera_smb_query_info(struct chimera_smb_request *request)
                          * the pipe, as Windows reports it. */
                         request->query_info.output_length = SMB2_FILE_ALL_INFO_FIXED_SIZE +
                             (request->query_info.open_file->full_path_len
-                             ? request->query_info.open_file->full_path_len * 2 : 2);
+                             ? chimera_smb_utf16le_len(request->query_info.open_file->full_path,
+                                                       request->query_info.open_file->full_path_len) : 2);
                         /* Variable-length level: the fixed portion ends after
                          * the FileNameLength field, so that -- not the whole
                          * reply -- is the buffer minimum. */
@@ -1040,15 +1041,17 @@ chimera_smb_query_info(struct chimera_smb_request *request)
                     getattr_mask                      = CHIMERA_VFS_ATTR_MASK_STAT;
                     break;
                 case SMB2_FILE_ALL_INFO:
-                    /* FileAllInformation (MS-FSCC 2.4.2): the fixed 100 bytes
-                     * (FileNameLength field included) followed by the
-                     * share-relative path as UTF-16LE (full_path_len*2).  The
-                     * share root has an empty path; Windows reports its name as
-                     * "\" (2 bytes) so the reply clears the Linux cifs client's
-                     * 101-byte FILE_ALL_INFO minimum (see chimera_smb_append_all_info). */
+                    /* FileAllInformation (MS-FSCC 2.4.2): the fixed 100
+                     * bytes (FileNameLength field included) followed by
+                     * the share-relative path as UTF-16LE.  The share
+                     * root has an empty path; Windows reports its name
+                     * as "\" (2 bytes) so the reply clears the Linux
+                     * cifs client's 101-byte FILE_ALL_INFO minimum (see
+                     * chimera_smb_append_all_info). */
                     request->query_info.output_length = SMB2_FILE_ALL_INFO_FIXED_SIZE +
                         (request->query_info.open_file->full_path_len
-                         ? request->query_info.open_file->full_path_len * 2 : 2);
+                         ? chimera_smb_utf16le_len(request->query_info.open_file->full_path,
+                                                   request->query_info.open_file->full_path_len) : 2);
                     /* The fixed portion ends after the FileNameLength field; a
                      * shorter buffer is INFO_LENGTH_MISMATCH (smbtorture uses
                      * fixed=104 here). */
@@ -1061,8 +1064,10 @@ chimera_smb_query_info(struct chimera_smb_request *request)
                      * + FileName in UTF-16LE).  The normalized name is the open's
                      * share-relative path, which we already hold (as UTF-8) — no
                      * backend attrs. */
-                    request->query_info.output_length = 4 + request->query_info.open_file->full_path_len * 2;
-                    request->query_info.min_length    = 4;
+                    request->query_info.output_length = 4 + chimera_smb_utf16le_len(
+                        request->query_info.open_file->full_path,
+                        request->query_info.open_file->full_path_len);
+                    request->query_info.min_length = 4;
                     break;
                 case SMB2_FILE_ALTERNATE_NAME_INFO:
                     /* FileAlternateNameInformation (MS-FSCC 2.4.5): a
@@ -1274,14 +1279,9 @@ chimera_smb_query_info_reply(
                     /* FILE_NAME_INFORMATION: FileNameLength (UTF-16LE bytes)
                      * followed by the share-relative path converted to UTF-16LE. */
                     struct chimera_smb_open_file *of = request->query_info.open_file;
-                    uint16_t                     *nb;
 
-                    evpl_iovec_cursor_append_uint32(reply_cursor, of->full_path_len * 2);
-                    nb = evpl_iovec_cursor_data(reply_cursor);
-                    chimera_smb_utf8_to_utf16le(&request->compound->thread->iconv_ctx,
-                                                of->full_path, of->full_path_len,
-                                                nb, SMB_PATH_MAX * 2);
-                    evpl_iovec_cursor_skip(reply_cursor, of->full_path_len * 2);
+                    chimera_smb_append_name(reply_cursor, &request->compound->thread->iconv_ctx,
+                                            of->full_path, of->full_path_len);
                     break;
                 }
                 case SMB2_FILE_ALTERNATE_NAME_INFO:

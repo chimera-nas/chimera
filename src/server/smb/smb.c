@@ -836,7 +836,8 @@ chimera_smb_reply_room(const struct chimera_smb_request *request)
                 switch (request->query_info.info_class) {
                     case SMB2_FILE_ALL_INFO:
                     case SMB2_FILE_NORMALIZED_NAME_INFO:
-                        room += 2 * request->query_info.open_file->full_path_len;
+                        room += chimera_smb_utf16le_len(request->query_info.open_file->full_path,
+                                                        request->query_info.open_file->full_path_len);
                         break;
                     case SMB2_FILE_FULL_EA_INFO:
                         room += request->query_info.ea_out_len;
