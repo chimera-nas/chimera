@@ -3340,9 +3340,11 @@ chimera_smb_create_parent_symlink_readlink_cb(
         }
         request->create.r_symlink_target_len = target_length;
         /* Unparsed suffix = "/" + create name, in UTF-16 bytes (the part of the
-         * path after the parent-path symlink the server stopped on). */
+         * path after the parent-path symlink the server stopped on).  The name
+         * is held in UTF-8, so its length there does not tell. */
         request->create.r_symlink_unparsed =
-            (uint16_t) ((request->create.name_len + 1) * 2);
+            (uint16_t) (2 + chimera_smb_utf16le_len(request->create.name,
+                                                    request->create.name_len));
         request->create.r_symlink_error = 1;
     }
 

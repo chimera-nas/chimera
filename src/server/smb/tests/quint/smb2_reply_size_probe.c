@@ -11,11 +11,12 @@
  * or the server allows, and checks the content of every reply: its status, its
  * exact length, its data, and its place in the compound (NextCommand,
  * MessageId, 8-byte alignment).  An ECHO after each case shows the connection
- * still serves.  The last three rows are of requests the server refuses
+ * still serves.  The last four rows are of requests the server refuses
  * instead: toolong, a CREATE whose name is too long or is not UTF-16;
  * refused, an IOCTL too short to parse and a CREATE that takes the status of the
- * one before it; and copychunk_ahead, a COPYCHUNK over the limit ahead of other
- * requests.
+ * one before it; copychunk_ahead, a COPYCHUNK over the limit ahead of other
+ * requests; and symlink_unparsed, a CREATE of a name that is not ASCII behind a
+ * link.
  *
  * usage: smb2_reply_size_probe [profile] [row]
  *
@@ -1525,17 +1526,23 @@ add_create_path(
     utf16le(name, body + 56);
 } /* add_create_path */
 
-/* Is reply i the error response of a CREATE behind a link to target? */
+/* Is reply i the error response of a CREATE behind a link to target, with
+ * unparsed bytes of UTF-16 in the rest of the path, from its backslash on? */
 static int
-is_link_error(int i)
+is_link_error(
+    int      i,
+    uint16_t unparsed)
 {
     static uint8_t want[8 + 16 + 12 + 4 * 4096];
     int            len = put_link_error(want);
 
+    p16(want, 22, unparsed);          /* UnparsedPathLength */
+
     if (g32(rsp[i].hdr, 8) != ST_STOPPED_ON_SYMLINK || !ends_at(&rsp[i], SMB2_HDR_SIZE + 24 + len) ||
         memcmp(rsp[i].hdr + SMB2_HDR_SIZE, want, (size_t) (24 + len)) != 0) {
-        printf("       reply %d: status 0x%08x, %u bytes; wanted the target of %d characters\n",
-               i, g32(rsp[i].hdr, 8), rsp[i].len, target.len);
+        printf("       reply %d: status 0x%08x, %u bytes; wanted the target of %d characters "
+               "and UnparsedPathLength %u\n",
+               i, g32(rsp[i].hdr, 8), rsp[i].len, target.len, unparsed);
         return 0;
     }
     return 1;
@@ -1598,7 +1605,7 @@ row_refused(struct smb2_conn *c)
     set_target(20, 'S', 0);
     add_create_path(c, &cp, 0, "long20\\x");
     add_create_path(c, &cp, 0, "long20\\y");
-    ok = compound_send(c, &cp) && is_link_error(0) && is_link_error(1);
+    ok = compound_send(c, &cp) && is_link_error(0, 4) && is_link_error(1, 4);
     CHECK(ok, "two CREATEs through a link to a 20-character target");
 
     memset(&cp, 0, sizeof(cp));
@@ -1606,7 +1613,7 @@ row_refused(struct smb2_conn *c)
     add_create_path(c, &cp, SMB2_FLAGS_RELATED_OPERATIONS, "other");
     set_target(6, 'p', 0);
     ok = compound_send(c, &cp);
-    CHECK(ok && is_link_error(0), "then one through a link to a 6-character target");
+    CHECK(ok && is_link_error(0, 4), "then one through a link to a 6-character target");
     CHECK(ok && is_plain_error(1, ST_STOPPED_ON_SYMLINK), "  and a related CREATE after it gets a plain error");
     smb2_echo_barrier(c);
 } /* row_refused */
@@ -1649,6 +1656,30 @@ row_copychunk_ahead(struct smb2_conn *c)
     }
     smb2_echo_barrier(c);
 } /* row_copychunk_ahead */
+
+/* UnparsedPathLength counts bytes of UTF-16, so for a name behind a link with
+* characters of 2, 3 and 4 bytes in UTF-8 it is not twice the UTF-8 length. */
+static void
+row_symlink_unparsed(struct smb2_conn *c)
+{
+    static const uint16_t units[9] = { 'l', 'u', '\\', 0x00E9, 0x65E5, 0xD83D, 0xDE00, 'x', 'y' };
+    struct compound       cp       = { 0 };
+    int                   ok;
+
+    set_target(6, 't', 0);
+    make_link(c, "lu");
+
+    for (int n = 4; n <= 9; n++) {
+        if (n == 6) {
+            continue;                 /* would cut the surrogate pair */
+        }
+        memset(&cp, 0, sizeof(cp));
+        add_create_units(c, &cp, units, n);
+        ok = compound_send(c, &cp) && is_link_error(0, (uint16_t) (2 * (n - 2)));
+        CHECK(ok, "CREATE of %d code units behind a link: UnparsedPathLength %d", n - 3, 2 * (n - 2));
+    }
+    smb2_echo_barrier(c);
+} /* row_symlink_unparsed */
 
 typedef void (*row_fn)(
     struct smb2_conn *);
@@ -1719,6 +1750,7 @@ main(
     run_row(&env, row, "toolong", row_toolong);
     run_row(&env, row, "refused", row_refused);
     run_row(&env, row, "copychunk_ahead", row_copychunk_ahead);
+    run_row(&env, row, "symlink_unparsed", row_symlink_unparsed);
 
     smb2_env_stop(&env);
 
