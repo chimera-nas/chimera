@@ -667,8 +667,8 @@ chimera_vfs_gate_delete(
 
 /*
  * As chimera_vfs_gate_delete(), but enforced unconditionally -- for callers
- * that already decided enforcement applies (the rename gates run under
- * chimera_vfs_gate_needed_dac, where the per-object helpers' own
+ * that already decided enforcement applies (the rename and link gates run
+ * under chimera_vfs_gate_needed_dac, where the per-object helpers' own
  * gate_needed test would wrongly skip a DELEGATES_DAC passthrough).
  */
 SYMBOL_EXPORT void

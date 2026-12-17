@@ -11,6 +11,9 @@
  * dispatched, without the create, so it may open an existing name; it never
  * creates one.
  *
+ * Also covered: a link_at that replaces an existing name takes the right to
+ * delete that name, as a rename over it does.
+ *
  *     vfs_open_create_gate_test <backend>
  *
  * where <backend> is memfs (default), cairn, diskfs_io_uring, or diskfs_aio.
@@ -223,6 +226,20 @@ setattr_cb(
     ctx->status = error_code;
     ctx->done   = 1;
 } /* setattr_cb */
+
+static void
+link_cb(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *r_attr,
+    struct chimera_vfs_attrs *r_dir_pre_attr,
+    struct chimera_vfs_attrs *r_dir_post_attr,
+    void                     *private_data)
+{
+    struct test_ctx *ctx = private_data;
+
+    ctx->status = error_code;
+    ctx->done   = 1;
+} /* link_cb */
 
 /* Per-backend wiring, mirroring vfs_open_acl_test. */
 struct backend_spec {
@@ -1487,6 +1504,153 @@ test_wacl_attr_noncreate_unchecked(struct test_env *env)
     }
 } /* test_wacl_attr_noncreate_unchecked */
 
+/* Root create of a file of `size` bytes owned by `uid`; with `mask`, an ACL
+ * that grants EVERYONE@ that alone.  Its handle lands in ctx.fh. */
+static void
+file_make(
+    struct test_env                *env,
+    struct chimera_vfs_open_handle *dir,
+    const char                     *name,
+    uint32_t                        uid,
+    uint32_t                        mask,
+    uint64_t                        size)
+{
+    struct test_ctx                *ctx = &env->ctx;
+    struct chimera_vfs_open_handle *file;
+    struct chimera_vfs_attrs        sattr;
+    struct test_acl                 acl;
+
+    root_create(env, dir, name, 0644, size);
+    memset(&sattr, 0, sizeof(sattr));
+    chimera_vfs_open_at(ctx->vfs_thread, &env->root, dir, name, strlen(name), 0,
+                        &sattr, CHIMERA_VFS_ATTR_FH, 0, 0, openat_cb, ctx);
+    wait_done(ctx);
+    assert(ctx->status == CHIMERA_VFS_OK);
+    file = ctx->handle;
+
+    memset(&sattr, 0, sizeof(sattr));
+    sattr.va_set_mask = CHIMERA_VFS_ATTR_UID;
+    sattr.va_uid      = uid;
+    chimera_vfs_setattr(ctx->vfs_thread, &env->root, file, &sattr, 0, 0,
+                        setattr_cb, ctx);
+    wait_done(ctx);
+    assert(ctx->status == CHIMERA_VFS_OK);
+
+    if (mask) {
+        memset(&acl, 0, sizeof(acl));
+        acl_add(&acl, CHIMERA_ACE_ALLOWED, mask, -1);
+        set_acl(env, file, &acl);
+    }
+
+    memcpy(ctx->fh, file->fh, file->fh_len);
+    ctx->fh_len = file->fh_len;
+    chimera_vfs_release(ctx->vfs_thread, file);
+} /* file_make */
+
+/* A link that replaces a name removes that name: it takes the right to delete
+ * it from the directory, which a sticky directory keeps to the owners. */
+static void
+test_link_replace(struct test_env *env)
+{
+    enum { OLD_SIZE = 100, NEW_SIZE = 7 };
+    const struct {
+        const char                    *what;
+        const struct chimera_vfs_cred *cred;
+        uint32_t                       dir_mode;
+        int                            dir_denies;  /* DELETE_CHILD, by ACL */
+        const char                    *name;        /* to link over */
+        enum chimera_vfs_error want;
+    } cases[] = {
+        { "POSIX caller, writable directory",
+          &env->unix_a, 0777, 0, "old", CHIMERA_VFS_OK },
+        { "POSIX caller, sticky directory",
+          &env->unix_a, 01777, 0, "old", CHIMERA_VFS_EACCES },
+        { "POSIX caller's own file, sticky directory",
+          &env->unix_a, 01777, 0, "own", CHIMERA_VFS_OK },
+        { "POSIX caller, directory denies DELETE_CHILD",
+          &env->unix_a, 0777, 1, "old", CHIMERA_VFS_EACCES },
+        { "SMB caller, sticky directory",
+          &env->attr_a, 01777, 0, "old", CHIMERA_VFS_EACCES },
+        { "SMB caller, directory denies DELETE_CHILD",
+          &env->attr_a, 0777, 1, "old", CHIMERA_VFS_EACCES },
+        { "SMB caller, the same, file grants DELETE",
+          &env->attr_a, 0777, 1, "del", CHIMERA_VFS_OK },
+        { "SMB caller, the same, free name",
+          &env->attr_a, 0777, 1, "free", CHIMERA_VFS_OK },
+        { "SMB caller, the same, another link of the file",
+          &env->attr_a, 0777, 1, "new", CHIMERA_VFS_OK },
+        { "root, sticky directory that denies DELETE_CHILD",
+          &env->root, 01777, 1, "old", CHIMERA_VFS_OK },
+    };
+    /* cairn never replaces a name: a link it is allowed to make over one
+     * collides. */
+    const int                       replaces = strcmp(env->backend, "cairn") != 0;
+    const char                     *t        = "test_link_replace";
+    int                             start    = env->failures;
+    struct test_ctx                *ctx      = &env->ctx;
+    struct chimera_vfs_open_handle *dir;
+    struct test_acl                 acl;
+    uint8_t                         fh[CHIMERA_VFS_FH_SIZE];
+    uint32_t                        fh_len;
+    char                            dname[16];
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        enum chimera_vfs_error want  = cases[i].want;
+        int                    taken = strcmp(cases[i].name, "free") != 0;
+        uint64_t               size  = strcmp(cases[i].name, "new") == 0 ? NEW_SIZE
+                                                                          : OLD_SIZE;
+
+        snprintf(dname, sizeof(dname), "lr%zu", i);
+        dir = parent_make(env, dname);
+        file_make(env, dir, "old", UID_OWNER, 0, OLD_SIZE);
+        file_make(env, dir, "own", UID_A, 0, OLD_SIZE);
+        file_make(env, dir, "del", UID_OWNER,
+                  CHIMERA_ACE_READ_ATTRIBUTES | CHIMERA_ACE_DELETE, OLD_SIZE);
+        file_make(env, dir, "new", UID_OWNER, 0, NEW_SIZE);
+        memcpy(fh, ctx->fh, ctx->fh_len);
+        fh_len = ctx->fh_len;
+
+        set_mode(env, dir, cases[i].dir_mode);
+        if (cases[i].dir_denies) {
+            memset(&acl, 0, sizeof(acl));
+            acl_add(&acl, CHIMERA_ACE_DENIED, CHIMERA_ACE_DELETE_CHILD, -1);
+            acl_add(&acl, CHIMERA_ACE_ALLOWED,
+                    CHIMERA_ACE_READ_DATA | CHIMERA_ACE_WRITE_DATA |
+                    CHIMERA_ACE_EXECUTE, -1);
+            set_acl(env, dir, &acl);
+        }
+
+        if (want == CHIMERA_VFS_OK) {
+            if (taken && !replaces) {
+                want = CHIMERA_VFS_EEXIST;
+            } else {
+                size = NEW_SIZE;
+            }
+        }
+
+        chimera_vfs_link_at(ctx->vfs_thread, cases[i].cred, fh, fh_len, dir->fh,
+                            dir->fh_len, cases[i].name, strlen(cases[i].name), 1,
+                            0, 0, 0, NULL, NULL, link_cb, ctx);
+        wait_done(ctx);
+        expect(env, t, cases[i].what, ctx->status, want);
+
+        expect(env, t, "root lookup of the name",
+               root_lookup(env, dir, cases[i].name), CHIMERA_VFS_OK);
+        if (ctx->got_size != size) {
+            fprintf(stderr, "  FAIL: %s on %s: %s: the name has %llu bytes, "
+                    "expected %llu\n", t, env->backend, cases[i].what,
+                    (unsigned long long) ctx->got_size,
+                    (unsigned long long) size);
+            env->failures++;
+        }
+        chimera_vfs_release(ctx->vfs_thread, dir);
+    }
+
+    if (env->failures == start) {
+        TEST_PASS(t);
+    }
+} /* test_link_replace */
+
 int
 main(
     int    argc,
@@ -1576,6 +1740,7 @@ main(
     test_external_flags_stripped(&env);
     test_refused_create_no_truncate_readonly(&env);
     test_excl_probe_no_path_walk(&env);
+    test_link_replace(&env);
 
     /* The rootfs cases run while /test is still a mount point. */
     {

@@ -47,7 +47,7 @@ set(CHIMERA_TEST_TIER quick)
 # with).
 add_executable(s3_mbt_probe s3_mbt_probe.c)
 target_include_directories(s3_mbt_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(s3_mbt_probe chimera_server chimera_metrics chimera_crypto)
+target_link_libraries(s3_mbt_probe chimera_server chimera_vfs chimera_metrics chimera_crypto)
 
 add_executable(s3_mbt_replay s3_mbt_replay.c)
 target_include_directories(s3_mbt_replay PRIVATE ${CMAKE_SOURCE_DIR}/src)

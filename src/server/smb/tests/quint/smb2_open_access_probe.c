@@ -2911,20 +2911,31 @@ probe_delete_access(
 } /* probe_delete_access */
 
 /* FileLinkInformation through an open handle (FILE_LINK_INFORMATION_TYPE_2,
- * MS-FSCC 2.4.28.2), without ReplaceIfExists. */
+ * MS-FSCC 2.4.28.2). */
+static uint32_t
+oa_link_opt(
+    struct smb2_conn *c,
+    const uint8_t     fid[16],
+    const char       *new_name,
+    int               replace_if_exists)
+{
+    uint8_t buf[20 + 512];
+    int     nlen = utf16le(new_name, buf + 20);
+
+    memset(buf, 0, 20);
+    buf[0] = (uint8_t) (replace_if_exists ? 1 : 0);
+    p32(buf, 16, (uint32_t) nlen);
+    return smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_LINK_INFO_T, fid,
+                         buf, (uint32_t) (20 + nlen));
+} /* oa_link_opt */
+
 static uint32_t
 oa_link(
     struct smb2_conn *c,
     const uint8_t     fid[16],
     const char       *new_name)
 {
-    uint8_t buf[20 + 512];
-    int     nlen = utf16le(new_name, buf + 20);
-
-    memset(buf, 0, 20);
-    p32(buf, 16, (uint32_t) nlen);
-    return smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_LINK_INFO_T, fid,
-                         buf, (uint32_t) (20 + nlen));
+    return oa_link_opt(c, fid, new_name, 0);
 } /* oa_link */
 
 /* Open `name` for `access` and link it as `new_name`. */
@@ -2975,6 +2986,201 @@ oa_set_dacl(
     CHECK(len > 0 && st == ST_SUCCESS,
           "setup: SET DACL of %s, Everyone 0x%08x -> 0x%08x", name, mask, st);
 } /* oa_set_dacl */
+
+/* A directory that grants Everyone everything but FILE_DELETE_CHILD, which it
+ * denies.  Leaving the right out is not enough: the engine takes FILE_ADD_FILE
+ * and FILE_TRAVERSE together as FILE_DELETE_CHILD. */
+static int
+oa_make_dir_deny_delete_child(
+    struct smb2_conn *c,
+    const char       *name)
+{
+    static const uint8_t   secd_tag[4] = { 'S', 'e', 'c', 'D' };
+    struct smb2_sd_ace     ace[2];
+    struct smb2_cctx       ctx;
+    struct smb2_create_out o;
+    uint8_t                sd[256];
+    uint32_t               st = ST_INVALID_PARAMETER;
+    int                    len;
+
+    memset(ace, 0, sizeof(ace));
+    ace[0].type        = 1;             /* ACCESS_DENIED */
+    ace[0].access_mask = OA_FILE_DELETE_CHILD;
+    ace[1].type        = 0;             /* ACCESS_ALLOWED */
+    ace[1].access_mask = MBT_FILE_ALL_ACCESS & ~OA_FILE_DELETE_CHILD;
+    for (int i = 0; i < 2; i++) {
+        snprintf(ace[i].sid, sizeof(ace[i].sid), "S-1-1-0");
+    }
+    len = smb2_sd_build(sd, sizeof(sd), NULL, NULL, ace, 2);
+    if (len > 0) {
+        ctx.name     = secd_tag;
+        ctx.name_len = 4;
+        ctx.data     = sd;
+        ctx.data_len = len;
+        smb2c_send(c, smb2c_build_create_full(c, name, MBT_FILE_CREATE,
+                                              MBT_MAXIMUM_ALLOWED,
+                                              MBT_FILE_SHARE_RWD,
+                                              MBT_FILE_DIRECTORY_FILE, 0, NULL,
+                                              &ctx, 1));
+        smb2c_wait(c);
+        smb2c_parse_create(c, &o);
+        st = o.status;
+        if (st == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+        }
+    }
+    CHECK(st == ST_SUCCESS, "setup: CREATE %s, Everyone denied "
+          "FILE_DELETE_CHILD -> 0x%08x", name, st);
+    return st == ST_SUCCESS;
+} /* oa_make_dir_deny_delete_child */
+
+/* Create file `name` with `size` bytes, then have its descriptor grant Everyone
+ * `mask` alone. */
+static int
+oa_make_sized(
+    struct smb2_conn *c,
+    const char       *name,
+    uint32_t          mask,
+    uint64_t          size)
+{
+    struct smb2_create_out o;
+    uint32_t               st;
+
+    st = oa_create_with_dacl_as(c, name, MBT_FILE_NON_DIRECTORY_FILE,
+                                MBT_FILE_ALL_ACCESS, MBT_FILE_ALL_ACCESS, &o);
+    if (st == ST_SUCCESS) {
+        st = smb2_set_eof(c, o.file_id, size);
+        smb2_close(c, o.file_id);
+    }
+    CHECK(st == ST_SUCCESS, "setup: CREATE %s, %u bytes -> 0x%08x", name,
+          (unsigned int) size, st);
+    if (st == ST_SUCCESS) {
+        oa_set_dacl(c, name, mask);
+    }
+    return st == ST_SUCCESS;
+} /* oa_make_sized */
+
+/* The size of file `name`, or -1 when it does not open. */
+static int64_t
+oa_size_of(
+    struct smb2_conn *c,
+    const char       *name)
+{
+    struct smb2_create_out o;
+
+    if (oa_open(c, name, MBT_FILE_OPEN, MBT_FILE_READ_ATTRIBUTES, 0, 0, NULL,
+                &o) != ST_SUCCESS) {
+        return -1;
+    }
+    smb2_close(c, o.file_id);
+    return (int64_t) o.end_of_file;
+} /* oa_size_of */
+
+/* A hard link made with ReplaceIfExists over a name that is taken removes that
+ * name, and takes the right a rename over it takes: DELETE on the file that
+ * has it, or FILE_DELETE_CHILD on its directory.  MS-FSA 2.1.5.15.12 says so
+ * for the rename and 2.1.5.15.7 leaves it out for the link; NTFS (Windows
+ * Server 2025) gives both the same answers.  A second user owns the files that
+ * are replaced; this connection's anonymous user links and renames its own
+ * over them. */
+static void
+probe_link_replace(
+    struct smb2_env  *env,
+    struct smb2_conn *c,
+    const char       *dir)
+{
+    enum { OLD_SIZE = 100, NEW_SIZE = 7 };
+    static const struct {
+        const char *dir, *what;
+        uint32_t    mask, want;
+    } cases[] = {
+        { "qn", "grants the caller nothing, in a directory that denies "
+          "FILE_DELETE_CHILD",
+          MBT_FILE_READ_ATTRIBUTES, ST_ACCESS_DENIED },
+        { "qn", "grants all but DELETE, in a directory that denies "
+          "FILE_DELETE_CHILD",
+          MBT_FILE_ALL_ACCESS & ~MBT_DELETE, ST_ACCESS_DENIED },
+        { "qn", "grants DELETE, in a directory that denies FILE_DELETE_CHILD",
+          MBT_FILE_READ_ATTRIBUTES | MBT_DELETE, ST_SUCCESS },
+        { "qy", "grants the caller nothing, in a directory that grants "
+          "FILE_DELETE_CHILD",
+          MBT_FILE_READ_ATTRIBUTES, ST_SUCCESS },
+    };
+    struct smb2_conn      *other;
+    struct smb2_create_out o;
+    char                   from[32], to[32];
+    uint32_t               st;
+    int64_t                size;
+
+    printf("# link_replace\n");
+    if (dir && dir[0]) {
+        printf("# skip link_replace: no descriptors\n");
+        return;
+    }
+    other = oa_other_conn(env);
+    if (!other ||
+        !oa_make_with_dacl(c, "qs", MBT_FILE_DIRECTORY_FILE, MBT_FILE_ALL_ACCESS) ||
+        !oa_make_with_dacl(other, "qy", MBT_FILE_DIRECTORY_FILE,
+                           MBT_FILE_ALL_ACCESS) ||
+        !oa_make_dir_deny_delete_child(other, "qn")) {
+        return;
+    }
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int rename = 0; rename < 2; rename++) {
+            const char *op = rename ? "RENAME" : "LINK";
+
+            snprintf(from, sizeof(from), "qs\\%c%zu", rename ? 'r' : 'l', i);
+            snprintf(to, sizeof(to), "%s\\%c%zu", cases[i].dir,
+                     rename ? 'r' : 'l', i);
+            if (!oa_make_sized(c, from, MBT_FILE_ALL_ACCESS, NEW_SIZE) ||
+                !oa_make_sized(other, to, cases[i].mask, OLD_SIZE)) {
+                continue;
+            }
+            st = oa_open(c, from, MBT_FILE_OPEN,
+                         MBT_DELETE | OA_FILE_WRITE_ATTRIBUTES, 0, 0, NULL, &o);
+            CHECK(st == ST_SUCCESS, "  OPEN %s -> 0x%08x", from, st);
+            if (st != ST_SUCCESS) {
+                continue;
+            }
+            st = rename ? smb2_rename(c, o.file_id, to, 1) :
+                oa_link_opt(c, o.file_id, to, 1);
+            smb2_close(c, o.file_id);
+            CHECK(st == cases[i].want, "%s over a file that %s -> 0x%08x, want "
+                  "0x%08x", op, cases[i].what, st, cases[i].want);
+            size = oa_size_of(c, to);
+            CHECK(size == (cases[i].want == ST_SUCCESS ? NEW_SIZE : OLD_SIZE),
+                  "  %s now has %lld bytes", to, (long long) size);
+        }
+    }
+
+    /* Without the right: a name that is free, one that is another link of the
+     * same file, and one that is not to be replaced.  The file is the second
+     * user's: its owner would hold DELETE whatever it grants. */
+    if (!oa_make_sized(other, "qs\\m", MBT_FILE_ALL_ACCESS & ~MBT_DELETE,
+                       NEW_SIZE) ||
+        !oa_make_sized(other, "qn\\v", MBT_FILE_READ_ATTRIBUTES, OLD_SIZE)) {
+        return;
+    }
+    st = oa_open(c, "qs\\m", MBT_FILE_OPEN, OA_FILE_WRITE_ATTRIBUTES, 0, 0, NULL,
+                 &o);
+    CHECK(st == ST_SUCCESS, "  OPEN qs\\m -> 0x%08x", st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    st = oa_link_opt(c, o.file_id, "qn\\m", 1);
+    CHECK(st == ST_SUCCESS, "LINK with ReplaceIfExists to a free name -> 0x%08x",
+          st);
+    st = oa_link_opt(c, o.file_id, "qn\\m", 1);
+    CHECK(st == ST_SUCCESS, "LINK over a name the file already has -> 0x%08x",
+          st);
+    size = oa_size_of(c, "qn\\m");
+    CHECK(size == NEW_SIZE, "  qn\\m has %lld bytes", (long long) size);
+    st = oa_link_opt(c, o.file_id, "qn\\v", 0);
+    CHECK(st == ST_OBJECT_NAME_COLLISION, "LINK without ReplaceIfExists to a "
+          "name that is taken -> OBJECT_NAME_COLLISION (0x%08x)", st);
+    smb2_close(c, o.file_id);
+} /* probe_link_replace */
 
 /* A hard link to a file is made by a caller that holds FILE_WRITE_ATTRIBUTES
  * on it: the handle was granted the right, or the file's descriptor grants it
@@ -3401,6 +3607,7 @@ main(
     probe_exta_existing_open(&env, c, pt_dir);
     probe_stream_create_access(&env, c, pt_dir);
     probe_delete_access(&env, c, pt_dir);
+    probe_link_replace(&env, c, pt_dir);
     probe_link_access(&env, c, pt_dir);
     probe_stream_delete_names(&env, c, pt_dir);
 
