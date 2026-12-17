@@ -30,6 +30,15 @@ struct evpl_iovec;
 #define NFS4_MAX_CACHED_RESPONSE_SIZE (64u * 1024u)
 #define NFS4_MAX_REPLY_CACHE_BYTES    (4u * 1024u * 1024u)
 
+/* A reply may be cached over the session's cached-reply size, by at most this
+ * many bytes, in one case only: a state-changing operation already ran and its
+ * real result turned out larger than the bound the size table gave it.  The
+ * result of an executed operation is never replaced by an error (the client
+ * would be told it failed when it did not), so that reply is kept whole.  The
+ * slack covers one such result and the small operations that follow it; beyond
+ * it the reply is demoted to uncached, as it always was. */
+#define NFS4_REPLAY_OVERSIZE_SLACK    1024u
+
 enum nfs4_slot_state {
     NFS4_SLOT_UNUSED      = 0,
     NFS4_SLOT_IN_PROGRESS = 1,
@@ -1014,6 +1023,12 @@ nfsstat4 nfs4_replay_slot_acquire(
     bool                 cachethis,
     struct nfs_request  *req,
     bool                *out_is_replay);
+
+/* The size above which the reply of req will not be cached, or 0 if its reply
+ * is not being captured or the session sets no limit.  The unit is the one
+ * nfs4_replay_capture_reply measures: the COMPOUND4res as encoded. */
+uint32_t nfs4_replay_capture_limit(
+    const struct nfs_request *req);
 
 /* Called by the compound dispatcher just before sending the reply.  In
  * Phase 1 this advances IN_PROGRESS -> COMPLETED.  Phase 2 will optionally
