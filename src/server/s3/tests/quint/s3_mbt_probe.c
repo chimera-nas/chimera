@@ -20,7 +20,8 @@
  *    Content-Type echo;
  *  - the credential cache's synthetic clock -- TTL expiry, re-add, pinning,
  *    explicit removal (never a wall-clock wait);
- *  - per-key identity (#494): a valid signature is not authority;
+ *  - per-key identity (#494): a valid signature is not authority, and the
+ *    right to add objects is not the right to replace another user's;
  *  - listing corner cases that turn on the BACKING filesystem rather than on
  *    the object namespace the model holds -- a key-path directory that
  *    outlives its objects must not surface as a phantom CommonPrefix, and an
@@ -32,6 +33,7 @@
 #include "common/mbt_watchdog.h"
 #include "server/s3/s3_internal.h"
 #include "server/s3/s3_etag.h"
+#include "vfs/vfs_procs.h"
 
 static int failures;
 
@@ -132,6 +134,60 @@ body_has(
     tmp[n] = '\0';
     return strstr(tmp, needle) != NULL;
 } /* body_has */
+
+struct mkdir_wait {
+    int done;
+    enum chimera_vfs_error status;
+};
+
+static void
+mkdir_wait_cb(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *attr,
+    void                     *private_data)
+{
+    struct mkdir_wait *w = private_data;
+
+    (void) attr;
+
+    w->status = error_code;
+    w->done   = 1;
+} /* mkdir_wait_cb */
+
+/* Make the directory `path` (from the namespace root) with mode 01777, as
+ * root.  S3 cannot set the sticky bit, so this goes through the VFS, as a
+ * directory made over NFS would. */
+static void
+make_sticky_dir(
+    struct s3_mbt_env *env,
+    const char        *path)
+{
+    struct chimera_vfs        *vfs = chimera_server_get_vfs(env->server);
+    struct chimera_vfs_thread *thread;
+    struct chimera_vfs_cred    root;
+    struct chimera_vfs_attrs   set_attr;
+    struct mkdir_wait          w = { 0 };
+    uint8_t                    fh[CHIMERA_VFS_FH_SIZE];
+    uint32_t                   fh_len;
+
+    thread = chimera_vfs_thread_init(env->evpl, vfs);
+    chimera_vfs_cred_init_unix(&root, 0, 0, 0, NULL);
+    chimera_vfs_get_root_fh(vfs, fh, &fh_len);
+
+    memset(&set_attr, 0, sizeof(set_attr));
+    set_attr.va_set_mask = CHIMERA_VFS_ATTR_MODE;
+    set_attr.va_mode     = S_IFDIR | 01777;
+
+    chimera_vfs_mkdir(thread, &root, fh, (int) fh_len, path,
+                      (int) strlen(path), &set_attr, 0, mkdir_wait_cb, &w);
+    while (!w.done) {
+        evpl_continue(env->evpl);
+    }
+    CHECK(w.status == CHIMERA_VFS_OK, "mkdir %s: vfs error %d", path,
+          (int) w.status);
+
+    chimera_vfs_thread_destroy(thread);
+} /* make_sticky_dir */
 
 int
 main(
@@ -734,6 +790,9 @@ main(
                                      .query  = "list-type=2" };
         struct s3_mbt_req rm_priv = { .method = EVPL_HTTP_REQUEST_TYPE_DELETE,
                                       .path   = "/bkpriv" };
+        struct s3_mbt_req get_obj = { .method     = EVPL_HTTP_REQUEST_TYPE_GET,
+                                      .access_key = "keeperaccess",
+                                      .secret_key = "keepersecret" };
 
         CHECK(chimera_server_add_user(env.server, "tenant", "", "", NULL,
                                       1000, 1000, 0, NULL, 1) == 0,
@@ -806,6 +865,18 @@ main(
         CHECK(r->status == 200, "keeper PUT /bkown/o: got %d want 200",
               r->status);
 
+        put_obj.body     = (const uint8_t *) "yy";
+        put_obj.body_len = 2;
+        r                = s3_mbt_call(&env, &put_obj);
+        CHECK(r->status == 200,
+              "keeper PUT over its own /bkown/o: got %d want 200", r->status);
+        get_obj.path = "/bkown/o";
+        r            = s3_mbt_call(&env, &get_obj);
+        CHECK(r->status == 200 && r->body_len == 2 &&
+              memcmp(r->body, "yy", 2) == 0,
+              "GET /bkown/o after its owner replaced it: got %d, %zu bytes",
+              r->status, r->body_len);
+
         ls_priv.path       = "/bkown";
         ls_priv.access_key = "keeperaccess";
         ls_priv.secret_key = "keepersecret";
@@ -832,6 +903,61 @@ main(
         CHECK(r->status == 204,
               "non-root owner DeleteBucket of its private bucket: got %d "
               "want 204", r->status);
+
+        /* In a sticky bucket every user may add an object, but only the owner
+         * of an object, or of the bucket, may replace it.  Publishing an
+         * object over a key links it in place of the old one. */
+        make_sticky_dir(&env, "share/bksticky");
+        chimera_server_create_bucket(env.server, "bksticky", "/share/bksticky");
+
+        put_obj.path     = "/bksticky/o";
+        put_obj.body     = (const uint8_t *) "x";
+        put_obj.body_len = 1;
+        r                = s3_mbt_call(&env, &put_obj);
+        CHECK(r->status == 200, "keeper PUT /bksticky/o: got %d want 200",
+              r->status);
+
+        /* public-read: were it stored, the keeper could read it below. */
+        put_obj.access_key = "tenantaccess";
+        put_obj.secret_key = "tenantsecret";
+        put_obj.acl        = "public-read";
+        put_obj.body       = (const uint8_t *) "zzz";
+        put_obj.body_len   = 3;
+        r                  = s3_mbt_call(&env, &put_obj);
+        CHECK(r->status == 403 && body_has(r, "<Code>AccessDenied</Code>"),
+              "tenant PUT over the keeper's object in a sticky bucket: "
+              "got %d want 403 AccessDenied", r->status);
+        get_obj.path = "/bksticky/o";
+        r            = s3_mbt_call(&env, &get_obj);
+        CHECK(r->status == 200 && r->body_len == 1 && r->body[0] == 'x',
+              "GET /bksticky/o after the refused PUT: got %d, %zu bytes",
+              r->status, r->body_len);
+
+        /* The refusal is about that object: the tenant adds its own one and
+         * replaces it, and the keeper replaces its own. */
+        put_obj.path = "/bksticky/t";
+        r            = s3_mbt_call(&env, &put_obj);
+        CHECK(r->status == 200, "tenant PUT /bksticky/t: got %d want 200",
+              r->status);
+        r = s3_mbt_call(&env, &put_obj);
+        CHECK(r->status == 200,
+              "tenant PUT over its own /bksticky/t: got %d want 200",
+              r->status);
+
+        put_obj.path       = "/bksticky/o";
+        put_obj.access_key = "keeperaccess";
+        put_obj.secret_key = "keepersecret";
+        put_obj.body       = (const uint8_t *) "yy";
+        put_obj.body_len   = 2;
+        r                  = s3_mbt_call(&env, &put_obj);
+        CHECK(r->status == 200,
+              "keeper PUT over its own /bksticky/o: got %d want 200",
+              r->status);
+        r = s3_mbt_call(&env, &get_obj);
+        CHECK(r->status == 200 && r->body_len == 2 &&
+              memcmp(r->body, "yy", 2) == 0,
+              "GET /bksticky/o after its owner replaced it: got %d, "
+              "%zu bytes", r->status, r->body_len);
 
         CHECK(chimera_server_remove_s3_cred(env.server, "keeperaccess") == 0,
               "remove keeper cred failed");

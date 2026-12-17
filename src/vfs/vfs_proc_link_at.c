@@ -157,7 +157,8 @@ chimera_vfs_link_at_dispatch(
 
 /*
  * Enforcement pre-step context: hard-linking an existing object into a
- * directory requires ADD_FILE on that directory.
+ * directory requires ADD_FILE on that directory, and replacing a name there
+ * requires the right to delete that name, as a rename over it does.
  */
 struct chimera_vfs_link_at_gate {
     struct chimera_vfs_gate_ctx     gate_ctx;
@@ -175,6 +176,7 @@ struct chimera_vfs_link_at_gate {
     uint64_t                        post_attr_mask;
     uint8_t                         parent_lease_skip[16];
     uint8_t                         parent_lease_skip_valid;
+    uint8_t                         replaced_fh[CHIMERA_VFS_FH_SIZE];
     struct chimera_vfs_open_handle *op_handle;
     chimera_vfs_link_at_callback_t  callback;
     void                           *private_data;
@@ -183,6 +185,7 @@ struct chimera_vfs_link_at_gate {
 _Static_assert(sizeof(struct chimera_vfs_link_at_gate) <= CHIMERA_VFS_GATE_SCRATCH_SIZE,
                "link_at gate context outgrew the request gate scratch area");
 
+/* Every right the link takes is judged: make it, or answer the refusal. */
 static void
 chimera_vfs_link_at_gate_complete(
     enum chimera_vfs_error status,
@@ -206,6 +209,63 @@ chimera_vfs_link_at_gate_complete(
                                  gate->callback, gate->private_data);
     chimera_vfs_gate_scratch_free(gate->thread, gate);
 } /* chimera_vfs_link_at_gate_complete */
+
+/* The name to replace is resolved: judge the caller's right to delete it.  A
+ * free name, and one that already is a link of the file, lose nothing. */
+static void
+chimera_vfs_link_at_gate_lookup(
+    enum chimera_vfs_error    status,
+    struct chimera_vfs_attrs *attr,
+    void                     *private_data)
+{
+    struct chimera_vfs_link_at_gate *gate = private_data;
+
+    if (status == CHIMERA_VFS_ENOENT) {
+        chimera_vfs_link_at_gate_complete(CHIMERA_VFS_OK, gate);
+        return;
+    }
+
+    if (status == CHIMERA_VFS_OK &&
+        (!(attr->va_set_mask & CHIMERA_VFS_ATTR_FH) ||
+         attr->va_fh_len == 0 || attr->va_fh_len > CHIMERA_VFS_FH_SIZE)) {
+        status = CHIMERA_VFS_EIO;
+    }
+
+    if (status != CHIMERA_VFS_OK) {
+        chimera_vfs_link_at_gate_complete(status, gate);
+        return;
+    }
+
+    if (attr->va_fh_len == gate->fhlen &&
+        memcmp(attr->va_fh, gate->fh, gate->fhlen) == 0) {
+        chimera_vfs_link_at_gate_complete(CHIMERA_VFS_OK, gate);
+        return;
+    }
+
+    memcpy(gate->replaced_fh, attr->va_fh, attr->va_fh_len);
+    chimera_vfs_gate_delete_always(&gate->gate_ctx, gate->thread, gate->cred,
+                                   gate->dir_fh, gate->dir_fhlen,
+                                   gate->replaced_fh, attr->va_fh_len,
+                                   chimera_vfs_link_at_gate_complete, gate);
+} /* chimera_vfs_link_at_gate_lookup */
+
+/* The directory admits a new name: see whether the link replaces one. */
+static void
+chimera_vfs_link_at_gate_dir(
+    enum chimera_vfs_error status,
+    void                  *private_data)
+{
+    struct chimera_vfs_link_at_gate *gate = private_data;
+
+    if (status != CHIMERA_VFS_OK || !gate->replace) {
+        chimera_vfs_link_at_gate_complete(status, gate);
+        return;
+    }
+
+    chimera_vfs_lookup(gate->thread, gate->cred, gate->dir_fh, gate->dir_fhlen,
+                       gate->name, gate->namelen, CHIMERA_VFS_ATTR_FH, 0,
+                       chimera_vfs_link_at_gate_lookup, gate);
+} /* chimera_vfs_link_at_gate_dir */
 
 static void
 chimera_vfs_link_at_toolong(
@@ -298,7 +358,7 @@ chimera_vfs_link_at(
         chimera_vfs_gate_fh_dac(&gate->gate_ctx, thread, cred,
                                 dir_fh, dir_fhlen,
                                 CHIMERA_ACE_WRITE_DATA | CHIMERA_ACE_EXECUTE,
-                                chimera_vfs_link_at_gate_complete, gate);
+                                chimera_vfs_link_at_gate_dir, gate);
         return;
     }
 
