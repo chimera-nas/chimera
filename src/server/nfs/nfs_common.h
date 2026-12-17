@@ -121,6 +121,12 @@ typedef void (*nfs4_root_junction_resume_t)(
     struct nfs_request               *req,
     int                               at_root_export);
 
+/* What a delegation adds to an OPEN result over the OPEN_DELEGATE_NONE_EXT the
+ * size table counts: a write delegation is the type 4, a stateid 16, recall 4,
+ * space limit 12 and an ACE of type, flag, mask 12 + name length 4 + the name,
+ * at most CHIMERA_IDMAP_WHO_MAX (256) = 308, against the 12 the table counts. */
+#define NFS4_OPEN_DELEG_EXTRA_BYTES 296
+
 struct nfs_request {
     struct chimera_server_nfs_thread *thread;
     struct nfs4_session              *session;
@@ -141,6 +147,9 @@ struct nfs_request {
      * client-record matching (RFC 8881 §18.35.4).  machinename points into the
      * request message buffer, valid for the lifetime of the request. */
     uint32_t                          principal_flavor;
+    /* RPCSEC_GSS service of this request (EVPL_RPC2_GSS_SVC_*), 0 for any other
+     * flavor: krb5i and krb5p wrap the reply after the size check. */
+    uint32_t                          gss_service;
     uint32_t                          principal_uid;
     uint32_t                          principal_gid;
     const char                       *principal_machinename;
@@ -242,6 +251,15 @@ struct nfs_request {
      * the slot's owner. */
     struct nfs4_session              *replay_session;
     uint32_t                          replay_slot_id;
+    /* Set when an executed state-changing operation's result overflowed the
+     * session's cached-reply size and was kept (nfs4_compound_reply_cap); the
+     * reply may then be cached up to NFS4_REPLAY_OVERSIZE_SLACK over it. */
+    bool                              replay_over_limit;
+    /* Bytes of cached-reply room left after the OPEN being dispatched has been
+     * given its size-table bound, or -1 when its reply is not being captured.
+     * Set by nfs4_compound_reply_precheck for an OPEN; the delegation code
+     * declines a delegation whose result would not fit in it. */
+    int32_t                           reply_room;
     uint8_t                           replay_action;
     /* Continuation parked while nfs4_root_junction_check resolves the "/"
      * export's root FH asynchronously; NULL outside that window. */
@@ -705,12 +723,15 @@ nfs_request_alloc(
     req->conn     = conn;
     req->encoding = encoding;
 
-    req->session          = NULL;
-    req->admitted_session = NULL;
-    req->replay_slot      = NULL;
-    req->replay_session   = NULL;
-    req->replay_slot_id   = 0;
-    req->replay_action    = NFS4_REPLAY_ACTION_NONE;
+    req->session           = NULL;
+    req->admitted_session  = NULL;
+    req->replay_slot       = NULL;
+    req->replay_session    = NULL;
+    req->replay_slot_id    = 0;
+    req->replay_over_limit = false;
+    req->gss_service       = 0;
+    req->reply_room        = -1;
+    req->replay_action     = NFS4_REPLAY_ACTION_NONE;
 
     /* Root span for this NFS request (a single NFSv3 op, or a whole NFSv4
      * COMPOUND).  Parent the VFS ops it issues under it; propagation in

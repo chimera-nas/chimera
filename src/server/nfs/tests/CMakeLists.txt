@@ -658,3 +658,18 @@ set(CHIMERA_TEST_TIER quick)
 add_test(NAME chimera/server/nfs/gss_metrics COMMAND test_gss_metrics)
 set_tests_properties(chimera/server/nfs/gss_metrics PROPERTIES TIMEOUT 30)
 set(CHIMERA_TEST_TIER extended)
+
+# The cached-reply size table must be an upper bound for every state-changing
+# result: fills each result's variable fields to their limit and measures it.
+add_executable(test_nfs4_reply_bound
+    test_nfs4_reply_bound.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_reply_bound.c)
+target_include_directories(test_nfs4_reply_bound PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_SOURCE_DIR}/src
+    ${NFS_COMMON_INCLUDE_DIR})
+target_link_libraries(test_nfs4_reply_bound chimera_nfs_common chimera_common evpl evpl_rpc2)
+add_dependencies(test_nfs4_reply_bound chimera_nfs_common)
+set(CHIMERA_TEST_TIER quick)
+add_test(NAME chimera/server/nfs/nfs4_reply_bound COMMAND test_nfs4_reply_bound)
+set(CHIMERA_TEST_TIER extended)
