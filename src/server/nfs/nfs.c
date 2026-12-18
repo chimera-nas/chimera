@@ -1693,6 +1693,34 @@ chimera_nfs_export_name_valid(const char *name)
     return name[0] != '\0' && strchr(name, '/') == NULL;
 } /* chimera_nfs_export_name_valid */
 
+/*
+ * Set the flavors an export permits.  Only an RPCSEC_GSS request has an
+ * acceptor, so an export that names one takes the Kerberos flavors alone: 0
+ * means all three, and AUTH_SYS is refused.  Recording that here makes SECINFO
+ * and MNT advertise them only, and an AUTH_SYS caller is told to renegotiate
+ * (WRONGSEC) instead of being refused for good.
+ */
+static int
+chimera_nfs_export_apply_sec(
+    struct chimera_nfs_export *export,
+    uint32_t                   sec_allowed)
+{
+    if (export->acceptor[0]) {
+        if (sec_allowed & CHIMERA_NFS_SEC_SYS) {
+            chimera_nfs_error("Export '%s': an acceptor cannot be combined "
+                              "with the sec flavor sys", export->name);
+            return -EINVAL;
+        }
+        if (sec_allowed == 0) {
+            sec_allowed = CHIMERA_NFS_SEC_KRB5 | CHIMERA_NFS_SEC_KRB5I |
+                CHIMERA_NFS_SEC_KRB5P;
+        }
+    }
+
+    export->sec_allowed = sec_allowed;
+    return 0;
+} /* chimera_nfs_export_apply_sec */
+
 SYMBOL_EXPORT int
 chimera_nfs_add_export(
     void                                 *nfs_shared,
@@ -1764,6 +1792,19 @@ chimera_nfs_add_export(
         }
         if (opts->has_sec) {
             export->sec_allowed = opts->sec_allowed;
+        }
+        if (opts->has_acceptor && opts->acceptor) {
+            if (strlen(opts->acceptor) >= sizeof(export->acceptor)) {
+                chimera_nfs_error("Export '%s': acceptor too long", name);
+                free(export);
+                return -EINVAL;
+            }
+            snprintf(export->acceptor, sizeof(export->acceptor), "%s",
+                     opts->acceptor);
+        }
+        if (chimera_nfs_export_apply_sec(export, export->sec_allowed) != 0) {
+            free(export);
+            return -EINVAL;
         }
     }
 
@@ -1894,20 +1935,19 @@ chimera_nfs_export_set_sec(
 {
     struct chimera_server_nfs_shared *shared = nfs_shared;
     struct chimera_nfs_export        *export;
-    int                               found = 0;
+    int                               rc = -1;
 
     evpl_mutex_lock(&shared->exports_lock);
     LL_FOREACH(shared->exports, export)
     {
         if (strcmp(export->name, name) == 0) {
-            export->sec_allowed = sec_allowed;
-            found               = 1;
+            rc = chimera_nfs_export_apply_sec(export, sec_allowed);
             break;
         }
     }
     evpl_mutex_unlock(&shared->exports_lock);
 
-    return found ? 0 : -1;
+    return rc;
 } /* chimera_nfs_export_set_sec */
 
 SYMBOL_EXPORT const struct chimera_nfs_export *
@@ -2369,6 +2409,12 @@ nfs_inspect(
 
     writer->sample->truncated |= truncated;
 } /* nfs_inspect */
+
+SYMBOL_EXPORT const char *
+chimera_nfs_export_get_acceptor(const struct chimera_nfs_export *export)
+{
+    return export->acceptor;
+} /* chimera_nfs_export_get_acceptor */
 
 SYMBOL_EXPORT struct chimera_server_protocol nfs_protocol = {
     .inspect        = nfs_inspect,

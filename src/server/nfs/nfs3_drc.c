@@ -185,6 +185,14 @@ nfs3_drc_checksum_cred(
                 h = nfs3_drc_fnv_accum(h, (const uint8_t *) cred->gss.principal,
                                        (uint32_t) strlen(cred->gss.principal));
             }
+            /* The server principal that accepted the context: one client
+             * principal under two acceptors is two identities.  A NUL
+             * separates it from the client principal. */
+            if (cred->gss.acceptor && cred->gss.acceptor[0]) {
+                h = nfs3_drc_fnv_accum(h, (const uint8_t *) "", 1);
+                h = nfs3_drc_fnv_accum(h, (const uint8_t *) cred->gss.acceptor,
+                                       (uint32_t) strlen(cred->gss.acceptor));
+            }
             break;
 
         default:

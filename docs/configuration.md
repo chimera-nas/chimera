@@ -498,8 +498,8 @@ otherwise start with encryption off, and a misspelt `enabled` under
 unknown top-level section name, is still only logged.
 
 **Exports.** An [`exports`](#exports-nfs) entry accepts only the keys `path`,
-`export_id`, `access`, `squash`, `anonuid`, `anongid` and `sec`. Any other
-key is logged as `config: exports.<name>.<key>: unknown parameter` and stops
+`export_id`, `access`, `squash`, `anonuid`, `anongid`, `sec` and `acceptor`.
+Any other key is logged as `config: exports.<name>.<key>: unknown parameter` and stops
 the daemon, since ignoring it could bring the export up more openly than
 written (read-write, or unsquashed). The keys of every entry are checked
 together with the `server` section, before a problem in either stops the
@@ -682,6 +682,25 @@ tree instead; its intermediate directories are real and walkable.
 | `anonuid` | int | `65534` | Anonymous uid that squashed callers are mapped to (0..4294967295; anything else fails startup). |
 | `anongid` | int | `65534` | Anonymous gid that squashed callers are mapped to (0..4294967295; anything else fails startup). |
 | `sec` | array | any | Allowed RPC security flavors: any of `"sys"` (aka `"auth_sys"`), `"krb5"`, `"krb5i"`, `"krb5p"`. Absent or empty permits any flavor; a non-empty list rejects others (NFSv4: `NFS4ERR_WRONGSEC`). An unknown flavor, non-string entry, or non-array value fails startup (silently dropping one would leave the export open to any flavor). |
+| `acceptor` | string | any | Server principal a caller's Kerberos context must have been accepted by, for example `"nfs/server.example.com@EXAMPLE.COM"`: the principal of the keytab key that decrypted the client's ticket. A request under another acceptor is refused (NFSv4 `NFS4ERR_ACCESS`, NFSv3 and MOUNT access denied) where the export's `sec` policy is checked, and so is one not under RPCSEC_GSS (NFSv4 `NFS4ERR_WRONGSEC`, NFSv3 and MOUNT access denied). The export stays visible in listings. With an acceptor, `sec` takes the Kerberos flavors only: absent or empty means `krb5`, `krb5i` and `krb5p`, and `sys` fails startup. Absent or empty permits any acceptor. A non-string value or one of 256 bytes or more fails startup. See [Kerberos acceptors](#kerberos-acceptors) below. |
+
+#### Kerberos acceptors
+
+A server with several service keys in its keytab can give each export to the
+clients of one service: `acceptor` names the principal of the key that must have
+decrypted the client's ticket.
+
+- An export without an acceptor admits a caller under every key in the keytab.
+  To separate the clients of two services, name an acceptor on every export
+  they can reach, including `/`.
+- A host or service principal (`host/client@REALM`, `nfs/client@REALM`) with no
+  entry in the principal map acts as uid 0. Set `squash` to `root` on an export
+  whose clients must not have that.
+- The acceptor is checked on MOUNT, NFSv3 and NFSv4 requests. NLM lock requests
+  are not checked.
+- NFSv3 clients that mount with AUTH_SYS cannot mount an export with an
+  acceptor. The Linux client sends its MOUNT request with AUTH_SYS, so use
+  NFSv4 there.
 
 ### `shares`, `buckets`
 

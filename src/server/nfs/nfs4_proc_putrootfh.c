@@ -104,7 +104,18 @@ chimera_nfs4_putrootfh_common(
 
     if (chimera_nfs_get_export_copy(thread->shared, "/", &root_export) == 0) {
 
-        if (!chimera_nfs_export_sec_ok(&root_export, req->sec_bit) &&
+        enum chimera_nfs_sec_result sr =
+            chimera_nfs_export_sec_check(&root_export, req);
+
+        /* NFS4ERR_ACCESS, not WRONGSEC: the flavor is right, and no other one
+         * would change which acceptor the client's context has. */
+        if (sr == CHIMERA_NFS_SEC_WRONG_ACCEPTOR) {
+            *status = NFS4ERR_ACCESS;
+            chimera_nfs4_compound_complete(req, *status);
+            return;
+        }
+
+        if (sr == CHIMERA_NFS_SEC_WRONG_FLAVOR &&
             !chimera_nfs4_next_op_handles_wrongsec(req)) {
             *status = NFS4ERR_WRONGSEC;
             chimera_nfs4_compound_complete(req, *status);

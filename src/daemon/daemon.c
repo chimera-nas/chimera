@@ -1105,6 +1105,28 @@ create_nfs_exports(
                 }
             }
 
+            /* Optional acceptor: the server principal callers must have
+             * authenticated to.  A non-string or over-long value is fatal:
+             * ignoring it would leave the export open to every acceptor. */
+            json_t     *acceptor_j = json_object_get(export, "acceptor");
+            const char *acceptor   = NULL;
+
+            if (acceptor_j) {
+                acceptor = json_string_value(acceptor_j);
+                if (!acceptor || strlen(acceptor) >= CHIMERA_NFS_ACCEPTOR_MAX) {
+                    chimera_server_error("Export '%s': \"acceptor\" must be a "
+                                         "string shorter than %u bytes", name,
+                                         CHIMERA_NFS_ACCEPTOR_MAX);
+                    startup_validation_fail();
+                }
+                if (acceptor[0] && (sec_mask & CHIMERA_NFS_SEC_SYS)) {
+                    chimera_server_error("Export '%s': \"acceptor\" cannot be "
+                                         "combined with the \"sec\" flavor sys",
+                                         name);
+                    startup_validation_fail();
+                }
+            }
+
             char export_id_str[16] = "auto";
 
             if (export_id) {
@@ -1122,16 +1144,18 @@ create_nfs_exports(
              * the export is never live with permissive defaults while a
              * follow-up set_options/set_sec call is pending. */
             struct chimera_nfs_export_opts opts = {
-                .has_access  = 1,
-                .has_squash  = 1,
-                .has_anonuid = 1,
-                .has_anongid = 1,
-                .has_sec     = 1,
-                .access      = access,
-                .squash      = squash,
-                .anonuid     = anonuid,
-                .anongid     = anongid,
-                .sec_allowed = sec_mask,
+                .has_access   = 1,
+                .has_squash   = 1,
+                .has_anonuid  = 1,
+                .has_anongid  = 1,
+                .has_sec      = 1,
+                .has_acceptor = acceptor != NULL,
+                .access       = access,
+                .squash       = squash,
+                .anonuid      = anonuid,
+                .anongid      = anongid,
+                .sec_allowed  = sec_mask,
+                .acceptor     = acceptor,
             };
 
             if (chimera_server_create_export(server, name, path, export_id,
