@@ -16,6 +16,31 @@
  * spec-mandated error returns: NFS4ERR_NOTDIR (cfh not a directory) and
  * NFS4ERR_NOENT (name absent). */
 
+/*
+ * What a successful SECINFO leaves as the current filehandle.
+ *
+ * RFC 8881 §18.29.3: SECINFO consumes the current filehandle, so a following
+ * op relying on it fails with NFS4ERR_NOFILEHANDLE.  That is a 4.1 rule: RFC
+ * 7530 §17.31.3 describes the same operation without it, and leaves the
+ * filehandle in place, which is what a 4.0 client is entitled to rely on.
+ *
+ * The exception is a 4.0 caller the export does not admit.  PUTROOTFH let it
+ * onto the "/" export only so that this SECINFO could tell it which flavor to
+ * use (chimera_nfs4_next_op_handles_wrongsec); leaving the filehandle would
+ * let the rest of the compound run there with no policy check.
+ */
+static void
+chimera_nfs4_secinfo_consume_fh(struct nfs_request *req)
+{
+    const struct chimera_nfs_export *export =
+        chimera_nfs_get_export_by_id(req->thread->shared, req->export_id);
+
+    if (req->minorversion >= 1 ||
+        chimera_nfs_export_sec_check(export, req) != CHIMERA_NFS_SEC_PERMIT) {
+        req->fhlen = 0;
+    }
+} /* chimera_nfs4_secinfo_consume_fh */
+
 static void
 chimera_nfs4_secinfo_complete(
     enum chimera_vfs_error    error_code,
@@ -43,14 +68,7 @@ chimera_nfs4_secinfo_complete(
     res->num_resok4 = chimera_nfs_fill_secinfo(res->resok4,
                                                export ? export->sec_allowed : 0,
                                                req->thread->shared->gss_enabled);
-    /* RFC 8881 §18.29.3: SECINFO consumes the current filehandle on success,
-     * so a following op relying on it fails with NFS4ERR_NOFILEHANDLE.  That
-     * is a 4.1 rule: RFC 7530 §17.31.3 describes the same operation without
-     * it, and leaves the filehandle in place, which is what a 4.0 client is
-     * entitled to rely on. */
-    if (req->minorversion >= 1) {
-        req->fhlen = 0;
-    }
+    chimera_nfs4_secinfo_consume_fh(req);
     res->status = NFS4_OK;
     chimera_nfs4_compound_complete(req, NFS4_OK);
 } /* chimera_nfs4_secinfo_complete */
@@ -110,10 +128,7 @@ chimera_nfs4_secinfo_resume(
         res->num_resok4 = chimera_nfs_fill_secinfo(res->resok4,
                                                    sibling.sec_allowed,
                                                    thread->shared->gss_enabled);
-        /* Consume the current filehandle on success, 4.1+ only (see above). */
-        if (req->minorversion >= 1) {
-            req->fhlen = 0;
-        }
+        chimera_nfs4_secinfo_consume_fh(req);
         res->status = NFS4_OK;
         chimera_nfs4_compound_complete(req, NFS4_OK);
         return;
@@ -175,10 +190,7 @@ chimera_nfs4_secinfo(
         res->num_resok4 = chimera_nfs_fill_secinfo(res->resok4,
                                                    export ? export->sec_allowed : 0,
                                                    req->thread->shared->gss_enabled);
-        /* Consume the current filehandle on success, 4.1+ only (see above). */
-        if (req->minorversion >= 1) {
-            req->fhlen = 0;
-        }
+        chimera_nfs4_secinfo_consume_fh(req);
         res->status = NFS4_OK;
         chimera_nfs4_compound_complete(req, NFS4_OK);
         return;

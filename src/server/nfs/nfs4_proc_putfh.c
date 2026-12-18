@@ -169,6 +169,14 @@ chimera_nfs4_putfh(
         return;
     }
 
+    if (decode_rc == CHIMERA_NFS_FH_ACCESS) {
+        /* Handle is valid but its export names another acceptor; no flavor
+         * would help, so this is a permission error, not WRONGSEC. */
+        res->status = NFS4ERR_ACCESS;
+        chimera_nfs4_compound_complete(req, res->status);
+        return;
+    }
+
     if (decode_rc != CHIMERA_NFS_FH_OK) {
         res->status = NFS4ERR_BADHANDLE;
         chimera_nfs4_compound_complete(req, res->status);

@@ -80,6 +80,11 @@ chimera_rest_export_options_to_json(
         }
         json_object_set_new(obj, "sec", sec);
     }
+    /* Absent means any acceptor, as in the config file. */
+    if (chimera_nfs_export_get_acceptor(export)[0]) {
+        json_object_set_new(obj, "acceptor",
+                            json_string(chimera_nfs_export_get_acceptor(export)));
+    }
 } /* chimera_rest_export_options_to_json */
 
 static int
@@ -149,6 +154,7 @@ chimera_rest_handle_exports_create(
     int                         body_len)
 {
     json_t                        *root;
+    json_t                        *acceptor_j;
     json_error_t                   error;
     const char                    *name;
     const char                    *path;
@@ -329,6 +335,34 @@ chimera_rest_handle_exports_create(
                 return;
             }
         }
+    }
+
+    /* Optional acceptor: the server principal callers must have
+     * authenticated to.  A non-string silently ignored would leave the
+     * export open to every acceptor, so it is rejected. */
+    acceptor_j = json_object_get(root, "acceptor");
+    if (acceptor_j) {
+        const char *s = json_string_value(acceptor_j);
+
+        if (!json_is_string(acceptor_j) || strlen(s) >= CHIMERA_NFS_ACCEPTOR_MAX) {
+            char msg[64];
+
+            json_decref(root);
+            snprintf(msg, sizeof(msg),
+                     "acceptor must be a string shorter than %d bytes",
+                     CHIMERA_NFS_ACCEPTOR_MAX);
+            chimera_rest_send_error(evpl, request, 400, "Bad Request", msg);
+            return;
+        }
+        if (s[0] && (opts.sec_allowed & CHIMERA_NFS_SEC_SYS)) {
+            json_decref(root);
+            chimera_rest_send_error(evpl, request, 400, "Bad Request",
+                                    "an acceptor cannot be combined with the "
+                                    "sec flavor \"sys\"");
+            return;
+        }
+        opts.has_acceptor = 1;
+        opts.acceptor     = s;
     }
 
     /* Create the export with the validated options applied atomically, so it

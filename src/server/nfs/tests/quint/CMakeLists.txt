@@ -164,6 +164,22 @@ foreach(backend memfs diskfs cairn linux io_uring)
         TIMEOUT 60)
 endforeach()
 
+# Per-export acceptor: each place the export's security policy is checked
+# refuses a caller whose Kerberos context another server principal accepted.
+add_executable(nfs_acceptor_probe nfs_acceptor_probe.c)
+target_include_directories(nfs_acceptor_probe PRIVATE
+    ${CMAKE_BINARY_DIR}/src/nfs_common)
+target_link_libraries(nfs_acceptor_probe
+    chimera_server chimera_nfs_common chimera_metrics jansson)
+mbt_add_krb5(nfs_acceptor_probe)
+add_test(NAME chimera/server/nfs/mbt/acceptor_probe
+    COMMAND $<TARGET_FILE:nfs_acceptor_probe>)
+set_tests_properties(chimera/server/nfs/mbt/acceptor_probe PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs_acceptor_probe"
+    LABELS "functional;probe;nfs4_mbt;memfs;gss"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 60)
+
 add_executable(nfs4_deleg_probe nfs4_deleg_probe.c)
 target_include_directories(nfs4_deleg_probe PRIVATE
     ${CMAKE_BINARY_DIR}/src/nfs_common)

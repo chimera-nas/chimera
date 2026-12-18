@@ -106,6 +106,61 @@ chimera_nfs_gss_accept(
 } /* chimera_nfs_gss_accept */
 
 /*
+ * The acceptor of an established context.  With no credential of its own the
+ * server accepts with any key in the keytab.  The context's target is then the
+ * principal of the key that decrypted the ticket -- not the server name the
+ * ticket carries in the clear, which the sender chose -- so it names the
+ * service the client actually authenticated to.  libevpl asks once, when
+ * accept() completes, and refuses the context when this fails.
+ *
+ * A name too long to hold fails rather than being cut short: a truncated
+ * acceptor could equal another principal's name and so match that
+ * principal's exports.
+ */
+static int
+chimera_nfs_gss_acceptor_name(
+    void  *arg,
+    void  *gss_ctx,
+    char  *acceptor,
+    size_t acceptor_sz)
+{
+    OM_uint32       minor;
+    gss_name_t      targ = GSS_C_NO_NAME;
+    gss_buffer_desc tb   = GSS_C_EMPTY_BUFFER;
+    int             rc   = -1;
+
+    (void) arg;
+
+    if (!acceptor_sz) {
+        return -1;
+    }
+    acceptor[0] = '\0';
+
+    if (GSS_ERROR(gss_inquire_context(&minor, (gss_ctx_id_t) gss_ctx, NULL,
+                                      &targ, NULL, NULL, NULL, NULL, NULL)) ||
+        targ == GSS_C_NO_NAME) {
+        chimera_nfs_error("rpcsec_gss: the mechanism names no acceptor for "
+                          "an established context");
+        return -1;
+    }
+
+    if (!GSS_ERROR(gss_display_name(&minor, targ, &tb, NULL)) && tb.length) {
+        if (tb.length < acceptor_sz) {
+            memcpy(acceptor, tb.value, tb.length);
+            acceptor[tb.length] = '\0';
+            rc                  = 0;
+        } else {
+            chimera_nfs_error("rpcsec_gss: refusing a context whose acceptor "
+                              "name is %zu bytes, longer than the %zu bytes "
+                              "allowed", (size_t) tb.length, acceptor_sz - 1);
+        }
+    }
+    gss_release_buffer(&minor, &tb);
+    gss_release_name(&minor, &targ);
+    return rc;
+} /* chimera_nfs_gss_acceptor_name */
+
+/*
  * Seconds the established context remains valid, from the ticket's end time.
  * libevpl asks once, when accept() completes, and reaps the context when the
  * time is up.
@@ -340,9 +395,10 @@ const struct evpl_rpc2_gss_provider chimera_nfs_gss_provider = {
 #ifdef GSS_IOV_BUFFER_TYPE_MIC_TOKEN
     .verify_mic_iov = chimera_nfs_gss_verify_mic_iov,
 #endif /* GSS_IOV_BUFFER_TYPE_MIC_TOKEN */
-    .wrap    = chimera_nfs_gss_wrap,
-    .unwrap  = chimera_nfs_gss_unwrap,
-    .destroy = chimera_nfs_gss_destroy,
+    .wrap          = chimera_nfs_gss_wrap,
+    .unwrap        = chimera_nfs_gss_unwrap,
+    .destroy       = chimera_nfs_gss_destroy,
+    .acceptor_name = chimera_nfs_gss_acceptor_name,
 };
 
 /*

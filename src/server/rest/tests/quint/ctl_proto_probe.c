@@ -30,6 +30,10 @@
  *       exactly that, in four parts: plain access, read-only, root-squash,
  *       and re-creation under a new id.
  *
+ *   P1b Does an export's acceptor survive the round trip, and is a value the
+ *       server could not honor refused?  An acceptor dropped or shortened on
+ *       the way in would open the export to callers it was meant to exclude.
+ *
  *   P3  Is referential integrity actually enforced -- can a mount be removed
  *       out from under an export, or a filesystem out from under a mount?
  *
@@ -197,6 +201,71 @@ metric_value(
     return -1;
 } /* metric_value */
 
+static void
+ck_body(
+    struct ctl_res *res,
+    const char     *want,
+    const char     *name)
+{
+    char detail[512];
+
+    snprintf(detail, sizeof(detail), "no %.100s in: %.*s", want,
+             res->body_len > 300 ? 300 : res->body_len, res->body);
+    ck(res->status == 200 && strstr(res->body, want) != NULL, name, detail);
+} /* ck_body */
+
+/* P1b: the acceptor of an export over REST. */
+static void
+probe_acceptor(struct ctl_conn *api)
+{
+    static const char *acceptor_kv = "\"nfs/a.example@EXAMPLE.COM\"";
+    struct ctl_res     res;
+    char               name[257];
+    char               body[512];
+
+    ctl_http(api, EVPL_HTTP_REQUEST_TYPE_POST, "/api/v1/exports",
+             "{\"name\":\"/acc\",\"path\":\"/m0\","
+             "\"acceptor\":\"nfs/a.example@EXAMPLE.COM\"}", &res);
+    ck_http(&res, 201, "P1b/create-with-acceptor");
+    ctl_http(api, EVPL_HTTP_REQUEST_TYPE_GET, "/api/v1/exports//acc", NULL,
+             &res);
+    ck_body(&res, acceptor_kv, "P1b/get-shows-acceptor");
+    ck_body(&res, "\"krb5p\"", "P1b/acceptor-implies-kerberos-flavors");
+    ctl_http(api, EVPL_HTTP_REQUEST_TYPE_GET, "/api/v1/exports", NULL, &res);
+    ck_body(&res, acceptor_kv, "P1b/list-shows-acceptor");
+    ctl_http(api, EVPL_HTTP_REQUEST_TYPE_DELETE, "/api/v1/exports//acc", NULL,
+             &res);
+    ck_http(&res, 204, "P1b/delete");
+
+    ctl_http(api, EVPL_HTTP_REQUEST_TYPE_POST, "/api/v1/exports",
+             "{\"name\":\"/acc\",\"path\":\"/m0\",\"acceptor\":5}", &res);
+    ck_http(&res, 400, "P1b/non-string-acceptor-is-refused");
+
+    ctl_http(api, EVPL_HTTP_REQUEST_TYPE_POST, "/api/v1/exports",
+             "{\"name\":\"/acc\",\"path\":\"/m0\",\"sec\":[\"sys\"],"
+             "\"acceptor\":\"nfs/a.example@EXAMPLE.COM\"}", &res);
+    ck_http(&res, 400, "P1b/acceptor-with-sys-is-refused");
+
+    /* 256 bytes is the first length refused, 255 the last accepted. */
+    memset(name, 'a', sizeof(name) - 1);
+    name[256] = '\0';
+    snprintf(body, sizeof(body),
+             "{\"name\":\"/acc\",\"path\":\"/m0\",\"acceptor\":\"%s\"}",
+             name);
+    ctl_http(api, EVPL_HTTP_REQUEST_TYPE_POST, "/api/v1/exports", body, &res);
+    ck_http(&res, 400, "P1b/256-byte-acceptor-is-refused");
+
+    name[255] = '\0';
+    snprintf(body, sizeof(body),
+             "{\"name\":\"/acc\",\"path\":\"/m0\",\"acceptor\":\"%s\"}",
+             name);
+    ctl_http(api, EVPL_HTTP_REQUEST_TYPE_POST, "/api/v1/exports", body, &res);
+    ck_http(&res, 201, "P1b/255-byte-acceptor-is-accepted");
+    ctl_http(api, EVPL_HTTP_REQUEST_TYPE_DELETE, "/api/v1/exports//acc", NULL,
+             &res);
+    ck_http(&res, 204, "P1b/delete-255");
+} /* probe_acceptor */
+
 int
 main(
     int   argc,
@@ -254,6 +323,8 @@ main(
     /* The handle works. */
     r = mbt_getattr(&env, &root);
     ck_nfs(r->status, NFS3_OK, "P1/getattr-on-export-root");
+
+    probe_acceptor(api);
 
     /* ============ P2: deleting an export vs. live filehandles ========== */
 
