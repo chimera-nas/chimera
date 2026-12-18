@@ -4,9 +4,12 @@
 
 #include "nfs4_procs.h"
 #include "nfs4_session.h"
+#include "nfs4_reply_bound.h"
+#include "nfs_fh_wrap.h"
 #include "nfs4_recovery.h"
 #include "evpl/evpl.h"
 #include "evpl/evpl_rpc2.h"
+#include "evpl/evpl_rpc2_gss.h"
 #include "evpl/evpl_rpc2_program.h"
 #include "evpl/evpl_bind.h"
 #include "nfs4_dump.h"
@@ -28,29 +31,30 @@ nfs4_send_cached_reply(
                                      req->replay_slot->cached_len);
 } /* nfs4_send_cached_reply */
 
+/* Release the unmarshalled payload of every WRITE from args[from] on that was
+ * never dispatched. */
 static void
-nfs4_release_write_args(
+nfs4_release_write_args_from(
     struct chimera_server_nfs_thread *thread,
     struct nfs_request               *req,
-    struct COMPOUND4args             *args)
+    struct COMPOUND4args             *args,
+    uint32_t                          from)
 {
-    const struct evpl_rpc2_rdma_chunk *rc = req->encoding->read_chunk;
-
-    for (uint32_t i = 0; i < args->num_argarray; i++) {
+    for (uint32_t i = from; i < args->num_argarray; i++) {
         struct nfs_argop4 *ap = &args->argarray[i];
 
         if (ap->argop != OP_WRITE || !ap->opwrite.data.niov) {
             continue;
         }
 
-        /* Over RDMA the payload arrived in an RFC 8166 Read chunk and
-         * opwrite.data.iov points straight at it rather than at XDR clones
-         * (see the take_read_chunk call in chimera_nfs4_write).  The rpc2
-         * request still owns those iovecs on this path, because the WRITE
-         * handler that would have taken ownership never runs -- so releasing
-         * them here would drop a reference the request frees again, which
-         * ASAN catches as a use-after-free on the very next retransmit. */
-        if (rc && rc->niov && ap->opwrite.data.iov == rc->iov) {
+        /* Over RDMA the payload arrived in a Read chunk and
+         * opwrite.data.iov points straight at it rather than at XDR clones.
+         * The rpc2 request still owns those iovecs on this path, because the
+         * WRITE handler that would have taken ownership never runs -- so
+         * releasing them here would drop a reference the request frees again,
+         * which ASAN catches as a use-after-free on the very next
+         * retransmit. */
+        if (nfs4_write_data_in_read_chunk(req, ap)) {
             continue;
         }
 
@@ -59,6 +63,15 @@ nfs4_release_write_args(
                             ap->opwrite.data.niov);
         ap->opwrite.data.niov = 0;
     }
+} /* nfs4_release_write_args_from */
+
+static void
+nfs4_release_write_args(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs_request               *req,
+    struct COMPOUND4args             *args)
+{
+    nfs4_release_write_args_from(thread, req, args, 0);
 } /* nfs4_release_write_args */
 
 /*
@@ -149,7 +162,8 @@ nfs4_fail_undispatched_op(
 
 /* Test-only seam (nfs4_compound_test_gate.h); never armed unless a test arms
  * it. */
-SYMBOL_EXPORT struct chimera_nfs4_compound_test_gate chimera_nfs4_compound_test_gate;
+SYMBOL_EXPORT struct chimera_nfs4_compound_test_gate    chimera_nfs4_compound_test_gate;
+SYMBOL_EXPORT struct chimera_nfs4_reply_bound_test_hook chimera_nfs4_reply_bound_test_hook;
 
 /* How often a COMPOUND parked by the test gate looks for its release. */
 #define NFS4_COMPOUND_GATE_POLL_US 1000
@@ -241,6 +255,300 @@ nfs4_compound_gate_thread_destroy(struct chimera_server_nfs_thread *thread)
     }
 } /* nfs4_compound_gate_thread_destroy */
 
+/* The RPC accepted-reply header every reply carries, with a null verifier:
+ * xid, message type, reply status, verifier flavor and length, accept status. */
+#define NFS4_RPC_REPLY_HDR_MIN     24
+
+/* A successful GETFH result on the wire: operation, status, the handle's length
+ * and the handle padded to four bytes, for the largest handle chimera produces. */
+#define NFS4_GETFH_RES_MAX         (12 + ((CHIMERA_NFS_FH_MAX + 3) & ~3))
+
+/* A successful SEQUENCE result on the wire: operation, status, session id,
+ * and five 32-bit fields. */
+#define NFS4_SEQUENCE_RES_WIRE_LEN (4 + 4 + NFS4_SESSIONID_SIZE + 5 * 4)
+
+
+/* The size of the COMPOUND4res as it will be encoded with only its first
+ * `done` results. */
+static int
+nfs4_compound_reply_len(
+    struct COMPOUND4res *res,
+    uint32_t             done)
+{
+    uint32_t total_ops = res->num_resarray;
+    int      len, seq_len;
+
+    res->num_resarray = done;
+    len               = marshall_length_COMPOUND4res(res);
+    res->num_resarray = total_ops;
+
+    seq_len = marshall_length_nfs_resop4(&res->resarray[0]);
+
+    if (seq_len < NFS4_SEQUENCE_RES_WIRE_LEN) {
+        len += NFS4_SEQUENCE_RES_WIRE_LEN - seq_len;
+
+        for (uint32_t i = 1; i < done; i++) {
+            len += nfs4_resop_unmeasured_bytes(&res->resarray[i]);
+        }
+    }
+
+    return len;
+} /* nfs4_compound_reply_len */
+
+
+/*
+ * What RPCSEC_GSS adds to a reply after the size check has run: the reply
+ * verifier (a MIC instead of the null verifier counted in
+ * NFS4_RPC_REPLY_HDR_MIN, for every GSS service) and, for krb5i, the sequence number, length and
+ * checksum around the body (RFC 2203 section 5.3.2.2), for krb5p, the wrap
+ * token's header, confounder and checksum and its padding.  RFC 8881 18.36.3
+ * counts all of it in the size of a reply, and the reply-capture callback is
+ * handed the body before it.  The figures are derived from the AES-based
+ * Kerberos encryption types, with some room, and not measured: they err high.
+ */
+#define NFS4_GSS_NONE_MARGIN      32
+#define NFS4_GSS_INTEGRITY_MARGIN 96
+#define NFS4_GSS_PRIVACY_MARGIN   160
+
+static uint32_t
+nfs4_reply_gss_margin(const struct nfs_request *req)
+{
+    switch (req->gss_service) {
+        case EVPL_RPC2_GSS_SVC_NONE:
+            return NFS4_GSS_NONE_MARGIN;
+        case EVPL_RPC2_GSS_SVC_INTEGRITY:
+            return NFS4_GSS_INTEGRITY_MARGIN;
+        case EVPL_RPC2_GSS_SVC_PRIVACY:
+            return NFS4_GSS_PRIVACY_MARGIN;
+        default:
+            return 0;
+    } /* switch */
+} /* nfs4_reply_gss_margin */
+
+/* The bound for an operation about to be dispatched; an operation code with no
+ * entry is answered with a status-only error. */
+static uint32_t
+nfs4_resop_max_success_len(const struct nfs_argop4 *argop)
+{
+    uint32_t len = nfs4_resop_table_len(argop->argop);
+    int      ov  = atomic_load_explicit(&chimera_nfs4_reply_bound_test_hook.override_op,
+                                        memory_order_relaxed);
+
+    if (ov && (uint32_t) ov == argop->argop) {
+        return atomic_load_explicit(&chimera_nfs4_reply_bound_test_hook.override_len,
+                                    memory_order_relaxed);
+    }
+
+    return len == NFS4_RESOP_NO_ENTRY ? 8 : len;
+} /* nfs4_resop_max_success_len */
+
+/*
+ * Before an operation that changes state is dispatched: would its result, at
+ * its worst, push the reply over the session's cached-reply size?  If so it is
+ * refused and does not run, so a state-changing operation is never the one whose
+ * result is thrown away after it took effect (the client would hold a stateid,
+ * a lock or a created object it was told it did not get).  Read-only operations
+ * are not refused here: their result is not worth a bound (a READ of a short
+ * file fits however large its count) and they are measured after they ran.
+ *
+ * Returns the status the operation is failed with, or NFS4_OK to run it.
+ */
+static nfsstat4
+nfs4_compound_reply_precheck(
+    struct nfs_request *req,
+    struct nfs_argop4  *argop)
+{
+    struct COMPOUND4res *res = &req->res_compound;
+    uint32_t             limit, bound;
+    uint64_t             used;
+    int                  len;
+
+    req->reply_room = -1;
+
+    if (req->index < 1 || res->status != NFS4_OK) {
+        return NFS4_OK;
+    }
+
+    limit = nfs4_replay_capture_limit(req);
+    bound = limit ? nfs4_resop_max_success_len(argop) : 0;
+
+    if (!bound) {
+        return NFS4_OK;
+    }
+
+    len = nfs4_compound_reply_len(res, (uint32_t) req->index);
+
+    if (len <= 0) {
+        return NFS4_OK;
+    }
+
+    used = (uint64_t) len + NFS4_RPC_REPLY_HDR_MIN + bound +
+        nfs4_reply_gss_margin(req);
+
+    /* RFC 8881 2.10.6.4: a client MUST send GETFH after a filehandle-changing,
+     * non-idempotent operation, so that it can recover the file handle if the
+     * reply has to be replayed, and a server SHOULD refuse such an operation
+     * when the reply would be too large on the next one.  Reserve the GETFH
+     * that follows an OPEN or CREATE, sized with the largest handle chimera
+     * hands out.  Only a GETFH is reserved for: any other next operation has a
+     * result that is measured after it runs. */
+    if ((argop->argop == OP_OPEN || argop->argop == OP_CREATE) &&
+        req->index + 1 < req->args_compound->num_argarray &&
+        req->args_compound->argarray[req->index + 1].argop == OP_GETFH) {
+        used += NFS4_GETFH_RES_MAX;
+    }
+
+    if (used > limit) {
+        return NFS4ERR_REP_TOO_BIG_TO_CACHE;
+    }
+
+    if (argop->argop == OP_OPEN) {
+        req->reply_room = (int32_t) (limit - used);
+    }
+
+    /* A LAYOUTGET's result is as large as the layouts it returns, up to the
+     * client's loga_maxcount.  Hold that to the room this reply has left: the
+     * layout code refuses a layout that does not fit with NFS4ERR_TOOSMALL
+     * before it takes any layout state, so nothing is registered for a result
+     * that would be thrown away. */
+    if (argop->argop == OP_LAYOUTGET &&
+        argop->oplayoutget.loga_maxcount > limit - used) {
+        argop->oplayoutget.loga_maxcount = (uint32_t) (limit - used);
+    }
+
+    return NFS4_OK;
+} /* nfs4_compound_reply_precheck */
+
+/*
+ * RFC 8881 Section 2.10.6.4: a reply that does not fit in the session's
+ * cached-reply size, to a COMPOUND that asked for it to be cached, is answered
+ * NFS4ERR_REP_TOO_BIG_TO_CACHE on the operation whose result made it too big,
+ * and "even if NFS4ERR_REP_TOO_BIG_TO_CACHE ... is returned on an operation
+ * other than the first operation (SEQUENCE), then the reply MUST be cached".
+ * The operation that overflowed has run; the operations after it do not.
+ *
+ * Called with every result of ops 0 .. req->index - 1 in place.  When the
+ * reply as it now stands is over the limit, the last of them is replaced by the
+ * error and the COMPOUND is ended there, exactly as a failed operation ends
+ * it, so that the (now small) reply is the one that gets captured and replayed.
+ * Returns true if it did.
+ *
+ * The size is the encoded COMPOUND4res plus the RPC accepted-reply header, as
+ * RFC 8881 Section 18.36.3 counts it (RPC headers and verifiers, not transport
+ * framing).  NFS4_RPC_REPLY_HDR_MIN is the part of the header every reply has,
+ * with a null verifier; with RPCSEC_GSS the verifier and the integrity or
+ * privacy wrapping are added inside rpc2 at send time, where this layer cannot
+ * see them, so for those flavors the measure is a little short of the RFC's.
+ * The reply-capture callback is handed the encoded COMPOUND4res alone (rpc2
+ * calls it before the header is prepended and before any wrapping), so a reply
+ * this lets through is always one the capture accepts, with every flavor.  The
+ * capture can still demote it for the per-session byte budget
+ * (NFS4_MAX_REPLY_CACHE_BYTES), which no single request can know, and for an
+ * allocation failure; those leave the slot uncached and a retransmit gets
+ * NFS4ERR_RETRY_UNCACHED_REP, as before.
+ *
+ * marshall_length counts READ data whether it will travel inline or in an RDMA
+ * write chunk.  A chunked payload is not in the captured message, so over RDMA
+ * this can be stricter than the capture, never looser.
+ */
+static bool
+nfs4_compound_reply_cap(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs_request               *req)
+{
+    struct COMPOUND4res *res  = &req->res_compound;
+    uint32_t             done = (uint32_t) req->index;
+    uint32_t             limit, last;
+    struct nfs_resop4   *resop;
+    int                  len;
+
+    /* Only a COMPOUND that is still succeeding, and whose last result is not
+     * the SEQUENCE (that one is bounded in nfs4_proc_sequence.c). */
+    if (done < 2 || done > res->num_resarray || res->status != NFS4_OK) {
+        return false;
+    }
+
+    limit = nfs4_replay_capture_limit(req);
+
+    if (!limit) {
+        return false;
+    }
+
+    /* Once an executed state-changing result has been kept over the limit,
+     * what follows it (GETFH after an OPEN, say) is held to the slack the cache
+     * accepts instead, so a small trailing result is not struck for a reply
+     * that is already over by design. */
+    if (req->replay_over_limit) {
+        limit += NFS4_REPLAY_OVERSIZE_SLACK;
+    }
+
+    len = nfs4_compound_reply_len(res, done);
+
+    if (len <= 0 ||
+        (uint32_t) len + NFS4_RPC_REPLY_HDR_MIN + nfs4_reply_gss_margin(req) <= limit) {
+        return false;
+    }
+
+    last  = done - 1;
+    resop = &res->resarray[last];
+
+    /* An operation that changed state has already taken effect: replacing its
+     * result with an error would tell the client it failed when it did not.
+     * The pre-dispatch check bounds these, so this means a bound was too low.
+     * Keep the result, say so, and let the reply be cached over the limit by
+     * the slack (the capture still applies the per-session byte budget, and
+     * demotes the reply to uncached if it is over even that).  The COMPOUND
+     * goes on: later state-changing operations are refused by the pre-dispatch
+     * check, which compares against the real limit, and later read-only ones
+     * are held to the slack above. */
+    if (!req->replay_over_limit && resop->opillegal.status == NFS4_OK &&
+        nfs4_resop_max_success_len(&req->args_compound->argarray[last]) != 0) {
+        chimera_nfs_error("NFS4.1 reply cache: result of op %u (%u) is %d bytes "
+                          "with the reply over the cached-reply size %u; the "
+                          "size table bound for it is too low, keeping the "
+                          "result; the reply is cached only if it is within "
+                          "%u bytes of the limit",
+                          last, (unsigned) resop->resop, len, limit,
+                          (unsigned) NFS4_REPLAY_OVERSIZE_SLACK);
+        req->replay_over_limit = true;
+        atomic_fetch_add_explicit(&chimera_nfs4_reply_bound_test_hook.backstop_hits,
+                                  1, memory_order_relaxed);
+#ifndef NDEBUG
+        /* A correct table never gets here: make it loud where it is tested. */
+        chimera_nfs_abort_if(!atomic_load_explicit(
+                                 &chimera_nfs4_reply_bound_test_hook.expect_backstop,
+                                 memory_order_relaxed),
+                             "size table bound too low for an executed operation");
+#endif /* ifndef NDEBUG */
+        return false;
+    }
+
+    /* The only result that owns references is READ's data (xdr_iovecr appears
+     * on READ4resok only; the others live in the encoding's dbuf).  The encoder
+     * would have taken them; it will not see them now, so drop them here, once. */
+    if (resop->resop == OP_READ && resop->opread.status == NFS4_OK &&
+        resop->opread.resok4.data.niov) {
+        evpl_iovecs_release(thread->evpl,
+                            resop->opread.resok4.data.iov,
+                            resop->opread.resok4.data.niov);
+    }
+
+    memset(resop, 0, sizeof(*resop));
+    resop->resop            = req->args_compound->argarray[last].argop;
+    resop->opillegal.status = NFS4ERR_REP_TOO_BIG_TO_CACHE;
+
+    res->status = NFS4ERR_REP_TOO_BIG_TO_CACHE;
+
+    /* The unmarshalled data of every later WRITE holds a reference that its
+     * completion would have dropped; it will not run.  A payload that sits in
+     * an RDMA Read chunk is the request's to free, not ours. */
+    nfs4_release_write_args_from(thread, req, req->args_compound, done);
+
+    res->num_resarray = done;
+    req->index        = done;
+    return true;
+} /* nfs4_compound_reply_cap */
+
 void
 chimera_nfs4_compound_process(
     struct nfs_request *req,
@@ -303,6 +611,12 @@ chimera_nfs4_compound_process(
         req->res_compound.status = status;
         req->index               = req->res_compound.num_resarray;
     }
+
+    /* After every operation, before the final block so the last one is covered
+     * too.  On a hit the COMPOUND ends here with index == num_resarray; on any
+     * later entry res_compound.status is no longer NFS4_OK, so an operation is
+     * never counted twice. */
+    (void) nfs4_compound_reply_cap(thread, req);
 
     if (req->index >= req->res_compound.num_resarray) {
 
@@ -408,9 +722,20 @@ chimera_nfs4_compound_process(
             if (gate == NFS4_OK) {
                 gate = nfs4_rofs_gate(req, argop);
             }
+
+            if (gate == NFS4_OK) {
+                gate = nfs4_compound_reply_precheck(req, argop);
+            }
         }
 
         if (gate != NFS4_OK) {
+            /* A WRITE refused here still has its payload in the Read chunk the
+             * request owns, when it came over RDMA: let the release below see
+             * nothing to drop. */
+            if (argop->argop == OP_WRITE &&
+                nfs4_write_data_in_read_chunk(req, argop)) {
+                argop->opwrite.data.niov = 0;
+            }
             nfs4_fail_undispatched_op(thread, argop, resop, gate);
             chimera_nfs4_compound_complete(req, gate);
         } else {
@@ -686,6 +1011,9 @@ chimera_nfs4_compound(
 
     chimera_nfs_map_cred_req(req, cred);
     req->export_id = 0;
+
+    req->gss_service = (cred && cred->flavor == EVPL_RPC2_AUTH_RPCSEC_GSS) ?
+        cred->gss.service : 0;
 
     /* Capture the RPC principal for EXCHANGE_ID record-matching. */
     if (cred && cred->flavor == EVPL_RPC2_AUTH_SYS) {

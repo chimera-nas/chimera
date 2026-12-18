@@ -3178,7 +3178,8 @@ nfs4_replay_store_reply(
     rpc_len = (uint32_t) total_length - body_offset;
     total   = rpc_len;
 
-    if (rpc_len > session->replay_maxresp_cached) {
+    if (rpc_len > session->replay_maxresp_cached +
+        (req->replay_over_limit ? NFS4_REPLAY_OVERSIZE_SLACK : 0)) {
         return false;
     }
 
@@ -3246,6 +3247,27 @@ nfs4_replay_arm_capture(struct nfs_request *req)
         req->encoding->reply_capture_private = req;
     }
 } /* nfs4_replay_arm_capture */
+
+/*
+ * The size above which this request's reply will not be cached, or 0 when the
+ * request's reply is not being captured (the SEQUENCE did not ask for it, the
+ * slot is not owned by this request, or the session sets no limit).
+ *
+ * req->replay_slot alone cannot say: it is also set for a request that did not
+ * set sa_cachethis.  The armed capture callback is what records that the
+ * reply is to be cached, so ask for that.
+ */
+uint32_t
+nfs4_replay_capture_limit(const struct nfs_request *req)
+{
+    if (!req->replay_slot || !req->replay_session || !req->encoding ||
+        req->encoding->reply_capture_cb != nfs4_replay_capture_reply ||
+        req->encoding->reply_capture_private != req) {
+        return 0;
+    }
+
+    return req->replay_session->replay_maxresp_cached;
+} /* nfs4_replay_capture_limit */
 
 /*
  * A 64-bit FNV-1a over the identity a request was made under.
@@ -3941,7 +3963,8 @@ nfs4_replay_hold_begin(
      * be crossed between this check and the store; that residue is the
      * dispatcher's in-hold fallback. */
     if (body_length <= 0 ||
-        (uint32_t) body_length > session->replay_maxresp_cached ||
+        (uint32_t) body_length > session->replay_maxresp_cached +
+        (req->replay_over_limit ? NFS4_REPLAY_OVERSIZE_SLACK : 0) ||
         atomic_load_explicit(&session->replay_bytes_in_use,
                              memory_order_relaxed) + (size_t) body_length >
         NFS4_MAX_REPLY_CACHE_BYTES) {
