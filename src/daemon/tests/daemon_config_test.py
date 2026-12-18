@@ -149,6 +149,12 @@ def main():
             ("non-string sec entry", {"path": "/data", "sec": [5]}, None),
             ("missing path", {}, None),
             ("negative anonuid", {"path": "/data", "anonuid": -1}, None),
+            # A bad acceptor is fatal: skipping it would open the export to
+            # every acceptor.
+            ("non-string acceptor", {"path": "/data", "acceptor": 5},
+             "Export '/e': \"acceptor\" must be a string shorter than 256 bytes"),
+            ("over-long acceptor", {"path": "/data", "acceptor": "a" * 300},
+             "Export '/e': \"acceptor\" must be a string shorter than 256 bytes"),
         ]
         # Each case: name, exports, a fragment merged into the document,
         # replaced top-level sections, and the error line (or lines) the
@@ -412,7 +418,8 @@ def main():
         ]
         write_config({
             "/a_auto": {"path": "/data", "squash": "root"},
-            "/b_pinned": {"path": "/data", "export_id": 1, "sec": ["krb5"]},
+            "/b_pinned": {"path": "/data", "export_id": 1, "sec": ["krb5"],
+                          "acceptor": "nfs/a.example@EXAMPLE.COM"},
         }, {"server": {
             "sync_delegation_threads": 2,
             "protocols": {
@@ -434,12 +441,18 @@ def main():
                 assert exports["/a_auto"]["export_id"] == 2, body
                 assert exports["/a_auto"]["squash"] == "root", body
                 assert exports["/b_pinned"]["sec"] == ["krb5"], body
+                assert exports["/b_pinned"]["acceptor"] == \
+                    "nfs/a.example@EXAMPLE.COM", body
+                assert "acceptor" not in exports["/a_auto"], body
                 with opener.open(
                     f"http://127.0.0.1:{http_port}/api/v1/config", timeout=5
                 ) as response:
                     config = json.load(response)
                 assert config["exports"]["/b_pinned"]["sec"] == ["krb5"], config
-                print("PASS: export IDs, squash and sec round-trip", flush=True)
+                assert config["exports"]["/b_pinned"]["acceptor"] == \
+                    "nfs/a.example@EXAMPLE.COM", config
+                print("PASS: export IDs, squash, sec and acceptor round-trip",
+                      flush=True)
                 shutdown(proc)
                 # Only the 1000000 Gbps interface reads like a Mbps-era value.
                 log.seek(0)

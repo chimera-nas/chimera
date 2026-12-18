@@ -106,16 +106,21 @@ nfs4_root_lookup_export(
     const struct chimera_nfs_export  *export,
     const char                       *full_path)
 {
-    struct LOOKUP4res *res = &req->res_compound.resarray[req->index].oplookup;
-    uint8_t            root_fh[CHIMERA_VFS_FH_SIZE];
-    uint32_t           root_fh_len;
+    struct LOOKUP4res          *res = &req->res_compound.resarray[req->index].oplookup;
+    uint8_t                     root_fh[CHIMERA_VFS_FH_SIZE];
+    uint32_t                    root_fh_len;
 
-    /* Enforce the export's security-flavor policy at the namespace-root
-     * boundary: a client traversing into the export under a disallowed flavor
-     * gets NFS4ERR_WRONGSEC and renegotiates via SECINFO. */
-    if (!chimera_nfs_export_sec_ok(export, req->sec_bit)) {
-        res->status = NFS4ERR_WRONGSEC;
-        chimera_nfs4_compound_complete(req, NFS4ERR_WRONGSEC);
+    /* Enforce the export's security policy at the namespace-root boundary,
+     * flavor first: a client traversing into the export under a disallowed
+     * flavor gets NFS4ERR_WRONGSEC and renegotiates via SECINFO.  Then the
+     * acceptor: under a Kerberos acceptor the export does not name it gets
+     * NFS4ERR_ACCESS, since no flavor it could switch to would help. */
+    enum chimera_nfs_sec_result sr = chimera_nfs_export_sec_check(export, req);
+
+    if (sr != CHIMERA_NFS_SEC_PERMIT) {
+        res->status = sr == CHIMERA_NFS_SEC_WRONG_ACCEPTOR ?
+            NFS4ERR_ACCESS : NFS4ERR_WRONGSEC;
+        chimera_nfs4_compound_complete(req, res->status);
         return;
     }
 

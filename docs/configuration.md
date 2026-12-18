@@ -682,6 +682,7 @@ tree instead; its intermediate directories are real and walkable.
 | `anonuid` | int | `65534` | Anonymous uid that squashed callers are mapped to (0..4294967295; anything else fails startup). |
 | `anongid` | int | `65534` | Anonymous gid that squashed callers are mapped to (0..4294967295; anything else fails startup). |
 | `sec` | array | any | Allowed RPC security flavors: any of `"sys"` (aka `"auth_sys"`), `"krb5"`, `"krb5i"`, `"krb5p"`. Absent or empty permits any flavor; a non-empty list rejects others (NFSv4: `NFS4ERR_WRONGSEC`). An unknown flavor, non-string entry, or non-array value fails startup (silently dropping one would leave the export open to any flavor). |
+| `acceptor` | string | any | Server principal a caller's Kerberos context must have been accepted by, for example `"nfs/server.example.com@EXAMPLE.COM"`: the principal of the keytab key that decrypted the client's ticket. A request under another acceptor, or not under RPCSEC_GSS, is refused (NFSv4 `NFS4ERR_ACCESS`, NFSv3 and MOUNT access denied) where the export's `sec` policy is checked. The export stays visible in listings. Absent or empty permits any acceptor. A non-string value or one of 256 bytes or more fails startup. |
 
 ### `shares`, `buckets`
 

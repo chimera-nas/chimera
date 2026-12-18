@@ -1207,6 +1207,11 @@
             "type": "integer",
             "description": "Anonymous gid squashed callers are mapped to"
           },
+          "acceptor": {
+            "type": "string",
+            "maxLength": 255,
+            "description": "Server principal a caller's Kerberos context must have been accepted by; absent or empty permits any"
+          },
           "sec": {
             "type": "array",
             "items": {
@@ -1256,6 +1261,11 @@
             "minimum": 0,
             "maximum": 4294967295,
             "description": "Optional anonymous gid squashed callers are mapped to"
+          },
+          "acceptor": {
+            "type": "string",
+            "maxLength": 255,
+            "description": "Server principal a caller's Kerberos context must have been accepted by; absent or empty permits any"
           },
           "sec": {
             "type": "array",

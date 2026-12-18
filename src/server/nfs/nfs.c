@@ -1755,6 +1755,15 @@ chimera_nfs_add_export(
         if (opts->has_sec) {
             export->sec_allowed = opts->sec_allowed;
         }
+        if (opts->has_acceptor && opts->acceptor) {
+            if (strlen(opts->acceptor) >= sizeof(export->acceptor)) {
+                chimera_nfs_error("Export '%s': acceptor too long", name);
+                free(export);
+                return -EINVAL;
+            }
+            snprintf(export->acceptor, sizeof(export->acceptor), "%s",
+                     opts->acceptor);
+        }
     }
 
     evpl_mutex_lock(&shared->exports_lock);
@@ -2359,6 +2368,12 @@ nfs_inspect(
 
     writer->sample->truncated |= truncated;
 } /* nfs_inspect */
+
+SYMBOL_EXPORT const char *
+chimera_nfs_export_get_acceptor(const struct chimera_nfs_export *export)
+{
+    return export->acceptor;
+} /* chimera_nfs_export_get_acceptor */
 
 SYMBOL_EXPORT struct chimera_server_protocol nfs_protocol = {
     .inspect        = nfs_inspect,

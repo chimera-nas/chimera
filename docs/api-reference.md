@@ -211,6 +211,7 @@ GET /api/v1/exports
 | `anonuid`   | int    | Anonymous uid squashed callers are mapped to |
 | `anongid`   | int    | Anonymous gid squashed callers are mapped to |
 | `sec`       | array  | Allowed RPC security flavors (`sys`/`krb5`/`krb5i`/`krb5p`); present only when a restriction is configured, absent means any flavor |
+| `acceptor`  | string | Server principal callers must have authenticated to; present only when set |
 
 ```bash
 curl http://localhost:8080/api/v1/exports
@@ -228,7 +229,8 @@ GET /api/v1/exports/{name}
 
 **Response `200`** - a single export object with the same fields as a list
 entry (`name`, `path`, `export_id`, `access`, `squash`, `anonuid`, `anongid`,
-plus `sec` when a security-flavor restriction is configured).
+plus `sec` when a security-flavor restriction is configured and `acceptor`
+when one is set).
 
 **Errors:** `404` if the export does not exist.
 
@@ -254,6 +256,7 @@ POST /api/v1/exports
 | `anonuid`   | int    | no       | Anonymous uid squashed callers are mapped to (default `65534`). |
 | `anongid`   | int    | no       | Anonymous gid squashed callers are mapped to (default `65534`). |
 | `sec`       | array  | no       | Allowed RPC security flavors: any of `sys`, `krb5`, `krb5i`, `krb5p`; other flavors are rejected. Omitted or empty permits any flavor. |
+| `acceptor`  | string | no       | Server principal a caller's Kerberos context must have been accepted by. Requests under another acceptor or without RPCSEC_GSS are refused. Omitted or empty permits any. |
 
 **Response `201`**
 
@@ -264,8 +267,9 @@ POST /api/v1/exports
 **Errors:** `400` (invalid JSON, missing `name`/`path`, a `name` that is not
 a single path component, out-of-range `export_id`, an unrecognized
 `access`/`squash` value, a non-integer or out-of-range `anonuid`/`anongid`,
-a malformed `sec` array or unknown sec flavor, or the legacy `options`
-field), `409` (export name or `export_id`
+a malformed `sec` array or unknown sec flavor, a non-string `acceptor` or
+one of 256 bytes or more, or the legacy `options` field), `409` (export name
+or `export_id`
 already in use, or the `server.protocols.nfs.max_exports` limit is reached), `500`
 (creation failed).
 

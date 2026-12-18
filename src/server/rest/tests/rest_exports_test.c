@@ -562,11 +562,84 @@ main(
     check_code("DELETE empty-sec export returns 204",
                "DELETE", "/api/v1/exports/expsece", NULL, 204, &failures);
 
-    /* ===== Test 12: server.protocols.nfs.max_exports count cap =====
-     * Fill from the live export count (queried, so inserting a create in an
-     * earlier test cannot break the arithmetic here) up to the configured
-     * cap of 8; the next create is rejected, and deleting one frees a slot
-     * under the cap again. */
+    /* ===== Test 12: acceptor round-trip and validation ===== */
+    fprintf(stderr, "\n  Test: acceptor round-trip...\n");
+    check_code("POST export with acceptor returns 201",
+               "POST", "/api/v1/exports",
+               "{\"name\":\"expacc\",\"path\":\"/share\","
+               "\"acceptor\":\"nfs/a.example@EXAMPLE.COM\"}",
+               201, &failures);
+
+    check_body_contains("GET echoes the acceptor",
+                        "GET", "/api/v1/exports/expacc", NULL, 200,
+                        "\"acceptor\":\"nfs/a.example@EXAMPLE.COM\"", 1,
+                        &failures);
+
+    check_body_contains("List echoes the acceptor",
+                        "GET", "/api/v1/exports", NULL, 200,
+                        "\"acceptor\":\"nfs/a.example@EXAMPLE.COM\"", 1,
+                        &failures);
+
+    check_body_contains("Config round-trips the acceptor",
+                        "GET", "/api/v1/config", NULL, 200,
+                        "\"acceptor\":\"nfs/a.example@EXAMPLE.COM\"", 1,
+                        &failures);
+
+    check_code("Create an export without an acceptor",
+               "POST", "/api/v1/exports",
+               "{\"name\":\"expnoacc\",\"path\":\"/share\"}",
+               201, &failures);
+
+    check_body_contains("Export without an acceptor omits it",
+                        "GET", "/api/v1/exports/expnoacc", NULL, 200,
+                        "\"acceptor\"", 0, &failures);
+
+    check_code("DELETE expnoacc", "DELETE", "/api/v1/exports/expnoacc", NULL,
+               204, &failures);
+
+    check_code("Empty acceptor is accepted as no restriction",
+               "POST", "/api/v1/exports",
+               "{\"name\":\"expacc0\",\"path\":\"/share\",\"acceptor\":\"\"}",
+               201, &failures);
+
+    check_body_contains("Empty acceptor is omitted on read",
+                        "GET", "/api/v1/exports/expacc0", NULL, 200,
+                        "\"acceptor\"", 0, &failures);
+
+    check_code("Non-string acceptor returns 400",
+               "POST", "/api/v1/exports",
+               "{\"name\":\"expaccbad\",\"path\":\"/share\",\"acceptor\":5}",
+               400, &failures);
+
+    {
+        char body[512];
+        char longname[300];
+
+        memset(longname, 'a', sizeof(longname) - 1);
+        longname[sizeof(longname) - 1] = '\0';
+        snprintf(body, sizeof(body),
+                 "{\"name\":\"expacclong\",\"path\":\"/share\","
+                 "\"acceptor\":\"%s\"}", longname);
+        check_code("Over-long acceptor returns 400",
+                   "POST", "/api/v1/exports", body, 400, &failures);
+    }
+
+    check_code("Rejected export expaccbad does not exist (404)",
+               "GET", "/api/v1/exports/expaccbad", NULL, 404, &failures);
+    check_code("Rejected export expacclong does not exist (404)",
+               "GET", "/api/v1/exports/expacclong", NULL, 404, &failures);
+
+    check_code("DELETE expacc", "DELETE", "/api/v1/exports/expacc", NULL,
+               204, &failures);
+    check_code("DELETE expacc0", "DELETE", "/api/v1/exports/expacc0", NULL,
+               204, &failures);
+
+    /* ===== Test 13: server.protocols.nfs.max_exports count cap =====
+     * Last, because it fills the export table to the cap.  Fill from the
+     * live export count (queried, so inserting a create in an earlier test
+     * cannot break the arithmetic here) up to the configured cap of 8; the
+     * next create is rejected, and deleting one frees a slot under the cap
+     * again. */
     fprintf(stderr, "\n  Test: server.protocols.nfs.max_exports cap enforcement...\n");
     {
         long live = count_exports();
