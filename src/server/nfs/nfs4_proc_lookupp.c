@@ -153,8 +153,12 @@ chimera_nfs4_lookupp_continue(
 
             /* Crossing back into the "/" export is an export entry like any
              * other: its security policy and identity apply. */
-            if (!chimera_nfs_export_sec_ok(&root_export, req->sec_bit)) {
-                res->status = NFS4ERR_WRONGSEC;
+            enum chimera_nfs_sec_result sr =
+                chimera_nfs_export_sec_check(&root_export, req);
+
+            if (sr != CHIMERA_NFS_SEC_PERMIT) {
+                res->status = sr == CHIMERA_NFS_SEC_WRONG_ACCEPTOR ?
+                    NFS4ERR_ACCESS : NFS4ERR_WRONGSEC;
                 chimera_nfs4_compound_complete(req, res->status);
                 return;
             }

@@ -145,6 +145,11 @@ struct nfs_request {
     uint32_t                          principal_gid;
     const char                       *principal_machinename;
     uint32_t                          principal_machinename_len;
+    /* The acceptor name of the RPCSEC_GSS context the request arrived under:
+     * the server principal whose key accepted it.  NULL for any other flavor
+     * or when the mechanism named none.  Points into the RPC request, valid
+     * for the lifetime of the request. */
+    const char                       *acceptor_principal;
     uint8_t                           fh[NFS4_FHSIZE];
     int                               fhlen;
     uint8_t                           saved_fh[NFS4_FHSIZE];
@@ -316,6 +321,7 @@ struct chimera_nfs_export {
     uint32_t                   anonuid;
     uint32_t                   anongid;
     uint32_t                   sec_allowed;  /* CHIMERA_NFS_SEC_* mask; 0 = any */
+    char                       acceptor[CHIMERA_NFS_ACCEPTOR_MAX]; /* "" = any */
     /* Deferred-reclaim head: request threads reach an export locklessly via
      * exports_by_id[], so a removal must wait out a grace period before the
      * struct is freed. */
@@ -807,20 +813,39 @@ chimera_nfs_sec_bit(const struct evpl_rpc2_cred *rpc_cred)
     return CHIMERA_NFS_SEC_SYS;
 } /* chimera_nfs_sec_bit */
 
+enum chimera_nfs_sec_result {
+    CHIMERA_NFS_SEC_PERMIT = 0,
+    CHIMERA_NFS_SEC_WRONG_FLAVOR,   /* answer WRONGSEC: the client renegotiates */
+    CHIMERA_NFS_SEC_WRONG_ACCEPTOR, /* answer ACCESS: no flavor would help */
+};
+
 /*
- * True if an export permits the given security-flavor bit.  An export with no
- * explicit policy (sec_allowed == 0) permits everything.
+ * Whether an export admits a request: its security flavor, and the acceptor
+ * of its RPCSEC_GSS context.  An export with no flavor policy (sec_allowed ==
+ * 0) permits every flavor; one with no acceptor ("") permits every acceptor.
+ * An export that names an acceptor admits only a request whose context that
+ * server principal accepted, so a caller without RPCSEC_GSS is refused too.
+ * The flavor is checked first, so a caller on the wrong flavor still learns
+ * to renegotiate.
  */
-static inline int
-chimera_nfs_export_sec_ok(
+static inline enum chimera_nfs_sec_result
+chimera_nfs_export_sec_check(
     const struct chimera_nfs_export *export,
-    uint32_t sec_bit)
+    const struct nfs_request *req)
 {
-    if (!export || export->sec_allowed == 0) {
-        return 1;
+    if (!export) {
+        return CHIMERA_NFS_SEC_PERMIT;
     }
-    return (export->sec_allowed & sec_bit) != 0;
-} /* chimera_nfs_export_sec_ok */
+    if (export->sec_allowed != 0 && (export->sec_allowed & req->sec_bit) == 0) {
+        return CHIMERA_NFS_SEC_WRONG_FLAVOR;
+    }
+    if (export->acceptor[0] &&
+        (!req->acceptor_principal ||
+         strcmp(export->acceptor, req->acceptor_principal) != 0)) {
+        return CHIMERA_NFS_SEC_WRONG_ACCEPTOR;
+    }
+    return CHIMERA_NFS_SEC_PERMIT;
+} /* chimera_nfs_export_sec_check */
 
 /*
  * True iff export_id names a live export configured read-only.
@@ -862,8 +887,12 @@ chimera_nfs_map_cred_req(
     const struct evpl_rpc2_cred *rpc_cred)
 {
     chimera_nfs_map_cred(&req->cred, rpc_cred);
-    req->orig_cred = req->cred;
-    req->sec_bit   = chimera_nfs_sec_bit(rpc_cred);
+    req->orig_cred          = req->cred;
+    req->sec_bit            = chimera_nfs_sec_bit(rpc_cred);
+    req->acceptor_principal =
+        (rpc_cred && rpc_cred->flavor == EVPL_RPC2_AUTH_RPCSEC_GSS &&
+         rpc_cred->gss.acceptor && rpc_cred->gss.acceptor[0]) ?
+        rpc_cred->gss.acceptor : NULL;
 } /* chimera_nfs_map_cred_req */
 
 /*
@@ -965,12 +994,20 @@ chimera_nfs_fh_decode(
      * rather than stacking on a previous squash. */
     export = chimera_nfs_get_export_by_id(shared, req->export_id);
 
-    /* Enforce the export's security-flavor policy: a handle that authenticates
-     * fine but arrives under a flavor the export does not permit is rejected
-     * (NFS4ERR_WRONGSEC), which drives the client to renegotiate via SECINFO. */
-    if (!chimera_nfs_export_sec_ok(export, req->sec_bit)) {
-        return CHIMERA_NFS_FH_WRONGSEC;
-    }
+    /* Enforce the export's security policy, flavor first: a handle that
+     * authenticates fine but arrives under a flavor the export does not permit
+     * is rejected (NFS4ERR_WRONGSEC), which drives the client to renegotiate
+     * via SECINFO.  Then the acceptor: a request under a Kerberos acceptor the
+     * export does not name is refused with NFS4ERR_ACCESS, since no flavor
+     * the client could switch to would help. */
+    switch (chimera_nfs_export_sec_check(export, req)) {
+        case CHIMERA_NFS_SEC_WRONG_FLAVOR:
+            return CHIMERA_NFS_FH_WRONGSEC;
+        case CHIMERA_NFS_SEC_WRONG_ACCEPTOR:
+            return CHIMERA_NFS_FH_ACCESS;
+        default:
+            break;
+    } /* switch */
 
     req->cred = req->orig_cred;
     chimera_nfs_squash_cred(&req->cred, export);

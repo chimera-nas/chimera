@@ -658,3 +658,22 @@ set(CHIMERA_TEST_TIER quick)
 add_test(NAME chimera/server/nfs/gss_metrics COMMAND test_gss_metrics)
 set_tests_properties(chimera/server/nfs/gss_metrics PROPERTIES TIMEOUT 30)
 set(CHIMERA_TEST_TIER extended)
+# The acceptor name the Kerberos provider reports: the principal of the key
+# that decrypted the ticket.  Compiles nfs_gss.c in directly and mints tickets
+# in-process (krb5_local), so it needs MIT krb5 and nothing else.
+if(CHIMERA_GSSAPI)
+    add_executable(test_gss_acceptor test_gss_acceptor.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_gss.c)
+    target_include_directories(test_gss_acceptor PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_SOURCE_DIR}/src
+        ${NFS_COMMON_INCLUDE_DIR})
+    add_dependencies(test_gss_acceptor chimera_nfs_common)
+    target_link_libraries(test_gss_acceptor chimera_server_config chimera_vfs
+        chimera_common evpl evpl_rpc2 ${CHIMERA_GSS_LIB})
+    mbt_add_krb5(test_gss_acceptor)
+    set(CHIMERA_TEST_TIER quick)
+    add_test(NAME chimera/server/nfs/gss_acceptor COMMAND test_gss_acceptor)
+    set_tests_properties(chimera/server/nfs/gss_acceptor PROPERTIES
+        SKIP_RETURN_CODE 77)
+endif()

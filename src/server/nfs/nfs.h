@@ -75,6 +75,9 @@ struct chimera_nfs_export;
 /* Default concurrent-export count cap (server.protocols.nfs.max_exports). */
 #define CHIMERA_NFS_MAX_EXPORTS_DEFAULT 4096u
 
+/* Longest acceptor name an export may name, NUL included. */
+#define CHIMERA_NFS_ACCEPTOR_MAX        256
+
 /*
  * Optional per-export settings applied atomically at creation time, so an
  * export is never visible to NFS request threads half-configured (an export
@@ -84,16 +87,22 @@ struct chimera_nfs_export;
  * squashing, configured global anon ids, any security flavor).
  */
 struct chimera_nfs_export_opts {
-    unsigned has_access  : 1;
-    unsigned has_squash  : 1;
-    unsigned has_anonuid : 1;
-    unsigned has_anongid : 1;
-    unsigned has_sec     : 1;
-    uint32_t access;       /* CHIMERA_NFS_EXPORT_ACCESS_* */
-    uint32_t squash;       /* CHIMERA_NFS_SQUASH_*        */
-    uint32_t anonuid;
-    uint32_t anongid;
-    uint32_t sec_allowed;  /* CHIMERA_NFS_SEC_* bitmask   */
+    unsigned    has_access  : 1;
+    unsigned    has_squash  : 1;
+    unsigned    has_anonuid : 1;
+    unsigned    has_anongid : 1;
+    unsigned    has_sec     : 1;
+    unsigned    has_acceptor : 1;
+    uint32_t    access;    /* CHIMERA_NFS_EXPORT_ACCESS_* */
+    uint32_t    squash;    /* CHIMERA_NFS_SQUASH_*        */
+    uint32_t    anonuid;
+    uint32_t    anongid;
+    uint32_t    sec_allowed; /* CHIMERA_NFS_SEC_* bitmask   */
+    /* Server principal a caller's RPCSEC_GSS context must have been accepted
+     * by (the name the mechanism reports for the accepting side).  NULL or
+     * "" means any; a request under another acceptor, or not under
+     * RPCSEC_GSS, is refused. */
+    const char *acceptor;
 };
 
 /**
@@ -363,3 +372,8 @@ chimera_nfs_session_dump_lookup(
     const uint8_t *sessionid,
     const char   **state,
     uint32_t      *admitted);
+
+/* The export's acceptor, "" when it has none. */
+SYMBOL_EXPORT const char *
+chimera_nfs_export_get_acceptor(
+    const struct chimera_nfs_export *export);

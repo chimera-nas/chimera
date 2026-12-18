@@ -118,6 +118,8 @@ enum chimera_nfs_fh_status {
     CHIMERA_NFS_FH_BADHANDLE = -1,   /* malformed, wrong tag, or MAC mismatch */
     CHIMERA_NFS_FH_WRONGSEC  = -2,   /* handle ok, but RPC sec flavor not permitted
                                       * for the owning export (NFS4ERR_WRONGSEC) */
+    CHIMERA_NFS_FH_ACCESS    = -3,   /* handle ok, but the request's acceptor is
+                                      * not the owning export's (NFS4ERR_ACCESS) */
 };
 
 /* How a handle authenticated (reported by chimera_nfs_fh_unwrap_ring). */

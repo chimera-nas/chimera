@@ -34,6 +34,7 @@ chimera_nfs3_decode_fh(
     switch (chimera_nfs_fh_decode(req, fhdata, fhlen, req->fh, &req->fhlen)) {
         case CHIMERA_NFS_FH_OK:
             return NFS3_OK;
+        case CHIMERA_NFS_FH_ACCESS:
         case CHIMERA_NFS_FH_WRONGSEC:
             return NFS3ERR_ACCES;
         default:
@@ -77,7 +78,7 @@ chimera_nfs3_decode_fh2(
     const struct chimera_nfs_export *export =
         chimera_nfs_get_export_by_id(shared, *export_id);
 
-    if (!chimera_nfs_export_sec_ok(export, req->sec_bit)) {
+    if (chimera_nfs_export_sec_check(export, req) != CHIMERA_NFS_SEC_PERMIT) {
         return NFS3ERR_ACCES;
     }
 

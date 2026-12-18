@@ -33,6 +33,7 @@
 #include "nfs_drc_reply.h"
 #include "evpl/evpl.h"
 #include "evpl/evpl_rpc2.h"
+#include "evpl/evpl_rpc2_gss.h"
 #include "nfs4_state.h"
 #include "nfs_kv_keys.h"
 #include "nfs4_callback.h"
@@ -2185,6 +2186,79 @@ test_nfs3_checksum_and_cacheable(void)
     printf("ok: nfs3_checksum_and_cacheable\n");
 } /* test_nfs3_checksum_and_cacheable */
 
+/* One client principal under two acceptors is two identities: the same call
+ * must not be answered from the other acceptor's cached reply.  A context with
+ * no acceptor keeps the checksum it had before acceptors were folded in. */
+static void
+test_nfs3_checksum_cred_acceptor(void)
+{
+    struct evpl_rpc2_cred a,b;
+    uint64_t              base = nfs3_drc_checksum("call",4);
+
+    memset(&a,0,sizeof(a));
+    a.flavor        = EVPL_RPC2_AUTH_RPCSEC_GSS;
+    a.gss.service   = EVPL_RPC2_GSS_SVC_INTEGRITY;
+    a.gss.principal = "alice@REALM";
+    a.gss.acceptor  = "nfs/one.example@REALM";
+    b               = a;
+
+    CHECK(nfs3_drc_checksum_cred(base,&a) == nfs3_drc_checksum_cred(base,&b));
+
+    b.gss.acceptor = "nfs/two.example@REALM";
+    CHECK(nfs3_drc_checksum_cred(base,&a) != nfs3_drc_checksum_cred(base,&b));
+
+    /* The separator keeps principal and acceptor from running together. */
+    a.gss.principal = "alice@REALMn";
+    a.gss.acceptor  = "fs/x";
+    b.gss.principal = "alice@REALM";
+    b.gss.acceptor  = "nfs/x";
+    CHECK(nfs3_drc_checksum_cred(base,&a) != nfs3_drc_checksum_cred(base,&b));
+
+    /* An empty or missing acceptor folds nothing. */
+    a.gss.principal = "alice@REALM";
+    a.gss.acceptor  = NULL;
+    b.gss.principal = "alice@REALM";
+    b.gss.acceptor  = "";
+    CHECK(nfs3_drc_checksum_cred(base,&a) == nfs3_drc_checksum_cred(base,&b));
+
+    printf("ok: nfs3_checksum_cred_acceptor\n");
+} /* test_nfs3_checksum_cred_acceptor */
+
+/* The export's security check: flavor first, then acceptor.  A request
+ * without an acceptor (AUTH_SYS) never passes an export that names one, and
+ * a flavor the export refuses is answered WRONGSEC before the acceptor is
+ * looked at, so the client renegotiates. */
+static void
+test_export_sec_check_acceptor(void)
+{
+    struct chimera_nfs_export*e   = calloc(1,sizeof(*e));
+    struct nfs_request       *req = calloc(1,sizeof(*req));
+
+    CHECK(e && req);
+
+    req->sec_bit            = CHIMERA_NFS_SEC_KRB5;
+    req->acceptor_principal = "nfs/a@R";
+    CHECK(chimera_nfs_export_sec_check(NULL,req) == CHIMERA_NFS_SEC_PERMIT);
+    CHECK(chimera_nfs_export_sec_check(e,req) == CHIMERA_NFS_SEC_PERMIT);
+
+    strcpy(e->acceptor,"nfs/a@R");
+    CHECK(chimera_nfs_export_sec_check(e,req) == CHIMERA_NFS_SEC_PERMIT);
+
+    req->acceptor_principal = "nfs/b@R";
+    CHECK(chimera_nfs_export_sec_check(e,req) == CHIMERA_NFS_SEC_WRONG_ACCEPTOR);
+
+    req->sec_bit            = CHIMERA_NFS_SEC_SYS;
+    req->acceptor_principal = NULL;
+    CHECK(chimera_nfs_export_sec_check(e,req) == CHIMERA_NFS_SEC_WRONG_ACCEPTOR);
+
+    e->sec_allowed = CHIMERA_NFS_SEC_KRB5;
+    CHECK(chimera_nfs_export_sec_check(e,req) == CHIMERA_NFS_SEC_WRONG_FLAVOR);
+
+    free(req);
+    free(e);
+    printf("ok: export_sec_check_acceptor\n");
+} /* test_export_sec_check_acceptor */
+
 static void
 test_nfs3_value_roundtrip(void)
 {
@@ -3592,6 +3666,8 @@ main(void)
 
     test_nfs3_key_encoding();
     test_nfs3_checksum_and_cacheable();
+    test_nfs3_checksum_cred_acceptor();
+    test_export_sec_check_acceptor();
     test_nfs3_value_roundtrip();
     test_nfs3_cache_lookup();
     test_nfs3_inprog_state_machine();

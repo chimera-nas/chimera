@@ -381,9 +381,9 @@ chimera_nfs_mount_mnt(
      * returns WRONGSEC), so this only stops MOUNT itself from being the one
      * place the policy is not applied.
      */
-    if (!chimera_nfs_export_sec_ok(export, req->sec_bit)) {
-        chimera_nfs_debug("NFS mount of export '%s' refused: caller flavor "
-                          "not in the export's sec= policy", export->name);
+    if (chimera_nfs_export_sec_check(export, req) != CHIMERA_NFS_SEC_PERMIT) {
+        chimera_nfs_debug("NFS mount of export '%s' refused: caller flavor or "
+                          "acceptor not permitted by the export", export->name);
         if (full_path) {
             free(full_path);
         }

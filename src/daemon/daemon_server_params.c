@@ -804,6 +804,7 @@ const struct chimera_cfg_param        chimera_daemon_export_params[] = {
     CHIMERA_CFG_ANY("anonuid"),
     CHIMERA_CFG_ANY("anongid"),
     CHIMERA_CFG_ANY("sec"),
+    CHIMERA_CFG_ANY("acceptor"),
     CHIMERA_CFG_END
 };
 
