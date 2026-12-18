@@ -545,6 +545,30 @@ probe_duplicate_extents(struct smb2_conn *c)
 #define ST_DUPLICATE_NAME                 0xC00000BDu
 #define SMB2_FILE_OPEN_REPARSE_POINT      0x00200000u
 
+/* GET_REPARSE_POINT on an open symlink with a MaxOutputResponse of `max`:
+ * expect `want_st` and `want_len` bytes, equal to the start of `full`. */
+static void
+probe_symlink_reparse_size(
+    struct smb2_conn *c,
+    const uint8_t     file_id[16],
+    const uint8_t    *full,
+    uint32_t          full_len,
+    uint32_t          max,
+    uint32_t          want_st,
+    uint32_t          want_len)
+{
+    const uint8_t *out;
+    uint32_t       st = 0, out_len = 0;
+
+    out = smb2_ioctl_out(c, SMB2_FSCTL_GET_REPARSE_POINT, file_id, NULL, 0,
+                         max, &st, &out_len);
+    CHECK(st == want_st && out_len == want_len && want_len <= full_len &&
+          (want_len == 0 || (out && memcmp(out, full, want_len) == 0)),
+          "GET_REPARSE_POINT on a symlink with MaxOutputResponse %u -> "
+          "0x%08x, %u bytes of the answer (got 0x%08x, %u bytes)",
+          max, want_st, want_len, st, out_len);
+} /* probe_symlink_reparse_size */
+
 static void probe_reparse_generic(
     struct smb2_conn *c);
 
@@ -628,25 +652,33 @@ probe_reparse(struct smb2_conn *c)
         smb2_close(c, ro.file_id);
     }
 
-    /* DEVIATION, pinned deliberately: chimera does NOT enforce
-     * MaxOutputResponse for GET_REPARSE_POINT.  Every other FSCTL with a
-     * fixed-size output checks it (OFFLOAD_READ wants 528,
-     * CREATE_OR_GET_OBJECT_ID wants 64, and QUERY_ALLOCATED_RANGES sizes its
-     * range list to it), but this one emits the whole reparse buffer whatever
-     * the client asked for -- so a client that sized an 8-byte buffer is handed
-     * 84 bytes.  MS-SMB2 3.3.4.4 wants STATUS_BUFFER_TOO_SMALL here.  Asserted
-     * as-is rather than fixed: the change is small but it moves behavior the
-     * extended-tier pike/smbtorture reparse cases exercise, which this tier
-     * cannot run. */
+    /* The reply is fitted to MaxOutputResponse (MS-FSA 2.1.5.10.14): room for
+     * less than the 8-byte header gets BUFFER_TOO_SMALL and no data, room for
+     * part of the buffer gets BUFFER_OVERFLOW with the bytes that fit, and
+     * room for all of it gets SUCCESS.  The bytes are the start of the full
+     * answer. */
     st = smb2_create_opts(c, "rp_link.bin", MBT_FILE_OPEN, MBT_FILE_READ_ATTRIBUTES,
                           MBT_FILE_SHARE_RWD, SMB2_FILE_OPEN_REPARSE_POINT,
                           NULL, &ro);
     if (st == ST_SUCCESS) {
-        (void) smb2_ioctl_out(c, SMB2_FSCTL_GET_REPARSE_POINT, ro.file_id, NULL,
-                              0, 8, &st, &out_len);
-        CHECK(st == ST_SUCCESS && out_len == 84,
-              "GET_REPARSE_POINT ignores an 8-byte MaxOutputResponse and "
-              "returns the full buffer (0x%08x, %u bytes)", st, out_len);
+        out = smb2_ioctl_out(c, SMB2_FSCTL_GET_REPARSE_POINT, ro.file_id, NULL,
+                             0, 4096, &st, &out_len);
+        if (st == ST_SUCCESS && out && out_len == 84) {
+            memcpy(in, out, out_len);
+            probe_symlink_reparse_size(c, ro.file_id, in, 84, 7,
+                                       ST_BUFFER_TOO_SMALL, 0);
+            probe_symlink_reparse_size(c, ro.file_id, in, 84, 8,
+                                       ST_BUFFER_OVERFLOW, 8);
+            probe_symlink_reparse_size(c, ro.file_id, in, 84, 40,
+                                       ST_BUFFER_OVERFLOW, 40);
+            probe_symlink_reparse_size(c, ro.file_id, in, 84, 83,
+                                       ST_BUFFER_OVERFLOW, 83);
+            probe_symlink_reparse_size(c, ro.file_id, in, 84, 84,
+                                       ST_SUCCESS, 84);
+        } else {
+            CHECK(0, "full GET_REPARSE_POINT on the link -> 0x%08x (%u bytes)",
+                  st, out_len);
+        }
         smb2_close(c, ro.file_id);
     }
 
