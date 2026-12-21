@@ -5,6 +5,7 @@
 #include "nfs4_procs.h"
 #include "nfs4_session.h"
 #include "nfs4_reply_bound.h"
+#include "common/ratelimit.h"
 #include "nfs_fh_wrap.h"
 #include "nfs4_recovery.h"
 #include "evpl/evpl.h"
@@ -303,10 +304,14 @@ nfs4_compound_reply_len(
  * checksum around the body (RFC 2203 section 5.3.2.2), for krb5p, the wrap
  * token's header, confounder and checksum and its padding.  RFC 8881 18.36.3
  * counts all of it in the size of a reply, and the reply-capture callback is
- * handed the body before it.  The figures are derived from the AES-based
- * Kerberos encryption types, with some room, and not measured: they err high.
+ * handed the body before it.  The figures are derived, with some room, and
+ * not measured: they err high.  The MIC token of a Kerberos encryption type is
+ * a 16-byte header and its checksum: 12 bytes for aes128/aes256-cts-hmac-sha1-96
+ * (RFC 3962), 16 for aes128-cts-hmac-sha256-128 and 24 for
+ * aes256-cts-hmac-sha384-192 (RFC 8009), so 40 at most, plus the verifier's
+ * length word; 48 covers all of them.
  */
-#define NFS4_GSS_NONE_MARGIN      32
+#define NFS4_GSS_NONE_MARGIN      48
 #define NFS4_GSS_INTEGRITY_MARGIN 96
 #define NFS4_GSS_PRIVACY_MARGIN   160
 
@@ -407,12 +412,15 @@ nfs4_compound_reply_precheck(
     }
 
     /* A LAYOUTGET's result is as large as the layouts it returns, up to the
-     * client's loga_maxcount.  Hold that to the room this reply has left: the
-     * layout code refuses a layout that does not fit with NFS4ERR_TOOSMALL
-     * before it takes any layout state, so nothing is registered for a result
-     * that would be thrown away. */
+     * client's loga_maxcount.  Hold that to the room this reply has left, and
+     * remember what the client asked for: the layout code refuses a layout that
+     * does not fit before it takes any layout state, so nothing is registered
+     * for a result that would be thrown away, and answers
+     * NFS4ERR_REP_TOO_BIG_TO_CACHE when the client's own count would have been
+     * enough (see nfs4_layoutget_too_big_status). */
     if (argop->argop == OP_LAYOUTGET &&
         argop->oplayoutget.loga_maxcount > limit - used) {
+        req->layoutget_maxcount_asked    = argop->oplayoutget.loga_maxcount;
         argop->oplayoutget.loga_maxcount = (uint32_t) (limit - used);
     }
 
@@ -438,7 +446,7 @@ nfs4_compound_reply_precheck(
  * framing).  NFS4_RPC_REPLY_HDR_MIN is the part of the header every reply has,
  * with a null verifier; with RPCSEC_GSS the verifier and the integrity or
  * privacy wrapping are added inside rpc2 at send time, where this layer cannot
- * see them, so for those flavors the measure is a little short of the RFC's.
+ * see them, so nfs4_reply_gss_margin() adds an estimate of them.
  * The reply-capture callback is handed the encoded COMPOUND4res alone (rpc2
  * calls it before the header is prepended and before any wrapping), so a reply
  * this lets through is always one the capture accepts, with every flavor.  The
@@ -463,8 +471,19 @@ nfs4_compound_reply_cap(
     int                  len;
 
     /* Only a COMPOUND that is still succeeding, and whose last result is not
-     * the SEQUENCE (that one is bounded in nfs4_proc_sequence.c). */
-    if (done < 2 || done > res->num_resarray || res->status != NFS4_OK) {
+     * the SEQUENCE (that one is bounded in nfs4_proc_sequence.c).  The one
+     * failure that is also measured is a LOCK or LOCKT that was denied: its
+     * result names the conflicting owner, a string another client chose, so it
+     * can be far larger than the success result the pre-dispatch check bounds,
+     * and it changed nothing, so it can be replaced like a read-only result. */
+    if (done < 2 || done > res->num_resarray) {
+        return false;
+    }
+
+    if (res->status != NFS4_OK &&
+        !(res->status == NFS4ERR_DENIED &&
+          (res->resarray[done - 1].resop == OP_LOCK ||
+           res->resarray[done - 1].resop == OP_LOCKT))) {
         return false;
     }
 
@@ -503,13 +522,35 @@ nfs4_compound_reply_cap(
      * are held to the slack above. */
     if (!req->replay_over_limit && resop->opillegal.status == NFS4_OK &&
         nfs4_resop_max_success_len(&req->args_compound->argarray[last]) != 0) {
-        chimera_nfs_error("NFS4.1 reply cache: result of op %u (%u) is %d bytes "
-                          "with the reply over the cached-reply size %u; the "
-                          "size table bound for it is too low, keeping the "
-                          "result; the reply is cached only if it is within "
-                          "%u bytes of the limit",
-                          last, (unsigned) resop->resop, len, limit,
-                          (unsigned) NFS4_REPLAY_OVERSIZE_SLACK);
+        /* The reply is cached over the limit only if it is within the slack:
+         * say which it is, once, with the session and slot, and not for every
+         * request when a table entry is wrong. */
+        static struct chimera_ratelimit backstop_log;
+        uint64_t                        suppressed;
+        bool                            within_slack =
+            (uint64_t) len + NFS4_RPC_REPLY_HDR_MIN + nfs4_reply_gss_margin(req) <=
+            (uint64_t) limit + NFS4_REPLAY_OVERSIZE_SLACK;
+
+        if (chimera_ratelimit_allow(&backstop_log, 10ULL * 1000000000ULL,
+                                    &suppressed)) {
+            const uint8_t *sid = req->replay_session ?
+                req->replay_session->nfs4_session_id : NULL;
+
+            chimera_nfs_error("NFS4.1 reply cache: result of op %u (%u) is %d "
+                              "bytes with the reply over the cached-reply size "
+                              "%u; the size table bound for it is too low.  "
+                              "Kept the result; the reply %s "
+                              "(session %02x%02x%02x%02x slot %u, %llu more "
+                              "like this suppressed)",
+                              last, (unsigned) resop->resop, len, limit,
+                              within_slack ?
+                              "is within the slack and will be cached" :
+                              "is over even the slack and will not be cached",
+                              sid ? sid[0] : 0, sid ? sid[1] : 0,
+                              sid ? sid[2] : 0, sid ? sid[3] : 0,
+                              req->replay_slot_id,
+                              (unsigned long long) suppressed);
+        }
         req->replay_over_limit = true;
         atomic_fetch_add_explicit(&chimera_nfs4_reply_bound_test_hook.backstop_hits,
                                   1, memory_order_relaxed);

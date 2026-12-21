@@ -533,6 +533,26 @@ chimera_nfs_pnfs_test_recall(
     chimera_nfs4_cb_recall_and_wait(thread, fh, fh_len, resume, resume_arg);
 } /* chimera_nfs_pnfs_test_recall */
 
+/*
+ * The status for a layout that does not fit loga_maxcount.  When the count was
+ * lowered by the reply-size check and the client's own count would have been
+ * enough, the client is not at fault and a larger count cannot help: answer
+ * NFS4ERR_REP_TOO_BIG_TO_CACHE (RFC 8881 2.10.6.4), so that it resends without
+ * sa_cachethis.  Otherwise the count really was too small.
+ */
+static nfsstat4
+nfs4_layoutget_too_big_status(
+    const struct nfs_request *req,
+    uint32_t                  layout_len)
+{
+    if (req->layoutget_maxcount_asked &&
+        layout_len <= req->layoutget_maxcount_asked) {
+        return NFS4ERR_REP_TOO_BIG_TO_CACHE;
+    }
+
+    return NFS4ERR_TOOSMALL;
+} /* nfs4_layoutget_too_big_status */
+
 static void
 ff_lg_fail(
     struct ff_layoutget_ctx *ctx,
@@ -681,7 +701,8 @@ ff_lg_emit(struct ff_layoutget_ctx *ctx)
      * fails must leave nothing registered, or the server would hold a layout
      * whose stateid the client never saw. */
     if (lg_layout4_xdr_len(body_len) > args->loga_maxcount) {
-        ff_lg_fail(ctx, NFS4ERR_TOOSMALL);
+        ff_lg_fail(ctx, nfs4_layoutget_too_big_status(
+                       req, lg_layout4_xdr_len(body_len)));
         return;
     }
 
@@ -1097,7 +1118,7 @@ lg_sourced_cb(
     /* Enforce loga_maxcount before taking any layout state, so a rejected
      * LAYOUTGET leaves nothing registered (see ff_lg_emit). */
     if (layouts_len > args->loga_maxcount) {
-        ff_lg_fail(ctx, NFS4ERR_TOOSMALL);
+        ff_lg_fail(ctx, nfs4_layoutget_too_big_status(req, layouts_len));
         return;
     }
 

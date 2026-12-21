@@ -12,13 +12,12 @@
  * encoder will write.  Detected, not assumed: the SEQUENCE result is measured
  * against its known wire size, and when the generator is right nothing is added.
  *
- * Not covered, and so measured short by the array's bytes: an OPEN that grants a
- * delegation (its stateid, 12), LAYOUTGET (12), LAYOUTRETURN (12), CREATE_SESSION
- * (16), BIND_CONN_TO_SESSION (16), WRITE_SAME (stateid and verifier, 20),
- * GETDEVICELIST (cookie verifier and device ids, 8 + 16 each; 24 for one),
- * GET_DIR_DELEGATION, COPY and COPY_NOTIFY.  A reply that sits within that many bytes under the
- * limit can pass this and still be over it at capture time, where it is demoted
- * to uncached (RETRY_UNCACHED_REP for the retransmit) as before.
+ * Not covered, and so measured short by the array's bytes: results with a
+ * stateid, verifier or session id that no case below adds back.  Everything the
+ * server implements that carries one is listed below.  A reply that sits within
+ * that many bytes under the limit can pass this and still be over it at capture
+ * time, where it is demoted to uncached (RETRY_UNCACHED_REP for the
+ * retransmit) as before.
  */
 int
 nfs4_resop_unmeasured_bytes(const struct nfs_resop4 *resop)
@@ -35,10 +34,24 @@ nfs4_resop_unmeasured_bytes(const struct nfs_resop4 *resop)
         case OP_CLOSE:
         case OP_LOCK:
         case OP_LOCKU:
-        case OP_OPEN:
         case OP_OPEN_CONFIRM:
         case OP_OPEN_DOWNGRADE:
+        case OP_LAYOUTGET:
             return NFS4_OTHER_SIZE;
+        case OP_OPEN:
+            /* The open stateid, and the delegation's when one is granted. */
+            switch (resop->opopen.resok4.delegation.delegation_type) {
+                case OPEN_DELEGATE_READ:
+                case OPEN_DELEGATE_WRITE:
+                    return 2 * NFS4_OTHER_SIZE;
+                default:
+                    return NFS4_OTHER_SIZE;
+            } /* switch */
+        case OP_CREATE_SESSION:
+            return NFS4_SESSIONID_SIZE;
+        case OP_GETDEVICELIST:
+            /* Cookie verifier and the one device id the result holds. */
+            return NFS4_VERIFIER_SIZE + NFS4_DEVICEID4_SIZE;
         case OP_LAYOUTRETURN:
             return resop->oplayoutreturn.lorr_stateid.lrs_present ?
                    NFS4_OTHER_SIZE : 0;
@@ -69,7 +82,7 @@ nfs4_resop_unmeasured_bytes(const struct nfs_resop4 *resop)
  * the body.  stateid4 is 16 (seqid and 12 bytes of "other"), change_info4 is 20
  * (atomic flag and two 64-bit change ids), verifier4 is 8.  A bitmap4 is
  * counted at three words, 16 bytes, which holds every attribute the server
- * knows; an ACE "who" string is counted at 64 bytes.
+ * knows.  The ACE of a delegation is counted in NFS4_OPEN_DELEG_EXTRA_BYTES.
  *
  *   SETATTR                   8 + bitmap 16                              24
  *   CREATE                    8 + change_info 20 + bitmap 16             44
@@ -91,8 +104,8 @@ nfs4_resop_unmeasured_bytes(const struct nfs_resop4 *resop)
  *                             (the layouts are not bounded here: the
  *                             pre-dispatch check clamps loga_maxcount to the
  *                             room the reply has left, and the layout code
- *                             answers NFS4ERR_TOOSMALL before it registers
- *                             anything if they do not fit)               32
+ *                             answers before it registers anything if they do
+ *                             not fit)               32
  *   EXCHANGE_ID, CREATE_SESSION  results carry a server owner, scope or channel
  *                             attributes; sized generously, not derived  256
  *   LAYOUTRETURN              8 + present 4 + stateid 16                 28

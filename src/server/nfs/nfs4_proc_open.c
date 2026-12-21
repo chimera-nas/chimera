@@ -214,11 +214,6 @@ chimera_nfs4_open_grant_delegation(
     if (!client) {
         return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
     }
-    /* The reply is being cached and has room for the OPEN without a delegation
-     * but not for one: answer with the reason, the OPEN still succeeds. */
-    if (req->reply_room >= 0 && req->reply_room < NFS4_OPEN_DELEG_EXTRA_BYTES) {
-        return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
-    }
     if (args->claim.claim != CLAIM_NULL && args->claim.claim != CLAIM_FH) {
         return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
     }
@@ -231,6 +226,13 @@ chimera_nfs4_open_grant_delegation(
     if (want == OPEN4_SHARE_ACCESS_WANT_NO_DELEG ||
         want == OPEN4_SHARE_ACCESS_WANT_CANCEL) {
         return chimera_nfs4_open_deleg_none(req, res, WND4_NOT_WANTED);
+    }
+
+    /* The reply is being cached and has room for the OPEN without a delegation
+     * but not for one: answer with the reason, the OPEN still succeeds.  After
+     * the check above so that a client that did not want one hears that. */
+    if (req->reply_room >= 0 && req->reply_room < NFS4_OPEN_DELEG_EXTRA_BYTES) {
+        return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
     }
 
     /* A write open earns a write delegation; otherwise a pure-read open earns

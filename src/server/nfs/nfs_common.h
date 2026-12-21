@@ -260,6 +260,8 @@ struct nfs_request {
      * Set by nfs4_compound_reply_precheck for an OPEN; the delegation code
      * declines a delegation whose result would not fit in it. */
     int32_t                           reply_room;
+    /* The client's loga_maxcount when the reply-size check lowered it, else 0. */
+    uint32_t                          layoutget_maxcount_asked;
     uint8_t                           replay_action;
     /* Continuation parked while nfs4_root_junction_check resolves the "/"
      * export's root FH asynchronously; NULL outside that window. */
@@ -723,15 +725,16 @@ nfs_request_alloc(
     req->conn     = conn;
     req->encoding = encoding;
 
-    req->session           = NULL;
-    req->admitted_session  = NULL;
-    req->replay_slot       = NULL;
-    req->replay_session    = NULL;
-    req->replay_slot_id    = 0;
-    req->replay_over_limit = false;
-    req->gss_service       = 0;
-    req->reply_room        = -1;
-    req->replay_action     = NFS4_REPLAY_ACTION_NONE;
+    req->session                  = NULL;
+    req->admitted_session         = NULL;
+    req->replay_slot              = NULL;
+    req->replay_session           = NULL;
+    req->replay_slot_id           = 0;
+    req->replay_over_limit        = false;
+    req->gss_service              = 0;
+    req->reply_room               = -1;
+    req->layoutget_maxcount_asked = 0;
+    req->replay_action            = NFS4_REPLAY_ACTION_NONE;
 
     /* Root span for this NFS request (a single NFSv3 op, or a whole NFSv4
      * COMPOUND).  Parent the VFS ops it issues under it; propagation in
