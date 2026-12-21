@@ -312,6 +312,22 @@ nfs4_thread_run(
     nfs4_cb_resume_bounce(ctx);
 } /* nfs4_thread_run */
 
+/* Hand the recall of `holder` to `owner`, the thread that owns the connection
+ * it must ride: pin the layout with a ref, queue it, ring the owner's
+ * cb_doorbell.  The drain re-enters nfs4_cb_recall_holder there. */
+static void
+nfs4_cb_recall_holder_bounce(
+    struct chimera_server_nfs_thread *owner,
+    struct nfs_layout_state          *holder)
+{
+    nfs_layout_state_get(holder);
+    evpl_mutex_lock(&owner->cb_recall_lock);
+    holder->recall_qnext         = owner->cb_layoutrecall_queue;
+    owner->cb_layoutrecall_queue = holder;
+    evpl_mutex_unlock(&owner->cb_recall_lock);
+    evpl_ring_doorbell(&owner->cb_doorbell);
+} /* nfs4_cb_recall_holder_bounce */
+
 /*
  * Recall `holder` from the client that holds it, over that client's shared
  * callback channel.  A client with no usable channel cannot be asked to return
@@ -330,7 +346,8 @@ nfs4_cb_recall_holder(
     struct nfs_client                *client   = holder->client;
     struct nfs4_cb_client            *chan     = client->cb_path.cb_client;
     struct chimera_server_nfs_thread *cb_owner =
-        (chan && chan->session) ? chan->session->nfs4_session_backchannel_owner : NULL;
+        (chan && chan->session) ? nfs4_cb_chan_send_thread(chan) : NULL;
+    struct chimera_server_nfs_thread *elsewhere = NULL;
     struct nfs4_cb_recall_ctx        *ctx;
     struct stateid4                   recall_stateid;
 
@@ -340,18 +357,13 @@ nfs4_cb_recall_holder(
      * the delegation CB_RECALL path (nfs4_cb_recall_enqueue): pin the layout
      * with a ref, queue it, ring the owner's cb_doorbell.  The drain re-enters
      * this function on the owner thread (where the test below is false) and
-     * sends inline.  Note: the bounce target is the *backchannel conn's* owner
-     * (tracked on the session, repointed by CREATE_SESSION/BIND_CONN), NOT
-     * chan->owner_thread, which is fixed at channel-open and drifts from the
-     * conn.  If there is no backchannel the send below fails and the
-     * holder waits for the recall deadline. */
+     * sends inline.  Note: the bounce target is the owner of the session's
+     * selected back channel connection (its most recently bound BACK or BOTH
+     * association), NOT chan->owner_thread, which is fixed at channel-open and
+     * drifts from the conn.  If there is no backchannel the send below fails
+     * and the holder waits for the recall deadline. */
     if (cb_owner && thread != cb_owner) {
-        nfs_layout_state_get(holder);
-        evpl_mutex_lock(&cb_owner->cb_recall_lock);
-        holder->recall_qnext            = cb_owner->cb_layoutrecall_queue;
-        cb_owner->cb_layoutrecall_queue = holder;
-        evpl_mutex_unlock(&cb_owner->cb_recall_lock);
-        evpl_ring_doorbell(&cb_owner->cb_doorbell);
+        nfs4_cb_recall_holder_bounce(cb_owner, holder);
         return;
     }
 
@@ -375,11 +387,24 @@ nfs4_cb_recall_holder(
 
     if (!nfs4_cb_layoutrecall(thread, client, holder->fh, holder->fh_len,
                               holder->export_id, holder->layout_type,
-                              &recall_stateid, nfs4_cb_recall_done, ctx)) {
-        chimera_nfs_error("CB: holder has no callback channel; "
-                          "its layout is revoked at the recall deadline");
+                              &recall_stateid, nfs4_cb_recall_done, ctx,
+                              &elsewhere)) {
+        /* The back channel moved to another thread between the bounce above
+         * and the send (a bind, or the close of the newest back channel):
+         * follow it, as the delegation recall does, rather than leave the
+         * holder to the deadline.  Each hop follows a change that really
+         * happened, so this does not loop on its own.  The bounce takes its
+         * own ref before the send's is dropped. */
+        if (elsewhere) {
+            nfs4_cb_recall_holder_bounce(elsewhere, holder);
+        }
         nfs_layout_state_put(holder);
         free(ctx);
+        if (elsewhere) {
+            return;
+        }
+        chimera_nfs_error("CB: holder has no callback channel; "
+                          "its layout is revoked at the recall deadline");
     }
 } /* nfs4_cb_recall_holder */
 

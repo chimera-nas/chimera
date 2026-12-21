@@ -47,10 +47,10 @@ struct nfs4_cb_client {
      * nfs4_cb_conn_lost() when the connection drops, so sends stop using a
      * freed conn.  Unused for 4.1 (see `session`). */
     struct evpl_rpc2_conn            *conn;
-    /* 4.1: the session whose fore connection carries the backchannel (a held
-     * ref).  The live conn is re-read from session->nfs4_session_backchannel_conn
-     * at send time rather than cached, since that conn is freed on disconnect
-     * and re-bound on reconnect.  NULL for 4.0. */
+    /* 4.1: the session whose back channel carries the callbacks (a held
+     * ref).  The connection is selected from the session's associations at
+     * send time (nfs4_session_assoc_select_back) rather than cached, since
+     * connections close and are bound at any time.  NULL for 4.0. */
     struct nfs4_session              *session;
     /* Back-pointer to the owning path so a connection loss can mark the path
      * NFS4_CB_DOWN (stops further grants). */
@@ -82,11 +82,13 @@ struct nfs4_cb_client {
 void nfs4_cb_conn_lost(
     struct nfs4_cb_client *chan);
 
-/* A 4.1 session's backchannel connection has gone.  If the client's callback
- * channel rides that session, store its path NFS4_CB_DOWN: no delegation is
- * granted without a way to recall it, and SEQUENCE reports
- * SEQ4_STATUS_CB_PATH_DOWN so the client binds a backchannel again, which
- * re-probes the path (nfs4_cb_resend_recalls_on_rebind). */
+/* A 4.1 session's back channel connection has gone (closed, or detached by
+ * the session's retirement).  If the client's callback channel rides that
+ * session and the session has no back channel left in its association list,
+ * store its path NFS4_CB_DOWN: no delegation is granted without a way to
+ * recall it, and the client binds a backchannel again (SEQUENCE reports
+ * SEQ4_STATUS_CB_PATH_DOWN for the session), which re-probes the path
+ * (nfs4_cb_resend_recalls_on_rebind).  Any thread. */
 void nfs4_cb_backchannel_lost(
     struct nfs4_session *session);
 
@@ -108,16 +110,12 @@ void nfs4_cb_path_teardown(
     struct nfs4_cb_path *cb,
     bool                 synchronous);
 
-/* A session has been reclaimed (retired, nothing admitted).  Queue its callback
- * cleanup to the thread that owns its backchannel connection; a no-op for a
- * session that never had a backchannel.  Safe from any thread, outside the
- * client table lock; if the owner thread is already gone the cleanup is done
- * in-line.  The queued task is bounded to the session's backchannel pointers
- * and the client's path state; per-session callback state beyond that is
- * not handled here. */
-void nfs4_cb_session_retired(
-    struct chimera_server_nfs_thread *thread,
-    struct nfs4_session              *session);
+/* The thread a callback on chan is sent from right now: for 4.1 the one that
+ * owns the session's selected back channel connection, else the channel's own
+ * thread.  Any thread; a hint for where to queue work, which the send
+ * re-checks on arrival. */
+struct chimera_server_nfs_thread * nfs4_cb_chan_send_thread(
+    struct nfs4_cb_client *chan);
 
 /* Per-thread doorbell + recall queue setup/teardown. */
 void nfs4_cb_thread_init(
@@ -238,20 +236,23 @@ nfs4_find_conflicting_write_deleg(
  * layout_stateid)} on `client`'s callback channel -- the same path delegations
  * use.  `done(cb_status, arg)` runs on completion: cb_status is the callback
  * compound status (NFS4_OK => the client will LAYOUTRETURN), or a negative
- * value on transport failure.  Returns false WITHOUT calling done if the client
- * has no usable callback channel (the caller should then revoke locally).
- * `layout_type` is the layouttype4 that was granted; the client matches the
- * recall against its held layouts by type, so it must be the granted one. */
+ * value on transport failure.  Returns false WITHOUT calling done if it is not
+ * sent from here: with *elsewhere set, the callback connection belongs to that
+ * thread (the caller hands the recall there); with *elsewhere NULL, the client
+ * has no usable callback channel.  `layout_type` is the layouttype4 that was
+ * granted; the client matches the recall against its held layouts by type, so
+ * it must be the granted one. */
 bool
 nfs4_cb_layoutrecall(
-    struct chimera_server_nfs_thread *thread,
-    struct nfs_client                *client,
-    const uint8_t                    *fh,
-    uint32_t                          fh_len,
-    uint16_t                          export_id,
-    uint32_t                          layout_type,
-    const struct stateid4            *layout_stateid,
-    void (                           *done )(
+    struct chimera_server_nfs_thread  *thread,
+    struct nfs_client                 *client,
+    const uint8_t                     *fh,
+    uint32_t                           fh_len,
+    uint16_t                           export_id,
+    uint32_t                           layout_type,
+    const struct stateid4             *layout_stateid,
+    void (                            *done )(
         int   cb_status,
         void *arg),
-    void                             *arg);
+    void                              *arg,
+    struct chimera_server_nfs_thread **elsewhere);

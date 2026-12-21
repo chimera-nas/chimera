@@ -20,6 +20,7 @@
 #include "nfs4_callback.h"
 #include "nfs4_drc.h"
 #include "nfs4_drc_test_hooks.h"
+#include "nfs4_assoc_test_gate.h"
 #include "nfs4_lease.h"
 #include "nfs_drc_reply.h"
 #include "nfs_internal.h"
@@ -285,9 +286,9 @@ nfs4_client_table_free(struct nfs4_client_table *table)
     }
 
     /* Retired sessions that never got their cleanup run (no sweep or destroy
-     * came after them): the server threads are gone, so the KV deletion and
-     * the callback cleanup are skipped; only the table's reference is
-     * dropped. */
+     * came after them): the server threads are gone, so the KV deletion is
+     * skipped, and so are their connections, so they have no associations
+     * left to detach; only the table's reference is dropped. */
     {
         struct nfs4_session *list = nfs4_client_take_reclaimable_locked(table);
 
@@ -2023,6 +2024,7 @@ nfs4_create_session(
     }
 
     session->magic = NFS4_SESSION_MAGIC;
+    evpl_mutex_init(&session->nfs4_session_assoc_lock, NULL);
     /* refcount: 1 for the hash table (class TABLE), 1 for the caller (CALLER) (so the session
      * cannot be destroyed by another thread before the caller binds it
      * to a conn). */
@@ -2065,6 +2067,7 @@ nfs4_create_session(
         session->replay_slots = calloc(session->replay_max_slots,
                                        sizeof(*session->replay_slots));
         if (!session->replay_slots) {
+            evpl_mutex_destroy(&session->nfs4_session_assoc_lock);
             free(session);
             return NULL;
         }
@@ -2127,6 +2130,7 @@ nfs4_create_session(
     evpl_mutex_unlock(&table->nfs4_ct_lock);
     if (!client) {
         free(session->replay_slots);
+        evpl_mutex_destroy(&session->nfs4_session_assoc_lock);
         free(session);
         return NULL;
     }
@@ -2403,18 +2407,18 @@ nfs4_session_refs_check(
 
     chimera_nfs_abort_if((int64_t) rc != sum,
                          "%s: session %p refcount %u != sum of holder classes "
-                         "%lld (table %d conn %d req_session %d req_replay %d "
-                         "req_admitted %d caller %d cb_chan %d cb_queue %d "
+                         "%lld (table %d assoc %d assoc_queue %d req_session %d "
+                         "req_replay %d req_admitted %d caller %d cb_chan %d "
                          "rc_ctx %d reply_hold %d): an unclassified or misclassified "
                          "get/put", where, (void *) s, rc, (long long) sum,
                          s->refs_by_kind[NFS4_REF_TABLE],
-                         s->refs_by_kind[NFS4_REF_CONN],
+                         s->refs_by_kind[NFS4_REF_ASSOC],
+                         s->refs_by_kind[NFS4_REF_ASSOC_QUEUE],
                          s->refs_by_kind[NFS4_REF_REQ_SESSION],
                          s->refs_by_kind[NFS4_REF_REQ_REPLAY],
                          s->refs_by_kind[NFS4_REF_REQ_ADMITTED],
                          s->refs_by_kind[NFS4_REF_CALLER],
                          s->refs_by_kind[NFS4_REF_CB_CHAN],
-                         s->refs_by_kind[NFS4_REF_CB_QUEUE],
                          s->refs_by_kind[NFS4_REF_RC_CTX],
                          s->refs_by_kind[NFS4_REF_REPLY_HOLD]);
     chimera_nfs_abort_if(table != 1,
@@ -2498,6 +2502,10 @@ nfs4_session_put_for(
                                          memory_order_relaxed)],
                 1, memory_order_relaxed);
         }
+        chimera_nfs_abort_if(session->nfs4_session_assocs,
+                             "nfs4_session_put_for: session %p freed with "
+                             "associations still linked", (void *) session);
+        evpl_mutex_destroy(&session->nfs4_session_assoc_lock);
         session->magic = 0;
         free(session);
     }
@@ -2545,18 +2553,27 @@ nfs4_request_set_session(
  *      the delete is issued after them, but those writes are asynchronous, so
  *      one may still land after the delete and leaves an orphaned reply key in
  *      the store.
- *   2. Queues the callback cleanup to the backchannel owner thread.
+ *   2. Detaches the session's associations (nfs4_session_assoc_detach_all):
+ *      each leaves the session's list here and its connection's list on the
+ *      thread that owns the connection.  This is retirement's part of the
+ *      association registry; doing it here, rather than at the RETIRING switch,
+ *      keeps it out of the table lock, and nothing is lost by the wait: no
+ *      association can be added once the session is RETIRING (the
+ *      retired-session guard).  If one of them was a back channel the client's
+ *      callback path is marked down when it rode this session.
  *   3. Drops the table's reference.  The cleanup holds that reference until
  *      now, so the session cannot be freed under it.
  *
  * thread is the calling server thread; NULL only for unit tests and shutdown,
- * where there is no VFS thread or callback thread to use, and 1 and 2 are
- * skipped. */
+ * where there is no VFS thread to use, and 1 is skipped.  At shutdown the
+ * connections are gone already, so 2 finds nothing. */
 static void
 nfs4_session_reclaim_cleanup(
     struct chimera_server_nfs_thread *thread,
     struct nfs4_session              *session)
 {
+    bool had_back = false;
+
     /* RECLAIMABLE: the table's reference is still held and no admission can
      * add one; see nfs4_session_refs_check for what is compared. */
     nfs4_session_refs_check(session, "nfs4_session_reclaim_cleanup");
@@ -2568,8 +2585,11 @@ nfs4_session_reclaim_cleanup(
             nfs4_drc_forget_session(thread->vfs_thread,
                                     session->nfs4_session_id);
         }
+    }
 
-        nfs4_cb_session_retired(thread, session);
+    (void) nfs4_session_assoc_detach_all(session, &had_back);
+    if (had_back) {
+        nfs4_cb_backchannel_lost(session);
     }
 
     nfs4_session_put_for(session, NFS4_REF_TABLE);
@@ -2839,6 +2859,96 @@ nfs4_session_report_lookup(
     return rc;
 } /* nfs4_session_report_lookup */
 
+/* The session's lock held.  Associations in the list by direction. */
+static void
+nfs4_session_assoc_counts_locked(
+    struct nfs4_session *session,
+    uint32_t            *fore,
+    uint32_t            *back,
+    uint32_t            *both)
+{
+    struct nfs4_assoc *a;
+
+    *fore = *back = *both = 0;
+
+    for (a = session->nfs4_session_assocs; a; a = a->sess_next) {
+        switch (a->dir) {
+            case NFS4_ASSOC_FORE:
+                (*fore)++;
+                break;
+            case NFS4_ASSOC_BACK:
+                (*back)++;
+                break;
+            default:
+                (*both)++;
+                break;
+        } /* switch */
+    }
+} /* nfs4_session_assoc_counts_locked */
+
+int
+nfs4_session_report_assocs(
+    struct nfs4_client_table *table,
+    const uint8_t            *sessionid,
+    uint32_t                 *fore,
+    uint32_t                 *back,
+    uint32_t                 *both,
+    uint32_t                 *conn_sessions,
+    uint32_t                  max,
+    uint32_t                 *nconn)
+{
+    struct nfs4_session *session = NULL, *cur;
+    struct nfs4_assoc   *a;
+    uint32_t             n = 0;
+
+    *fore = *back = *both = 0;
+
+    evpl_mutex_lock(&table->nfs4_ct_lock);
+
+    HASH_FIND(nfs4_session_hh, table->nfs4_ct_sessions,
+              sessionid, NFS4_SESSIONID_SIZE, session);
+
+    if (!session) {
+        for (cur = table->nfs4_ct_retiring; cur;
+             cur = cur->nfs4_session_retiring_next) {
+            if (memcmp(cur->nfs4_session_id, sessionid,
+                       NFS4_SESSIONID_SIZE) == 0) {
+                session = cur;
+                break;
+            }
+        }
+    }
+
+    if (session) {
+        nfs4_session_get_for(session, NFS4_REF_CALLER);
+    }
+
+    evpl_mutex_unlock(&table->nfs4_ct_lock);
+
+    if (!session) {
+        *nconn = 0;
+        return -1;
+    }
+
+    /* The session's lock alone: with it held every association on the list
+     * has a live connection registry, whose `live` count is atomic. */
+    evpl_mutex_lock(&session->nfs4_session_assoc_lock);
+    nfs4_session_assoc_counts_locked(session, fore, back, both);
+    for (a = session->nfs4_session_assocs; a; a = a->sess_next) {
+        if (n < max) {
+            conn_sessions[n] = atomic_load_explicit(&a->ca->live,
+                                                    memory_order_relaxed);
+        }
+        n++;
+    }
+    evpl_mutex_unlock(&session->nfs4_session_assoc_lock);
+
+    nfs4_session_put_for(session, NFS4_REF_CALLER);
+
+    *nconn = n;
+    return 0;
+} /* nfs4_session_report_assocs */
+
 /* The admitted count has just reached zero.  If the session is RETIRING, move
  * it to RECLAIMABLE; the winner of the CAS owns the cleanup.  seq_cst load
  * pairs with the retirer's seq_cst CAS (see nfs4_session.h).  Runs on a
@@ -3040,134 +3150,696 @@ nfs4_session_assert_conn_thread(
                          where, conn, conn->thread, thread->rpc2_thread);
 } /* nfs4_session_assert_conn_thread */
 
-void
-nfs4_session_bind_conn(
-    struct chimera_server_nfs_thread *thread,
-    struct evpl_rpc2_conn            *conn,
-    struct nfs4_session              *session)
+/*
+ * Association registry.  See struct nfs4_assoc in nfs4_session.h for the
+ * ownership and locking rules.
+ */
+
+enum nfs4_assoc_dir
+nfs4_assoc_dir_from_bcts(uint32_t bcts_dir)
 {
-    void    *existing;
+    switch (bcts_dir) {
+        case CDFC4_FORE:
+            return NFS4_ASSOC_FORE;
+        case CDFC4_BACK:
+            return NFS4_ASSOC_BACK;
+        case CDFC4_FORE_OR_BOTH:
+        case CDFC4_BACK_OR_BOTH:
+            return NFS4_ASSOC_BOTH;
+        default:
+            return NFS4_ASSOC_DIR_INVALID;
+    } /* switch */
+} /* nfs4_assoc_dir_from_bcts */
+
+void
+nfs4_conn_assocs_init(struct nfs4_conn_assocs *ca)
+{
+    memset(ca, 0, sizeof(*ca));
+    ca->magic = NFS4_SESSION_MAGIC;
+} /* nfs4_conn_assocs_init */
+
+static struct nfs4_conn_assocs nfs4_conn_assocs_closed_registry = {
+    .magic   = NFS4_SESSION_MAGIC,
+    .closing = true,
+};
+
+struct nfs4_conn_assocs *
+nfs4_conn_assocs_closed(void)
+{
+    return &nfs4_conn_assocs_closed_registry;
+} /* nfs4_conn_assocs_closed */
+
+bool
+nfs4_conn_assocs_is_closed(const struct nfs4_conn_assocs *ca)
+{
+    return ca == &nfs4_conn_assocs_closed_registry;
+} /* nfs4_conn_assocs_is_closed */
+
+struct nfs4_conn_assocs *
+nfs4_conn_assocs_get(
+    const struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn                  *conn)
+{
+    void    *priv;
     uint32_t magic = 0;
 
-    nfs4_session_assert_conn_thread(thread, conn, "nfs4_session_bind_conn");
+    nfs4_session_assert_conn_thread(thread, conn, "nfs4_conn_assocs_get");
 
-    existing = evpl_rpc2_conn_get_private_data(conn);
+    priv = evpl_rpc2_conn_get_private_data(conn);
 
-    if (existing) {
-        memcpy(&magic, existing, sizeof(magic));
+    if (!priv) {
+        return NULL;
     }
 
-    if (magic == NFS4_SESSION_MAGIC) {
-        if (existing == session) {
-            /* Already bound to this session. */
-            return;
-        }
-        /* Bound to a different session -- unbind the old one.  If the
-         * connection was the old one's backchannel, the old session can no
-         * longer be found from the connection, so mark the new binding for the
-         * sweep in nfs4_session_unbind_conn. */
-        {
-            struct nfs4_session *old = existing;
+    /* The slot is shared with NLM and the 4.0 callback client; the magic at
+     * offset 0 tells the users apart. */
+    memcpy(&magic, priv, sizeof(magic));
 
-            if (old->nfs4_session_backchannel_conn == conn ||
-                old->nfs4_session_conn_rebound) {
-                session->nfs4_session_conn_rebound = true;
-            }
-        }
-        nfs4_session_put_for((struct nfs4_session *) existing, NFS4_REF_CONN);
-    } else if (magic == NLM_CLIENT_MAGIC) {
+    return magic == NFS4_SESSION_MAGIC ? priv : NULL;
+} /* nfs4_conn_assocs_get */
+
+enum nfs4_assoc_bind_result
+nfs4_conn_bind(
+    struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn            *conn,
+    struct nfs4_session              *session,
+    enum nfs4_assoc_dir               dir)
+{
+    struct nfs4_conn_assocs    *ca;
+    enum nfs4_assoc_bind_result rc;
+
+    nfs4_session_assert_conn_thread(thread, conn, "nfs4_conn_bind");
+
+    /* libevpl keeps a connection that disconnected with requests still
+     * executing until the last of them ends; the notify has run by then. */
+    if (conn->state != EVPL_RPC2_CONN_OPEN) {
+        return NFS4_ASSOC_BIND_CONN_CLOSING;
+    }
+
+    ca = nfs4_conn_assocs_get(thread, conn);
+
+    if (!ca) {
         /* NLM and NFS4 should never share a conn (different ports). */
-        chimera_nfs_abort(
-            "nfs4_session_bind_conn: conn %p already holds an NLM client",
-            conn);
+        chimera_nfs_abort_if(evpl_rpc2_conn_get_private_data(conn),
+                             "nfs4_conn_bind: conn %p private data already in "
+                             "use by another protocol", conn);
+
+        ca = malloc(sizeof(*ca));
+        if (!ca) {
+            return NFS4_ASSOC_BIND_NOMEM;
+        }
+        nfs4_conn_assocs_init(ca);
+        evpl_rpc2_conn_set_private_data(conn, ca);
     }
 
-    nfs4_session_get_for(session, NFS4_REF_CONN);
-    evpl_rpc2_conn_set_private_data(conn, session);
-} /* nfs4_session_bind_conn */
+    rc = nfs4_assoc_bind(thread, conn, ca, session, dir);
+
+    /* A compound that names no session starts on the last session bound for
+     * the fore channel, so a back-channel-only binding does not displace it. */
+    if (rc == NFS4_ASSOC_BIND_OK && (dir & NFS4_ASSOC_FORE)) {
+        ca->cur = nfs4_assoc_find(ca, session);
+    }
+
+    return rc;
+} /* nfs4_conn_bind */
+
+struct nfs4_session *
+nfs4_conn_current_session(
+    const struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn                  *conn)
+{
+    struct nfs4_conn_assocs *ca = nfs4_conn_assocs_get(thread, conn);
+
+    if (!ca || !ca->cur || !nfs4_session_is_live(ca->cur->session)) {
+        return NULL;
+    }
+
+    return ca->cur->session;
+} /* nfs4_conn_current_session */
+
+nfsstat4
+nfs4_assoc_bind_status(enum nfs4_assoc_bind_result rc)
+{
+    switch (rc) {
+        case NFS4_ASSOC_BIND_OK:
+            return NFS4_OK;
+        case NFS4_ASSOC_BIND_SESSION_RETIRED:
+            return NFS4ERR_BADSESSION;
+        case NFS4_ASSOC_BIND_CONN_CLOSING:
+            return NFS4ERR_DELAY;
+        case NFS4_ASSOC_BIND_BAD_DIR:
+            return NFS4ERR_INVAL;
+        default:
+            return NFS4ERR_SERVERFAULT;
+    } /* switch */
+} /* nfs4_assoc_bind_status */
+
+static inline bool
+nfs4_assoc_is_back(const struct nfs4_assoc *a)
+{
+    return (a->dir & NFS4_ASSOC_BACK) != 0;
+} /* nfs4_assoc_is_back */
+
+/* Session lock held.  a's direction now counts as BACK or BOTH: keep the
+ * lock-free back count (nfs4_session_has_back) in step with the list. */
+static inline void
+nfs4_assoc_back_gained_locked(struct nfs4_session *session)
+{
+    atomic_fetch_add_explicit(&session->nfs4_session_back_count, 1,
+                              memory_order_relaxed);
+    atomic_store_explicit(&session->nfs4_session_back_ever, true,
+                          memory_order_relaxed);
+} /* nfs4_assoc_back_gained_locked */
+
+/* Session lock held. */
+static void
+nfs4_assoc_sess_link_locked(
+    struct nfs4_session *session,
+    struct nfs4_assoc   *a)
+{
+    if (nfs4_assoc_is_back(a)) {
+        nfs4_assoc_back_gained_locked(session);
+    }
+    a->sess_prev = NULL;
+    a->sess_next = session->nfs4_session_assocs;
+    if (a->sess_next) {
+        a->sess_next->sess_prev = a;
+    }
+    session->nfs4_session_assocs = a;
+} /* nfs4_assoc_sess_link_locked */
+
+/* Session lock held; a must be on the session's list. */
+static void
+nfs4_assoc_sess_unlink_locked(
+    struct nfs4_session *session,
+    struct nfs4_assoc   *a)
+{
+    if (nfs4_assoc_is_back(a)) {
+        atomic_fetch_sub_explicit(&session->nfs4_session_back_count, 1,
+                                  memory_order_relaxed);
+    }
+    if (a->sess_prev) {
+        a->sess_prev->sess_next = a->sess_next;
+    } else {
+        session->nfs4_session_assocs = a->sess_next;
+    }
+    if (a->sess_next) {
+        a->sess_next->sess_prev = a->sess_prev;
+    }
+    a->sess_next = NULL;
+    a->sess_prev = NULL;
+} /* nfs4_assoc_sess_unlink_locked */
+
+/* Owner thread only. */
+static void
+nfs4_assoc_conn_link(
+    struct nfs4_conn_assocs *ca,
+    struct nfs4_assoc       *a)
+{
+    a->conn_prev = NULL;
+    a->conn_next = ca->head;
+    if (a->conn_next) {
+        a->conn_next->conn_prev = a;
+    }
+    ca->head = a;
+    ca->count++;
+} /* nfs4_assoc_conn_link */
+
+/* Owner thread only. */
+static void
+nfs4_assoc_conn_unlink(
+    struct nfs4_conn_assocs *ca,
+    struct nfs4_assoc       *a)
+{
+    if (a->conn_prev) {
+        a->conn_prev->conn_next = a->conn_next;
+    } else {
+        ca->head = a->conn_next;
+    }
+    if (a->conn_next) {
+        a->conn_next->conn_prev = a->conn_prev;
+    }
+    a->conn_next = NULL;
+    a->conn_prev = NULL;
+    ca->count--;
+} /* nfs4_assoc_conn_unlink */
+
+struct nfs4_assoc *
+nfs4_assoc_find(
+    const struct nfs4_conn_assocs *ca,
+    const struct nfs4_session     *session)
+{
+    struct nfs4_assoc *a;
+
+    for (a = ca->head; a; a = a->conn_next) {
+        if (a->session == session) {
+            return a;
+        }
+    }
+    return NULL;
+} /* nfs4_assoc_find */
+
+enum nfs4_assoc_bind_result
+nfs4_assoc_bind(
+    struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn            *conn,
+    struct nfs4_conn_assocs          *ca,
+    struct nfs4_session              *session,
+    enum nfs4_assoc_dir               dir)
+{
+    struct nfs4_assoc          *a, *fresh = NULL;
+    enum nfs4_assoc_bind_result rc = NFS4_ASSOC_BIND_OK;
+
+    nfs4_session_assert_conn_thread(thread, conn, "nfs4_assoc_bind");
+
+    if (dir != NFS4_ASSOC_FORE && dir != NFS4_ASSOC_BACK &&
+        dir != NFS4_ASSOC_BOTH) {
+        return NFS4_ASSOC_BIND_BAD_DIR;
+    }
+
+    /* The closing-connection guard: a connection in its disconnect walk takes
+     * no new association. */
+    if (ca->closing) {
+        return NFS4_ASSOC_BIND_CONN_CLOSING;
+    }
+
+    a = nfs4_assoc_find(ca, session);
+
+    if (!a) {
+        fresh = calloc(1, sizeof(*fresh));
+        if (!fresh) {
+            return NFS4_ASSOC_BIND_NOMEM;
+        }
+    }
+
+    evpl_mutex_lock(&session->nfs4_session_assoc_lock);
+
+    /* The retired-session guard: retirement detaches the session's list under
+     * this lock after the state change, so a bind that links here either is
+     * detached by it or sees the session retired. */
+    if (nfs4_session_is_retired(session)) {
+        rc = NFS4_ASSOC_BIND_SESSION_RETIRED;
+    } else if (a) {
+        uint8_t nd = a->dir | dir;
+
+        /* A queued association is off the session's list only because the
+         * session is retired, which the check above has refused. */
+        chimera_nfs_abort_if(a->queued, "nfs4_assoc_bind: widening queued "
+                             "association %p", (void *) a);
+
+        if (nd != a->dir) {
+            if ((nd & NFS4_ASSOC_BACK) && !nfs4_assoc_is_back(a)) {
+                a->back_stamp = ++session->nfs4_session_back_seq;
+                nfs4_assoc_back_gained_locked(session);
+            }
+            a->dir = nd;
+        }
+    } else {
+        fresh->conn    = conn;
+        fresh->ca      = ca;
+        fresh->owner   = thread;
+        fresh->session = session;
+        fresh->dir     = dir;
+        if (dir & NFS4_ASSOC_BACK) {
+            fresh->back_stamp = ++session->nfs4_session_back_seq;
+        }
+        nfs4_session_get_for(session, NFS4_REF_ASSOC);
+        atomic_fetch_add_explicit(&ca->live, 1, memory_order_relaxed);
+        nfs4_assoc_sess_link_locked(session, fresh);
+    }
+
+    evpl_mutex_unlock(&session->nfs4_session_assoc_lock);
+
+    if (rc != NFS4_ASSOC_BIND_OK) {
+        free(fresh);
+    } else if (fresh) {
+        nfs4_assoc_conn_link(ca, fresh);
+    }
+
+    return rc;
+} /* nfs4_assoc_bind */
+
+/* Owner thread only.  Remove a (off the session's list, and off the thread's
+ * queue when it was queued) from the connection's list, free it and drop its
+ * reference.  `queued` is stable here: only retirement sets it, under the
+ * session's lock, and only while a is on the session's list, which it is not
+ * any more. */
+static void
+nfs4_assoc_conn_free(
+    struct nfs4_conn_assocs *ca,
+    struct nfs4_assoc       *a)
+{
+    struct nfs4_session       *session = a->session;
+    enum nfs4_session_ref_kind kind    =
+        a->queued ? NFS4_REF_ASSOC_QUEUE : NFS4_REF_ASSOC;
+
+    chimera_nfs_abort_if(a->rq_linked, "nfs4_assoc_conn_free: association %p "
+                         "still queued for removal", (void *) a);
+    if (ca->cur == a) {
+        ca->cur = NULL;
+    }
+    nfs4_assoc_conn_unlink(ca, a);
+    /* A queued association left `live` when retirement queued it. */
+    if (!a->queued) {
+        atomic_fetch_sub_explicit(&ca->live, 1, memory_order_relaxed);
+    }
+    free(a);
+    nfs4_session_put_for(session, kind);
+} /* nfs4_assoc_conn_free */
+
+/* owner->cb_recall_lock held. */
+static void
+nfs4_assoc_queue_unlink_locked(
+    struct chimera_server_nfs_thread *owner,
+    struct nfs4_assoc                *a)
+{
+    if (a->rq_prev) {
+        a->rq_prev->rq_next = a->rq_next;
+    } else {
+        owner->cb_assoc_queue = a->rq_next;
+    }
+    if (a->rq_next) {
+        a->rq_next->rq_prev = a->rq_prev;
+    }
+    a->rq_next   = NULL;
+    a->rq_prev   = NULL;
+    a->rq_linked = false;
+} /* nfs4_assoc_queue_unlink_locked */
+
+#ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS
+SYMBOL_EXPORT struct chimera_nfs4_assoc_test_gate chimera_nfs4_assoc_test_gate;
+#endif /* ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS */
 
 void
-nfs4_session_unbind_conn(
+nfs4_assoc_conn_remove(
     struct chimera_server_nfs_thread *thread,
-    struct nfs4_client_table         *table,
-    struct evpl_rpc2_conn            *conn)
+    struct evpl_rpc2_conn            *conn,
+    struct nfs4_conn_assocs          *ca,
+    struct nfs4_assoc                *assoc,
+    void (                           *lost )(struct nfs4_session *,
+                                             void *),
+    void                             *arg)
 {
-    void                *existing;
-    uint32_t             magic = 0;
-    struct nfs4_session *session;
+    struct nfs4_session *session = assoc->session;
+    bool                 was_back = false, last_back = false, queued;
 
-    nfs4_session_assert_conn_thread(thread, conn, "nfs4_session_unbind_conn");
+    nfs4_session_assert_conn_thread(thread, conn, "nfs4_assoc_conn_remove");
 
-    existing = evpl_rpc2_conn_get_private_data(conn);
+    evpl_mutex_lock(&session->nfs4_session_assoc_lock);
+    queued = assoc->queued;
+    if (!queued) {
+        struct nfs4_assoc *o;
 
-    if (!existing) {
-        return;
-    }
-
-    memcpy(&magic, existing, sizeof(magic));
-
-    if (magic != NFS4_SESSION_MAGIC) {
-        return;
-    }
-
-    session = (struct nfs4_session *) existing;
-    /* Drop the backchannel pointer if this was the conn carrying it, so a
-     * later recall does not send on a dead connection, and mark the client's
-     * callback path down if it rode this session (nfs4_cb_backchannel_lost). */
-    if (session->nfs4_session_backchannel_conn == conn) {
-        session->nfs4_session_backchannel_conn = NULL;
-        nfs4_cb_backchannel_lost(session);
-    }
-
-    /* A connection records only the session it was last bound to.  One that
-     * was moved off a session carrying its backchannel (CREATE_SESSION or
-     * SEQUENCE for another session over the same connection) is freed by
-     * libevpl once this notify returns while that earlier session still names
-     * it, and the next recall over that session, a layout recall retry for one,
-     * would send on freed memory.  Clear every such session.  This runs on the
-     * thread that owns the connection, which is also the one a recall over it
-     * is sent from. */
-    if (session->nfs4_session_conn_rebound) {
-        struct nfs4_session *cur, *tmp;
-
-        evpl_mutex_lock(&table->nfs4_ct_lock);
-        HASH_ITER(nfs4_session_hh, table->nfs4_ct_sessions, cur, tmp)
-        {
-            if (cur->nfs4_session_backchannel_conn == conn) {
-                cur->nfs4_session_backchannel_conn = NULL;
-                nfs4_cb_backchannel_lost(cur);
+        was_back = nfs4_assoc_is_back(assoc);
+        nfs4_assoc_sess_unlink_locked(session, assoc);
+        if (was_back) {
+            last_back = true;
+            for (o = session->nfs4_session_assocs; o; o = o->sess_next) {
+                if (nfs4_assoc_is_back(o)) {
+                    last_back = false;
+                    break;
+                }
             }
         }
-        evpl_mutex_unlock(&table->nfs4_ct_lock);
     }
-    evpl_rpc2_conn_set_private_data(conn, NULL);
-    nfs4_session_put_for(session, NFS4_REF_CONN);
-} /* nfs4_session_unbind_conn */
+    evpl_mutex_unlock(&session->nfs4_session_assoc_lock);
+
+#ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS
+    if (last_back) {
+        chimera_nfs4_assoc_test_window_fn window = atomic_load_explicit(
+            &chimera_nfs4_assoc_test_gate.window, memory_order_acquire);
+
+        if (window) {
+            window(session);
+        }
+    }
+#endif /* ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS */
+
+    /* A back channel bound since the check above cancels the call. */
+    if (last_back) {
+        struct nfs4_assoc *o;
+
+        evpl_mutex_lock(&session->nfs4_session_assoc_lock);
+        for (o = session->nfs4_session_assocs; o; o = o->sess_next) {
+            if (nfs4_assoc_is_back(o)) {
+                last_back = false;
+                break;
+            }
+        }
+        evpl_mutex_unlock(&session->nfs4_session_assoc_lock);
+    }
+
+    if (last_back && lost) {
+        lost(session, arg);
+    }
+
+    /* The queued-removal cancel: retirement queued this association's removal
+     * to this thread and it has not run (it would have freed the association).
+     * Take it off the queue so it never does.  Retirement sets `queued` and
+     * links the entry in one hold of the session's lock, under which `queued`
+     * was read above, so the entry is there. */
+    if (queued) {
+        chimera_nfs_abort_if(assoc->owner != thread,
+                             "nfs4_assoc_conn_remove: association %p owned by "
+                             "%p, removed on %p", (void *) assoc,
+                             (void *) assoc->owner, (void *) thread);
+        evpl_mutex_lock(&thread->cb_recall_lock);
+        chimera_nfs_abort_if(!assoc->rq_linked, "nfs4_assoc_conn_remove: "
+                             "queued association %p is not on the queue",
+                             (void *) assoc);
+        nfs4_assoc_queue_unlink_locked(thread, assoc);
+        evpl_mutex_unlock(&thread->cb_recall_lock);
+    }
+
+    nfs4_assoc_conn_free(ca, assoc);
+} /* nfs4_assoc_conn_remove */
+
+void
+nfs4_assoc_conn_close(
+    struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn            *conn,
+    struct nfs4_conn_assocs          *ca,
+    void (                           *lost )(struct nfs4_session *,
+                                             void *),
+    void                             *arg)
+{
+    nfs4_session_assert_conn_thread(thread, conn, "nfs4_assoc_conn_close");
+
+    ca->closing = true;
+
+    while (ca->head) {
+        nfs4_assoc_conn_remove(thread, conn, ca, ca->head, lost, arg);
+    }
+} /* nfs4_assoc_conn_close */
 
 /*
- * Whether conn is associated with session (RFC 8881 Section 2.10.3.1): through
- * the CREATE_SESSION that arrived on it, a BIND_CONN_TO_SESSION, or a SEQUENCE
- * the server let bind it.
- *
- * A connection records only the session it was last bound to, so a connection
- * associated with two sessions of one client remembers just one of them.  This
- * therefore answers for the client: a connection bound to any live session of
- * the session's client counts.  That is wider than the RFC by exactly the case
- * of a connection associated with one session of a client being used for
- * another session of the same client, which needs the same principal to have
- * associated it in the first place.  A connection never associated with the
- * client -- a fresh one, or one bound to another client's session -- is not.
+ * Session lock held; `a` has just left the session's list.  Queue its removal
+ * to the thread that owns its connection.  The owner is used only while it is
+ * listed in shared->cb_threads (the thread-unlist protocol of the callback
+ * queues); it always is here, because a thread unlists itself only after its
+ * connections' disconnect walks, and `a` is still on its connection's list.
  */
-bool
-nfs4_session_conn_associated(
-    struct evpl_rpc2_conn *conn,
-    struct nfs4_session   *session)
+static void
+nfs4_assoc_queue_locked(struct nfs4_assoc *a)
 {
-    struct nfs4_session *bound = evpl_rpc2_conn_get_private_data(conn);
+    struct chimera_server_nfs_thread *owner  = a->owner;
+    struct chimera_server_nfs_shared *shared = owner->shared;
+    struct chimera_server_nfs_thread *t;
 
-    return nfs4_session_is_live(bound) &&
-           bound->nfs4_session_clientid == session->nfs4_session_clientid;
-} /* nfs4_session_conn_associated */
+    evpl_mutex_lock(&shared->cb_threads_lock);
+    for (t = shared->cb_threads; t && t != owner; t = t->cb_threads_next) {
+    }
+    chimera_nfs_abort_if(!t, "nfs4_assoc_queue_locked: association %p's "
+                         "owner thread %p is gone", (void *) a, (void *) owner);
+
+    evpl_mutex_lock(&owner->cb_recall_lock);
+    chimera_nfs_abort_if(a->rq_linked, "nfs4_assoc_queue_locked: association "
+                         "%p queued twice", (void *) a);
+    a->rq_prev = NULL;
+    a->rq_next = owner->cb_assoc_queue;
+    if (a->rq_next) {
+        a->rq_next->rq_prev = a;
+    }
+    owner->cb_assoc_queue = a;
+    a->rq_linked          = true;
+    evpl_mutex_unlock(&owner->cb_recall_lock);
+
+    evpl_ring_doorbell(&owner->cb_doorbell);
+    evpl_mutex_unlock(&shared->cb_threads_lock);
+} /* nfs4_assoc_queue_locked */
+
+uint32_t
+nfs4_session_assoc_detach_all(
+    struct nfs4_session *session,
+    bool                *had_back)
+{
+    struct nfs4_assoc *a;
+    uint32_t           n    = 0;
+    bool               back = false;
+
+    chimera_nfs_abort_if(!nfs4_session_is_retired(session),
+                         "nfs4_session_assoc_detach_all: session %p not retired",
+                         (void *) session);
+
+    evpl_mutex_lock(&session->nfs4_session_assoc_lock);
+    while ((a = session->nfs4_session_assocs) != NULL) {
+        nfs4_assoc_sess_unlink_locked(session, a);
+        back     |= nfs4_assoc_is_back(a);
+        a->queued = true;
+        atomic_fetch_sub_explicit(&a->ca->live, 1, memory_order_relaxed);
+        /* The queued removal owns the reference now.  Not the last one: the
+         * get comes first. */
+        nfs4_session_get_for(session, NFS4_REF_ASSOC_QUEUE);
+        nfs4_session_put_for(session, NFS4_REF_ASSOC);
+        nfs4_assoc_queue_locked(a);
+        n++;
+    }
+    evpl_mutex_unlock(&session->nfs4_session_assoc_lock);
+
+    if (had_back) {
+        *had_back = back;
+    }
+    return n;
+} /* nfs4_session_assoc_detach_all */
+
+uint32_t
+nfs4_assoc_drain_queue(struct chimera_server_nfs_thread *thread)
+{
+    struct nfs4_assoc *a;
+    uint32_t           n = 0;
+
+    if (NFS4_ASSOC_TEST_HOLD()) {
+        return 0;
+    }
+
+    for (;;) {
+        /* One at a time: freeing one can run arbitrary release code on this
+         * thread, and the disconnect walk must be able to take any entry not
+         * yet popped. */
+        evpl_mutex_lock(&thread->cb_recall_lock);
+        a = thread->cb_assoc_queue;
+        if (a) {
+            nfs4_assoc_queue_unlink_locked(thread, a);
+        }
+        evpl_mutex_unlock(&thread->cb_recall_lock);
+
+        if (!a) {
+            break;
+        }
+
+        chimera_nfs_abort_if(a->owner != thread || !a->queued,
+                             "nfs4_assoc_drain_queue: association %p owner %p "
+                             "queued %d on thread %p", (void *) a,
+                             (void *) a->owner, a->queued, (void *) thread);
+        /* Still on its connection's list (the walk would have unqueued it),
+         * so a->ca is that connection's live registry. */
+        nfs4_assoc_conn_free(a->ca, a);
+        n++;
+    }
+
+    return n;
+} /* nfs4_assoc_drain_queue */
+
+bool
+nfs4_session_assoc_select_back(
+    struct nfs4_session   *session,
+    struct nfs4_assoc_sel *sel)
+{
+    struct nfs4_assoc *a, *best = NULL;
+
+    evpl_mutex_lock(&session->nfs4_session_assoc_lock);
+    for (a = session->nfs4_session_assocs; a; a = a->sess_next) {
+        if (nfs4_assoc_is_back(a) &&
+            (!best || a->back_stamp > best->back_stamp)) {
+            best = a;
+        }
+    }
+    if (best) {
+        /* The connection is alive while the association is on the session's
+         * list and the lock is held. */
+        sel->conn       = best->conn;
+        sel->owner      = best->conn->thread;
+        sel->nfs_thread = best->owner;
+        sel->back_stamp = best->back_stamp;
+    }
+    evpl_mutex_unlock(&session->nfs4_session_assoc_lock);
+
+    return best != NULL;
+} /* nfs4_session_assoc_select_back */
+
+bool
+nfs4_assoc_still_selected(
+    struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn            *conn,
+    struct nfs4_conn_assocs          *ca,
+    struct nfs4_session              *session,
+    uint64_t                          back_stamp)
+{
+    struct nfs4_assoc *a;
+    bool               ok;
+
+    nfs4_session_assert_conn_thread(thread, conn, "nfs4_assoc_still_selected");
+
+    a = nfs4_assoc_find(ca, session);
+
+    if (!a) {
+        return false;
+    }
+
+    evpl_mutex_lock(&session->nfs4_session_assoc_lock);
+    ok = !a->queued && nfs4_assoc_is_back(a) && a->back_stamp == back_stamp;
+    evpl_mutex_unlock(&session->nfs4_session_assoc_lock);
+
+    return ok;
+} /* nfs4_assoc_still_selected */
+
+bool
+nfs4_session_has_back(struct nfs4_session *session)
+{
+    return atomic_load_explicit(&session->nfs4_session_back_count,
+                                memory_order_relaxed) != 0;
+} /* nfs4_session_has_back */
+
+bool
+nfs4_session_has_back_locked(struct nfs4_session *session)
+{
+    struct nfs4_assoc *a;
+    uint32_t           n = 0;
+
+    evpl_mutex_lock(&session->nfs4_session_assoc_lock);
+    for (a = session->nfs4_session_assocs; a; a = a->sess_next) {
+        n += nfs4_assoc_is_back(a);
+    }
+    chimera_nfs_abort_if(n != atomic_load_explicit(
+                             &session->nfs4_session_back_count,
+                             memory_order_relaxed),
+                         "nfs4_session_has_back_locked: session %p has %u back "
+                         "associations, counted %u", (void *) session, n,
+                         atomic_load_explicit(&session->nfs4_session_back_count,
+                                              memory_order_relaxed));
+    evpl_mutex_unlock(&session->nfs4_session_assoc_lock);
+
+    return n != 0;
+} /* nfs4_session_has_back_locked */
+
+bool
+nfs4_session_back_ever(struct nfs4_session *session)
+{
+    return atomic_load_explicit(&session->nfs4_session_back_ever,
+                                memory_order_relaxed);
+} /* nfs4_session_back_ever */
+
+void
+nfs4_session_assoc_counts(
+    struct nfs4_session *session,
+    uint32_t            *fore,
+    uint32_t            *back,
+    uint32_t            *both)
+{
+    evpl_mutex_lock(&session->nfs4_session_assoc_lock);
+    nfs4_session_assoc_counts_locked(session, fore, back, both);
+    evpl_mutex_unlock(&session->nfs4_session_assoc_lock);
+} /* nfs4_session_assoc_counts */
 
 /*
  * Reply-capture callback invoked from inside evpl_rpc2_send_reply, just

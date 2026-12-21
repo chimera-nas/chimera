@@ -14,15 +14,17 @@
  * connection this request arrived on with an existing session, in the fore
  * channel, the back channel, or both.
  *
- * The fore-channel association is normally implicit: SEQUENCE already calls
- * nfs4_session_bind_conn() on every request (see nfs4_proc_sequence.c), so a
+ * The fore-channel association is normally implicit: SEQUENCE already
+ * associates its connection (under SP4_NONE; see nfs4_proc_sequence.c), so a
  * client doing nconnect-style trunking never needs this op for the fore
- * channel.  The reason this op matters is the *back* channel: the callback
- * channel used for delegation recalls is pinned to whichever connection
- * carried CREATE_SESSION with CREATE_SESSION4_FLAG_CONN_BACK_CHAN.  When that
- * connection drops, a client re-establishes callbacks by binding the back
- * channel to a surviving connection here -- the same repoint + recall re-drive
- * that CREATE_SESSION performs (see nfs4_proc_create_session.c).
+ * channel.  The reason this op matters is the *back* channel: delegation
+ * recalls go over the session's most recently bound back channel (the
+ * connection that carried CREATE_SESSION with
+ * CREATE_SESSION4_FLAG_CONN_BACK_CHAN or a later bind here), falling back to
+ * an older one when it closes.  When none is left, a client re-establishes
+ * callbacks by binding the back channel to a surviving connection here -- the
+ * same recall re-drive that CREATE_SESSION performs (see
+ * nfs4_proc_create_session.c).
  *
  * The op carries no cb_program / sec_parms of its own.  A back-direction bind
  * gives the client's callback path the program and credentials the session
@@ -44,7 +46,9 @@ chimera_nfs4_bind_conn_to_session(
     struct BIND_CONN_TO_SESSION4args *args = &argop->opbind_conn_to_session;
     struct BIND_CONN_TO_SESSION4res  *res  = &resop->opbind_conn_to_session;
     struct nfs4_session              *session;
-    bool                              bind_fore, bind_back;
+    enum nfs4_assoc_dir               dir;
+    enum nfs4_assoc_bind_result       bind_rc;
+    bool                              bind_back;
     channel_dir_from_server4          reply_dir;
 
     /* BIND_CONN_TO_SESSION MUST be the only operation in the COMPOUND
@@ -108,21 +112,21 @@ chimera_nfs4_bind_conn_to_session(
         }
     }
 
-    switch (args->bctsa_dir) {
-        case CDFC4_FORE:
-            bind_fore = true;
-            bind_back = false;
+    /* The association is exactly the direction asked: FORE and BACK as they
+     * are, the _OR_BOTH variants as both (chimera honors them as both,
+     * matching Linux nfsd).  The reply reports the direction bound.  An
+     * association already wider than asked keeps its extra direction and the
+     * reply still reports the direction of this request's mapping. */
+    dir = nfs4_assoc_dir_from_bcts(args->bctsa_dir);
+
+    switch (dir) {
+        case NFS4_ASSOC_FORE:
             reply_dir = CDFS4_FORE;
             break;
-        case CDFC4_BACK:
-            bind_fore = false;
-            bind_back = true;
+        case NFS4_ASSOC_BACK:
             reply_dir = CDFS4_BACK;
             break;
-        case CDFC4_FORE_OR_BOTH:
-        case CDFC4_BACK_OR_BOTH:
-            bind_fore = true;
-            bind_back = true;
+        case NFS4_ASSOC_BOTH:
             reply_dir = CDFS4_BOTH;
             break;
         default:
@@ -131,24 +135,30 @@ chimera_nfs4_bind_conn_to_session(
             chimera_nfs4_compound_complete(req, NFS4ERR_INVAL);
             return;
     } /* switch */
+    bind_back = (dir & NFS4_ASSOC_BACK) != 0;
 
-    /* Bind the conn to the session (idempotent; takes the conn's own +1 ref
-     * unless it is already bound to this session).  This holds a ref before we
-     * drop the lookup ref below, mirroring SEQUENCE. */
-    if (bind_fore || bind_back) {
-        nfs4_session_bind_conn(thread, req->conn, session);
+    /* Associate the connection (idempotent; a new direction widens the
+     * association).  This holds a ref before we drop the lookup ref below,
+     * mirroring SEQUENCE.  A retired session or a closing connection links
+     * nothing and is answered here, before the callback state is touched. */
+    bind_rc = nfs4_conn_bind(thread, req->conn, session, dir);
+
+    if (bind_rc != NFS4_ASSOC_BIND_OK) {
+        nfsstat4 bs = nfs4_assoc_bind_status(bind_rc);
+
+        nfs4_session_put_for(session, NFS4_REF_CALLER);
+        res->bctsr_status = bs;
+        chimera_nfs4_compound_complete(req, bs);
+        return;
     }
 
     if (bind_back) {
-        /* Repoint the backchannel transport to this connection and re-drive any
-         * delegation recall that was stuck with no live backchannel (RFC 8881
-         * §20.4.1; the same path CREATE_SESSION uses for DSESS9003). */
-        session->nfs4_session_backchannel_conn = req->conn;
-        /* This compound runs on req->conn's owner thread; record it so
-         * cross-thread callbacks marshal their send to the new owner. */
-        session->nfs4_session_backchannel_owner = thread;
-        /* Record the backchannel's minor version and the session's program
-         * and callback security on the client. */
+        /* The association just bound carries the back channel; callbacks
+         * select the session's most recently bound one at send time.  Re-drive
+         * any delegation recall that was stuck with no live backchannel (RFC
+         * 8881 §20.4.1; the same path CREATE_SESSION uses for DSESS9003).
+         * Record the backchannel's minor version and the session's program and
+         * callback security on the client. */
         nfs4_client_note_backchannel(&thread->shared->nfs4_shared_clients,
                                      session, req->minorversion);
         /* The rebind rebuilds the channel on req->session, which the

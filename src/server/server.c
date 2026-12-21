@@ -1220,6 +1220,27 @@ chimera_nfs4_session_dump_lookup(
                                            state, admitted);
 } /* chimera_nfs4_session_dump_lookup */
 
+/* Per-session association report; see chimera_nfs_session_dump_assocs. */
+SYMBOL_EXPORT int
+chimera_nfs4_session_dump_assocs(
+    struct chimera_server *server,
+    const uint8_t         *sessionid,
+    uint32_t              *fore,
+    uint32_t              *back,
+    uint32_t              *both,
+    uint32_t              *conn_sessions,
+    uint32_t               max,
+    uint32_t              *nconn)
+{
+    if (!server->nfs_shared) {
+        return -1;
+    }
+
+    return chimera_nfs_session_dump_assocs(server->nfs_shared, sessionid,
+                                           fore, back, both, conn_sessions,
+                                           max, nconn);
+} /* chimera_nfs4_session_dump_assocs */
+
 SYMBOL_EXPORT int
 chimera_server_export_set_options(
     struct chimera_server *server,

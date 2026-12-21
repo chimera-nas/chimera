@@ -1055,17 +1055,42 @@ test_reclaim_complete_persisted(void)
 *  destroying a session whose hydrate is in flight                   *
 * ------------------------------------------------------------------ */
 
-/* The connection DESTROY_SESSION arrives on is bound to one session, which
- * the handler reads back through the connection's private data.  There is no
- * RPC transport here, so the lookup is answered from this pointer. */
+/* The connection DESTROY_SESSION arrives on is associated with one session,
+ * which the handler finds through the connection's association registry in its
+ * private data.  There is no RPC transport here, so the registry is answered
+ * from this pointer. */
 static struct nfs4_session *bound_session;
+/* A second session the connection is associated with (compared by address,
+ * never dereferenced), for the handler's own target: destroying a session
+ * needs the connection associated with that very session. */
+static struct nfs4_session *bound_target;
 static nfsstat4             compound_status;
 
 void *
 evpl_rpc2_conn_get_private_data(struct evpl_rpc2_conn *conn)
 {
+    static struct nfs4_conn_assocs ca;
+    static struct nfs4_assoc       assoc, assoc_target;
+
     (void) conn;
-    return bound_session;
+
+    if (!bound_session) {
+        return NULL;
+    }
+
+    nfs4_conn_assocs_init(&ca);
+    assoc.session = bound_session;
+    ca.head       = &assoc;
+    ca.count      = 1;
+    if (bound_target) {
+        assoc_target.session   = bound_target;
+        assoc.conn_next        = &assoc_target;
+        assoc_target.conn_prev = &assoc;
+        ca.count               = 2;
+    } else {
+        assoc.conn_next = NULL;
+    }
+    return &ca;
 } /* evpl_rpc2_conn_get_private_data */
 
 /* The handler's reply path; the status is all the tests look at. */
@@ -1271,13 +1296,17 @@ destroy_session_op(
     struct hydrate_fix *f,
     const uint8_t      *sessionid)
 {
-    struct nfs_request  *req   = calloc(1, sizeof(*req));
-    struct nfs_argop4   *argop = calloc(1, sizeof(*argop));
-    struct nfs_resop4   *resop = calloc(1, sizeof(*resop));
-    struct COMPOUND4args args;
-    nfsstat4             status;
+    struct nfs_request   *req   = calloc(1, sizeof(*req));
+    struct nfs_argop4    *argop = calloc(1, sizeof(*argop));
+    struct nfs_resop4    *resop = calloc(1, sizeof(*resop));
+    struct COMPOUND4args  args;
+    struct evpl_rpc2_conn conn;
+    nfsstat4              status;
 
     CHECK(req && argop && resop);
+    /* The handler asserts it runs on the connection's thread. */
+    memset(&conn, 0, sizeof(conn));
+    conn.thread = f->thread->rpc2_thread;
     memset(&args, 0, sizeof(args));
     args.num_argarray              = 1;
     args.argarray                  = argop;
@@ -1285,14 +1314,24 @@ destroy_session_op(
     req->res_compound.resarray     = resop;
     req->res_compound.num_resarray = 1;
     req->thread                    = f->thread;
+    req->conn                      = &conn;
     req->index                     = 0;
     argop->argop                   = OP_DESTROY_SESSION;
     memcpy(argop->opdestroy_session.dsa_sessionid, sessionid,
            NFS4_SESSIONID_SIZE);
 
+    /* Associate the connection with the session being destroyed, if it exists
+     * (the address is only compared). */
+    bound_target = nfs4_session_lookup(&f->shared->nfs4_shared_clients,
+                                       sessionid);
+    if (bound_target) {
+        nfs4_session_put_for(bound_target, NFS4_REF_CALLER);
+    }
+
     compound_status = NFS4ERR_SERVERFAULT;
     chimera_nfs4_destroy_session(f->thread, req, argop, resop);
-    status = resop->opdestroy_session.dsr_status;
+    bound_target = NULL;
+    status       = resop->opdestroy_session.dsr_status;
     CHECK(compound_status == status || status == NFS4_OK);
 
     free(resop);

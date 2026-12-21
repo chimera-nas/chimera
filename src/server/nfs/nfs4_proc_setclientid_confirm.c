@@ -84,7 +84,11 @@ chimera_nfs4_setclientid_confirm(
     if (session) {
         struct nfs_client *uc = session->client_unified;
 
-        nfs4_session_bind_conn(thread, req->conn, session);
+        /* NFSv4.0: the implicit session is the connection's current one, which
+         * the compound dispatcher starts the next compound on.  A refused
+         * bind (closing connection) leaves the connection without one, so the
+         * next compound finds none and answers as for an unknown client. */
+        (void) nfs4_conn_bind(thread, req->conn, session, NFS4_ASSOC_FORE);
         nfs4_request_set_session(req, session);
         nfs4_session_put_for(session, NFS4_REF_CALLER);
 

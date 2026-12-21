@@ -694,6 +694,12 @@ check_hold_destroy(struct mbt_env *env)
     hp_pump(env, 100);
     expect("hold_destroy", !held_reply.done, "the reply is held");
 
+    /* DESTROY_SESSION is accepted only on a connection associated with the
+     * very session, so associate b with S1 first; the time measured below is
+     * the destroy's. */
+    st = hp_bind(env, b, &s1);
+    expect("hold_destroy", st == NFS4_OK, "BIND(S1) on b: %u", st);
+
     t0 = now_ms();
     st = hp_destroy_session(env, b, &s1);
     t1 = now_ms();

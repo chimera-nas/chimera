@@ -15,7 +15,8 @@
  * reads its credentials from, and on the session, so a backchannel bound to it
  * later (BIND_CONN_TO_SESSION) keeps them rather than the ones CREATE_SESSION
  * gave.  An open channel copied the program when it was opened, so when this
- * op arrives on the session's backchannel connection the channel is rebuilt
+ * op arrives on the session's backchannel connection (the back channel
+ * callbacks select now, its most recently bound) the channel is rebuilt
  * there, as BIND_CONN_TO_SESSION does, and the next callback goes to the new
  * program.  Arriving on another connection, it is not rebuilt: the rebuilt
  * channel would be owned by this thread and send on a connection another
@@ -31,6 +32,7 @@ chimera_nfs4_backchannel_ctl(
     struct BACKCHANNEL_CTL4args *args = &argop->opbackchannel_ctl;
     struct BACKCHANNEL_CTL4res  *res  = &resop->opbackchannel_ctl;
     struct nfs4_session         *session;
+    struct nfs4_assoc_sel        sel;
     uint32_t                     flavor, uid, gid;
 
     if (!req->session || !req->session->client_unified) {
@@ -54,8 +56,10 @@ chimera_nfs4_backchannel_ctl(
     session->nfs4_session_cb_sec_uid    = uid;
     session->nfs4_session_cb_sec_gid    = gid;
 
-    if (session->nfs4_session_backchannel_conn &&
-        session->nfs4_session_backchannel_conn == req->conn) {
+    /* Only compared: the selection names this request's connection, which
+     * this thread owns, or another one, which is not touched. */
+    if (nfs4_session_assoc_select_back(session, &sel) &&
+        sel.conn == req->conn) {
         nfs4_cb_resend_recalls_on_rebind(thread, session->client_unified, req);
     }
 

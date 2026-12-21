@@ -332,8 +332,15 @@ const char * nfs4_session_state_label(
  *
  *   TABLE         the client table's ref, from create until the reclaim cleanup
  *                 (or shutdown) drops it.
- *   CONN          the ref an evpl_rpc2_conn's private_data holds
- *                 (nfs4_session_bind_conn / nfs4_session_unbind_conn).
+ *   ASSOC         the ref one connection-session association holds
+ *                 (struct nfs4_assoc) while it is on the session's list, taken
+ *                 when it is created and dropped when its connection's thread
+ *                 frees it.
+ *   ASSOC_QUEUE   the same association's ref once retirement has detached it
+ *                 and queued its removal to its connection's thread (the
+ *                 detach moves it from ASSOC under the session's lock), so the
+ *                 session outlives the queued removal.  Exactly one of ASSOC or
+ *                 ASSOC_QUEUE per association.
  *   REQ_SESSION   req->session.
  *   REQ_REPLAY    req->replay_session (the slot's session).
  *   REQ_ADMITTED  req->admitted_session (held across the admission).
@@ -341,8 +348,6 @@ const char * nfs4_session_state_label(
  *                 nfs4_create_session, nfs4_session_lookup and
  *                 nfs4_session_find_by_clientid, dropped by that function.
  *   CB_CHAN       nfs4_cb_client.session, the 4.1 backchannel's ref.
- *   CB_QUEUE      the ref a session queued for the callback owner thread's
- *                 cleanup holds.
  *   RC_CTX        the RECLAIM_COMPLETE persist context (nfs4_drc_rc_ctx).
  *   REPLY_HOLD    a persistent-session reply hold whose deadline sent the
  *                 reply while the record write was outstanding: kept until
@@ -357,34 +362,131 @@ const char * nfs4_session_state_label(
  */
 enum nfs4_session_ref_kind {
     NFS4_REF_TABLE,
-    NFS4_REF_CONN,
+    NFS4_REF_ASSOC,
+    NFS4_REF_ASSOC_QUEUE,
     NFS4_REF_REQ_SESSION,
     NFS4_REF_REQ_REPLAY,
     NFS4_REF_REQ_ADMITTED,
     NFS4_REF_CALLER,
     NFS4_REF_CB_CHAN,
-    NFS4_REF_CB_QUEUE,
     NFS4_REF_RC_CTX,
     NFS4_REF_REPLY_HOLD,
     NFS4_REF_NKINDS
 };
 
+/*
+ * Connection-session associations (RFC 8881 section 2.10.3.1).
+ *
+ * One struct nfs4_assoc exists per (connection, session) pair.  It is linked
+ * into two lists:
+ *
+ *   the connection's list (struct nfs4_conn_assocs): touched only by the
+ *   thread that owns the connection, no lock; every change calls
+ *   nfs4_session_assert_conn_thread.
+ *   the session's list (nfs4_session_assocs): protected by
+ *   nfs4_session_assoc_lock, held only to link, unlink or walk; nothing blocks
+ *   under it.
+ *
+ * Ownership: the object belongs to its connection's list.  Only the owning
+ * connection's thread frees it, and only after it is off the session's list.
+ * The session's list holds an intrusive link, not ownership.  The association
+ * holds exactly one NFS4_REF_ASSOC reference on the session.
+ *
+ * queued: session retirement unlinked the association from the session's list
+ * and left its removal to the connection's thread.  Read and written under the
+ * session's lock.  An association is on the session's list exactly when it is
+ * not queued.
+ *
+ * The queued removal (nfs4_session_assoc_detach_all) is the association itself,
+ * linked on its owner thread's cb_assoc_queue: it is allocated with the
+ * association, so queueing it under the session's lock cannot fail, block or
+ * be done twice (only an association still on the session's list is queued,
+ * and queueing takes it off).  It is safe against the connection and the
+ * session going away because:
+ *
+ *   - it is on the owner's queue only while it is on its connection's list
+ *     (rq_linked implies conn_next/conn_prev membership), and the connection's
+ *     disconnect walk, which runs on the owner thread before libevpl frees the
+ *     connection, takes it off the queue (under cb_recall_lock) before it frees
+ *     it.  The only other taker is the owner's drain, on the same thread, which
+ *     pops one entry at a time under the same lock.  So whichever runs first
+ *     removes it and the other cannot see it: a queued removal never outlives
+ *     its connection's list, and it reaches the connection only through `ca`
+ *     and never dereferences `conn`;
+ *   - the owner thread outlives every connection it owns (its connections are
+ *     disconnected before nfs4_cb_thread_destroy), and the producer finds it
+ *     through the association while holding the session's lock, under which
+ *     the association is still on the session's list and so its connection's
+ *     walk has not passed it;
+ *   - while queued it holds NFS4_REF_ASSOC_QUEUE, so the session, and the
+ *     `session` pointer the removal frees against, outlive it.
+ */
+enum nfs4_assoc_dir {
+    NFS4_ASSOC_DIR_INVALID = 0, /* never stored; failure value of the mapping */
+    NFS4_ASSOC_FORE        = 1,
+    NFS4_ASSOC_BACK        = 2,
+    NFS4_ASSOC_BOTH        = 3 /* FORE | BACK */
+};
+
+struct nfs4_assoc {
+    struct evpl_rpc2_conn            *conn;       /* owner thread only */
+    struct nfs4_conn_assocs          *ca;         /* the connection's registry, owner thread only */
+    /* The thread that owns conn, set at creation and never changed: read by
+     * other threads only under the session lock while on the session's list. */
+    struct chimera_server_nfs_thread *owner;
+    struct nfs4_session              *session;    /* holds one NFS4_REF_ASSOC (or _QUEUE) reference */
+    uint8_t                           dir;        /* enum nfs4_assoc_dir; session lock readers on other threads hold the session lock */
+    bool                              queued;     /* session lock */
+    bool                              rq_linked;  /* on owner->cb_assoc_queue; owner's cb_recall_lock */
+    uint64_t                          back_stamp; /* session lock; per-session monotonic, 0 for FORE */
+    struct nfs4_assoc                *conn_next, *conn_prev;
+    struct nfs4_assoc                *sess_next, *sess_prev;
+    struct nfs4_assoc                *rq_next, *rq_prev; /* owner's cb_recall_lock */
+};
+
+/* What a connection's private_data points at.  magic MUST be the first member:
+ * private_data is shared with NLM and the 4.0 callback client, told apart by
+ * the first four bytes (see NFS4_SESSION_MAGIC). */
+struct nfs4_conn_assocs {
+    uint32_t           magic; /* NFS4_SESSION_MAGIC */
+    bool               closing; /* disconnect walk begun; owner thread only */
+    /* Length of the list, owner thread only; the unit tests check it. */
+    uint32_t           count;
+    /* The associations of this connection that are not retired: what the
+     * state dump reports as the connection's session count.  Atomic because
+     * the dump reads it from any thread, under a session's lock, through an
+     * association on that session's list (the connection's registry outlives
+     * every association on a session list).  Moved by the owner thread, and
+     * by retirement under the session lock when it queues the removal: the
+     * queued association stays in `count` until the owner drains it, but no
+     * longer counts here.  Raised under the session lock, before the
+     * association is linked there, so a reader never finds it uncounted. */
+    _Atomic uint32_t   live;
+    struct nfs4_assoc *head;
+    /* The association most recently bound through nfs4_conn_bind, which a
+     * compound that names no session starts out on (see nfs4_proc_compound.c).
+     * Not a reference: the association holds the session reference, and
+     * nfs4_assoc_conn_free clears this when it frees that association.  It
+     * answers nothing about association: every check uses nfs4_assoc_find. */
+    struct nfs4_assoc *cur;
+};
+
 struct nfs4_session {
     /* magic MUST be the first member -- see NFS4_SESSION_MAGIC comment. */
-    uint32_t                          magic;
+    uint32_t                  magic;
     /* Cached pointer to the owning client's unified state hierarchy, set at
      * session creation.  The session holds a reference on it (nfs_client_get),
      * dropped when the session is freed, so it stays readable after the
      * client's record is retired or superseded; by then the client reads as
      * cancelled (nfs_client_destroy marks it expired). */
-    struct nfs_client                *client_unified;
-    _Atomic uint32_t                  refcount;
+    struct nfs_client        *client_unified;
+    _Atomic uint32_t          refcount;
 #ifndef NDEBUG
     /* Debug-only exact reference accounting, see nfs4_session_ref_kind.
      * refs_lock serializes every get/put (refcount and the class counter move
      * together) with nfs4_session_refs_check, so the check sees them equal. */
-    _Atomic uint32_t                  refs_lock;
-    int32_t                           refs_by_kind[NFS4_REF_NKINDS];
+    _Atomic uint32_t          refs_lock;
+    int32_t                   refs_by_kind[NFS4_REF_NKINDS];
 #endif /* ifndef NDEBUG */
     /* enum nfs4_session_state; changed only inside nfs4_session.c.  A session
      * rebuilt from the KV store (a restore_sessionid passed to
@@ -392,78 +494,72 @@ struct nfs4_session {
      * finished (nfs4_session_hydrate_done).  While it is, a request on a
      * RESYNC slot is answered NFS4ERR_DELAY: the scan may still install that
      * slot's reply record. */
-    _Atomic uint32_t                  state;
+    _Atomic uint32_t          state;
     /* Compounds admitted on this session and not yet finished. */
-    _Atomic uint32_t                  admitted;
-    uint8_t                           nfs4_session_id[NFS4_SESSIONID_SIZE];
-    uint64_t                          nfs4_session_clientid;
-    uint32_t                          nfs4_session_implicit;
-    struct channel_attrs4             nfs4_session_fore_attrs;
-    struct channel_attrs4             nfs4_session_back_attrs;
-    uint32_t                          nfs4_session_fore_attrs_rdma_ird;
-    uint32_t                          nfs4_session_back_attrs_rdma_ird;
+    _Atomic uint32_t          admitted;
+    uint8_t                   nfs4_session_id[NFS4_SESSIONID_SIZE];
+    uint64_t                  nfs4_session_clientid;
+    uint32_t                  nfs4_session_implicit;
+    struct channel_attrs4     nfs4_session_fore_attrs;
+    struct channel_attrs4     nfs4_session_back_attrs;
+    uint32_t                  nfs4_session_fore_attrs_rdma_ird;
+    uint32_t                  nfs4_session_back_attrs_rdma_ird;
     /* NFS4.1 SEQUENCE replay cache (per-session slot table).  Distinct
      * mechanism from the 4.0 per-owner replay in nfs_open_owner.replay /
      * nfs_lock_owner.replay -- the two coexist by minor version.  Implicit
      * sessions (4.0 SETCLIENTID path) leave replay_max_slots = 0. */
-    uint32_t                          replay_max_slots;
-    uint32_t                          replay_maxresp_cached;
-    _Atomic size_t                    replay_bytes_in_use;
-    struct nfs4_replay_slot          *replay_slots;
+    uint32_t                  replay_max_slots;
+    uint32_t                  replay_maxresp_cached;
+    _Atomic size_t            replay_bytes_in_use;
+    struct nfs4_replay_slot  *replay_slots;
     /* NFSv4.1 backchannel for delegation recalls (RFC 8881 §2.10.3.1).
      * cb_program and the cb_sec_* callback security (csa_sec_parms) belong to
      * the session: CREATE_SESSION records them whether or not it asks for a
      * backchannel, and BACKCHANNEL_CTL replaces them, so a backchannel bound
-     * later (BIND_CONN_TO_SESSION) carries them.  backchannel_conn is the
-     * connection bound as the back channel, by CREATE_SESSION with
-     * CREATE_SESSION4_FLAG_CONN_BACK_CHAN or by BIND_CONN_TO_SESSION.  It is a
-     * borrowed pointer with no reference behind it.  A connection records only
-     * the session it was last bound to, so nfs4_session_unbind_conn finds the
-     * sessions that rode it by remembering, in nfs4_session_conn_rebound, that
-     * the connection moved off a session carrying its backchannel; the close
-     * then clears the pointer in every session of the table that names it. */
-    uint32_t                          nfs4_session_cb_program;
-    uint32_t                          nfs4_session_cb_sec_flavor;
-    uint32_t                          nfs4_session_cb_sec_uid;
-    uint32_t                          nfs4_session_cb_sec_gid;
+     * later (BIND_CONN_TO_SESSION) carries them.  The back channel itself is
+     * the session's most recently bound BACK or BOTH association
+     * (nfs4_session_assoc_select_back). */
+    uint32_t                  nfs4_session_cb_program;
+    uint32_t                  nfs4_session_cb_sec_flavor;
+    uint32_t                  nfs4_session_cb_sec_uid;
+    uint32_t                  nfs4_session_cb_sec_gid;
     /* Next CB_SEQUENCE slot-0 sequence id, scoped to this session and kept
      * across callback-channel rebuilds / connection rebinds. */
-    _Atomic uint32_t                  nfs4_session_cb_seq;
-    struct evpl_rpc2_conn            *nfs4_session_backchannel_conn;
-    /* The thread that owns nfs4_session_backchannel_conn's evpl (set whenever
-     * the backchannel conn is (re)assigned, on that conn's own handler thread).
-     * Callbacks must be sent from this thread -- evpl sends are not cross-thread
-     * safe -- so cross-thread recalls marshal to it (nfs4_cb_recall_holder). */
-    struct chimera_server_nfs_thread *nfs4_session_backchannel_owner;
-    /* The connection this session is bound to has, at some point, been moved
-     * here from a session whose backchannel it was.  Touched only on that
-     * connection's thread.  See nfs4_session_backchannel_conn. */
-    bool                              nfs4_session_conn_rebound;
+    _Atomic uint32_t          nfs4_session_cb_seq;
+    /* Associations with connections (struct nfs4_assoc), under the lock:
+     * the session's list, and the counter that orders back channels by when
+     * they were bound (back_stamp). */
+    evpl_mutex_t              nfs4_session_assoc_lock;
+    struct nfs4_assoc        *nfs4_session_assocs;
+    uint64_t                  nfs4_session_back_seq;
+    /* BACK or BOTH associations in the list, and whether the session has ever
+     * had one.  Written only under the lock, with the list; read without it
+     * on every SEQUENCE, which would otherwise take the lock per request on
+     * each of the client's connections. */
+    _Atomic uint32_t          nfs4_session_back_count;
+    _Atomic bool              nfs4_session_back_ever;
     /* CREATE_SESSION4_FLAG_PERSIST was advertised for this session
      * (server.protocols.nfs.versions.4.drc on AND client requested it): the
      * per-slot reply cache is written through to the KV store so retransmits
      * replay across a restart. */
-    bool                              nfs4_session_persist;
-    struct UT_hash_handle             nfs4_session_hh;
+    bool                      nfs4_session_persist;
+    struct UT_hash_handle     nfs4_session_hh;
     /* Link on nfs4_ct_reclaim (table lock). */
-    struct nfs4_session              *nfs4_session_reclaim_next;
-    /* Link on the backchannel owner thread's cb_session_queue
-     * (cb_recall_lock): the queued callback cleanup.  See nfs4_callback.c. */
-    struct nfs4_session              *nfs4_session_cb_cleanup_next;
+    struct nfs4_session      *nfs4_session_reclaim_next;
     /* The table this session was hashed into; NULL until then.  Read by the
      * state-count bookkeeping (nfs4_session_state_moved) and by the last
      * unadmit of a retiring session. */
-    struct nfs4_client_table         *nfs4_session_table;
+    struct nfs4_client_table *nfs4_session_table;
     /* Links on nfs4_ct_retiring (table lock) while RETIRING with work still
      * admitted: the only way to find such a session, which is no longer
      * hashed.  nfs4_session_retiring_listed is true while linked. */
-    struct nfs4_session              *nfs4_session_retiring_prev;
-    struct nfs4_session              *nfs4_session_retiring_next;
-    bool                              nfs4_session_retiring_listed;
+    struct nfs4_session      *nfs4_session_retiring_prev;
+    struct nfs4_session      *nfs4_session_retiring_next;
+    bool                      nfs4_session_retiring_listed;
     /* When it joined that list (nfs_lease_now_ns), and whether the lease sweep
      * has already reported it as stuck. */
-    uint64_t                          nfs4_session_retiring_since_ns;
-    bool                              nfs4_session_retiring_warned;
+    uint64_t                  nfs4_session_retiring_since_ns;
+    bool                      nfs4_session_retiring_warned;
 };
 
 /* A sessionid by value, for lists of them. */
@@ -945,7 +1041,8 @@ int nfs4_session_report_lookup(
 /* Run the cleanup of every session on a list returned by
  * nfs4_client_take_reclaimable_locked.  Consumes the table's reference of each.
  * thread may be NULL only where no server thread exists (unit tests,
- * shutdown): the KV deletion and callback cleanup are then skipped. */
+ * shutdown): the KV deletion is then skipped.  The associations are detached
+ * either way (at shutdown the connections are gone and there are none). */
 void nfs4_session_reclaim_run(
     struct chimera_server_nfs_thread *thread,
     struct nfs4_session              *list);
@@ -1187,16 +1284,17 @@ nfs4_session_find_by_clientid(
  *     session but keeps this ref until the session is RECLAIMABLE, when the
  *     cleanup (nfs4_session_reclaim_cleanup) drops it, exactly once.  Shutdown
  *     (nfs4_client_table_free) drops it directly.
- *   - a connection's ref is installed by nfs4_session_bind_conn and dropped by
- *     nfs4_session_unbind_conn from the disconnect notify.
+ *   - an association's ref is taken by nfs4_assoc_bind and dropped when the
+ *     connection's thread frees the association: in the disconnect notify, or
+ *     in the removal retirement queued to that thread.
  *
  * nfs4_session_lookup() and nfs4_session_find_by_clientid() both return
  * a session with +1 ref.  Callers must release that ref with
  * nfs4_session_put_for(NFS4_REF_CALLER) (either directly, or by binding it to a
  * conn and then putting the lookup ref).
  *
- * nfs4_session_bind_conn() takes its own +1 ref; it does NOT consume the
- * caller's ref.
+ * nfs4_assoc_bind() takes its own +1 ref for a new association; it does NOT
+ * consume the caller's ref.
  */
 void nfs4_session_get_for(
     struct nfs4_session       *session,
@@ -1217,25 +1315,219 @@ void nfs4_session_refs_check(
 #else  /* ifndef NDEBUG */
 #define nfs4_session_refs_check(session, where) ((void) 0)
 #endif /* ifndef NDEBUG */
-void nfs4_session_bind_conn(
+
+/* --- Association registry (see struct nfs4_assoc) --- */
+
+enum nfs4_assoc_bind_result {
+    NFS4_ASSOC_BIND_OK,              /* linked, widened, or already so */
+    NFS4_ASSOC_BIND_SESSION_RETIRED, /* session retired, nothing changed */
+    NFS4_ASSOC_BIND_CONN_CLOSING,    /* connection closing, nothing changed */
+    NFS4_ASSOC_BIND_NOMEM,
+    NFS4_ASSOC_BIND_BAD_DIR          /* dir is not FORE, BACK or BOTH */
+};
+
+/* BIND_CONN_TO_SESSION direction mapping: FORE -> FORE, BACK -> BACK,
+ * FORE_OR_BOTH and BACK_OR_BOTH -> BOTH.  `bcts_dir` is a
+ * channel_dir_from_client4 value (CDFC4_*).  Returns NFS4_ASSOC_DIR_INVALID (0)
+ * for a value outside the enum, which nfs4_assoc_bind refuses. */
+enum nfs4_assoc_dir nfs4_assoc_dir_from_bcts(
+    uint32_t bcts_dir);
+
+void nfs4_conn_assocs_init(
+    struct nfs4_conn_assocs *ca);
+
+/* Owner thread only.  The connection's registry, or NULL when it has none
+ * yet (nothing bound) or its private data belongs to another user of the slot.
+ * After the connection's disconnect walk this is the shared closed registry. */
+struct nfs4_conn_assocs * nfs4_conn_assocs_get(
+    const struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn                  *conn);
+
+/* The registry a connection is left with once its disconnect walk is done:
+ * closing, no associations, one static instance shared by every such
+ * connection, never written and never freed.  A request still executing on the
+ * connection then reads "closing" at its next bind instead of finding no
+ * registry and creating one nothing would ever free. */
+struct nfs4_conn_assocs * nfs4_conn_assocs_closed(
+    void);
+bool nfs4_conn_assocs_is_closed(
+    const struct nfs4_conn_assocs *ca);
+
+/* Owner thread only.  nfs4_assoc_bind on the connection's registry, allocating
+ * the registry on the first bind.  Refused, nothing changed, with
+ * NFS4_ASSOC_BIND_CONN_CLOSING when the connection is not open any more or its
+ * disconnect walk has run.  On success, when `dir` includes the fore channel,
+ * the association becomes the connection's current one.  Aborts if the
+ * connection's private data holds an NLM client. */
+enum nfs4_assoc_bind_result nfs4_conn_bind(
     struct chimera_server_nfs_thread *thread,
     struct evpl_rpc2_conn            *conn,
-    struct nfs4_session              *session);
-void nfs4_session_unbind_conn(
-    struct chimera_server_nfs_thread *thread,
-    struct nfs4_client_table         *table,
-    struct evpl_rpc2_conn            *conn);
+    struct nfs4_session              *session,
+    enum nfs4_assoc_dir               dir);
 
-/* A connection's private_data (its bound session) is read and written without
- * a lock because only the thread that owns the connection touches it.  Abort
- * if thread is not that thread. */
+/* Owner thread only.  The live session the connection last bound, or NULL. */
+struct nfs4_session * nfs4_conn_current_session(
+    const struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn                  *conn);
+
+/* The NFS error a failed bind is answered with, where the caller has none of
+ * its own: retired session BADSESSION, closing connection DELAY (the
+ * connection is going away and the client retries on another), BAD_DIR INVAL,
+ * out of memory SERVERFAULT. */
+nfsstat4 nfs4_assoc_bind_status(
+    enum nfs4_assoc_bind_result rc);
+
+/* Owner thread only.  Associate conn with session in direction `dir`:
+ * same pair and direction is a no-op, a new direction widens the existing
+ * association (back_stamp is set only when it newly becomes a back channel),
+ * a different session adds an association (one NFS4_REF_ASSOC reference).
+ * Refused, with nothing changed, when the connection is closing (the
+ * closing-connection guard) or, checked under the session's lock, the session
+ * has been retired (the retired-session guard).  The caller holds a reference
+ * on session. */
+enum nfs4_assoc_bind_result nfs4_assoc_bind(
+    struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn            *conn,
+    struct nfs4_conn_assocs          *ca,
+    struct nfs4_session              *session,
+    enum nfs4_assoc_dir               dir);
+
+/* Owner thread only, no lock: the association of this connection with
+ * session, or NULL. */
+struct nfs4_assoc * nfs4_assoc_find(
+    const struct nfs4_conn_assocs *ca,
+    const struct nfs4_session     *session);
+
+/* Owner thread only.  Remove one association: unlink it from the session's list
+ * under the lock (unless retirement already did), unlink it from the
+ * connection's list, free it, drop its reference.  When the session is left
+ * with no BACK or BOTH association in its list while this one was a back
+ * channel in it, and, re-checked under the lock just before the call, it still
+ * has none (a back channel bound in between cancels the call), `lost` (may be
+ * NULL) is called with the session, before the reference is dropped.  The
+ * lock is not held during the call.  A back channel can still be bound after
+ * the re-check, so `lost` must itself derive the callback path from the
+ * registry rather than latch "down". */
+void nfs4_assoc_conn_remove(
+    struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn            *conn,
+    struct nfs4_conn_assocs          *ca,
+    struct nfs4_assoc                *assoc,
+    void (                           *lost )(struct nfs4_session *,
+                                             void *),
+    void                             *arg);
+
+/* Owner thread only.  The disconnect walk: set the closing bit (the
+ * closing-connection guard), then remove every association as
+ * nfs4_assoc_conn_remove does, including those retirement queued, whose queued
+ * removal it takes off the thread's queue so it never runs (the queued-removal
+ * cancel). */
+void nfs4_assoc_conn_close(
+    struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn            *conn,
+    struct nfs4_conn_assocs          *ca,
+    void (                           *lost )(struct nfs4_session *,
+                                             void *),
+    void                             *arg);
+
+/* Any thread.  Retirement, session side (run by nfs4_session_reclaim_cleanup,
+ * outside every lock): the session must already be retired (aborts otherwise).  Under the session's
+ * lock unlink every association from the session's list, mark it queued, move
+ * its reference from NFS4_REF_ASSOC to NFS4_REF_ASSOC_QUEUE and queue its
+ * removal to the thread that owns its connection (see struct nfs4_assoc for
+ * why that is safe).  Returns the number detached; *had_back (may be NULL) says
+ * whether one of them was a back channel. */
+uint32_t nfs4_session_assoc_detach_all(
+    struct nfs4_session *session,
+    bool                *had_back);
+
+/* Owner thread only, from its callback doorbell: run the queued removals,
+ * popping one at a time under cb_recall_lock (so a disconnect walk on this
+ * thread can still take any not yet run).  Each one unlinks its association
+ * from its connection's list, frees it and drops its NFS4_REF_ASSOC_QUEUE
+ * reference.  Returns the number run. */
+uint32_t nfs4_assoc_drain_queue(
+    struct chimera_server_nfs_thread *thread);
+
+/* A back channel selection, taken under the session lock. */
+struct nfs4_assoc_sel {
+    struct evpl_rpc2_conn            *conn;
+    struct evpl_rpc2_thread          *owner;      /* conn->thread, read under the lock */
+    struct chimera_server_nfs_thread *nfs_thread; /* the NFS thread owning conn */
+    uint64_t                          back_stamp;
+};
+
+/* Any thread.  Select the most recently bound BACK or BOTH association
+ * (highest back_stamp).  Returns false when there is none.  The connection can
+ * close, and the association be removed, as soon as the lock is released, so
+ * callers MUST NOT use sel->conn directly: send the work to sel->owner and
+ * there call nfs4_assoc_still_selected with the connection's own list before
+ * using the connection (revalidate on the connection's own thread). */
+bool nfs4_session_assoc_select_back(
+    struct nfs4_session   *session,
+    struct nfs4_assoc_sel *sel);
+
+/* Owner thread only.  Whether the connection still has the association the
+ * selection saw: in its list, same back_stamp, still a back channel, and not
+ * queued for removal. */
+bool nfs4_assoc_still_selected(
+    struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn            *conn,
+    struct nfs4_conn_assocs          *ca,
+    struct nfs4_session              *session,
+    uint64_t                          back_stamp);
+
+/* Any thread, no lock.  Whether the session has a BACK or BOTH association in
+ * its list, from the count kept with the list: a snapshot that a bind or close
+ * on another thread can change at once, so fit for reporting (SEQUENCE's
+ * SEQ4_STATUS_CB_PATH_DOWN_SESSION) and not for deciding anything that must
+ * not race a bind; nfs4_session_has_back_locked is for that. */
+bool nfs4_session_has_back(
+    struct nfs4_session *session);
+
+/* Any thread.  The same, decided under the session's association lock from
+ * the list itself, which it also checks the count against. */
+bool nfs4_session_has_back_locked(
+    struct nfs4_session *session);
+
+/* Any thread, no lock.  Whether the session has ever had a BACK or BOTH
+ * association: a session that never asked for a back channel is not told its
+ * back channel is down. */
+bool nfs4_session_back_ever(
+    struct nfs4_session *session);
+
+/* The state report of a session's associations: the counts by direction and,
+ * for each association on the session's list, the number of sessions that
+ * association's connection is associated with (retired sessions excluded).
+ * Fills up to `max` entries of conn_sessions and sets *nconn to the number of
+ * associations (which may exceed max).  Returns 0 if the session exists
+ * (hashed, or RETIRING with work still admitted), -1 if not.  Any thread.
+ * Takes the table lock only to find the session; the session's association
+ * lock is taken with it released. */
+int nfs4_session_report_assocs(
+    struct nfs4_client_table *table,
+    const uint8_t            *sessionid,
+    uint32_t                 *fore,
+    uint32_t                 *back,
+    uint32_t                 *both,
+    uint32_t                 *conn_sessions,
+    uint32_t                  max,
+    uint32_t                 *nconn);
+
+/* Any thread.  Associations in the session's list by direction. */
+void nfs4_session_assoc_counts(
+    struct nfs4_session *session,
+    uint32_t            *fore,
+    uint32_t            *back,
+    uint32_t            *both);
+
+/* A connection's private_data (its association registry) is read and written
+ * without a lock because only the thread that owns the connection touches it.
+ * Abort if thread is not that thread. */
 void nfs4_session_assert_conn_thread(
     const struct chimera_server_nfs_thread *thread,
     const struct evpl_rpc2_conn            *conn,
     const char                             *where);
-bool nfs4_session_conn_associated(
-    struct evpl_rpc2_conn *conn,
-    struct nfs4_session   *session);
 
 /* SP4_MACH_CRED for an operation on a session: whether its client negotiated
  * it (and so has connection association enforced), and whether `p` is the

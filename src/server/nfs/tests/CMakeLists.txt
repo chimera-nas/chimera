@@ -2,6 +2,11 @@
 #
 # SPDX-License-Identifier: LGPL-2.1-only
 
+# The association registry's test seams (nfs4_assoc_test_gate.h): chimera_nfs
+# has them in a test build, and the unit tests here that compile its sources
+# directly must agree with it.
+add_compile_definitions(CHIMERA_NFS4_ASSOC_TEST_SEAMS)
+
 # NFS3 model-based (Quint) wire-protocol tests.
 add_subdirectory(quint)
 
@@ -347,6 +352,37 @@ add_dependencies(test_nfs4_cb_rebind_seq chimera_nfs_common)
 target_compile_definitions(test_nfs4_cb_rebind_seq PRIVATE CHIMERA_NFS_BUILD)
 set(CHIMERA_TEST_TIER quick)
 add_test(NAME chimera/server/nfs/nfs4_cb_rebind_seq COMMAND test_nfs4_cb_rebind_seq)
+set(CHIMERA_TEST_TIER extended)
+
+# Connection-session association registry core: bind, widen, guards,
+# retirement detach, selection, refs.
+add_executable(test_nfs4_assoc_registry
+    test_nfs4_assoc_registry.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_session.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_state.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_layout_table.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_lease.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/nsm_renew_stub.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_recovery.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs3_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_v40_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_drc_reply.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_callback.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_peer_probe.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_cb.c)
+target_include_directories(test_nfs4_assoc_registry PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_SOURCE_DIR}/src
+    ${NFS_COMMON_INCLUDE_DIR})
+target_link_libraries(test_nfs4_assoc_registry chimera_vfs chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
+add_dependencies(test_nfs4_assoc_registry chimera_nfs_common)
+# Built from the NFS server's own sources rather than linked against it, so
+# the server's exported data (the NFSv3 cache's test gate) is defined here, and
+# must be declared as the library declares it: dllexport, not dllimport.
+target_compile_definitions(test_nfs4_assoc_registry PRIVATE CHIMERA_NFS_BUILD)
+set(CHIMERA_TEST_TIER quick)
+add_test(NAME chimera/server/nfs/nfs4_assoc_registry COMMAND test_nfs4_assoc_registry)
 set(CHIMERA_TEST_TIER extended)
 
 # NSM/statd persistence: KV key/value formats, odd-state bump, monitor table.

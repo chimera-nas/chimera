@@ -577,9 +577,9 @@ struct chimera_server_nfs_shared {
     struct nfs_layout_table             nfs4_layout_table;   /* fh -> layout holders */
     struct nfs_pnfs_devcache            nfs4_pnfs_devcache;  /* sourced deviceid -> descriptor */
     /* Server threads whose callback doorbell is armed.  A producer on another
-     * thread may only touch a thread's cb_session_queue while holding this lock
-     * and finding the thread listed, because the thread unlists itself (and
-     * drains) before it is freed.  See nfs4_cb_session_retired. */
+     * thread may only touch a thread's cb_assoc_queue while holding this lock
+     * and finding the thread listed, because the thread unlists itself before
+     * it is freed.  See nfs4_session_assoc_detach_all. */
     evpl_mutex_t                        cb_threads_lock;
     struct chimera_server_nfs_thread   *cb_threads;
     struct nfs_recovery                 nfs4_recovery;
@@ -661,12 +661,14 @@ struct chimera_server_nfs_thread {
      * handling on this thread.  Linked via nfs4_cb_client->teardown_next,
      * protected by cb_recall_lock.  See nfs4_callback.c. */
     struct nfs4_cb_client            *cb_teardown_queue;
-    /* Retired sessions whose backchannel this thread owns, awaiting their
-     * callback cleanup (nfs4_cb_session_retired).  Linked via
-     * nfs4_session_cb_cleanup_next, protected by cb_recall_lock, each entry
-     * holding a session reference.  Registered in shared->cb_threads while the
-     * thread is alive (cb_threads_next, shared->cb_threads_lock). */
-    struct nfs4_session              *cb_session_queue;
+    /* Associations of this thread's connections whose session retired: their
+     * removal from the connection's list, which only this thread may change
+     * (nfs4_session_assoc_detach_all, nfs4_assoc_drain_queue).  The queue
+     * entry is the association itself, linked via rq_next/rq_prev under
+     * cb_recall_lock; the connection's disconnect walk unlinks any entry of
+     * its own still here.  Registered in shared->cb_threads while the thread
+     * is alive (cb_threads_next, shared->cb_threads_lock). */
+    struct nfs4_assoc                *cb_assoc_queue;
     struct chimera_server_nfs_thread *cb_threads_next;
     uint8_t                           cb_doorbell_armed;
 

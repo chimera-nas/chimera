@@ -21,6 +21,7 @@ chimera_nfs4_destroy_session(
     struct nfs4_session              *session;
     struct nfs4_session              *reclaim;
     bool                              persisted;
+    bool                              associated;
 
     /* RFC 8881 §18.37.3: after a SEQUENCE for the same session,
      * DESTROY_SESSION must be the final operation; after a SEQUENCE for
@@ -70,11 +71,18 @@ chimera_nfs4_destroy_session(
     }
 
     /* RFC 8881 §18.37.3: DESTROY_SESSION must arrive over a connection
-     * associated with the session; nfs4_session_conn_associated answers that
-     * for the session's client.  An unbound connection, or one bound to a
-     * different client's session, is rejected with CONN_NOT_BOUND_TO_SESSION.
-     * SP4_MACH_CRED still gates the principal below. */
-    if (!nfs4_session_conn_associated(req->conn, session)) {
+     * associated with the session.  The connection's own association with
+     * this session decides, not its client: a connection associated only with
+     * a sibling session of the same client is rejected with
+     * CONN_NOT_BOUND_TO_SESSION, as is an unbound one.  SP4_MACH_CRED still
+     * gates the principal below. */
+    {
+        struct nfs4_conn_assocs *ca = nfs4_conn_assocs_get(thread, req->conn);
+
+        associated = ca && nfs4_assoc_find(ca, session);
+    }
+
+    if (!associated) {
         nfs4_session_put_for(session, NFS4_REF_CALLER);
         res->dsr_status = NFS4ERR_CONN_NOT_BOUND_TO_SESSION;
         chimera_nfs4_compound_complete(req, res->dsr_status);

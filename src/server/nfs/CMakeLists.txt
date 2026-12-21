@@ -54,6 +54,13 @@ if (NOT DISABLE_TESTS AND NOT WIN32)
     target_compile_definitions(chimera_nfs PUBLIC CHIMERA_CLIENTID_TEST_BACKEND)
 endif()
 
+# The association registry's test seams (nfs4_assoc_test_gate.h) exist only in
+# builds that carry the tests, so a production build exports no test symbol.
+# The tests directory sets it too: its unit tests compile the sources directly.
+if (NOT DISABLE_TESTS)
+    target_compile_definitions(chimera_nfs PRIVATE CHIMERA_NFS4_ASSOC_TEST_SEAMS)
+endif()
+
 # Offline decoder for NFSv4 client IDs (no library dependencies).
 add_executable(chimera-clientid clientid_decode_main.c)
 install(TARGETS chimera-clientid DESTINATION bin)
