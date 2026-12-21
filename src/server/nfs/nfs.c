@@ -578,6 +578,9 @@ nfs_server_init(
         rm->retry_uncached_series = prometheus_counter_create_series(
             rm->counter,
             (const char *[]) { "op" }, (const char *[]) { "retry_uncached" }, 1);
+        rm->demoted_series = prometheus_counter_create_series(
+            rm->counter,
+            (const char *[]) { "op" }, (const char *[]) { "demoted" }, 1);
 
         rm->persist_held_series = prometheus_counter_create_series(
             rm->counter,
@@ -601,6 +604,7 @@ nfs_server_init(
         rm->seq_misordered = prometheus_counter_series_create_instance(rm->seq_misordered_series);
         rm->bad_slot       = prometheus_counter_series_create_instance(rm->bad_slot_series);
         rm->retry_uncached = prometheus_counter_series_create_instance(rm->retry_uncached_series);
+        rm->demoted        = prometheus_counter_series_create_instance(rm->demoted_series);
 
         rm->bytes_gauge = prometheus_metrics_create_gauge(
             metrics, "chimera_nfs4_replay_cache_bytes",
@@ -1277,6 +1281,9 @@ nfs_server_destroy(void *data)
         if (rm->retry_uncached) {
             prometheus_counter_series_destroy_instance(rm->retry_uncached_series, rm->retry_uncached);
         }
+        if (rm->demoted) {
+            prometheus_counter_series_destroy_instance(rm->demoted_series, rm->demoted);
+        }
 
         if (rm->persist_held) {
             prometheus_counter_series_destroy_instance(rm->persist_held_series, rm->persist_held);
@@ -1314,6 +1321,9 @@ nfs_server_destroy(void *data)
         }
         if (rm->retry_uncached_series) {
             prometheus_counter_destroy_series(rm->counter, rm->retry_uncached_series);
+        }
+        if (rm->demoted_series) {
+            prometheus_counter_destroy_series(rm->counter, rm->demoted_series);
         }
         if (rm->counter) {
             prometheus_counter_destroy(shared->metrics, rm->counter);

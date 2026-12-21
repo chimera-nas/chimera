@@ -687,45 +687,6 @@ test_retire_during_hydrate_stays_retired(void)
 } /* test_retire_during_hydrate_stays_retired */
 
 /*
- * A reply may be cached over the session's cached-reply size, by at most
- * NFS4_REPLAY_OVERSIZE_SLACK (an executed state-changing result that outgrew its
- * size-table bound is kept, not replaced by an error).  After a restart that
- * record must come back cached, or a retransmit would be told to retry and the
- * operation would run again; one longer than the slack is still dropped.
- */
-static void
-test_repopulate_keeps_a_reply_over_the_limit_within_the_slack(void)
-{
-    enum { LIMIT = 4096,EDGE = LIMIT + NFS4_REPLAY_OVERSIZE_SLACK };
-    struct nfs4_client_table table_b;
-    struct nfs4_session     *session;
-    static uint8_t           buf[EDGE + 1];
-
-    session = rebuild_session_after_reboot(&table_b);
-    CHECK(session->replay_maxresp_cached == LIMIT);
-    nfs4_session_hydrate_done(session);
-    memset(buf,'e',sizeof(buf));
-
-    CHECK(nfs4_drc_repopulate_slot(session,3,5,buf,EDGE,NULL) ==
-          NFS4_DRC_REPOPULATE_INSTALLED);
-    CHECK(nfs4_slot_state(&session->replay_slots[3]) == NFS4_SLOT_CACHED);
-    CHECK(session->replay_slots[3].cached_len == EDGE);
-    CHECK(session->replay_bytes_in_use == EDGE);
-
-    CHECK(nfs4_drc_repopulate_slot(session,0,6,buf,EDGE + 1,NULL) ==
-          NFS4_DRC_REPOPULATE_UNCACHED);
-    CHECK(nfs4_slot_state(&session->replay_slots[0]) == NFS4_SLOT_COMPLETED);
-    CHECK(session->replay_slots[0].cached_buf == NULL);
-    CHECK(session->replay_bytes_in_use == EDGE);
-
-    nfs4_session_put_for(session,NFS4_REF_CALLER);
-    nfs4_client_table_destroy_unified(&table_b,NULL,NULL);
-    nfs4_client_table_free(&table_b);
-
-    printf("ok: repopulate_keeps_a_reply_over_the_limit_within_the_slack\n");
-} /* test_repopulate_keeps_a_reply_over_the_limit_within_the_slack */
-
-/*
  * Once the reply scan is over, nfs4_drc_repopulate_slot fills a slot only
  * while it is in RESYNC, and says what became of each record.  A slot a live
  * request has resynced carries the client's current seqid; installing an older
@@ -739,7 +700,7 @@ test_repopulate_keeps_a_reply_over_the_limit_within_the_slack(void)
 static void
 test_repopulate_only_fills_a_resync_slot(void)
 {
-    enum { TEST_BIG = 4096 + NFS4_REPLAY_OVERSIZE_SLACK + 1 };  /* > the cached-reply limit and the slack */
+    enum { TEST_BIG = 4097 };  /* > the session's replay_maxresp_cached */
     struct nfs4_client_table table_b;
     struct nfs4_session     *session;
     const uint8_t            bytes[] = "CACHED-REPLY";
@@ -3607,7 +3568,6 @@ main(void)
     test_cross_reboot_retry_waits_for_reply_scan();
     test_retire_during_hydrate_stays_retired();
     test_repopulate_only_fills_a_resync_slot();
-    test_repopulate_keeps_a_reply_over_the_limit_within_the_slack();
     test_unreplayable_hydrated_reply();
     test_untrusted_session_record_bounded();
     test_repopulate_keeps_newest_seqid();
