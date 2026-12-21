@@ -32,6 +32,16 @@ struct evpl_iovec;
 #define NFS4_MAX_CACHED_RESPONSE_SIZE (64u * 1024u)
 #define NFS4_MAX_REPLY_CACHE_BYTES    (4u * 1024u * 1024u)
 
+/* Fore-channel ceilings CREATE_SESSION applies to ca_maxrequestsize,
+ * ca_maxresponsesize and ca_maxoperations.  Size: the largest RPC message
+ * dispatch accepts (the evpl rpc2 message size set in the daemon: transfer
+ * size plus RPC overhead).  Operations: dispatch decodes an unbounded
+ * argarray, so this is a server-chosen bound, enforced by SEQUENCE on the
+ * session's COMPOUNDs (a COMPOUND without SEQUENCE, such as EXCHANGE_ID or
+ * CREATE_SESSION, is not bounded by it). */
+#define NFS4_MAX_FORE_MESSAGE_SIZE    ((uint32_t) (CHIMERA_NFS_MAX_XFER + CHIMERA_NFS_RPC_OVERHEAD))
+#define NFS4_MAX_OPS_PER_COMPOUND     64u
+
 enum nfs4_slot_state {
     NFS4_SLOT_UNUSED      = 0,
     NFS4_SLOT_IN_PROGRESS = 1,

@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdbool.h>
+#include <ctype.h>
 #ifdef _WIN32
 #include "common/platform.h"
 #else  /* ifdef _WIN32 */
@@ -132,6 +134,99 @@ parse_nfs_max_exports(
     chimera_server_config_set_nfs_max_exports(ctx->server_config, (uint32_t) v);
     return CHIMERA_CFG_OK;
 } /* parse_nfs_max_exports */
+
+/* Parse a 36-character UUID string into 16 raw bytes; false if malformed. */
+static bool
+parse_uuid_bytes(
+    const char *s,
+    uint8_t     out[16])
+{
+    int n = 0;
+
+    if (strlen(s) != 36) {
+        return false;
+    }
+
+    for (int i = 0; i < 36; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') {
+                return false;
+            }
+            continue;
+        }
+
+        if (!isxdigit((unsigned char) s[i]) ||
+            !isxdigit((unsigned char) s[i + 1]) ||
+            s[i + 1] == '-') {
+            return false;
+        }
+
+        {
+            char hex[3] = { s[i], s[i + 1], '\0' };
+
+            out[n++] = (uint8_t) strtoul(hex, NULL, 16);
+            i++;
+        }
+    }
+
+    return n == 16;
+} /* parse_uuid_bytes */
+
+/* NFSv4.1 server scope and owner major ID.  A JSON integer is stored as 8
+ * little-endian bytes (the historical encoding); a UUID string is stored as its
+ * 16 raw bytes.  Both fields are opaque on the wire (RFC 8881, up to 1024
+ * bytes). */
+static enum chimera_cfg_result
+parse_nfs_identity(
+    struct chimera_cfg_ctx *ctx,
+    const char             *path,
+    json_t                 *value,
+    bool                    is_major)
+{
+    uint8_t uuid[16];
+
+    if (json_is_integer(value) && json_integer_value(value) >= 0) {
+        uint64_t v = (uint64_t) json_integer_value(value);
+
+        if (is_major) {
+            chimera_server_config_set_nfs_owner_major(ctx->server_config, v);
+        } else {
+            chimera_server_config_set_nfs_server_scope(ctx->server_config, v);
+        }
+        return CHIMERA_CFG_OK;
+    }
+
+    if (json_is_string(value) && parse_uuid_bytes(json_string_value(value), uuid)) {
+        if (is_major) {
+            chimera_server_config_set_nfs_owner_major_bytes(ctx->server_config, uuid, sizeof(uuid));
+        } else {
+            chimera_server_config_set_nfs_server_scope_bytes(ctx->server_config, uuid, sizeof(uuid));
+        }
+        return CHIMERA_CFG_OK;
+    }
+
+    chimera_cfg_report(ctx, CHIMERA_CFG_FATAL, path,
+                       "expected a non-negative integer or a UUID string");
+    return CHIMERA_CFG_FATAL;
+} /* parse_nfs_identity */
+
+static enum chimera_cfg_result
+parse_nfs_server_scope(
+    struct chimera_cfg_ctx *ctx,
+    const char             *path,
+    json_t                 *value)
+{
+    return parse_nfs_identity(ctx, path, value, false);
+} /* parse_nfs_server_scope */
+
+static enum chimera_cfg_result
+parse_nfs_owner_major(
+    struct chimera_cfg_ctx *ctx,
+    const char             *path,
+    json_t                 *value)
+{
+    return parse_nfs_identity(ctx, path, value, true);
+} /* parse_nfs_owner_major */
 
 /* NFSv4-only mode: with NFSv3 disabled there is no NFSv3 program, no
  * MOUNT/NLM/NSM listeners and no portmap/rpcbind registration. */
@@ -692,8 +787,8 @@ static const struct chimera_cfg_param nfs_versions_params[] = {
 static const struct chimera_cfg_param nfs_params[] = {
     CHIMERA_CFG_BOOL("enabled",         chimera_server_config_set_nfs_enabled),
     CFG_INT("port",                     chimera_server_config_set_nfs_port),
-    CHIMERA_CFG_U64("server_scope",     chimera_server_config_set_nfs_server_scope,             0,
-                    INT64_MAX),
+    CHIMERA_CFG_CUSTOM("server_scope",  parse_nfs_server_scope),
+    CHIMERA_CFG_CUSTOM("owner_major",   parse_nfs_owner_major),
     CHIMERA_CFG_BOOL("fh_sign",         chimera_server_config_set_nfs_fh_sign),
     CHIMERA_CFG_STRING("fh_key",        chimera_server_config_set_nfs_fh_key),
     CHIMERA_CFG_INT("node_id",          chimera_server_config_set_nfs4_node_id,                 1,

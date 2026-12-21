@@ -7,6 +7,12 @@
 
 #include "vfs/vfs.h"
 
+/* RFC 8881 caps the NFSv4.1 server scope and owner major ID at 1024 bytes.
+ * Also defined in server.h; the definitions are identical. */
+#ifndef CHIMERA_NFS_IDENTITY_MAX
+#define CHIMERA_NFS_IDENTITY_MAX     1024
+#endif // ifndef CHIMERA_NFS_IDENTITY_MAX
+
 #define CHIMERA_SERVER_MAX_MODULES   64
 
 #define CHIMERA_SERVER_MAX_PROTOCOLS 4
@@ -78,7 +84,12 @@ struct chimera_server_config {
     int                                   fuse_io_uring;
     int                                   nfs_data_server;
     int                                   nfs3_disabled;
-    uint64_t                              nfs_server_scope;
+    /* NFSv4.1 server identity overrides; len 0 = unset (derive from the
+     * machine ID).  Opaque, up to CHIMERA_NFS_IDENTITY_MAX bytes. */
+    uint32_t                              nfs_server_scope_len;
+    uint8_t                               nfs_server_scope[CHIMERA_NFS_IDENTITY_MAX];
+    uint32_t                              nfs_owner_major_len;
+    uint8_t                               nfs_owner_major[CHIMERA_NFS_IDENTITY_MAX];
     int                                   external_portmap;
     char                                  portmap_hostname[256];
     int                                   soft_fail_bad_req;

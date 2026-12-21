@@ -201,22 +201,19 @@ chimera_nfs4_exchange_id_reply(
     const struct nfs4_exchange_id_result *eid,
     bool                                  primary)
 {
-    struct EXCHANGE_ID4args *args = &argop->opexchange_id;
-    struct EXCHANGE_ID4res  *res  = &resop->opexchange_id;
-    /* NFSv4.1 server identity.  A client treats two server addresses as the same
-     * server (shared state, eligible for trunking) when both the server-owner
-     * major id AND the server scope match (RFC 8881 sec 2.10.5); the Linux
-     * trunking-detection path keys on the major id.  Independent chimera servers
-     * that do not share state -- e.g. a pNFS data server co-deployed with its
-     * MDS -- must therefore differ in both, or the client coalesces them and
-     * misroutes the data path.  The "server.protocols.nfs.server_scope" knob
-     * sets both (default 42, preserving prior behavior). */
-    uint64_t        server_scope = chimera_server_config_get_nfs_server_scope(
-        thread->shared->config);
-    uint64_t        owner_major = server_scope;
-    uint64_t        owner_minor = 42;
-    struct timespec now;
-    int             rc;
+    struct EXCHANGE_ID4args                *args = &argop->opexchange_id;
+    struct EXCHANGE_ID4res                 *res  = &resop->opexchange_id;
+    /* NFSv4.1 server identity (RFC 8881 sec 2.10.5).  Equal owner major IDs
+     * mean the servers share client ID state; the minor ID tells instances of
+     * one server apart.  A deployment whose servers do not share state must
+     * therefore give each a distinct major.  Scope, owner major and node ID are
+     * independent settings, resolved once at startup (nfs_server_init); the
+     * default scope and major come from the machine ID.  The owner minor ID is
+     * the node ID, so several addresses of one server stay trunkable. */
+    const struct chimera_server_nfs_shared *shared      = thread->shared;
+    uint64_t                                owner_minor = shared->node_id;
+    struct timespec                         now;
+    int                                     rc;
 
     clock_gettime(CLOCK_REALTIME, &now);
 
@@ -324,18 +321,13 @@ chimera_nfs4_exchange_id_reply(
     res->eir_resok4.eir_server_impl_id[0].nii_date.seconds  = now.tv_sec;
     res->eir_resok4.eir_server_impl_id[0].nii_date.nseconds = now.tv_nsec;
 
-    res->eir_resok4.eir_server_owner.so_major_id.len  = sizeof(owner_major);
-    res->eir_resok4.eir_server_owner.so_major_id.data = xdr_dbuf_alloc_space(res->eir_resok4.eir_server_owner.
-                                                                             so_major_id.len, req->encoding->dbuf);
-    chimera_nfs_abort_if(res->eir_resok4.eir_server_owner.so_major_id.data == NULL, "Failed to allocate space");
-    memcpy(res->eir_resok4.eir_server_owner.so_major_id.data, &owner_major, res->eir_resok4.eir_server_owner.so_major_id
-           .len);
+    rc = xdr_dbuf_opaque_copy(&res->eir_resok4.eir_server_owner.so_major_id,
+                              shared->owner_major, shared->owner_major_len, req->encoding->dbuf);
+    chimera_nfs_abort_if(rc, "Failed to copy server owner major ID");
 
-    res->eir_resok4.eir_server_scope.len  = sizeof(server_scope);
-    res->eir_resok4.eir_server_scope.data = xdr_dbuf_alloc_space(res->eir_resok4.eir_server_scope.len, req->encoding->
-                                                                 dbuf);
-    chimera_nfs_abort_if(res->eir_resok4.eir_server_scope.data == NULL, "Failed to allocate space");
-    memcpy(res->eir_resok4.eir_server_scope.data, &server_scope, res->eir_resok4.eir_server_scope.len);
+    rc = xdr_dbuf_opaque_copy(&res->eir_resok4.eir_server_scope,
+                              shared->server_scope, shared->server_scope_len, req->encoding->dbuf);
+    chimera_nfs_abort_if(rc, "Failed to copy server scope");
 
     res->eir_resok4.eir_server_owner.so_minor_id = owner_minor;
 

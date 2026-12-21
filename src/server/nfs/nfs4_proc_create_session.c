@@ -193,6 +193,20 @@ chimera_nfs4_create_session(
     }
     clamped_fore.ca_maxrequests = replay_max_slots;
 
+    /* Do not let a client negotiate limits larger than dispatch can handle
+     * (RFC 8881 §18.36.3: the server returns the values it will enforce).
+     * The sizes were already checked against the 64-byte minimum above. */
+    if (clamped_fore.ca_maxrequestsize > NFS4_MAX_FORE_MESSAGE_SIZE) {
+        clamped_fore.ca_maxrequestsize = NFS4_MAX_FORE_MESSAGE_SIZE;
+    }
+    if (clamped_fore.ca_maxresponsesize > NFS4_MAX_FORE_MESSAGE_SIZE) {
+        clamped_fore.ca_maxresponsesize = NFS4_MAX_FORE_MESSAGE_SIZE;
+    }
+    if (clamped_fore.ca_maxoperations == 0 ||
+        clamped_fore.ca_maxoperations > NFS4_MAX_OPS_PER_COMPOUND) {
+        clamped_fore.ca_maxoperations = NFS4_MAX_OPS_PER_COMPOUND;
+    }
+
     replay_maxresp_cached = clamped_fore.ca_maxresponsesize_cached;
     if (replay_maxresp_cached > NFS4_MAX_CACHED_RESPONSE_SIZE) {
         replay_maxresp_cached = NFS4_MAX_CACHED_RESPONSE_SIZE;

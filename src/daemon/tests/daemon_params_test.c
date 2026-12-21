@@ -143,7 +143,12 @@ test_values_applied(void)
     CHECK(chimera_server_config_get_nfs4_lease_time(config) == 120);
     CHECK(chimera_server_config_get_nfs4_node_id(config) == 7);
     CHECK(chimera_server_config_get_nfs_port(config) == 2050);
-    CHECK(chimera_server_config_get_nfs_server_scope(config) == 5);
+    {
+        const uint8_t *scope;
+
+        CHECK(chimera_server_config_get_nfs_server_scope(config, &scope) == 8);
+        CHECK(scope[0] == 5 && scope[1] == 0);
+    }
     CHECK(strcmp(chimera_server_config_get_kv_module(config), "memkv") == 0);
 
     json_decref(doc);

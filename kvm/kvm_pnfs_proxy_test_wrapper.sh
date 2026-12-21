@@ -173,6 +173,7 @@ generate_ds_config() {
                 "enabled": true,
                 "port": ${DS_PORT},
                 "server_scope": 43,
+                "owner_major": 43,
                 "data_server": true,
                 "versions": {
                     "3": { "external_portmap": true }

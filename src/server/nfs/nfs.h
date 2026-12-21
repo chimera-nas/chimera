@@ -36,6 +36,12 @@ struct chimera_nfs_export;
  * sizes a ceiling, and being generous costs nothing. */
 #define CHIMERA_NFS_RPC_OVERHEAD        (64 * 1024)
 
+/* RFC 8881 caps the NFSv4.1 server scope and owner major ID at 1024 bytes.
+ * Also defined in server.h; the definitions are identical. */
+#ifndef CHIMERA_NFS_IDENTITY_MAX
+#define CHIMERA_NFS_IDENTITY_MAX        1024
+#endif // ifndef CHIMERA_NFS_IDENTITY_MAX
+
 /*
  * Per-export access-control constants (see struct chimera_nfs_export).
  * Declared here so the daemon JSON config parser can translate user-supplied

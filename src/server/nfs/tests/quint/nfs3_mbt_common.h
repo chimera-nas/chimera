@@ -412,6 +412,12 @@ struct mbt_env_opts {
      * that turns it on.  The NFSv4.0 cache needs no flag -- it is always
      * installed. */
     int             nfs3_drc;
+    /* Called on the NFS server's config right after chimera_server_config_init,
+    * for a suite that needs to set something the options above do not cover. */
+    void            (*config_hook)(
+        struct chimera_server_config *config,
+        void                         *arg);
+    void           *config_hook_arg;
 };
 
 struct mbt_env {
@@ -889,6 +895,7 @@ mbt_pnfs_ds_start(
     chimera_server_config_set_nfs_port(config, MBT_DS_PORT_BASE + idx);
     chimera_server_config_set_nfs_data_server(config, 1);
     chimera_server_config_set_nfs_server_scope(config, 43 + idx);
+    chimera_server_config_set_nfs_owner_major(config, 43 + idx);
 
     /* The DS holds the file data, so ITS sparseness granularity -- not the
      * MDS share's -- is what SEEK reports once the MDS redirects a data op to
@@ -967,6 +974,7 @@ mbt_pnfs_proxy_start(struct mbt_env *env)
      * server identity on it, and the proxy is a different server from the MDS
      * even though they share a process. */
     chimera_server_config_set_nfs_server_scope(config, 51);
+    chimera_server_config_set_nfs_owner_major(config, 51);
 
     /* The proxy caches nothing the MDS could invalidate behind its back: its
      * whole job here is to forward, and a stale attr would make a size the
@@ -1079,6 +1087,9 @@ mbt_env_open_opts(
     }
 
     config = chimera_server_config_init();
+    if (opts && opts->config_hook) {
+        opts->config_hook(config, opts->config_hook_arg);
+    }
     /* MBT lease-loss traces (LLeaseLost): a short lease and courtesy period
      * so the replayer can let the real lease sweeper reap a client. */
     {

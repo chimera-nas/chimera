@@ -11,6 +11,7 @@ set(NFS3_NLM_RECLAIM_WRAPPER ${CMAKE_SOURCE_DIR}/kvm/kvm_nfs3_nlm_reclaim_reboot
 set(NFSTEST_WRAPPER ${CMAKE_SOURCE_DIR}/kvm/kvm_nfstest_test_wrapper.sh)
 set(NFSTEST_2CLIENT_WRAPPER ${CMAKE_SOURCE_DIR}/kvm/kvm_nfstest_2client_test_wrapper.sh)
 set(NFS_MULTINODE_WRAPPER ${CMAKE_SOURCE_DIR}/kvm/kvm_nfs_multinode_test_wrapper.sh)
+set(NFS_TRUNKING_WRAPPER ${CMAKE_SOURCE_DIR}/kvm/kvm_nfs_trunking_test_wrapper.sh)
 set(SMB_WRAPPER ${CMAKE_SOURCE_DIR}/kvm/kvm_smb_test_wrapper.sh)
 set(PNFS_WRAPPER ${CMAKE_SOURCE_DIR}/kvm/kvm_pnfs_test_wrapper.sh)
 set(PNFS_BLOCK_WRAPPER ${CMAKE_SOURCE_DIR}/kvm/kvm_pnfs_block_test_wrapper.sh)
@@ -254,6 +255,16 @@ foreach(image_spec ${KVM_IMAGES})
     string(REPLACE "|" ";" image_parts "${image_spec}")
     list(GET image_parts 0 IMAGE_NAME)
     set(IMAGE_DIR ${BUILD_ROOT}/kvm/${IMAGE_NAME})
+
+    # Server identity and session trunking (memfs, NFSv4.1): the Linux client must
+    # not coalesce two chimera instances with different owner major IDs, and must
+    # trunk two addresses of one instance.
+    add_test(NAME chimera/kvm/${IMAGE_NAME}/nfs4.1/trunking_identity
+        COMMAND bash ${NFS_TRUNKING_WRAPPER}
+                ${IMAGE_DIR}/vmlinuz ${IMAGE_DIR}/rootfs.qcow2
+                ${CHIMERA_BINARY})
+    set_tests_properties(chimera/kvm/${IMAGE_NAME}/nfs4.1/trunking_identity
+        PROPERTIES LABELS "kvm;${IMAGE_NAME}" PROCESSORS 2 TIMEOUT 300)
 
     # NFS cross-reboot persistence test (cairn-backed, NFSv4.1): create state,
     # restart chimera against the same persistent store, verify the data and

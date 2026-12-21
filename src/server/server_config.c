@@ -257,14 +257,11 @@ chimera_server_config_init(void)
     config->nfs_data_server = 0;
     config->nfs3_disabled   = 0;
 
-    /* NFSv4.1 server identity (EXCHANGE_ID eir_server_scope).  Clients treat two
-     * server addresses returning the same scope as the same server (shared
-     * state, eligible for trunking).  Independent chimera servers that do not
-     * share state -- e.g. a pNFS data server co-deployed with its MDS -- must
-     * advertise distinct scopes or the client coalesces them and misroutes I/O.
-     * Default preserves the historical value; override per instance via
-     * "server.protocols.nfs.server_scope". */
-    config->nfs_server_scope = 42;
+    /* NFSv4.1 server identity (EXCHANGE_ID eir_server_scope and server owner).
+     * Unset here: the NFS server derives the default scope and owner major ID
+     * from the machine ID at startup.  Override with
+     * "server.protocols.nfs.server_scope" and "server.protocols.nfs.owner_major",
+     * which are independent of each other and of node_id. */
 
     config->cache_ttl = 60;
 
@@ -1208,14 +1205,68 @@ chimera_server_config_set_nfs_server_scope(
     struct chimera_server_config *config,
     uint64_t                      scope)
 {
-    config->nfs_server_scope = scope;
+    for (int i = 0; i < 8; i++) {
+        config->nfs_server_scope[i] = (uint8_t) (scope >> (8 * i));
+    }
+    config->nfs_server_scope_len = 8;
 } /* chimera_server_config_set_nfs_server_scope */
 
-SYMBOL_EXPORT uint64_t
-chimera_server_config_get_nfs_server_scope(const struct chimera_server_config *config)
+SYMBOL_EXPORT int
+chimera_server_config_set_nfs_server_scope_bytes(
+    struct chimera_server_config *config,
+    const void                   *data,
+    uint32_t                      len)
 {
-    return config->nfs_server_scope;
+    if (len == 0 || len > CHIMERA_NFS_IDENTITY_MAX) {
+        return -1;
+    }
+    memcpy(config->nfs_server_scope, data, len);
+    config->nfs_server_scope_len = len;
+    return 0;
+} /* chimera_server_config_set_nfs_server_scope_bytes */
+
+SYMBOL_EXPORT uint32_t
+chimera_server_config_get_nfs_server_scope(
+    const struct chimera_server_config *config,
+    const uint8_t                     **data)
+{
+    *data = config->nfs_server_scope;
+    return config->nfs_server_scope_len;
 } /* chimera_server_config_get_nfs_server_scope */
+
+SYMBOL_EXPORT void
+chimera_server_config_set_nfs_owner_major(
+    struct chimera_server_config *config,
+    uint64_t                      major)
+{
+    for (int i = 0; i < 8; i++) {
+        config->nfs_owner_major[i] = (uint8_t) (major >> (8 * i));
+    }
+    config->nfs_owner_major_len = 8;
+} /* chimera_server_config_set_nfs_owner_major */
+
+SYMBOL_EXPORT int
+chimera_server_config_set_nfs_owner_major_bytes(
+    struct chimera_server_config *config,
+    const void                   *data,
+    uint32_t                      len)
+{
+    if (len == 0 || len > CHIMERA_NFS_IDENTITY_MAX) {
+        return -1;
+    }
+    memcpy(config->nfs_owner_major, data, len);
+    config->nfs_owner_major_len = len;
+    return 0;
+} /* chimera_server_config_set_nfs_owner_major_bytes */
+
+SYMBOL_EXPORT uint32_t
+chimera_server_config_get_nfs_owner_major(
+    const struct chimera_server_config *config,
+    const uint8_t                     **data)
+{
+    *data = config->nfs_owner_major;
+    return config->nfs_owner_major_len;
+} /* chimera_server_config_get_nfs_owner_major */
 
 SYMBOL_EXPORT void
 chimera_server_config_set_nfs_rdma_hostname(

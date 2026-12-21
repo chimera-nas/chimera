@@ -768,12 +768,86 @@ test_table_invariants(void)
     return 0;
 } /* test_table_invariants */
 
+static int
+test_nfs_identity(void)
+{
+    static const uint8_t          uuid[16] = {
+        0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88
+    };
+    struct chimera_server_config *config;
+    const uint8_t                *p;
+    json_t                       *doc;
+
+    /* Unset: both come from the machine id at startup. */
+    config = chimera_server_config_init();
+    CHECK(chimera_server_config_get_nfs_server_scope(config, &p) == 0);
+    CHECK(chimera_server_config_get_nfs_owner_major(config, &p) == 0);
+    free(config);
+
+    /* Integers: 8 little-endian bytes, and each setting is independent. */
+    config = chimera_server_config_init();
+    apply("{\"server\":{\"protocols\":{\"nfs\":{\"server_scope\":258}}}}", config, &doc);
+    EXPECT_OK();
+    CHECK(chimera_server_config_get_nfs_server_scope(config, &p) == 8);
+    CHECK(p[0] == 2 && p[1] == 1 && p[2] == 0);
+    CHECK(chimera_server_config_get_nfs_owner_major(config, &p) == 0);
+    json_decref(doc);
+    free(config);
+
+    config = chimera_server_config_init();
+    apply("{\"server\":{\"protocols\":{\"nfs\":{\"owner_major\":7}}}}", config, &doc);
+    EXPECT_OK();
+    CHECK(chimera_server_config_get_nfs_owner_major(config, &p) == 8 && p[0] == 7);
+    CHECK(chimera_server_config_get_nfs_server_scope(config, &p) == 0);
+    json_decref(doc);
+    free(config);
+
+    /* UUID strings: 16 raw bytes, in either field. */
+    config = chimera_server_config_init();
+    apply("{\"server\":{\"protocols\":{\"nfs\":{"
+          "\"server_scope\":\"12345678-9abc-def0-1122-334455667788\","
+          "\"owner_major\":\"12345678-9ABC-DEF0-1122-334455667788\"}}}}", config, &doc);
+    EXPECT_OK();
+    CHECK(chimera_server_config_get_nfs_server_scope(config, &p) == 16);
+    CHECK(memcmp(p, uuid, 16) == 0);
+    CHECK(chimera_server_config_get_nfs_owner_major(config, &p) == 16);
+    CHECK(memcmp(p, uuid, 16) == 0);
+    json_decref(doc);
+    free(config);
+
+    /* Rejected: negative, a number as a string, a malformed UUID, a boolean. */
+    {
+        static const char *bad[] = {
+            "{\"server\":{\"protocols\":{\"nfs\":{\"owner_major\":-1}}}}",
+            "{\"server\":{\"protocols\":{\"nfs\":{\"server_scope\":\"42\"}}}}",
+            "{\"server\":{\"protocols\":{\"nfs\":{\"server_scope\":\"12345678-9abc-def0-1122-33445566778\"}}}}",
+            "{\"server\":{\"protocols\":{\"nfs\":{\"owner_major\":\"1234567-89abc-def0-1122-334455667788\"}}}}",
+            "{\"server\":{\"protocols\":{\"nfs\":{\"owner_major\":\"1234567g-9abc-def0-1122-334455667788\"}}}}",
+            "{\"server\":{\"protocols\":{\"nfs\":{\"owner_major\":true}}}}",
+        };
+
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            config = chimera_server_config_init();
+            apply(bad[i], config, &doc);
+            CHECK(last_result == CHIMERA_CFG_FATAL);
+            CHECK(chimera_server_config_get_nfs_server_scope(config, &p) == 0);
+            CHECK(chimera_server_config_get_nfs_owner_major(config, &p) == 0);
+            json_decref(doc);
+            free(config);
+        }
+    }
+
+    return 0;
+} /* test_nfs_identity */
+
 int
 main(void)
 {
     int failed = 0;
 
     failed |= test_new_form_applies();
+    failed |= test_nfs_identity();
     failed |= test_old_flat_keys_unknown();
     failed |= test_old_name_inside_new_block();
     failed |= test_minor_version_block_unknown();
