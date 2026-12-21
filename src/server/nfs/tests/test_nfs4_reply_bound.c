@@ -7,18 +7,23 @@
  * upper bound: an operation that changes state is refused before it runs only
  * if its worst-case result does not fit, so a result larger than its entry
  * would be the one case the check cannot stop.  This fills the variable-length
- * fields of each state-changing result to their limit, measures it as the
- * compound code does (marshall_length plus the bytes the generator leaves out),
- * and fails if the result is larger than its entry.  It also fails if an
- * operation code the server implements has no entry.
+ * fields of each state-changing result to their limit, encodes it with
+ * marshall_nfs_resop4 (the bytes that go on the wire, not a length helper), and
+ * fails if the result is larger than its entry.  It also fails if the length
+ * the compound code computes (marshall_length plus nfs4_resop_unmeasured_bytes)
+ * differs from the encoded size, if an operation code the server implements has
+ * no entry, or if an operation is on the wrong side of the read-only / state-
+ * changing split.
  *
  * The limits used: an attribute bitmap of three words (the server reports words
  * 0 and 1 only), and a delegation ACE name of CHIMERA_IDMAP_WHO_MAX bytes.
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "evpl/evpl.h"
 #include "nfs_common.h"
 #include "nfs4_reply_bound.h"
 #include "vfs/vfs_idmap.h"
@@ -35,12 +40,34 @@ static int failures;
             } \
         } while (0)
 
-/* The encoded size of the result, as nfs4_compound_reply_len counts it. */
+/* The size of the result as the encoder writes it.  The encoder clones what it
+ * writes, so it is given a real buffer from an evpl instance. */
+static struct evpl *evpl;
+
 static int
-measured(const struct nfs_resop4 *r)
+wire_len(const struct nfs_resop4 *r)
 {
-    return marshall_length_nfs_resop4(r) + nfs4_resop_unmeasured_bytes(r);
-} /* measured */
+    struct evpl_iovec in;
+    struct evpl_iovec out[16];
+    int               nout = 16, len;
+
+    if (evpl_iovec_reserve(evpl, 16384, 8, 1, &in) != 1) {
+        return -1;
+    }
+
+    len = marshall_nfs_resop4((struct nfs_resop4 *) r, &in, out, &nout, NULL, 0);
+
+    if (len > 0) {
+        xdr_iovec_set_len(&in, len);
+        evpl_iovec_commit(evpl, 0, &in, 1);
+
+        evpl_iovecs_release(evpl, out, nout);
+    }
+
+    evpl_iovec_release(evpl, &in);
+
+    return len;
+} /* wire_len */
 
 static void
 check_len(
@@ -48,10 +75,15 @@ check_len(
     const struct nfs_resop4 *r,
     uint32_t                 allowed)
 {
-    int len = measured(r);
+    int wire     = wire_len(r);
+    int computed = marshall_length_nfs_resop4(r) + nfs4_resop_unmeasured_bytes(r);
 
-    CHECK(len > 0 && (uint32_t) len <= allowed,
-          "%s: result is %d bytes, table entry allows %u", name, len, allowed);
+    CHECK(wire > 0 && (uint32_t) wire <= allowed,
+          "%s: result is %d bytes on the wire, table entry allows %u",
+          name, wire, allowed);
+    CHECK(computed == wire,
+          "%s: the compound code measures %d bytes, the encoder writes %d",
+          name, computed, wire);
 } /* check_len */
 
 static void
@@ -91,6 +123,50 @@ check_every_implemented_op_has_an_entry(void)
     CHECK(nfs4_resop_table_len(OP_ILLEGAL) != NFS4_RESOP_NO_ENTRY,
           "OP_ILLEGAL has no size-table entry");
 } /* check_every_implemented_op_has_an_entry */
+
+/* Operations whose result is not bounded up front (they are measured after they
+ * ran) and those that are.  Moving an operation from one list to the other
+ * changes what the server does with it, so each list is pinned. */
+static void
+check_read_only_split(void)
+{
+    static const uint32_t read_only[] = {
+        OP_ACCESS,          OP_GETATTR,            OP_GETFH,                     OP_LOOKUP,
+        OP_LOOKUPP,         OP_NVERIFY,            OP_VERIFY,                    OP_PUTFH,
+        OP_PUTPUBFH,        OP_PUTROOTFH,          OP_READ,                      OP_READDIR,
+        OP_READLINK,        OP_RESTOREFH,          OP_SAVEFH,                    OP_SECINFO,
+        OP_SECINFO_NO_NAME, OP_LOCKT,              OP_TEST_STATEID,              OP_GETDEVICEINFO,
+        OP_GETDEVICELIST,   OP_GETXATTR,           OP_LISTXATTRS,                OP_READ_PLUS,
+        OP_SEEK,            OP_ILLEGAL,            OP_SEQUENCE,
+    };
+    static const uint32_t changes_state[] = {
+        OP_SETATTR,           OP_CREATE,                  OP_LINK,                            OP_REMOVE,
+        OP_RENAME,            OP_OPEN,                    OP_OPEN_CONFIRM,                    OP_OPEN_DOWNGRADE,
+        OP_CLOSE,             OP_LOCK,                    OP_LOCKU,                           OP_WRITE,
+        OP_COMMIT,            OP_LAYOUTGET,               OP_LAYOUTRETURN,                    OP_LAYOUTCOMMIT,
+        OP_COPY,              OP_WRITE_SAME,              OP_CLONE,                           OP_ALLOCATE,
+        OP_DEALLOCATE,        OP_DELEGRETURN,             OP_OPENATTR,                        OP_DELEGPURGE,
+        OP_RENEW,             OP_SETCLIENTID,             OP_SETCLIENTID_CONFIRM,
+        OP_RELEASE_LOCKOWNER, OP_SETXATTR,                OP_REMOVEXATTR,                     OP_EXCHANGE_ID,
+        OP_CREATE_SESSION,    OP_DESTROY_SESSION,         OP_FREE_STATEID,
+        OP_DESTROY_CLIENTID,  OP_RECLAIM_COMPLETE,        OP_BIND_CONN_TO_SESSION,
+        OP_BACKCHANNEL_CTL,   OP_SET_SSV,                 OP_IO_ADVISE,                       OP_LAYOUTSTATS,
+        OP_LAYOUTERROR,
+    };
+
+    for (unsigned i = 0; i < sizeof(read_only) / sizeof(*read_only); i++) {
+        CHECK(nfs4_resop_table_len(read_only[i]) == 0,
+              "operation %u is read-only and must have a zero entry",
+              read_only[i]);
+    }
+
+    for (unsigned i = 0; i < sizeof(changes_state) / sizeof(*changes_state); i++) {
+        uint32_t len = nfs4_resop_table_len(changes_state[i]);
+
+        CHECK(len != 0 && len != NFS4_RESOP_NO_ENTRY,
+              "operation %u changes state and must have a bound", changes_state[i]);
+    }
+} /* check_read_only_split */
 
 static void
 fill_stateid(struct stateid4 *s)
@@ -248,6 +324,43 @@ check_results(void)
     r.oplayoutcommit.locr_resok4.locr_newsize.ns_size        = UINT64_MAX;
     check_len("LAYOUTCOMMIT", &r, nfs4_resop_table_len(OP_LAYOUTCOMMIT));
 
+    /* LAYOUTGET without layouts: the fixed part of the result */
+    memset(&r, 0, sizeof(r));
+    r.resop                                        = OP_LAYOUTGET;
+    r.oplayoutget.logr_status                      = NFS4_OK;
+    r.oplayoutget.logr_resok4.logr_return_on_close = 1;
+    fill_stateid(&r.oplayoutget.logr_resok4.logr_stateid);
+    check_len("LAYOUTGET without layouts", &r, nfs4_resop_table_len(OP_LAYOUTGET));
+
+    /* CREATE_SESSION: the session id, sequence and flags (channel attributes
+     * are zeroed; the table counts them generously). */
+    memset(&r, 0, sizeof(r));
+    r.resop                       = OP_CREATE_SESSION;
+    r.opcreate_session.csr_status = NFS4_OK;
+    memset(r.opcreate_session.csr_resok4.csr_sessionid, 0xff, NFS4_SESSIONID_SIZE);
+    r.opcreate_session.csr_resok4.csr_sequence = 0xffffffff;
+    r.opcreate_session.csr_resok4.csr_flags    = 0xffffffff;
+    check_len("CREATE_SESSION", &r, nfs4_resop_table_len(OP_CREATE_SESSION));
+
+    /* The status-only results */
+    {
+        static const uint32_t status_only[] = {
+            OP_CLONE,             OP_ALLOCATE,              OP_DEALLOCATE,                          OP_DELEGRETURN,
+            OP_OPENATTR,
+            OP_DELEGPURGE,        OP_RENEW,                 OP_SETCLIENTID_CONFIRM,
+            OP_RELEASE_LOCKOWNER, OP_BACKCHANNEL_CTL,       OP_DESTROY_SESSION,
+            OP_FREE_STATEID,      OP_DESTROY_CLIENTID,      OP_RECLAIM_COMPLETE,
+            OP_LAYOUTSTATS,       OP_LAYOUTERROR,
+        };
+
+        for (unsigned i = 0; i < sizeof(status_only) / sizeof(*status_only); i++) {
+            memset(&r, 0, sizeof(r));
+            r.resop            = status_only[i];
+            r.opillegal.status = NFS4_OK;
+            check_len("status-only result", &r, nfs4_resop_table_len(status_only[i]));
+        }
+    }
+
     /* COPY and WRITE_SAME, each with a callback id */
     {
         struct stateid4 cb;
@@ -318,8 +431,11 @@ check_results(void)
 int
 main(void)
 {
+    evpl = evpl_create(NULL);
     check_every_implemented_op_has_an_entry();
+    check_read_only_split();
     check_results();
+    evpl_destroy(evpl);
 
     if (failures) {
         printf("%d check(s) failed\n", failures);

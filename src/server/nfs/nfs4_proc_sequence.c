@@ -182,8 +182,11 @@ chimera_nfs4_sequence(
      * cacheability check below also run without disturbing the slot. */
     nfs4_sequence_fill_resok(res, session, args);
 
+    /* A session that negotiated a cached-reply size of 0 caches nothing, so a
+     * request that asks for its reply to be cached cannot be satisfied: refuse
+     * it here, where the rest of the reply-size handling can rely on a nonzero
+     * limit for every reply that is captured. */
     if (args->sa_cachethis &&
-        session->nfs4_session_fore_attrs.ca_maxresponsesize_cached &&
         marshall_length_nfs_resop4(resop) >
         (int) session->nfs4_session_fore_attrs.ca_maxresponsesize_cached) {
         res->sr_status = NFS4ERR_REP_TOO_BIG_TO_CACHE;

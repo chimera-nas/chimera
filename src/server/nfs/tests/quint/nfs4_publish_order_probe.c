@@ -1171,21 +1171,24 @@ check_cache_limit_no_side_effect_on_overflow(struct mbt_env *env)
     dir  = pb_dir_fh(env, c, &s2);
 
     /* The reply before the operation is 88 bytes and the READ data, with the 24
-     * bytes of RPC header; CREATE's bound is 44 and its result 40 at most, OPEN's
-     * bound 80 (a delegation is declined when the room left is under 296) and its
-     * result at most that, WRITE's both 24. */
+     * bytes of RPC header; CREATE's bound is 44 and its result 32 here (no
+     * attributes are asked for, so the attrset is empty), OPEN's bound 80 and
+     * its result at most that (delegations are off in this configuration, so
+     * the decline for a delegation that would not fit is not reached here),
+     * WRITE's both 24.  Each control sits 4 bytes under its edge, so a check
+     * that refuses earlier than the bound says would show. */
     side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_CREATE,
-                      1000, 0, "se-dir-control", tag);
+                      1892, 0, "se-dir-control", tag);
     side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_CREATE,
                       1896, 1, "se-dir", tag);
     side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_OPEN,
-                      1000, 0, "se-open-control", tag);
+                      1856, 0, "se-open-control", tag);
     side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_OPEN,
                       1860, 1, "se-open", tag);
     side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_WRITE,
                       1916, 1, "se-write", tag);
     side_effect_round(env, a, c, &s1, &s2, clientid, &file, &dir, SE_WRITE,
-                      1000, 0, "se-write-control", tag);
+                      1912, 0, "se-write-control", tag);
 
     evpl_rpc2_client_disconnect(env->rpc2_thread, a);
     evpl_rpc2_client_disconnect(env->rpc2_thread, c);
@@ -1196,7 +1199,7 @@ check_cache_limit_no_side_effect_on_overflow(struct mbt_env *env)
  * so the reply is kept, cached a few bytes over the session's cached-reply size,
  * and a retransmit is answered from it: the CREATE ran once and the retransmit
  * does not run it again.  CREATE's bound is set to 4 through the test hook so
- * the pre-dispatch check lets it run; its result is 40. */
+ * the pre-dispatch check lets it run; its result is 32. */
 static void
 check_cache_limit_backstop(struct mbt_env *env)
 {
@@ -1315,8 +1318,22 @@ check_cache_limit_getfh_reserve(struct mbt_env *env)
     expect(tag, l.nres == 3 && l.st[2] == NFS4ERR_NOENT,
            "LOOKUP afterwards: %u, the directory was not created", l.st[2]);
 
+    /* The same READ and CREATE with no GETFH after it: the reserve is taken
+     * only when a GETFH follows, so this one runs. */
     ops[0] = op_putfh(&file);
-    ops[1] = op_read(1000);
+    ops[1] = op_read(1860);
+    ops[2] = op_putfh(&dir);
+    ops[3] = op_create_dir("gr-nogetfh");
+    pb_send(env, a, &s1, 1, ops, 4, &r);
+    pb_wait(env, &r);
+    expect(tag, r.status == NFS4_OK && r.nres == 5 && r.st[4] == NFS4_OK,
+           "READ 1860, CREATE, no GETFH: %u (%s), %d results, CREATE %u (%s)",
+           r.status, pb_status_name(r.status), r.nres, r.st[4],
+           pb_status_name(r.st[4]));
+    s1.seq++;
+
+    ops[0] = op_putfh(&file);
+    ops[1] = op_read(1804);
     ops[2] = op_putfh(&dir);
     ops[3] = op_create_dir("gr-control");
     memset(&ops[4], 0, sizeof(ops[4]));
@@ -1325,7 +1342,7 @@ check_cache_limit_getfh_reserve(struct mbt_env *env)
     pb_wait(env, &r);
     expect(tag, r.status == NFS4_OK && r.nres == 6 && r.st[4] == NFS4_OK &&
            r.st[5] == NFS4_OK,
-           "control, READ 1000: %u (%s), %d results, CREATE %u, GETFH %u",
+           "control, READ 1804: %u (%s), %d results, CREATE %u, GETFH %u",
            r.status, pb_status_name(r.status), r.nres, r.st[4], r.st[5]);
 
     evpl_rpc2_client_disconnect(env->rpc2_thread, a);
