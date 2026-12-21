@@ -538,6 +538,29 @@ set_tests_properties(chimera/server/nfs/mbt4/cb_path_probe_memfs PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 90)
 
+# How NFSv4.1 connections are associated with sessions when a connection serves
+# several sessions or a session has several connections: a recall after the
+# connection that carried a backchannel was moved to another session and closed,
+# two sessions on one connection, two backchannel connections for one session,
+# DESTROY_SESSION and SEQUENCE on connections that are not associated, the
+# BIND_CONN_TO_SESSION directions, and retirement and disconnect racing (see
+# nfs4_assoc_probe.c).  Run from a sanitizer build.  Needs no corpus.
+add_executable(nfs4_assoc_probe nfs4_assoc_probe.c)
+target_include_directories(nfs4_assoc_probe PRIVATE
+    ${CMAKE_BINARY_DIR}/src/nfs_common)
+target_link_libraries(nfs4_assoc_probe
+    chimera_server chimera_nfs_common chimera_metrics jansson)
+mbt_add_krb5(nfs4_assoc_probe)
+foreach(acheck p1 p1chain p1alt p1multi p2 p2b p3 p4 p5 p6 p7 p7b p8 p8b p8c p8d p9 p10 p11)
+    add_test(NAME chimera/server/nfs/mbt4/assoc_probe_${acheck}_memfs
+        COMMAND $<TARGET_FILE:nfs4_assoc_probe> --check ${acheck})
+    set_tests_properties(chimera/server/nfs/mbt4/assoc_probe_${acheck}_memfs PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_assoc_probe_${acheck}_memfs"
+        LABELS "functional;probe;nfs4_mbt;memfs"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 120)
+endforeach()
+
 # Named-attribute (OPENATTR) probe: pins the full NFSv4 named-attribute
 # lifecycle the corpus never drives -- OPENATTR, OPEN-create/WRITE/READ of an
 # attribute, FATTR4_NAMED_ATTR tracking, READDIR/LOOKUP/REMOVE of the attr
