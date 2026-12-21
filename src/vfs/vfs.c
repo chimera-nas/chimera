@@ -463,6 +463,8 @@ chimera_vfs_synthesize_machine_name(struct chimera_vfs *vfs)
     }
     chimera_vfs_abort_if(chimera_windows_machine_identity(machine_id, sizeof(machine_id)),
                          "Could not determine the Windows machine identity");
+    snprintf(vfs->machine_id, sizeof(vfs->machine_id), "%s", machine_id);
+    vfs->machine_id_len = (int) strlen(vfs->machine_id);
 #else  /* ifdef _WIN32 */
     int   len;
     FILE *fp;
@@ -486,10 +488,6 @@ chimera_vfs_synthesize_machine_name(struct chimera_vfs *vfs)
                 machine_id[len - 1] = '\0';
             }
 
-            /* Truncate to first 16 chars for brevity */
-            if (strlen(machine_id) > 16) {
-                machine_id[16] = '\0';
-            }
         }
         fclose(fp);
     }
@@ -505,10 +503,6 @@ chimera_vfs_synthesize_machine_name(struct chimera_vfs *vfs)
                 if (len > 0 && machine_id[len - 1] == '\n') {
                     machine_id[len - 1] = '\0';
                 }
-
-                if (strlen(machine_id) > 16) {
-                    machine_id[16] = '\0';
-                }
             }
             fclose(fp);
         }
@@ -517,6 +511,16 @@ chimera_vfs_synthesize_machine_name(struct chimera_vfs *vfs)
     /* Fall back to gethostid if no machine-id found */
     if (machine_id[0] == '\0') {
         snprintf(machine_id, sizeof(machine_id), "%08lx", gethostid());
+    }
+
+    /* Keep the full identifier for the NFS server identity (it must not change
+     * with the chimera version, unlike machine_name), then shorten the copy
+     * that goes into the machine name for brevity. */
+    snprintf(vfs->machine_id, sizeof(vfs->machine_id), "%s", machine_id);
+    vfs->machine_id_len = (int) strlen(vfs->machine_id);
+
+    if (strlen(machine_id) > 16) {
+        machine_id[16] = '\0';
     }
 
 #endif /* ifdef _WIN32 */

@@ -416,6 +416,84 @@ nfs_clientid_metrics_destroy(struct chimera_server_nfs_shared *shared)
     }
 } /* nfs_clientid_metrics_destroy */
 
+/* Machine ID text (RFC 4122 UUID or the 32-hex /etc/machine-id) to raw bytes:
+ * 32 hex digits, dashes ignored, become 16 bytes; anything else is used as its
+ * own text bytes.  Never returns 0. */
+static uint32_t
+nfs_machine_id_bytes(
+    const char *text,
+    int         len,
+    uint8_t    *out)
+{
+    uint8_t raw[16];
+    int     nibbles = 0;
+    bool    is_hex  = true;
+
+    for (int i = 0; i < len && is_hex; i++) {
+        int c = (unsigned char) text[i];
+        int v;
+
+        if (c == '-') {
+            continue;
+        }
+        if (c >= '0' && c <= '9') {
+            v = c - '0';
+        } else if (c >= 'a' && c <= 'f') {
+            v = c - 'a' + 10;
+        } else if (c >= 'A' && c <= 'F') {
+            v = c - 'A' + 10;
+        } else {
+            is_hex = false;
+            break;
+        }
+        if (nibbles >= 32) {
+            is_hex = false;
+            break;
+        }
+        if (nibbles & 1) {
+            raw[nibbles / 2] |= (uint8_t) v;
+        } else {
+            raw[nibbles / 2] = (uint8_t) (v << 4);
+        }
+        nibbles++;
+    }
+
+    if (is_hex && nibbles == 32) {
+        memcpy(out, raw, 16);
+        return 16;
+    }
+
+    if (len <= 0) {
+        out[0] = 0;
+        return 1;
+    }
+
+    memcpy(out, text, len);
+    return (uint32_t) len;
+} /* nfs_machine_id_bytes */
+
+#define NFS_IDENTITY_HEX_MAX (2 * 64 + 4)
+
+/* Hex for logging; long values are cut at 64 bytes and marked with "...". */
+static void
+nfs_identity_hex(
+    const uint8_t *data,
+    uint32_t       len,
+    char          *out)
+{
+    uint32_t n = len > 64 ? 64 : len;
+    char    *p = out;
+
+    for (uint32_t i = 0; i < n; i++) {
+        p += sprintf(p, "%02x", data[i]);
+    }
+    if (len > n) {
+        strcpy(p, "...");
+    } else {
+        *p = '\0';
+    }
+} /* nfs_identity_hex */
+
 static void *
 nfs_server_init(
     const struct chimera_server_config *config,
@@ -539,6 +617,44 @@ nfs_server_init(
         }
         chimera_nfs_info("NFSv4 server node_id=%u (%s)", shared->node_id,
                          (cfg_node > 0) ? "configured" : "derived from machine name");
+    }
+
+    /* NFSv4.1 server identity.  The default scope and owner major ID derive
+     * from the machine ID (not the chimera version, so they survive upgrades);
+     * the scope and owner_major settings each override only their own field. */
+    {
+        uint8_t        mid[CHIMERA_NFS_IDENTITY_MAX];
+        uint32_t       mid_len = nfs_machine_id_bytes(vfs->machine_id, vfs->machine_id_len, mid);
+        const uint8_t *cfg_scope;
+        const uint8_t *cfg_major;
+        uint32_t       scope_len = chimera_server_config_get_nfs_server_scope(config, &cfg_scope);
+        uint32_t       major_len = chimera_server_config_get_nfs_owner_major(config, &cfg_major);
+
+        if (scope_len) {
+            memcpy(shared->server_scope, cfg_scope, scope_len);
+            shared->server_scope_len = scope_len;
+        } else {
+            memcpy(shared->server_scope, mid, mid_len);
+            shared->server_scope_len = mid_len;
+        }
+
+        if (major_len) {
+            memcpy(shared->owner_major, cfg_major, major_len);
+            shared->owner_major_len = major_len;
+        } else {
+            memcpy(shared->owner_major, mid, mid_len);
+            shared->owner_major_len = mid_len;
+        }
+
+        char scope_hex[NFS_IDENTITY_HEX_MAX];
+        char major_hex[NFS_IDENTITY_HEX_MAX];
+
+        nfs_identity_hex(shared->server_scope, shared->server_scope_len, scope_hex);
+        nfs_identity_hex(shared->owner_major, shared->owner_major_len, major_hex);
+        chimera_nfs_info("NFSv4.1 server identity: scope=%s (%s) owner_major=%s (%s) owner_minor=%u node_id=%u",
+                         scope_hex, scope_len ? "configured" : "derived from machine ID",
+                         major_hex, major_len ? "configured" : "derived from machine ID",
+                         shared->node_id, shared->node_id);
     }
 
     shared->nfs_verifier = now.tv_sec * 1000000000ULL + now.tv_nsec;

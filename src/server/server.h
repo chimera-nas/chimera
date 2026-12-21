@@ -638,9 +638,42 @@ chimera_server_config_set_nfs_server_scope(
     struct chimera_server_config *config,
     uint64_t                      scope);
 
-SYMBOL_EXPORT uint64_t
+/* RFC 8881 caps the server scope and the owner major ID at 1024 opaque bytes. */
+#ifndef CHIMERA_NFS_IDENTITY_MAX
+#define CHIMERA_NFS_IDENTITY_MAX 1024
+#endif // ifndef CHIMERA_NFS_IDENTITY_MAX
+
+/* Set the scope from raw bytes (len 1..CHIMERA_NFS_IDENTITY_MAX).  The u64
+ * form above stores the value as 8 little-endian bytes. */
+SYMBOL_EXPORT int
+chimera_server_config_set_nfs_server_scope_bytes(
+    struct chimera_server_config *config,
+    const void                   *data,
+    uint32_t                      len);
+
+/* Returns the configured scope length (0 = unset: derive from machine ID) and
+ * points *data at the bytes. */
+SYMBOL_EXPORT uint32_t
 chimera_server_config_get_nfs_server_scope(
-    const struct chimera_server_config *config);
+    const struct chimera_server_config *config,
+    const uint8_t                     **data);
+
+/* Owner major ID override.  Independent of the scope and of the node ID. */
+SYMBOL_EXPORT void
+chimera_server_config_set_nfs_owner_major(
+    struct chimera_server_config *config,
+    uint64_t                      major);
+
+SYMBOL_EXPORT int
+chimera_server_config_set_nfs_owner_major_bytes(
+    struct chimera_server_config *config,
+    const void                   *data,
+    uint32_t                      len);
+
+SYMBOL_EXPORT uint32_t
+chimera_server_config_get_nfs_owner_major(
+    const struct chimera_server_config *config,
+    const uint8_t                     **data);
 
 SYMBOL_EXPORT void
 chimera_server_config_set_nfs_rdma_hostname(

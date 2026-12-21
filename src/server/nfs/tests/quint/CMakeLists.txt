@@ -178,6 +178,13 @@ target_link_libraries(nfs4_session_binding_probe
     chimera_server chimera_nfs_common chimera_metrics jansson)
 mbt_add_krb5(nfs4_session_binding_probe)
 
+add_executable(nfs4_identity_limits_probe nfs4_identity_limits_probe.c)
+target_include_directories(nfs4_identity_limits_probe PRIVATE
+    ${CMAKE_BINARY_DIR}/src/nfs_common)
+target_link_libraries(nfs4_identity_limits_probe
+    chimera_server chimera_nfs_common chimera_metrics jansson)
+mbt_add_krb5(nfs4_identity_limits_probe)
+
 add_executable(nfs4_session_lifetime_probe nfs4_session_lifetime_probe.c)
 target_include_directories(nfs4_session_lifetime_probe PRIVATE
     ${CMAKE_BINARY_DIR}/src/nfs_common)
@@ -506,6 +513,20 @@ foreach(sbback memfs diskfs)
     set_tests_properties(chimera/server/nfs/mbt4/session_binding_probe_${sbback} PROPERTIES
         ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_session_binding_probe_${sbback}"
         LABELS "functional;probe;nfs4_mbt;${sbback}"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60)
+endforeach()
+
+# EXCHANGE_ID server identity (default scope and owner major from the machine ID,
+# independent scope / owner_major overrides, minor = node id) and the CREATE_SESSION
+# fore-channel clamps SEQUENCE then enforces (see nfs4_identity_limits_probe.c).
+# Needs no corpus.
+foreach(ilcheck clamp enforce identity_default identity_override)
+    add_test(NAME chimera/server/nfs/mbt4/identity_limits_probe_${ilcheck}_memfs
+        COMMAND $<TARGET_FILE:nfs4_identity_limits_probe> --check ${ilcheck})
+    set_tests_properties(chimera/server/nfs/mbt4/identity_limits_probe_${ilcheck}_memfs PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_identity_limits_probe_${ilcheck}_memfs"
+        LABELS "functional;probe;nfs4_mbt;memfs"
         SKIP_RETURN_CODE 77
         TIMEOUT 60)
 endforeach()

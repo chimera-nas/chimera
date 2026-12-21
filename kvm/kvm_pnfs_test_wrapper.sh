@@ -195,10 +195,11 @@ trap cleanup EXIT
 # statelessly by file handle, which is exactly what the client's direct pNFS
 # I/O needs.
 #
-# server.protocols.nfs.server_scope is distinct from the MDS's (default 42):
-# for a v4.1 DS the client keys server identity on EXCHANGE_ID scope, and an
-# identical scope makes it coalesce the DS with the MDS and misroute the data
-# path.  Harmless for v3.
+# server.protocols.nfs.server_scope AND owner_major are distinct from the MDS's
+# (whose default is the machine id; the DS runs on the same machine, so both
+# must be set): for a v4.1 DS the client keys server identity on the EXCHANGE_ID
+# server owner major id and scope, and identical ones make it coalesce the DS
+# with the MDS and misroute the data path.  Harmless for v3.
 generate_ds_config() {
     cat > "$DS_CONFIG" << EOF
 {
@@ -213,6 +214,7 @@ generate_ds_config() {
                 "enabled": true,
                 "port": ${DS_PORT},
                 "server_scope": 43,
+                "owner_major": 43,
                 "data_server": true,
                 "versions": {
                     "3": { "external_portmap": true }

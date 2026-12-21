@@ -527,6 +527,17 @@ struct chimera_server_nfs_shared {
      * unrelated node id. */
     uint16_t                            node_id;
 
+    /* NFSv4.1 server identity returned by EXCHANGE_ID.  Opaque, up to 1024
+     * bytes each (RFC 8881).  Equal major IDs mean shared client ID state, so a
+     * server that does not share state must have a distinct major.  Default
+     * from the machine ID; overridden by server.protocols.nfs.server_scope and
+     * .owner_major, which are independent of each other and of node_id.  The
+     * owner minor ID is node_id. */
+    uint32_t                            server_scope_len;
+    uint8_t                             server_scope[CHIMERA_NFS_IDENTITY_MAX];
+    uint32_t                            owner_major_len;
+    uint8_t                             owner_major[CHIMERA_NFS_IDENTITY_MAX];
+
     /* Lease management (Phase 3).  Set from defaults at init; future
      * config knobs would override these in nfs_server_init. */
     uint32_t                            nfs_lease_time_s;

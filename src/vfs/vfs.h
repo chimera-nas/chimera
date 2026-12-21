@@ -233,6 +233,11 @@ struct chimera_vfs {
     uint64_t                              umount_timeout_us;
     int                                   machine_name_len;
     char                                  machine_name[256];
+
+    /* Full, untruncated machine identifier (text), independent of the chimera
+    * version.  Source of the default NFSv4.1 server scope and owner major. */
+    int                                   machine_id_len;
+    char                                  machine_id[64];
 };
 
 struct chimera_vfs_thread {
