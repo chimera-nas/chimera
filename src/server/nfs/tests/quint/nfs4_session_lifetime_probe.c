@@ -404,6 +404,36 @@ sl_destroy_session(
     return r.st[0];
 } /* sl_destroy_session */
 
+static uint32_t sl_bind(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct sl_session     *sess);
+
+/* DESTROY_SESSION is accepted only on a connection associated with the very
+ * session (RFC 8881 Section 18.37.3), not merely one of the same client.  Send
+ * it from a throwaway connection that is associated for the purpose and closed
+ * again before this returns, so that the association it held is gone and the
+ * references that settle the session's end -- the parked COMPOUND's, the
+ * session's own connection's -- are the last ones again, as when the destroy
+ * came from a sibling session's connection. */
+static uint32_t
+sl_destroy_session_assoc(
+    struct mbt_env        *env,
+    struct evpl_rpc2_conn *conn,
+    struct sl_session     *sess)
+{
+    struct evpl_rpc2_conn *x  = sl_connect(env);
+    uint32_t               st = sl_bind(env, x, sess);
+
+    (void) conn;
+    if (st == NFS4_OK) {
+        st = sl_destroy_session(env, x, sess);
+    }
+    evpl_rpc2_client_disconnect(env->rpc2_thread, x);
+    sl_pump(env, 300, -1);
+    return st;
+} /* sl_destroy_session_assoc */
+
 static uint32_t
 sl_sequence(
     struct mbt_env        *env,
@@ -477,7 +507,7 @@ check_close(struct mbt_env *env)
     sl_park(env, a, &s1, &parked_reply);
     evpl_rpc2_client_disconnect(env->rpc2_thread, a);
     sl_pump(env, 300, -1);
-    st = sl_destroy_session(env, b, &s1);
+    st = sl_destroy_session_assoc(env, b, &s1);
     expect("close", st == NFS4_OK, "DESTROY_SESSION(S1) from another "
            "connection: %u", st);
     sl_release(env);
@@ -506,7 +536,7 @@ check_rebind(struct mbt_env *env)
     sl_create_session(env, b, clientid, &csa_seq, &s2);
 
     sl_park(env, a, &s1, &parked_reply);
-    st = sl_destroy_session(env, b, &s1);
+    st = sl_destroy_session_assoc(env, b, &s1);
     expect("rebind", st == NFS4_OK, "DESTROY_SESSION(S1) from another "
            "connection: %u", st);
 
@@ -541,7 +571,7 @@ check_destroy(struct mbt_env *env)
     sl_create_session(env, b, clientid, &csa_seq, &s3);
 
     sl_park(env, a, &s1, &parked_reply);
-    st = sl_destroy_session(env, b, &s1);
+    st = sl_destroy_session_assoc(env, b, &s1);
     expect("destroy", st == NFS4_OK, "DESTROY_SESSION(S1) from another "
            "connection: %u", st);
     evpl_rpc2_client_disconnect(env->rpc2_thread, a);
@@ -611,7 +641,7 @@ check_badsession(struct mbt_env *env)
 
     st = sl_sequence(env, a, &s1);
     expect("badsession", st == NFS4_OK, "SEQUENCE before: %u", st);
-    st = sl_destroy_session(env, b, &s1);
+    st = sl_destroy_session_assoc(env, b, &s1);
     expect("badsession", st == NFS4_OK, "DESTROY_SESSION: %u", st);
     st = sl_sequence(env, a, &s1);
     expect("badsession", st == NFS4ERR_BADSESSION,
@@ -744,7 +774,7 @@ check_admitted(struct mbt_env *env)
         fprintf(stderr, "the gate did not take the COMPOUND\n");
         exit(2);
     }
-    st = sl_destroy_session(env, b, &s1);
+    st = sl_destroy_session_assoc(env, b, &s1);
     expect("admitted", st == NFS4_OK, "DESTROY_SESSION: %u", st);
 
     /* The admitted COMPOUND still holds the destroyed session: a SEQUENCE on
@@ -802,7 +832,7 @@ check_dump(struct mbt_env *env)
            "idle session: rc %d state %s admitted %u", rc, state, admitted);
 
     sl_park(env, a, &s1, &parked_reply);
-    st = sl_destroy_session(env, b, &s1);
+    st = sl_destroy_session_assoc(env, b, &s1);
     expect("dump", st == NFS4_OK, "DESTROY_SESSION: %u", st);
     rc = chimera_nfs4_session_dump_lookup(env->server, s1.id, &state, &admitted);
     expect("dump", rc == 0 && strcmp(state, "RETIRING") == 0 && admitted >= 1,
@@ -853,7 +883,7 @@ check_refs(struct mbt_env *env)
      * rebind a to s2 while it is parked, then release it: the cleanup runs
      * from the last unadmit. */
     sl_park(env, a, &s1, &parked_reply);
-    st = sl_destroy_session(env, c, &s1);
+    st = sl_destroy_session_assoc(env, c, &s1);
     expect("refs", st == NFS4_OK, "DESTROY_SESSION(S1): %u", st);
 
     memset(&op, 0, sizeof(op));
@@ -903,7 +933,7 @@ check_cbcleanup(struct mbt_env *env)
     sl_create_session(env, b, clientid, &csa_seq, &s2);
 
     sl_park(env, a, &s1, &parked_reply);
-    st = sl_destroy_session(env, b, &s1);
+    st = sl_destroy_session_assoc(env, b, &s1);
     expect("cbcleanup", st == NFS4_OK, "DESTROY_SESSION(S1) from another "
            "connection: %u", st);
     sl_release(env);
@@ -943,7 +973,7 @@ check_cbshutdown(struct mbt_env *env)
     sl_create_session(env, b, clientid, &csa_seq, &s2);
 
     sl_park(env, a, &s1, &parked_reply);
-    st = sl_destroy_session(env, b, &s1);
+    st = sl_destroy_session_assoc(env, b, &s1);
     expect("cbshutdown", st == NFS4_OK, "DESTROY_SESSION(S1) from another "
            "connection: %u", st);
     /* Left parked: mbt_env_stop stops the server. */

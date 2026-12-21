@@ -27,6 +27,7 @@
 #include "nfs4_procs.h"
 #include "nfs_common.h"
 #include "nfs_internal.h"
+#include "nfs4_assoc_test_gate.h"
 #include "vfs/vfs_claim.h"
 
 /*
@@ -129,40 +130,125 @@ nfs4_cb_null_complete(
  * connection.
  */
 /*
- * Resolve the connection to send a callback on, right now.  For 4.0 this is the
- * server-owned outbound conn (NULLed by nfs4_cb_conn_lost() once it drops); for
- * 4.1 it is read live from the session, since the backchannel-carrying fore
- * conn is freed on disconnect and re-bound on reconnect and so must never be
- * cached.  Returns NULL if no usable connection currently exists.  Called only
- * on the channel's owner thread.
+ * Where a callback on chan goes, right now.  A 4.0 channel owns its connection,
+ * opened on chan->owner_thread.  A 4.1 channel rides its session's back
+ * channel: until callbacks are tracked per session that is the session's
+ * most recently bound BACK or BOTH association, falling back to the next most
+ * recent when it closes (nfs4_session_assoc_select_back).  Evpl sends are not
+ * cross-thread safe, so a callback is sent from the thread that owns the
+ * connection, and work raised elsewhere is queued to that thread.
+ */
+struct chimera_server_nfs_thread *
+nfs4_cb_chan_send_thread(struct nfs4_cb_client *chan)
+{
+    struct nfs4_assoc_sel sel;
+
+    if (!chan->owns_conn && chan->session &&
+        nfs4_session_assoc_select_back(chan->session, &sel)) {
+        return sel.nfs_thread;
+    }
+    /* 4.0, or no back channel now: the channel's own thread, where the send
+     * finds no connection and the caller treats the path as down. */
+    return chan->owner_thread;
+} /* nfs4_cb_chan_send_thread */
+
+#ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS
+static bool
+nfs4_cb_test_selected(
+    struct nfs4_session   *session,
+    struct evpl_rpc2_conn *conn)
+{
+    struct nfs4_assoc_sel sel;
+
+    return nfs4_session_assoc_select_back(session, &sel) && sel.conn == conn;
+} /* nfs4_cb_test_selected */
+
+static void
+nfs4_cb_test_route(
+    int                    point,
+    struct nfs4_session   *session,
+    struct evpl_rpc2_conn *conn,
+    bool                   cross_thread)
+{
+    chimera_nfs4_assoc_test_route_fn route = atomic_load_explicit(
+        &chimera_nfs4_assoc_test_gate.route, memory_order_acquire);
+
+    if (route) {
+        route(point, session, conn, cross_thread, nfs4_cb_test_selected);
+    }
+} /* nfs4_cb_test_route */
+#endif /* ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS */
+
+/*
+ * The connection to send a callback on from `thread`, or NULL.  With NULL,
+ * *elsewhere is the thread that owns the connection to use when that is
+ * another thread (the caller hands the work there), or NULL when there is no
+ * usable connection.
+ *
+ * 4.1: the selection is made under the
+ * session's lock, but the connection can close, or retirement queue its
+ * association for removal, as soon as the lock is released.  Only on the
+ * thread that owns the connection is it safe to use: there it cannot be freed
+ * while this runs, because its disconnect walk runs on this thread.  So the
+ * selection is used only when it names this thread, and only after
+ * nfs4_assoc_still_selected has confirmed, from the connection's own list,
+ * that it is still the association selected (revalidation on the connection's
+ * own thread).  If not, select again: a newer
+ * back channel may be on another thread, or none may be left.
  */
 static struct evpl_rpc2_conn *
-nfs4_cb_chan_conn(struct nfs4_cb_client *chan)
+nfs4_cb_route(
+    struct chimera_server_nfs_thread  *thread,
+    struct nfs4_cb_client             *chan,
+    struct chimera_server_nfs_thread **elsewhere)
 {
+    struct nfs4_assoc_sel    sel;
+    struct nfs4_conn_assocs *ca;
+    int                      tries;
+
+    *elsewhere = NULL;
+
     if (chan->owns_conn) {
+        if (chan->owner_thread != thread) {
+            *elsewhere = chan->owner_thread;
+            return NULL;
+        }
         return chan->conn;
     }
-    return chan->session ? chan->session->nfs4_session_backchannel_conn : NULL;
-} /* nfs4_cb_chan_conn */
 
-/* The thread a callback on chan is sent from: the one whose evpl owns the
- * connection it rides, since evpl sends are not cross-thread safe.  A 4.0
- * channel owns its connection, opened on chan->owner_thread.  A 4.1 one rides
- * the session's backchannel connection, owned by
- * nfs4_session_backchannel_owner, which CREATE_SESSION and BIND_CONN_TO_SESSION
- * repoint with the connection; chan->owner_thread is fixed when the channel
- * opens and drifts from it.  nfs4_cb_recall_holder bounces CB_LAYOUTRECALL to
- * the same thread. */
-static struct chimera_server_nfs_thread *
-nfs4_cb_send_thread(struct nfs4_cb_client *chan)
-{
-    struct chimera_server_nfs_thread *owner = NULL;
-
-    if (!chan->owns_conn && chan->session) {
-        owner = chan->session->nfs4_session_backchannel_owner;
+    if (!chan->session) {
+        return NULL;
     }
-    return owner ? owner : chan->owner_thread;
-} /* nfs4_cb_send_thread */
+
+    /* Each retry follows a bind, close or retirement that raced this one;
+     * a few are plenty, and giving up only means "no path" for this send. */
+    for (tries = 0; tries < 4; tries++) {
+        if (!nfs4_session_assoc_select_back(chan->session, &sel)) {
+            return NULL;
+        }
+#ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS
+        nfs4_cb_test_route(NFS4_ASSOC_TEST_SELECTED, chan->session, sel.conn,
+                           sel.owner != thread->rpc2_thread);
+#endif /* ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS */
+        if (sel.owner != thread->rpc2_thread) {
+            *elsewhere = sel.nfs_thread;
+            return NULL;
+        }
+        ca = nfs4_conn_assocs_get(thread, sel.conn);
+        if (ca && nfs4_assoc_still_selected(thread, sel.conn, ca,
+                                            chan->session, sel.back_stamp)) {
+            return sel.conn;
+        }
+    }
+    /* Each try lost to a bind, close or retirement in between: the session's
+     * back channels are churning.  The caller treats it as no path, as for a
+     * session with none; logged so a recall dropped this way can be told from
+     * one that never had a path. */
+    chimera_nfs_debug("NFS4 callback: session %p: back channel selection "
+                      "changed under each of %d tries; no path for this send",
+                      (void *) chan->session, tries);
+    return NULL;
+} /* nfs4_cb_route */
 
 /* ---------------------------------------------------------------------- */
 /* Callback-channel lifetime (refcount)                                   */
@@ -313,12 +399,13 @@ nfs4_cb_channel_open(
          * channel and invalidate it if the conn drops (see nfs4_cb_conn_lost). */
         evpl_rpc2_conn_set_private_data(chan->conn, chan);
     } else {
-        /* 4.1+: the backchannel rides the session's fore conn.  Hold a ref on
-         * the session and re-read the live conn at send time rather than
-         * caching it, since the fore conn is freed on disconnect. */
+        /* 4.1+: the backchannel rides one of the session's connections.  Hold
+         * a ref on the session and select the connection at send time rather
+         * than caching it, since connections close and are bound at any
+         * time. */
         struct nfs4_session *session = req ? req->session : NULL;
 
-        if (!session || !session->nfs4_session_backchannel_conn) {
+        if (!session || !nfs4_session_has_back_locked(session)) {
             atomic_store_explicit(&cb->cb_state, NFS4_CB_DOWN,
                                   memory_order_release);
             free(chan);
@@ -354,9 +441,10 @@ nfs4_cb_channel_open(
     ctx         = calloc(1, sizeof(*ctx));
     ctx->client = client;
 
+    /* 4.0 only (4.1 returned above): the connection just opened here. */
     chan->cb_prog.send_call_CB_NULL(&chan->cb_prog.rpc2,
                                     thread->evpl,
-                                    nfs4_cb_chan_conn(chan),
+                                    chan->conn,
                                     NULL,
                                     0, 0, NULL, 0, 0,
                                     nfs4_cb_null_complete,
@@ -429,18 +517,43 @@ nfs4_cb_backchannel_lost(struct nfs4_session *session)
         return;
     }
 
-    /* This runs on the disconnecting connection's thread, which need not own
-     * the channel: a rebind on another thread can tear the channel down and
-     * its owner free it at any moment, so the channel itself is never touched
-     * here, only the session it rides as published on the path.  A rebind
-     * racing this can still cost a spurious or a missed DOWN, which the next
-     * rebind or recall corrects. */
+    /* This runs on the disconnecting connection's thread or the retiring
+     * thread, neither of which need own the channel: a rebind on another
+     * thread can tear the channel down and its owner free it at any moment,
+     * so the channel itself is never touched here, only the session it rides
+     * as published on the path.  A rebind to another session racing this can
+     * still cost a spurious or a missed DOWN, which the next rebind or recall
+     * corrects. */
     if (atomic_load_explicit(&u->cb_path.cb_session,
                              memory_order_acquire) != (uintptr_t) session) {
         return;
     }
+
+    /*
+     * The path is down when the session has no back channel left, read from
+     * the registry rather than assumed from the caller: a back channel can be
+     * bound on another thread at any time, and the channel selects its
+     * connection per send, so with one present it still works.  Both checks
+     * decide under the session's lock (nfs4_session_has_back_locked), not from
+     * the lock-free count SEQUENCE reads, so they order against the bind.
+     */
+    if (nfs4_session_has_back_locked(session)) {
+        return;
+    }
     atomic_store_explicit(&u->cb_path.cb_state, NFS4_CB_DOWN,
                           memory_order_release);
+
+    /* A back channel bound between the check and the store finds the path
+     * already re-armed by its own rebind, which the store has just undone:
+     * undo the store instead of latching a path that works. */
+    if (nfs4_session_has_back_locked(session)) {
+        uint8_t expected = NFS4_CB_DOWN;
+
+        atomic_compare_exchange_strong_explicit(
+            &u->cb_path.cb_state, &expected, NFS4_CB_UP,
+            memory_order_acq_rel, memory_order_acquire);
+        return;
+    }
     chimera_nfs_info("NFS4 callback: client 0x%016llx lost its backchannel "
                      "connection; callback path down until it binds another",
                      (unsigned long long) u->client_id);
@@ -536,6 +649,9 @@ struct nfs4_cb_recall_ctx {
 
 static void nfs4_cb_recall_enqueue(
     struct nfs_delegation *deleg);
+static void nfs4_cb_recall_enqueue_to(
+    struct nfs_delegation            *deleg,
+    struct chimera_server_nfs_thread *owner);
 
 /* Backchannel CB_RECALL retransmit (BADSESSION race).  A client that has just
  * CREATE_SESSION'd a new session may not have finished registering its
@@ -660,34 +776,28 @@ nfs4_cb_recall_send(
     struct chimera_server_nfs_thread *thread,
     struct nfs_delegation            *deleg)
 {
-    struct nfs4_cb_client     *chan = deleg->client->cb_path.cb_client;
-    struct evpl_rpc2_conn     *conn = chan ? nfs4_cb_chan_conn(chan) : NULL;
-    struct nfs4_cb_recall_ctx *ctx;
-    struct CB_COMPOUND4args    args;
-    struct nfs_cb_argop4       ops[2];
-    struct stateid4            sid;
-    int                        nops = 0;
-    uint8_t                    fhwire[CHIMERA_NFS_FH_MAX];
-    int                        fhwire_len;
+    struct nfs4_cb_client            *chan      = deleg->client->cb_path.cb_client;
+    struct chimera_server_nfs_thread *elsewhere = NULL;
+    struct evpl_rpc2_conn            *conn      =
+        chan ? nfs4_cb_route(thread, chan, &elsewhere) : NULL;
+    struct nfs4_cb_recall_ctx        *ctx;
+    struct CB_COMPOUND4args           args;
+    struct nfs_cb_argop4              ops[2];
+    struct stateid4                   sid;
+    int                               nops = 0;
+    uint8_t                           fhwire[CHIMERA_NFS_FH_MAX];
+    int                               fhwire_len;
 
-    if (chan && nfs4_cb_send_thread(chan) != thread) {
-        /* The connection this recall rides belongs to another thread: a
-         * rebind (BIND_CONN_TO_SESSION, CREATE_SESSION or BACKCHANNEL_CTL)
-         * moved the backchannel or rebuilt the channel after the recall was
-         * queued here.  Hand it to that thread rather than send it from here.
-         * The enqueue takes its own reference; drop the one this queue held. */
-        nfs4_cb_recall_enqueue(deleg);
+    if (elsewhere) {
+        /* The connection this recall rides belongs to another thread: a bind
+         * (BIND_CONN_TO_SESSION, CREATE_SESSION), the close of the newest back
+         * channel, or a channel rebuild moved it after the recall was queued
+         * here.  Hand it to that thread rather than send it from here.  The
+         * enqueue takes its own reference; drop the one this queue held. */
+        nfs4_cb_recall_enqueue_to(deleg, elsewhere);
         nfs_state_table_release(&thread->shared->nfs4_state_table, deleg,
                                 NFS4_SLOT_TYPE_DELEG, thread->vfs_thread);
         return;
-    }
-
-    if (conn && conn->thread != thread->rpc2_thread) {
-        /* A rebind is repointing the backchannel right now: the session
-         * already names the new connection but not yet the thread that owns
-         * it.  Do not send on it from here; the rebind re-drives every
-         * outstanding recall over the new channel once it is built. */
-        conn = NULL;
     }
 
     if (!conn) {
@@ -827,20 +937,21 @@ nfs4_cb_layoutrecall_complete(
 
 bool
 nfs4_cb_layoutrecall(
-    struct chimera_server_nfs_thread *thread,
-    struct nfs_client                *client,
-    const uint8_t                    *fh,
-    uint32_t                          fh_len,
-    uint16_t                          export_id,
-    uint32_t                          layout_type,
-    const struct stateid4            *layout_stateid,
-    void (                           *done )(
+    struct chimera_server_nfs_thread  *thread,
+    struct nfs_client                 *client,
+    const uint8_t                     *fh,
+    uint32_t                           fh_len,
+    uint16_t                           export_id,
+    uint32_t                           layout_type,
+    const struct stateid4             *layout_stateid,
+    void (                            *done )(
         int   cb_status,
         void *arg),
-    void                             *arg)
+    void                              *arg,
+    struct chimera_server_nfs_thread **elsewhere)
 {
     struct nfs4_cb_client           *chan = client->cb_path.cb_client;
-    struct evpl_rpc2_conn           *conn = chan ? nfs4_cb_chan_conn(chan) : NULL;
+    struct evpl_rpc2_conn           *conn;
     struct nfs4_cb_layoutrecall_ctx *ctx;
     struct CB_COMPOUND4args          args;
     struct nfs_cb_argop4             ops[2];
@@ -848,15 +959,13 @@ nfs4_cb_layoutrecall(
     uint8_t                          fhwire[CHIMERA_NFS_FH_MAX];
     int                              fhwire_len;
 
-    if (conn && conn->thread != thread->rpc2_thread) {
-        /* A rebind is repointing the backchannel right now: the session
-         * already names the new connection but not yet the thread that owns
-         * it (the owner is written after the connection).  libevpl allows a
-         * send only from the connection's owner thread, so treat this as no
-         * usable connection; the holder waits for the recall deadline. */
-        conn = NULL;
-    }
+    *elsewhere = NULL;
+    conn       = chan ? nfs4_cb_route(thread, chan, elsewhere) : NULL;
 
+    /* No connection on this thread: none at all, or (*elsewhere) the back
+     * channel moved to another thread since nfs4_cb_recall_holder routed the
+     * recall here.  libevpl allows a send only from the connection's owner
+     * thread, so the caller hands it to that thread. */
     if (!conn) {
         return false;
     }
@@ -1091,8 +1200,8 @@ nfs4_cb_getattr_complete(
     free(w);
 } /* nfs4_cb_getattr_complete */
 
-/* Queue a CB_GETATTR request on `holder`'s thread.  Both callers pass
- * nfs4_cb_send_thread(chan), which can lag the connection during a repoint, so
+/* Queue a CB_GETATTR request on `holder`'s thread.  Callers pass the thread a
+ * selection named, which can be out of date by the time it runs, so
  * nfs4_cb_getattr_send re-queues to the current send thread if it changed.
  * The doorbell drain on `holder`'s thread calls nfs4_cb_getattr_send. */
 static void
@@ -1109,39 +1218,32 @@ nfs4_cb_getattr_enqueue(
 } /* nfs4_cb_getattr_enqueue */
 
 /* Runs on the thread the work was queued to: send CB_COMPOUND{[CB_SEQUENCE,]
- * CB_GETATTR} to the holder.  If nfs4_cb_send_thread(chan) has changed since
+ * CB_GETATTR} to the holder.  If the back channel's thread has changed since
  * it was queued, re-queue it to that thread instead. */
 static void
 nfs4_cb_getattr_send(
     struct chimera_server_nfs_thread *thread,
     struct nfs4_cb_getattr           *w)
 {
-    struct nfs_delegation  *deleg = w->deleg;
-    struct nfs4_cb_client  *chan  = deleg->client->cb_path.cb_client;
-    struct evpl_rpc2_conn  *conn  = chan ? nfs4_cb_chan_conn(chan) : NULL;
-    struct CB_COMPOUND4args args;
-    struct nfs_cb_argop4    ops[2];
-    uint32_t                attr_req = (1u << FATTR4_CHANGE) | (1u << FATTR4_SIZE);
-    int                     nops     = 0;
-    uint8_t                 fhwire[CHIMERA_NFS_FH_MAX];
-    int                     fhwire_len;
+    struct nfs_delegation            *deleg     = w->deleg;
+    struct nfs4_cb_client            *chan      = deleg->client->cb_path.cb_client;
+    struct chimera_server_nfs_thread *elsewhere = NULL;
+    struct evpl_rpc2_conn            *conn      =
+        chan ? nfs4_cb_route(thread, chan, &elsewhere) : NULL;
+    struct CB_COMPOUND4args           args;
+    struct nfs_cb_argop4              ops[2];
+    uint32_t                          attr_req = (1u << FATTR4_CHANGE) | (1u << FATTR4_SIZE);
+    int                               nops     = 0;
+    uint8_t                           fhwire[CHIMERA_NFS_FH_MAX];
+    int                               fhwire_len;
 
-    if (chan && nfs4_cb_send_thread(chan) != thread) {
-        /* The connection this query rides belongs to another thread: a
-         * rebind (BIND_CONN_TO_SESSION, CREATE_SESSION or BACKCHANNEL_CTL)
-         * moved the backchannel or rebuilt the channel after the request was
-         * queued here.  Hand it to that thread rather than send it from here,
-         * as nfs4_cb_recall_send does. */
-        nfs4_cb_getattr_enqueue(nfs4_cb_send_thread(chan), w);
+    if (elsewhere) {
+        /* The connection this query rides belongs to another thread: a bind,
+         * the close of the newest back channel, or a channel rebuild moved it
+         * after the request was queued here.  Hand it to that thread rather
+         * than send it from here, as nfs4_cb_recall_send does. */
+        nfs4_cb_getattr_enqueue(elsewhere, w);
         return;
-    }
-
-    if (conn && conn->thread != thread->rpc2_thread) {
-        /* A rebind is repointing the backchannel right now: the session
-         * already names the new connection but not yet the thread that owns
-         * it.  Do not send on it from here; treat it as no connection, and
-         * the requester falls back to the server's attributes. */
-        conn = NULL;
     }
 
     if (!conn) {
@@ -1295,7 +1397,7 @@ nfs4_cb_getattr(
         return;
     }
 
-    holder = nfs4_cb_send_thread(chan);
+    holder = nfs4_cb_chan_send_thread(chan);
 
     w                   = calloc(1, sizeof(*w));
     w->phase            = NFS4_CB_GETATTR_REQUEST;
@@ -1306,84 +1408,6 @@ nfs4_cb_getattr(
 
     nfs4_cb_getattr_enqueue(holder, w);
 } /* nfs4_cb_getattr */
-
-/* ---------------------------------------------------------------------- */
-/* Retired-session callback cleanup                                       */
-/* ---------------------------------------------------------------------- */
-
-/* Clears the borrowed backchannel pointer and, if the client's callback path
- * rode this session, marks it down, so an outstanding recall fails over to
- * another session or is revoked at its timeout.  Other per-session callback
- * state is not handled here.
- *
- * Runs on the thread that owns the backchannel connection, the only thread that
- * writes the session's backchannel fields once it is retired (a retired session
- * is no longer found by BIND_CONN_TO_SESSION or CREATE_SESSION, and
- * nfs4_session_unbind_conn runs on the same thread), so no further lock is
- * needed.  It also runs in-line on the caller once the owner has unlisted
- * itself (nfs4_cb_session_retired).  If the connection has already gone, the
- * pointer is normally cleared and the path reported down, and there is nothing
- * left to do. */
-static void
-nfs4_cb_session_cleanup_run(struct nfs4_session *session)
-{
-    if (session->nfs4_session_backchannel_conn) {
-        session->nfs4_session_backchannel_conn = NULL;
-        nfs4_cb_backchannel_lost(session);
-    }
-} /* nfs4_cb_session_cleanup_run */
-
-/* Queue the cleanup for a reclaimed session on its backchannel owner thread.
- *
- * The owner thread is read from the session (set when the backchannel was
- * bound, by that thread), so it may be a thread that is shutting down.  A
- * thread frees itself at server shutdown, so a bare pointer must not be
- * dereferenced from another thread: the producer takes shared->cb_threads_lock
- * and uses the owner only if it is still listed there.  A thread unlists itself
- * under the same lock before it drains its queue and is freed, so after that no
- * task can be added (no leak), and a thread still listed cannot be freed while
- * the lock is held (no use-after-free).  Nothing here waits on the owner.
- *
- * Owner gone: the owner unlists only after its connections are disconnected,
- * so nothing sends on the backchannel any more and the cleanup runs in-line on
- * the caller without a hand-off.
- * Lock order: cb_threads_lock, then the owner's cb_recall_lock; no caller
- * holds the client table lock. */
-void
-nfs4_cb_session_retired(
-    struct chimera_server_nfs_thread *thread,
-    struct nfs4_session              *session)
-{
-    struct chimera_server_nfs_shared *shared = thread->shared;
-    struct chimera_server_nfs_thread *owner  =
-        session->nfs4_session_backchannel_owner;
-    struct chimera_server_nfs_thread *t;
-    bool                              queued = false;
-
-    if (!owner) {
-        /* Never had a backchannel: nothing to clean up. */
-        return;
-    }
-
-    evpl_mutex_lock(&shared->cb_threads_lock);
-    for (t = shared->cb_threads; t; t = t->cb_threads_next) {
-        if (t == owner) {
-            nfs4_session_get_for(session, NFS4_REF_CB_QUEUE);
-            evpl_mutex_lock(&owner->cb_recall_lock);
-            session->nfs4_session_cb_cleanup_next = owner->cb_session_queue;
-            owner->cb_session_queue               = session;
-            evpl_mutex_unlock(&owner->cb_recall_lock);
-            evpl_ring_doorbell(&owner->cb_doorbell);
-            queued = true;
-            break;
-        }
-    }
-    evpl_mutex_unlock(&shared->cb_threads_lock);
-
-    if (!queued) {
-        nfs4_cb_session_cleanup_run(session);
-    }
-} /* nfs4_cb_session_retired */
 
 /* Free a list of callback channels whose last reference was dropped off the
  * owner thread (chained through teardown_next).  Runs on the owner thread. */
@@ -1413,7 +1437,6 @@ nfs4_cb_doorbell_drain(
     struct nfs_layout_state          *lrq;
     struct nfs4_cb_getattr           *gq;
     struct nfs4_cb_client            *tq;
-    struct nfs4_session              *sq;
 
     (void) evpl;
 
@@ -1426,8 +1449,6 @@ nfs4_cb_doorbell_drain(
     thread->cb_getattr_queue      = NULL;
     tq                            = thread->cb_teardown_queue;
     thread->cb_teardown_queue     = NULL;
-    sq                            = thread->cb_session_queue;
-    thread->cb_session_queue      = NULL;
     evpl_mutex_unlock(&thread->cb_recall_lock);
 
     while (queue) {
@@ -1477,13 +1498,9 @@ nfs4_cb_doorbell_drain(
      * owner) thread.  Done last so any send above sees a consistent state. */
     nfs4_cb_teardown_list_free(tq, false);
 
-    while (sq) {
-        struct nfs4_session *s = sq;
-        sq                              = s->nfs4_session_cb_cleanup_next;
-        s->nfs4_session_cb_cleanup_next = NULL;
-        nfs4_cb_session_cleanup_run(s);
-        nfs4_session_put_for(s, NFS4_REF_CB_QUEUE);
-    }
+    /* Associations of this thread's connections whose session retired: take
+     * them off their connections' lists (nfs4_session_assoc_detach_all). */
+    (void) nfs4_assoc_drain_queue(thread);
 } /* nfs4_cb_doorbell_drain */
 
 /* Claim break callback, wired onto every delegation's cache claim.
@@ -1520,8 +1537,30 @@ nfs4_cb_recall_enqueue(struct nfs_delegation *deleg)
         return;
     }
 
-    owner = nfs4_cb_send_thread(chan);
+    owner = nfs4_cb_chan_send_thread(chan);
+#ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS
+    if (atomic_load_explicit(&chimera_nfs4_assoc_test_gate.route,
+                             memory_order_acquire) &&
+        !chan->owns_conn && chan->session) {
+        struct nfs4_assoc_sel sel;
 
+        if (nfs4_session_assoc_select_back(chan->session, &sel) &&
+            sel.nfs_thread == owner) {
+            nfs4_cb_test_route(NFS4_ASSOC_TEST_ENQUEUED, chan->session,
+                               sel.conn, false);
+        }
+    }
+#endif /* ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS */
+    nfs4_cb_recall_enqueue_to(deleg, owner);
+} /* nfs4_cb_recall_enqueue */
+
+/* nfs4_cb_recall_enqueue to a given thread: the one a selection made on the
+ * caller's thread named, so the hand-off does not select again. */
+static void
+nfs4_cb_recall_enqueue_to(
+    struct nfs_delegation            *deleg,
+    struct chimera_server_nfs_thread *owner)
+{
     atomic_fetch_add_explicit(&deleg->refcount, 1, memory_order_acq_rel);
 
     evpl_mutex_lock(&owner->cb_recall_lock);
@@ -1530,7 +1569,7 @@ nfs4_cb_recall_enqueue(struct nfs_delegation *deleg)
     evpl_mutex_unlock(&owner->cb_recall_lock);
 
     evpl_ring_doorbell(&owner->cb_doorbell);
-} /* nfs4_cb_recall_enqueue */
+} /* nfs4_cb_recall_enqueue_to */
 
 void
 nfs4_cb_recall(struct nfs_delegation *deleg)
@@ -1608,8 +1647,8 @@ nfs4_cb_resend_recalls_on_rebind(
     }
     evpl_mutex_unlock(&client->lock);
 
-    /* The stale callback channel still references the destroyed session (whose
-     * backchannel_conn is now NULL), so it cannot carry a recall.  Tear it down
+    /* The stale callback channel still references the destroyed session (which
+     * has no back channel left), so it cannot carry a recall.  Tear it down
      * and rebuild against the new session: nfs4_client_set_cb_path already reset
      * the path to NFS4_CB_UNINIT, so ensure_probe binds the new backchannel and
      * (4.1) marks it UP without a CB_NULL round trip.  Done outside client->lock
@@ -1731,7 +1770,7 @@ nfs4_cb_thread_init(struct chimera_server_nfs_thread *thread)
     thread->cb_recall_queue   = NULL;
     thread->cb_getattr_queue  = NULL;
     thread->cb_teardown_queue = NULL;
-    thread->cb_session_queue  = NULL;
+    thread->cb_assoc_queue    = NULL;
     evpl_add_doorbell(thread->evpl, &thread->cb_doorbell, nfs4_cb_doorbell_drain);
     thread->cb_doorbell_armed = 1;
 
@@ -1745,14 +1784,14 @@ void
 nfs4_cb_thread_destroy(struct chimera_server_nfs_thread *thread)
 {
     struct chimera_server_nfs_thread **pp;
-    struct nfs4_session               *sq;
     struct nfs4_cb_client             *tq;
+    struct nfs4_assoc                 *aq;
 
-    /* Unlist first: from here no producer can add to cb_session_queue (they add
-     * only while holding this lock and finding the thread listed), so the drain
-     * below is final and loses nothing.  Called after the thread's connections
-     * are gone, so a producer that finds the thread unlisted and runs the
-     * cleanup in-line cannot race the owner's disconnect handling. */
+    /* Unlist first: from here no producer can add to cb_assoc_queue (they add
+     * only while holding this lock and finding the thread listed).  Called
+     * after the thread's connections are gone, and an association is queued
+     * only while it is on its connection's list, so none can be queued any
+     * more. */
     evpl_mutex_lock(&thread->shared->cb_threads_lock);
     for (pp = &thread->shared->cb_threads; *pp; pp = &(*pp)->cb_threads_next) {
         if (*pp == thread) {
@@ -1763,23 +1802,18 @@ nfs4_cb_thread_destroy(struct chimera_server_nfs_thread *thread)
     thread->cb_threads_next = NULL;
     evpl_mutex_unlock(&thread->shared->cb_threads_lock);
 
-    /* Tasks queued but never run: the owner is going away and so are its
-     * connections (the disconnect notify clears backchannel_conn as each one
-     * closes), so there is no cleanup left to do; release the references the
-     * queues held.  Without this the sessions would never be freed. */
+    /* Queued association removals: each connection's disconnect walk took
+     * its own off the queue, so a leftover is a removal for a connection that
+     * went without its walk, whose association nothing could free. */
     evpl_mutex_lock(&thread->cb_recall_lock);
-    sq                        = thread->cb_session_queue;
-    thread->cb_session_queue  = NULL;
+    aq                        = thread->cb_assoc_queue;
     tq                        = thread->cb_teardown_queue;
     thread->cb_teardown_queue = NULL;
     evpl_mutex_unlock(&thread->cb_recall_lock);
 
-    while (sq) {
-        struct nfs4_session *s = sq;
-        sq                              = s->nfs4_session_cb_cleanup_next;
-        s->nfs4_session_cb_cleanup_next = NULL;
-        nfs4_session_put_for(s, NFS4_REF_CB_QUEUE);
-    }
+    chimera_nfs_abort_if(aq != NULL, "nfs4_cb_thread_destroy: association %p "
+                         "still queued for removal on thread %p", (void *) aq,
+                         (void *) thread);
 
     /* Channels whose free was handed to this thread and not yet run: free them
      * here, which drops the session reference a 4.1 channel holds.  The

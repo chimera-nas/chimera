@@ -59,13 +59,26 @@ nfs4_sequence_fill_resok(
      * BIND_CONN_TO_SESSION on a fresh connection).  4.0 signals the same
      * condition with NFS4ERR_CB_PATH_DOWN from RENEW (nfs4_proc_renew.c); 4.1
      * has no RENEW, so without this bit a client whose backchannel died was
-     * never told, and delegation recall stayed broken silently.  cb_state
-     * returns to UNINIT when the backchannel is rebound, which clears the bit
-     * on the next SEQUENCE. */
+     * never told, and delegation recall stayed broken silently.  It is the
+     * client's callback path: set while the stored state is down (a lost
+     * backchannel, or a recall that failed on the connection); cb_state
+     * returns to UNINIT when the backchannel is rebound, which clears it. */
     if (session->client_unified &&
         atomic_load_explicit(&session->client_unified->cb_path.cb_state,
                              memory_order_acquire) == NFS4_CB_DOWN) {
         res->sr_resok4.sr_status_flags |= SEQ4_STATUS_CB_PATH_DOWN;
+    }
+
+    /* SEQ4_STATUS_CB_PATH_DOWN_SESSION is this session's own back channel: down
+     * while it has no BACK or BOTH association, read from the registry's count
+     * rather than latched, so it clears as soon as one is bound.  RFC 8881
+     * Section 2.10.3.1 has the server report a back channel that is down, and
+     * Section 18.46.3 defines the bit; a session that never asked for a back
+     * channel (no CONN_BACK_CHAN at CREATE_SESSION, no BACK bind) has none to
+     * lose, so it is not told, and a client that wants none does not see the
+     * bit on every SEQUENCE. */
+    if (nfs4_session_back_ever(session) && !nfs4_session_has_back(session)) {
+        res->sr_resok4.sr_status_flags |= SEQ4_STATUS_CB_PATH_DOWN_SESSION;
     }
 } /* nfs4_sequence_fill_resok */
 
@@ -76,11 +89,14 @@ chimera_nfs4_sequence(
     struct nfs_argop4                *argop,
     struct nfs_resop4                *resop)
 {
-    struct SEQUENCE4args *args = &argop->opsequence;
-    struct SEQUENCE4res  *res  = &resop->opsequence;
-    struct nfs4_session  *session;
-    bool                  is_replay = false;
-    nfsstat4              status;
+    struct SEQUENCE4args       *args = &argop->opsequence;
+    struct SEQUENCE4res        *res  = &resop->opsequence;
+    struct nfs4_session        *session;
+    bool                        is_replay = false;
+    nfsstat4                    status;
+    struct nfs4_conn_assocs    *ca;
+    struct nfs4_assoc          *known;
+    enum nfs4_assoc_bind_result bind_rc = NFS4_ASSOC_BIND_OK;
 
     session = nfs4_session_lookup(
         &thread->shared->nfs4_shared_clients,
@@ -118,7 +134,10 @@ chimera_nfs4_sequence(
      * BIND_CONN_TO_SESSION (Section 18.35.3), which chimera always puts there
      * under SP4_MACH_CRED.  Binding the connection here instead would let any
      * principal that knows a session id attach a connection to it. */
-    if (!nfs4_session_conn_associated(req->conn, session) &&
+    ca    = nfs4_conn_assocs_get(thread, req->conn);
+    known = ca ? nfs4_assoc_find(ca, session) : NULL;
+
+    if (!known &&
         nfs4_session_mach_cred_enforced(&thread->shared->nfs4_shared_clients,
                                         session)) {
         nfs4_session_put_for(session, NFS4_REF_CALLER);
@@ -139,12 +158,34 @@ chimera_nfs4_sequence(
         return;
     }
 
-    /* Bind this session to the conn (idempotent if already bound) and drop
-     * the +1 ref returned by nfs4_session_lookup -- the request now holds its
-     * own ref, which keeps the session alive for the rest of this compound. */
-    nfs4_session_bind_conn(thread, req->conn, session);
+    /* Without SP4_MACH_CRED a SEQUENCE associates its connection with the
+     * session for the fore channel (RFC 8881 Section 2.10.3.1) when it is not
+     * yet.  Under SP4_MACH_CRED a connection reaching here is already
+     * associated (refused above), so only a back-channel-only association
+     * gains the fore channel, as a SEQUENCE on it implies (RFC 8881 Section
+     * 2.10.3.1).  The session becomes the connection's current one, as a
+     * compound without SEQUENCE starts on it.
+     *
+     * Drop the +1 ref returned by nfs4_session_lookup -- the request now holds
+     * its own ref, which keeps the session alive for the rest of this
+     * compound. */
+    if (known && (known->dir & NFS4_ASSOC_FORE)) {
+        ca->cur = known;
+    } else {
+        bind_rc = nfs4_conn_bind(thread, req->conn, session, NFS4_ASSOC_FORE);
+    }
     nfs4_request_set_session(req, session);
     nfs4_session_put_for(session, NFS4_REF_CALLER);
+
+    /* The session retired, or the connection began closing, since the checks
+     * above.  Nothing was linked; the request is already admitted and
+     * completing it releases that. */
+    if (bind_rc != NFS4_ASSOC_BIND_OK) {
+        status         = nfs4_assoc_bind_status(bind_rc);
+        res->sr_status = status;
+        chimera_nfs4_compound_complete(req, status);
+        return;
+    }
 
     /*
      * The COMPOUND-shape limits are checked before the slot is touched.

@@ -914,9 +914,8 @@ test_retiring_stuck_check(void)
 } /* test_retiring_stuck_check */
 
 /* A thread that stops with callback work still queued for it (a channel whose
- * free was handed to it, a retired session's callback cleanup) and whose
- * doorbell never ran: nfs4_cb_thread_destroy frees the channel and drops the
- * session reference each queue held. */
+ * free was handed to it) and whose doorbell never ran: nfs4_cb_thread_destroy
+ * frees the channel and drops the session reference it held. */
 static void
 test_cb_thread_destroy_drains(void)
 {
@@ -948,12 +947,7 @@ test_cb_thread_destroy_drains(void)
     chan->cb_path  = &path;
     nfs4_cb_path_teardown(&path, false);
     CHECK(thread->cb_teardown_queue == chan);
-
-    /* The session's callback cleanup, queued on the backchannel owner. */
-    session->nfs4_session_backchannel_owner = thread;
-    nfs4_cb_session_retired(thread, session);
-    CHECK(thread->cb_session_queue == session);
-    CHECK(atomic_load(&session->refcount) == base + 2);
+    CHECK(atomic_load(&session->refcount) == base + 1);
 
     /* No evpl_continue: the doorbell never runs, only the destroy drains. */
     nfs4_cb_thread_destroy(thread);
@@ -964,7 +958,6 @@ test_cb_thread_destroy_drains(void)
     evpl_mutex_destroy(&shared->cb_threads_lock);
     free(thread);
     free(shared);
-    session->nfs4_session_backchannel_owner = NULL;
     destroy_session_table(&table, session);
 } /* test_cb_thread_destroy_drains */
 

@@ -1094,21 +1094,21 @@ chimera_nfs4_compound(
     nfs4_dump_compound(req, args);
     nfs4_trace_compound(req, args);
 
-    /* The conn caches its bound nfs4_session in private_data.  The conn
-     * holds a refcount on it (set up by nfs4_session_bind_conn), which keeps
-     * it valid while we take the request's own reference below.  However the
-     * session may already have been destroyed by a prior DESTROY_SESSION
-     * compound -- in that case treat the cache as empty so that the
+    /* A compound starts out on the session its connection last bound (the
+     * connection's current association); the association holds a refcount on
+     * it, which keeps it valid while we take the request's own reference
+     * below.  This is not an association test: those use nfs4_assoc_find.
+     * However the session may already have been destroyed by a prior
+     * DESTROY_SESSION compound -- in that case treat it as empty so that the
      * lookup-by-id paths produce the appropriate BADSESSION/BAD_STATEID
      * errors. */
     {
         struct nfs4_session *cached;
 
         nfs4_session_assert_conn_thread(thread, conn, "compound start");
-        cached = evpl_rpc2_conn_get_private_data(conn);
+        cached = nfs4_conn_current_session(thread, conn);
 
-        nfs4_request_set_session(req,
-                                 nfs4_session_is_live(cached) ? cached : NULL);
+        nfs4_request_set_session(req, cached);
 
         /* A v4.0 compound runs on its implicit session and has no SEQUENCE,
          * so it is admitted here, once, at compound start.  A refusal (the

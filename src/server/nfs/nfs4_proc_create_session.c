@@ -33,6 +33,7 @@ chimera_nfs4_create_session(
     struct CREATE_SESSION4args       *args   = &argop->opcreate_session;
     struct CREATE_SESSION4res        *res    = &resop->opcreate_session;
     struct nfs4_session              *session;
+    bool                              bind_ok;
     struct nfs4_client_principal      principal;
     struct nfs4_cs_classify           cs;
     struct channel_attrs4             clamped_fore;
@@ -230,7 +231,23 @@ chimera_nfs4_create_session(
         }
     }
 
-    nfs4_session_bind_conn(thread, conn, session);
+    /* The connection CREATE_SESSION arrived on is associated with the new
+     * session for the fore channel, and for the back channel too when the
+     * client asks for it (RFC 8881 Section 18.36.3).  A refused bind (the
+     * connection is closing, the session was retired already, or no memory)
+     * does not fail the call: the session exists and its reply is cached for
+     * the retransmit, and the client associates a connection of its choice
+     * with BIND_CONN_TO_SESSION.  The back channel is then not set up here. */
+    bind_ok = nfs4_conn_bind(thread, conn, session,
+                             (args->csa_flags &
+                              CREATE_SESSION4_FLAG_CONN_BACK_CHAN) ?
+                             NFS4_ASSOC_BOTH : NFS4_ASSOC_FORE) ==
+        NFS4_ASSOC_BIND_OK;
+
+    /* Do not tell the client it has a back channel when it has none. */
+    if (!bind_ok) {
+        flags &= ~CREATE_SESSION4_FLAG_CONN_BACK_CHAN;
+    }
     nfs4_request_set_session(req, session);
 
     /* Persist this session's metadata so a restart can reconstruct it with the
@@ -266,12 +283,9 @@ chimera_nfs4_create_session(
      * minorversion: a 4.2 client rejects a CB_COMPOUND tagged minorversion 1
      * with NFS4ERR_MINOR_VERS_MISMATCH.  No separate netid/addr -- the
      * backchannel is the fore conn. */
-    if (args->csa_flags & CREATE_SESSION4_FLAG_CONN_BACK_CHAN) {
-        session->nfs4_session_backchannel_conn = conn;
-        /* This compound runs on conn's owner thread; record it so cross-thread
-         * callbacks (CB_RECALL / CB_LAYOUTRECALL) marshal their send here. */
-        session->nfs4_session_backchannel_owner = thread;
-
+    if (bind_ok && (args->csa_flags & CREATE_SESSION4_FLAG_CONN_BACK_CHAN)) {
+        /* The BOTH association bound above is the session's back channel;
+         * callbacks select it from the session's list. */
         nfs4_client_set_cb_path(&shared->nfs4_shared_clients,
                                 args->csa_clientid,
                                 args->csa_cb_program,
@@ -316,8 +330,8 @@ chimera_nfs4_create_session(
                                      &session->nfs4_session_fore_attrs,
                                      &session->nfs4_session_back_attrs);
 
-    /* Drop the +1 ref returned by nfs4_create_session; the conn now holds
-     * its own ref via bind_conn, and the hash holds the other ref. */
+    /* Drop the +1 ref returned by nfs4_create_session; the association holds
+     * its own ref, and the hash holds the other ref. */
     nfs4_session_put_for(session, NFS4_REF_CALLER);
 
     chimera_nfs4_compound_complete(req, NFS4_OK);

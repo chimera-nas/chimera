@@ -1167,7 +1167,7 @@ nfs_server_destroy(void *data)
 
     /* evpl_destroy(evpl) above already drained the conns and fired
      * NOTIFY_DISCONNECTED for each one, which dropped every conn's
-     * nfs4_session ref via nfs4_session_unbind_conn.  Free the rpc2
+     * association ref via nfs4_assoc_conn_close.  Free the rpc2
      * servers and then drop the hash table's refs -- with no conn refs
      * outstanding, refcount reaches zero and the sessions are freed in
      * nfs4_client_table_free. */
@@ -1393,6 +1393,18 @@ nfs_server_destroy(void *data)
     free(shared);
 } /* nfs_server_destroy */
 
+/* The disconnect walk removed a session's last back channel.  The callback
+ * path state is re-derived from the registry there (a back channel bound
+ * since on another thread keeps it up). */
+static void
+chimera_nfs_assoc_lost(
+    struct nfs4_session *session,
+    void                *arg)
+{
+    (void) arg;
+    nfs4_cb_backchannel_lost(session);
+} /* chimera_nfs_assoc_lost */
+
 static void
 chimera_nfs_server_notify(
     struct evpl_rpc2_thread *rpc2_thread,
@@ -1420,9 +1432,10 @@ chimera_nfs_server_notify(
             chimera_nfs_debug("Client disconnected from %s to %s", remote_addr, local_addr);
 
             /* Free anything the NFSv4.0 reply cache holds for this connection.
-             * Must precede the early-out below: a 4.0 connection carries no
-             * private_data, so the cache would otherwise leak its entries and
-             * they would outlive the client they belong to.  Runs before the
+             * Must precede the early-out below: a 4.0 connection that never
+             * confirmed a client carries no private_data, so the cache would
+             * otherwise leak its entries and they would outlive the client
+             * they belong to.  Runs before the
              * rpc2 layer frees the connection, so the pointer this cache keys on
              * cannot be recycled while its entries still exist. */
             nfs4_v40_drc_conn_close(&shared->v40_drc, conn);
@@ -1436,9 +1449,11 @@ chimera_nfs_server_notify(
                 break;
             }
 
-            /* The private_data slot is multiplexed between nlm_client and
-             * nfs4_session.  Both layouts begin with a uint32_t magic at
-             * offset 0; read it with memcpy to avoid strict-aliasing UB. */
+            /* The private_data slot holds an nfs4_conn_assocs on an
+             * NFSv4.1+ connection, an nfs4_cb_client on a 4.0 callback
+             * channel, or an nlm_client on the NLM server.  All layouts begin
+             * with a uint32_t magic at offset 0; read it with memcpy to avoid
+             * strict-aliasing UB. */
             memcpy(&magic, priv, sizeof(magic));
 
             if (magic == NLM_CLIENT_MAGIC) {
@@ -1481,7 +1496,32 @@ chimera_nfs_server_notify(
                     }
                 }
             } else if (magic == NFS4_SESSION_MAGIC) {
-                nfs4_session_unbind_conn(thread, &shared->nfs4_shared_clients, conn);
+                struct nfs4_conn_assocs *ca = priv;
+
+                /* Already closed: nothing to walk or free. */
+                if (nfs4_conn_assocs_is_closed(ca)) {
+                    break;
+                }
+
+                /* Remove every association of every session this connection
+                 * carried (and cancel any removal retirement queued for one);
+                 * a session left with no back channel at all has its callback
+                 * path marked down, one with an older back channel falls back
+                 * to it.  This runs on the thread that owns the connection,
+                 * which is also the one a callback over it is sent from, so
+                 * none can be on its way out on it. */
+                nfs4_assoc_conn_close(thread, conn, ca,
+                                      chimera_nfs_assoc_lost, NULL);
+
+                /* libevpl keeps the connection alive while a request that
+                 * arrived on it is still executing, and that request can bind
+                 * after this returns.  Leave a registry that refuses it
+                 * instead of none, which a bind would take for a connection
+                 * that has not bound yet and populate, with nothing left to
+                 * ever remove it. */
+                evpl_rpc2_conn_set_private_data(conn,
+                                                nfs4_conn_assocs_closed());
+                free(ca);
             } else if (magic == NFS4_CB_CLIENT_MAGIC) {
                 /* A 4.0 outbound delegation callback connection dropped;
                  * invalidate the channel so recalls stop using a freed conn. */

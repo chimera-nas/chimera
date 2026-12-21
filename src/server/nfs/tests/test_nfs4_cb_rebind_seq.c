@@ -47,11 +47,14 @@ chimera_nfs4_open_resume_after_probe(struct nfs_request *req)
     (void) req;
 } /* chimera_nfs4_open_resume_after_probe */
 
-/* A non-NULL placeholder: nfs4_cb_channel_open's 4.1+ path only checks that
- * session->nfs4_session_backchannel_conn is non-NULL and stores the pointer;
- * it is never dereferenced on this path (no CB_NULL round trip for 4.1+, see
+/* A stand-in connection with its own association list: nfs4_cb_channel_open's
+ * 4.1+ path only checks that the session has a back channel association; the
+ * connection is never sent on (no CB_NULL round trip for 4.1+, see
  * nfs4_cb_channel_open). */
-#define FAKE_BACKCHANNEL_CONN ((struct evpl_rpc2_conn *) 0x1)
+struct fake_conn {
+    struct evpl_rpc2_conn   conn;
+    struct nfs4_conn_assocs ca;
+};
 
 static uint64_t test_next_clientid_seq = 200000;
 #define TEST_CLIENTID() \
@@ -66,6 +69,7 @@ main(void)
     struct nfs4_session              *session_b;
     struct nfs_request                req;
     struct nfs_client                *client;
+    struct fake_conn                  back;
     uint64_t                          clientid = TEST_CLIENTID();
     const char                        owner[]  = "cb-rebind-seq-owner";
 
@@ -75,6 +79,7 @@ main(void)
     thread->shared = shared;
     thread->evpl   = evpl_create(NULL);
     CHECK(thread->evpl != NULL);
+    thread->rpc2_thread = (struct evpl_rpc2_thread *) 0x1000;
 
     evpl_mutex_init(&shared->cb_threads_lock, NULL);
     nfs4_cb_thread_init(thread);
@@ -95,8 +100,14 @@ main(void)
     client = session_a->client_unified;
     CHECK(client != NULL && session_b->client_unified == client);
 
-    session_a->nfs4_session_backchannel_conn = FAKE_BACKCHANNEL_CONN;
-    session_b->nfs4_session_backchannel_conn = FAKE_BACKCHANNEL_CONN;
+    /* One connection carrying both sessions' back channels. */
+    memset(&back, 0, sizeof(back));
+    back.conn.thread = thread->rpc2_thread;
+    nfs4_conn_assocs_init(&back.ca);
+    CHECK(nfs4_assoc_bind(thread, &back.conn, &back.ca, session_a,
+                          NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
+    CHECK(nfs4_assoc_bind(thread, &back.conn, &back.ca, session_b,
+                          NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
 
     /* As CREATE_SESSION's CONN_BACK_CHAN handling does: record the client's
      * callback path as 4.1+ with a backchannel. */
@@ -149,6 +160,7 @@ main(void)
      * accounting (no vfs_thread/VFS state in this test needs the full
      * request-lifetime machinery), so this test drops the session's CALLER
      * reference itself rather than calling nfs4_request_release_sessions. */
+    nfs4_assoc_conn_close(thread, &back.conn, &back.ca, NULL, NULL);
     nfs4_session_put_for(session_a, NFS4_REF_CALLER);
     nfs4_session_put_for(session_b, NFS4_REF_CALLER);
 

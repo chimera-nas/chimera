@@ -1050,6 +1050,22 @@ chimera_nfs4_session_dump_lookup(
     const char           **state,
     uint32_t              *admitted);
 
+/* Per-session association report: returns 0 and fills the number of FORE,
+ * BACK and BOTH associations and, for each association (up to max, in
+ * conn_sessions), the number of sessions its connection is associated with;
+ * *nconn is the number of associations.  Returns -1 if the session does not
+ * exist.  For tests and diagnostics. */
+SYMBOL_EXPORT int
+chimera_nfs4_session_dump_assocs(
+    struct chimera_server *server,
+    const uint8_t         *sessionid,
+    uint32_t              *fore,
+    uint32_t              *back,
+    uint32_t              *both,
+    uint32_t              *conn_sessions,
+    uint32_t               max,
+    uint32_t              *nconn);
+
 SYMBOL_EXPORT int
 chimera_server_export_set_options(
     struct chimera_server *server,
