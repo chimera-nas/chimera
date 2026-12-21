@@ -252,8 +252,9 @@ struct nfs_request {
     struct nfs4_session              *replay_session;
     uint32_t                          replay_slot_id;
     /* Set when an executed state-changing operation's result overflowed the
-     * session's cached-reply size and was kept (nfs4_compound_reply_cap); the
-     * reply may then be cached up to NFS4_REPLAY_OVERSIZE_SLACK over it. */
+     * session's cached-reply size (nfs4_compound_reply_cap): the result was
+     * kept, and since the reply cannot be cached the rest of the COMPOUND is
+     * left as it is. */
     bool                              replay_over_limit;
     /* Bytes of cached-reply room left after the OPEN being dispatched has been
      * given its size-table bound, or -1 when its reply is not being captured.
@@ -367,6 +368,7 @@ struct nfs4_replay_metrics {
     struct prometheus_counter_series   *seq_misordered_series;
     struct prometheus_counter_series   *bad_slot_series;
     struct prometheus_counter_series   *retry_uncached_series;
+    struct prometheus_counter_series   *demoted_series;
     /* Replies held for their persistence write (nfs4_replay_hold_reply): how
      * many, the summed wait in microseconds (mean = sum / held), writes that
      * failed, and holds that ended on the deadline instead.  Counters, not a
@@ -379,6 +381,7 @@ struct nfs4_replay_metrics {
     struct prometheus_counter_instance *seq_misordered;
     struct prometheus_counter_instance *bad_slot;
     struct prometheus_counter_instance *retry_uncached;
+    struct prometheus_counter_instance *demoted;
     struct prometheus_counter_instance *persist_held;
     struct prometheus_counter_instance *persist_wait_us;
     struct prometheus_counter_instance *persist_failed;

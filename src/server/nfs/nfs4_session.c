@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 #include "common/misc.h"
+#include "common/ratelimit.h"
 #include "common/uuid.h"
 #include <xxhash.h>
 #include "prometheus-c.h"
@@ -120,6 +121,45 @@ replay_field_retry_uncached(struct nfs4_replay_metrics *rm)
 {
     return rm->retry_uncached;
 } /* replay_field_retry_uncached */
+static struct prometheus_counter_instance *
+replay_field_demoted(struct nfs4_replay_metrics *rm)
+{
+    return rm->demoted;
+} /* replay_field_demoted */
+
+/* A reply the client asked to have cached is not: say why, once in a while, and
+ * count it.  Without this a retransmit just gets NFS4ERR_RETRY_UNCACHED_REP and
+ * nothing says the reply was never kept. */
+static void
+nfs4_replay_note_demoted(
+    struct nfs_request *req,
+    const char         *why,
+    uint64_t            len,
+    uint64_t            limit)
+{
+    static struct chimera_ratelimit demoted_log;
+    uint64_t                        suppressed;
+
+    nfs4_replay_metric_inc(req, replay_field_demoted);
+
+    if (chimera_ratelimit_allow(&demoted_log, 10ULL * 1000000000ULL,
+                                &suppressed)) {
+        const uint8_t *sid = req->replay_session ?
+            req->replay_session->nfs4_session_id : NULL;
+
+        chimera_nfs_error("NFS4.1 reply cache: a reply of %llu bytes was not "
+                          "cached (%s, limit %llu); a retransmit will be "
+                          "answered NFS4ERR_RETRY_UNCACHED_REP (session "
+                          "%02x%02x%02x%02x slot %u, %llu more like this "
+                          "suppressed)",
+                          (unsigned long long) len, why,
+                          (unsigned long long) limit,
+                          sid ? sid[0] : 0, sid ? sid[1] : 0,
+                          sid ? sid[2] : 0, sid ? sid[3] : 0,
+                          req->replay_slot_id,
+                          (unsigned long long) suppressed);
+    }
+} /* nfs4_replay_note_demoted */
 
 /* Stamp the per-boot part of setclientid_confirm verifiers.  The boot epoch is
  * nanoseconds of wall clock (or strictly past the previous boot's, when the KV
@@ -3178,8 +3218,9 @@ nfs4_replay_store_reply(
     rpc_len = (uint32_t) total_length - body_offset;
     total   = rpc_len;
 
-    if (rpc_len > session->replay_maxresp_cached +
-        (req->replay_over_limit ? NFS4_REPLAY_OVERSIZE_SLACK : 0)) {
+    if (rpc_len > session->replay_maxresp_cached) {
+        nfs4_replay_note_demoted(req, "over the cached-reply size", rpc_len,
+                                 session->replay_maxresp_cached);
         return false;
     }
 
@@ -3190,6 +3231,8 @@ nfs4_replay_store_reply(
     cur = atomic_load_explicit(&session->replay_bytes_in_use, memory_order_relaxed);
     do {
         if (cur + total > NFS4_MAX_REPLY_CACHE_BYTES) {
+            nfs4_replay_note_demoted(req, "over the per-session byte budget",
+                                     rpc_len, NFS4_MAX_REPLY_CACHE_BYTES);
             return false;  /* demote: over the per-session cap */
         }
     } while (!atomic_compare_exchange_weak_explicit(
@@ -3200,6 +3243,7 @@ nfs4_replay_store_reply(
     if (!buf) {
         atomic_fetch_sub_explicit(&session->replay_bytes_in_use, total,
                                   memory_order_relaxed);
+        nfs4_replay_note_demoted(req, "allocation failed", rpc_len, 0);
         return false;
     }
 
@@ -3963,8 +4007,7 @@ nfs4_replay_hold_begin(
      * be crossed between this check and the store; that residue is the
      * dispatcher's in-hold fallback. */
     if (body_length <= 0 ||
-        (uint32_t) body_length > session->replay_maxresp_cached +
-        (req->replay_over_limit ? NFS4_REPLAY_OVERSIZE_SLACK : 0) ||
+        (uint32_t) body_length > session->replay_maxresp_cached ||
         atomic_load_explicit(&session->replay_bytes_in_use,
                              memory_order_relaxed) + (size_t) body_length >
         NFS4_MAX_REPLY_CACHE_BYTES) {
@@ -3976,6 +4019,15 @@ nfs4_replay_hold_begin(
          * already produce. */
         req->encoding->reply_capture_cb      = NULL;
         req->encoding->reply_capture_private = NULL;
+        if (body_length > 0) {
+            nfs4_replay_note_demoted(req,
+                                     (uint32_t) body_length >
+                                     session->replay_maxresp_cached ?
+                                     "over the cached-reply size" :
+                                     "over the per-session byte budget",
+                                     (uint64_t) body_length,
+                                     session->replay_maxresp_cached);
+        }
         return false;
     }
 

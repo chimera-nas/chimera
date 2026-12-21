@@ -368,7 +368,8 @@ nfs4_compound_reply_precheck(
     uint64_t             used;
     int                  len;
 
-    req->reply_room = -1;
+    req->reply_room               = -1;
+    req->layoutget_maxcount_asked = 0;
 
     if (req->index < 1 || res->status != NFS4_OK) {
         return NFS4_OK;
@@ -493,12 +494,12 @@ nfs4_compound_reply_cap(
         return false;
     }
 
-    /* Once an executed state-changing result has been kept over the limit,
-     * what follows it (GETFH after an OPEN, say) is held to the slack the cache
-     * accepts instead, so a small trailing result is not struck for a reply
-     * that is already over by design. */
+    /* Once an executed state-changing result has been kept over the limit the
+     * reply cannot be cached, whatever follows: leave the rest of the COMPOUND
+     * as it is (the GETFH after an OPEN is the client's way to recover the
+     * handle, and striking it would not make the reply fit). */
     if (req->replay_over_limit) {
-        limit += NFS4_REPLAY_OVERSIZE_SLACK;
+        return false;
     }
 
     len = nfs4_compound_reply_len(res, done);
@@ -514,22 +515,15 @@ nfs4_compound_reply_cap(
     /* An operation that changed state has already taken effect: replacing its
      * result with an error would tell the client it failed when it did not.
      * The pre-dispatch check bounds these, so this means a bound was too low.
-     * Keep the result, say so, and let the reply be cached over the limit by
-     * the slack (the capture still applies the per-session byte budget, and
-     * demotes the reply to uncached if it is over even that).  The COMPOUND
-     * goes on: later state-changing operations are refused by the pre-dispatch
-     * check, which compares against the real limit, and later read-only ones
-     * are held to the slack above. */
+     * Keep the result and say so.  The reply is over the limit and will not be
+     * cached (the capture counts and logs that), so a retransmit is answered
+     * NFS4ERR_RETRY_UNCACHED_REP, as it would be without this check.  The
+     * COMPOUND goes on: later state-changing operations are refused by the
+     * pre-dispatch check, which compares against the real limit. */
     if (!req->replay_over_limit && resop->opillegal.status == NFS4_OK &&
         nfs4_resop_max_success_len(&req->args_compound->argarray[last]) != 0) {
-        /* The reply is cached over the limit only if it is within the slack:
-         * say which it is, once, with the session and slot, and not for every
-         * request when a table entry is wrong. */
         static struct chimera_ratelimit backstop_log;
         uint64_t                        suppressed;
-        bool                            within_slack =
-            (uint64_t) len + NFS4_RPC_REPLY_HDR_MIN + nfs4_reply_gss_margin(req) <=
-            (uint64_t) limit + NFS4_REPLAY_OVERSIZE_SLACK;
 
         if (chimera_ratelimit_allow(&backstop_log, 10ULL * 1000000000ULL,
                                     &suppressed)) {
@@ -539,13 +533,10 @@ nfs4_compound_reply_cap(
             chimera_nfs_error("NFS4.1 reply cache: result of op %u (%u) is %d "
                               "bytes with the reply over the cached-reply size "
                               "%u; the size table bound for it is too low.  "
-                              "Kept the result; the reply %s "
+                              "Kept the result; the reply will not be cached "
                               "(session %02x%02x%02x%02x slot %u, %llu more "
                               "like this suppressed)",
                               last, (unsigned) resop->resop, len, limit,
-                              within_slack ?
-                              "is within the slack and will be cached" :
-                              "is over even the slack and will not be cached",
                               sid ? sid[0] : 0, sid ? sid[1] : 0,
                               sid ? sid[2] : 0, sid ? sid[3] : 0,
                               req->replay_slot_id,

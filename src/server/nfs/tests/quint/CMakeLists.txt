@@ -458,7 +458,7 @@ target_link_libraries(nfs4_publish_order_probe
     chimera_server chimera_nfs_common chimera_metrics jansson)
 mbt_add_krb5(nfs4_publish_order_probe)
 
-foreach(pocheck seq_loop retransmit cache_limit_after_write cache_limit_no_side_effect_on_overflow cache_limit_getfh_reserve cache_limit_backstop close_retry retry_in_progress)
+foreach(pocheck seq_loop retransmit cache_limit_after_write cache_limit_no_side_effect_on_overflow cache_limit_getfh_reserve cache_limit_backstop cache_limit_denied_lock cache_limit_zero_limit close_retry retry_in_progress)
     add_test(NAME chimera/server/nfs/mbt4/publish_order_probe_${pocheck}_memfs
         COMMAND $<TARGET_FILE:nfs4_publish_order_probe> --check ${pocheck})
     set_tests_properties(chimera/server/nfs/mbt4/publish_order_probe_${pocheck}_memfs PROPERTIES
