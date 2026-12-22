@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include "common/platform.h"
 #else  /* ifdef _WIN32 */
@@ -40,6 +41,7 @@
 #include "vfs/sdk/vfs_error.h"
 #include "common/logging.h"
 #include "common/atomic.h"
+#include "common/chimera_rcu.h"
 #include "common/test_host.h"
 #include "common/mbt_watchdog.h"
 #include "prometheus-c.h"
@@ -55,6 +57,40 @@
         } while (0)
 
 static _Thread_local int is_main_thread;
+
+/* The case RUN is in, for the reports of a hang. */
+static const char       *current_case = "setup";
+
+/*
+ * Sleep without holding up an RCU grace period.
+ *
+ * The main thread and the close thread are both registered with RCU as
+ * event-loop threads.  Without liburcu (always on Windows) a registered thread
+ * holds the quiescence domain's read lock while it is online, and a grace
+ * period is a write lock that, once it is waiting, keeps every other thread
+ * from coming back online.  So a thread that sleeps online, waiting for
+ * another, can deadlock with it: the main thread polls for a recall that only
+ * the close thread can make, the reclaim thread's grace period waits for the
+ * main thread, and the close thread waits for the grace period.  Every sleep
+ * in this test therefore goes offline, as the event loop does across its own
+ * waits.
+ */
+static void
+test_sleep_us(unsigned int us)
+{
+    chimera_rcu_thread_offline();
+    usleep(us);
+    chimera_rcu_thread_online();
+} /* test_sleep_us */
+
+static uint64_t
+test_now_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+} /* test_now_ns */
 
 struct test_ctx {
     int                             done;
@@ -93,20 +129,25 @@ purge_hook(
     if (chimera_atomic_load_n(&hook.stall, CHIMERA_MEMORY_SEQ_CST)) {
         chimera_atomic_store_n(&hook.entered, 1, CHIMERA_MEMORY_SEQ_CST);
         while (!chimera_atomic_load_n(&hook.go, CHIMERA_MEMORY_SEQ_CST)) {
-            usleep(1000);
+            test_sleep_us(1000);
         }
     }
 
     chimera_atomic_add_fetch(&hook.fired, 1, CHIMERA_MEMORY_SEQ_CST);
 } /* purge_hook */
 
+/* Limited by elapsed time, not by a count of polls: a 1 ms sleep can take
+ * about 15 ms at Windows' default timer resolution. */
+#define WAIT_FOR_LIMIT_NS (10ULL * 1000000000ULL)
+
 #define WAIT_FOR(cond) \
         do { \
-            int _n = 0; \
+            uint64_t _start = test_now_ns(); \
             while (!(cond)) { \
-                usleep(1000); \
-                if (++_n > 10000) { \
-                    fprintf(stderr, "TIMEOUT %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+                test_sleep_us(1000); \
+                if (test_now_ns() - _start > WAIT_FOR_LIMIT_NS) { \
+                    fprintf(stderr, "TIMEOUT %s:%d (case %s): %s\n", __FILE__, __LINE__, \
+                            current_case, #cond); \
                     abort(); \
                 } \
             } \
@@ -455,7 +496,7 @@ test_counts_per_file(struct test_ctx *ctx)
     CHECK(hook.off_main_thread && !hook.carrierless);
     CHECK(chimera_vfs_unlinked_test_event(ctx->vfs, CHIMERA_VFS_UNLINKED_EV_TRACKED) == 1);
     WAIT_FOR(chimera_vfs_unlinked_test_event(ctx->vfs, CHIMERA_VFS_UNLINKED_EV_PURGED) == 1);
-    usleep(50000);
+    test_sleep_us(50000);
     CHECK(hook.fired == 1);
     TEST_PASS("the sweep routes the idle handles to the close thread; the last one purges, once");
 } /* test_counts_per_file */
@@ -479,7 +520,7 @@ test_detached_last_reference(struct test_ctx *ctx)
     CHECK(h->flags & CHIMERA_VFS_OPEN_HANDLE_DETACHED);
     i = info_of(ctx, fh, fh_len);
     CHECK(i.handles == 1 && i.strong == 1);
-    usleep(30000);
+    test_sleep_us(30000);
     CHECK(hook.fired == 0);
     chimera_vfs_release(ctx->vfs_thread, h);
     WAIT_FOR(hook.fired == 1);
@@ -543,7 +584,7 @@ test_pending(struct test_ctx *ctx)
     chimera_vfs_open_cache_release(ctx->vfs_thread, ctx->vfs->vfs_open_file_cache, p, CHIMERA_VFS_EIO);
     i = info_of(ctx, fh, fh_len);
     CHECK(i.exists && i.handles == 1 && i.strong == 1);
-    usleep(30000);
+    test_sleep_us(30000);
     CHECK(hook.fired == 0);
     chimera_vfs_release(ctx->vfs_thread, h1);
     mark_for_close(ctx, fh);
@@ -763,7 +804,7 @@ step_hook(
     if (chimera_atomic_load_n(&stephook.stall_step, CHIMERA_MEMORY_SEQ_CST) == (int) step) {
         chimera_atomic_store_n(&stephook.entered, 1, CHIMERA_MEMORY_SEQ_CST);
         while (!chimera_atomic_load_n(&stephook.go, CHIMERA_MEMORY_SEQ_CST)) {
-            usleep(1000);
+            test_sleep_us(1000);
         }
     }
 } /* step_hook */
@@ -1107,7 +1148,7 @@ test_unlink_while_open(struct test_ctx *ctx)
     i = info_of(ctx, f.fh, f.fh_len);
     CHECK(i.exists && i.state == CHIMERA_VFS_UNLINKED_TRACKED);
     CHECK(i.strong == 1);
-    usleep(150000);
+    test_sleep_us(150000);
     CHECK(backing_exists(ctx, f.backing));
     CHECK(snap_now(ctx).purged == a.purged);
     TEST_PASS("an unlink while a handle is open keeps the backing file");
@@ -1136,7 +1177,7 @@ test_relink_keeps_data(struct test_ctx *ctx)
     mark_for_close(ctx, f.fh);
     WAIT_FOR(snap_now(ctx).relinked == a.relinked + 1);
     WAIT_FOR(!info_of(ctx, f.fh, f.fh_len).exists);
-    usleep(50000);
+    test_sleep_us(50000);
     CHECK(backing_exists(ctx, f.backing));
     CHECK(snap_now(ctx).purged == a.purged);
     TEST_PASS("a link made after the unlink keeps the backing file and counts as relinked");
@@ -1158,7 +1199,7 @@ test_unlink_one_of_two_links(struct test_ctx *ctx)
 
     a = snap_now(ctx);
     CHECK(unlink_name(ctx, "two_a") == CHIMERA_VFS_OK);
-    usleep(100000);
+    test_sleep_us(100000);
     CHECK(snap_now(ctx).tracked == a.tracked);
     CHECK(!info_of(ctx, f.fh, f.fh_len).exists);
     CHECK(backing_exists(ctx, f.backing));
@@ -1205,7 +1246,7 @@ test_rename_replaces_nothing(struct test_ctx *ctx)
     /* Onto another link of the same file. */
     a = snap_now(ctx);
     (void) rename_name(ctx, "same_a", "same_b");
-    usleep(100000);
+    test_sleep_us(100000);
     CHECK(snap_now(ctx).tracked == a.tracked);
     CHECK(snap_now(ctx).pins == a.pins);
     CHECK(!info_of(ctx, f.fh, f.fh_len).exists);
@@ -1215,7 +1256,7 @@ test_rename_replaces_nothing(struct test_ctx *ctx)
     /* Onto itself. */
     a = snap_now(ctx);
     (void) rename_name(ctx, "same_b", "same_b");
-    usleep(100000);
+    test_sleep_us(100000);
     CHECK(snap_now(ctx).tracked == a.tracked);
     CHECK(snap_now(ctx).pins == a.pins);
     CHECK(backing_exists(ctx, f.backing));
@@ -1227,7 +1268,7 @@ test_rename_replaces_nothing(struct test_ctx *ctx)
     idle_pfile(ctx, &other);
     a = snap_now(ctx);
     CHECK(rename_name(ctx, "same_b", "other_b") == CHIMERA_VFS_OK);
-    usleep(100000);
+    test_sleep_us(100000);
     CHECK(snap_now(ctx).tracked == a.tracked);
     CHECK(backing_exists(ctx, other.backing));
     TEST_PASS("a rename over a file that keeps another link makes no record");
@@ -1253,7 +1294,7 @@ test_correct_backing_name(struct test_ctx *ctx)
 
     CHECK(unlink_name(ctx, "name_a") == CHIMERA_VFS_OK);
     WAIT_BACKING_GONE(ctx, a.backing);
-    usleep(50000);
+    test_sleep_us(50000);
     CHECK(backing_exists(ctx, b.backing));
     TEST_PASS("the backing file is deleted under its own mount-id and file-id name, and no other");
 
@@ -1361,7 +1402,7 @@ test_open_racing_unlink(struct test_ctx *ctx)
     CHECK(p->flags & CHIMERA_VFS_OPEN_HANDLE_UNLINKED);
     drop_pfile(ctx, &f);
     mark_for_close(ctx, f.fh);
-    usleep(150000);
+    test_sleep_us(150000);
     CHECK(backing_exists(ctx, f.backing));
     CHECK(info_of(ctx, f.fh, f.fh_len).exists);
     CHECK(snap_now(ctx).purged == a.purged);
@@ -1570,7 +1611,7 @@ test_recall_at_last_close(struct test_ctx *ctx)
     CHECK(unlink_name(ctx, "rc1") == CHIMERA_VFS_OK);
     i = info_of(ctx, f.fh, f.fh_len);
     CHECK(i.exists && i.strong == 1 && i.recallable == 1);
-    usleep(150000);
+    test_sleep_us(150000);
     CHECK(HCALLS(&hd) == 0);
     CHECK(backing_exists(ctx, f.backing));
     TEST_PASS("no recall at the unlink while a real open remains");
@@ -1579,7 +1620,7 @@ test_recall_at_last_close(struct test_ctx *ctx)
     WAIT_FOR(HCALLS(&hd) == 1);
     CHECK(hd.off_main && hd.reason == CHIMERA_VFS_RECALL_UNLINKED);
     CHECK(hd.probed);
-    usleep(100000);
+    test_sleep_us(100000);
     CHECK(HCALLS(&hd) == 1);
     CHECK(backing_exists(ctx, f.backing));
     CHECK(info_of(ctx, f.fh, f.fh_len).exists);
@@ -1610,7 +1651,7 @@ test_recall_not_while_open(struct test_ctx *ctx)
 
     CHECK(unlink_name(ctx, "rc2") == CHIMERA_VFS_OK);
     chimera_vfs_release(ctx->vfs_thread, f.h);
-    usleep(150000);
+    test_sleep_us(150000);
     CHECK(HCALLS(&hd) == 0);
     TEST_PASS("no recall while one of two real opens remains");
 
@@ -1653,7 +1694,7 @@ test_recall_dedup(struct test_ctx *ctx)
     drop_pfile(ctx, &f);
 
     WAIT_FOR(HCALLS(&a) == 1 && HCALLS(&b) == 1);
-    usleep(150000);
+    test_sleep_us(150000);
     CHECK(HCALLS(&a) == 1 && HCALLS(&b) == 1);
     CHECK(recalled_events(ctx) == rec0 + 2);
     TEST_PASS("three references of one holder and one of another make two calls");
@@ -1662,7 +1703,7 @@ test_recall_dedup(struct test_ctx *ctx)
     give_ref(ctx, &a, 1);
     give_ref(ctx, &a, 2);
     mark_for_close(ctx, f.fh);
-    usleep(200000);
+    test_sleep_us(200000);
     CHECK(backing_exists(ctx, f.backing));
     give_ref(ctx, &b, 0);
     mark_for_close(ctx, f.fh);
@@ -1719,7 +1760,7 @@ test_recall_linked_never(struct test_ctx *ctx)
     hold_ref(ctx, &hd, h2);
     drop_pfile(ctx, &f);
     mark_for_close(ctx, f.fh);
-    usleep(250000);
+    test_sleep_us(250000);
     CHECK(HCALLS(&hd) == 0);
     CHECK(!info_of(ctx, f.fh, f.fh_len).exists);
     CHECK(cache_has(ctx, f.fh, f.fh_len));
@@ -1750,7 +1791,7 @@ test_recall_eagain_and_at_once(struct test_ctx *ctx)
     CHECK(chimera_vfs_ref_make_recallable(ctx->vfs_thread, f.h, &r) == CHIMERA_VFS_EAGAIN);
     CHECK(f.h->recallcnt == 0);
     CHECK(info_of(ctx, f.fh, f.fh_len).recallable == 0);
-    usleep(100000);
+    test_sleep_us(100000);
     CHECK(HCALLS(&hd) == 0);
     drop_pfile(ctx, &f);
     mark_for_close(ctx, f.fh);
@@ -1799,7 +1840,7 @@ test_recall_any_file(struct test_ctx *ctx)
     b = snap_now(ctx);
     CHECK(b.tracked == a.tracked + 1);
     CHECK(info_of(ctx, fh, fh_len).exists);
-    usleep(100000);
+    test_sleep_us(100000);
     CHECK(HCALLS(&hd) == 0);
 
     chimera_vfs_release(ctx->vfs_thread, h);
@@ -1874,7 +1915,7 @@ test_recall_refire(struct test_ctx *ctx)
     CHECK(open_fh(ctx, &ctx->root, f.fh, f.fh_len, &hc) == CHIMERA_VFS_OK);
     CHECK(info_of(ctx, f.fh, f.fh_len).strong == 1);
     chimera_vfs_release(ctx->vfs_thread, hc);
-    usleep(150000);
+    test_sleep_us(150000);
     CHECK(HCALLS(&a) == 1);
     TEST_PASS("a real open during the recall does not recall again when it closes");
 
@@ -1882,11 +1923,11 @@ test_recall_refire(struct test_ctx *ctx)
     CHECK(open_fh(ctx, &ctx->root, f.fh, f.fh_len, &hc) == CHIMERA_VFS_OK);
     CHECK(open_fh(ctx, &ctx->other, f.fh, f.fh_len, &hd2) == CHIMERA_VFS_OK);
     hold_ref(ctx, &b, hd2);
-    usleep(100000);
+    test_sleep_us(100000);
     CHECK(HCALLS(&b) == 0);
     chimera_vfs_release(ctx->vfs_thread, hc);
     WAIT_FOR(HCALLS(&b) == 1);
-    usleep(100000);
+    test_sleep_us(100000);
     CHECK(HCALLS(&a) == 1 && HCALLS(&b) == 1);
     TEST_PASS("a reference registered after a recall is recalled at the next last close, once");
 
@@ -2010,6 +2051,8 @@ static const char *only_case;
 #define RUN(name) \
         do { \
             if (!only_case || strcmp(only_case, #name) == 0) { \
+                current_case = #name; \
+                mbt_watchdog_at("unlinked ref", 0, #name); \
                 test_ ## name(&ctx); \
             } \
         } while (0)
@@ -2037,7 +2080,9 @@ main(
 
     chimera_log_init();
 
-    mbt_watchdog_arm(120);
+    /* Well inside the ctest TIMEOUT, so that a hang names its case before
+     * ctest kills the test. */
+    mbt_watchdog_arm(60);
     mbt_watchdog_at("unlinked ref", 0, "open cache bookkeeping");
 
     chimera_vfs_cred_init_unix(&ctx.root, 0, 0, 0, NULL);
@@ -2081,7 +2126,7 @@ main(
 
     /* Marking a handle for close stamps it with time zero, which only counts as
      * old enough once the process has been up for the sweep's minimum age. */
-    usleep(1700000);
+    test_sleep_us(1700000);
 
     chimera_vfs_unlinked_test_set_step_hook(step_hook, NULL);
 
@@ -2124,6 +2169,8 @@ main(
     chimera_vfs_release(ctx.vfs_thread, ds_dir);
     chimera_vfs_release(ctx.vfs_thread, ctx.dir);
 
+    current_case = "umount";
+    mbt_watchdog_at("unlinked ref", 0, "umount");
     test_umount(&ctx);
 
     mbt_watchdog_disarm();
