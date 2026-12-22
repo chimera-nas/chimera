@@ -1358,7 +1358,8 @@ bool nfs4_conn_assocs_is_closed(
  * NFS4_ASSOC_BIND_CONN_CLOSING when the connection is not open any more or its
  * disconnect walk has run.  On success, when `dir` includes the fore channel,
  * the association becomes the connection's current one.  Aborts if the
- * connection's private data holds an NLM client. */
+ * connection's private data holds another protocol's client (NLM or the 4.0
+ * callback client). */
 enum nfs4_assoc_bind_result nfs4_conn_bind(
     struct chimera_server_nfs_thread *thread,
     struct evpl_rpc2_conn            *conn,
@@ -1394,6 +1395,13 @@ enum nfs4_assoc_bind_result nfs4_assoc_bind(
 
 /* Owner thread only, no lock: the association of this connection with
  * session, or NULL. */
+/* Whether the connection is associated with any session of client `clientid`.
+ * Owner thread only.  DESTROY_SESSION accepts this, rather than an association
+ * with the session itself, for a client without SP4_MACH_CRED. */
+bool nfs4_assoc_client_bound(
+    const struct nfs4_conn_assocs *ca,
+    uint64_t                       clientid);
+
 struct nfs4_assoc * nfs4_assoc_find(
     const struct nfs4_conn_assocs *ca,
     const struct nfs4_session     *session);

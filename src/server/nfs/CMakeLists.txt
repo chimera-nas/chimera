@@ -55,7 +55,8 @@ if (NOT DISABLE_TESTS AND NOT WIN32)
 endif()
 
 # The association registry's test seams (nfs4_assoc_test_gate.h) exist only in
-# builds that carry the tests, so a production build exports no test symbol.
+# builds that carry the tests (NOT DISABLE_TESTS), so a build configured with
+# DISABLE_TESTS exports no test symbol; a Release build with tests on does.
 # The tests directory sets it too: its unit tests compile the sources directly.
 if (NOT DISABLE_TESTS)
     target_compile_definitions(chimera_nfs PRIVATE CHIMERA_NFS4_ASSOC_TEST_SEAMS)
