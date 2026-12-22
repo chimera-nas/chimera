@@ -131,13 +131,13 @@ lost_cb(
 } /* lost_cb */
 
 static enum nfs4_assoc_bind_result
-bind(
+assoc_bind(
     struct fake_conn    *fc,
     struct nfs4_session *s,
     enum nfs4_assoc_dir  dir)
 {
     return nfs4_assoc_bind(thread, &fc->conn, &fc->ca, s, dir);
-} /* bind */
+} /* assoc_bind */
 
 static void
 counts(
@@ -179,7 +179,7 @@ test_bind_noop_widen_add(void)
     CHECK(nfs4_assoc_find(&c.ca, sess_a) == NULL);
 
     /* New session: adds, one ref. */
-    CHECK(bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     a = nfs4_assoc_find(&c.ca, sess_a);
     CHECK(a && a->dir == NFS4_ASSOC_FORE && a->back_stamp == 0);
     CHECK(c.ca.count == 1);
@@ -188,13 +188,13 @@ test_bind_noop_widen_add(void)
     counts(sess_a, 1, 0, 0);
 
     /* Same pair and direction: no-op (no new object, no new ref). */
-    CHECK(bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     CHECK(nfs4_assoc_find(&c.ca, sess_a) == a);
     CHECK(c.ca.count == 1 && refs(sess_a) == base_a + 1);
     CHECK(sess_a->nfs4_session_back_seq == seq);
 
     /* New direction widens the same association; back_stamp set now. */
-    CHECK(bind(&c, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
     CHECK(nfs4_assoc_find(&c.ca, sess_a) == a);
     CHECK(a->dir == NFS4_ASSOC_BOTH && a->back_stamp == seq + 1);
     CHECK(c.ca.count == 1 && refs(sess_a) == base_a + 1);
@@ -202,13 +202,13 @@ test_bind_noop_widen_add(void)
 
     /* Already BOTH: binding FORE or BACK again changes nothing, the stamp
     * stays (a stamp is set only when it newly becomes a back channel). */
-    CHECK(bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
-    CHECK(bind(&c, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
     CHECK(a->dir == NFS4_ASSOC_BOTH && a->back_stamp == seq + 1);
     CHECK(sess_a->nfs4_session_back_seq == seq + 1);
 
     /* A different session adds a second association on the same connection. */
-    CHECK(bind(&c, sess_b, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c, sess_b, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
     CHECK(c.ca.count == 2);
     CHECK(nfs4_assoc_find(&c.ca, sess_b) != NULL);
     CHECK(nfs4_assoc_find(&c.ca, sess_b) != a);
@@ -241,7 +241,7 @@ test_bind_refused_session_retired(void)
 
     fake_conn_init(&c);
     atomic_store(&sess_a->state, NFS4_SESSION_RETIRING);
-    CHECK(bind(&c, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_SESSION_RETIRED);
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_SESSION_RETIRED);
     CHECK(c.ca.count == 0 && nfs4_assoc_find(&c.ca, sess_a) == NULL);
     CHECK(sess_a->nfs4_session_assocs == NULL);
     CHECK(sess_a->nfs4_session_back_seq == seq);
@@ -249,9 +249,9 @@ test_bind_refused_session_retired(void)
 
     /* An existing association is not widened either. */
     atomic_store(&sess_a->state, NFS4_SESSION_ACTIVE);
-    CHECK(bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     atomic_store(&sess_a->state, NFS4_SESSION_RETIRING);
-    CHECK(bind(&c, sess_a, NFS4_ASSOC_BACK) ==
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_BACK) ==
           NFS4_ASSOC_BIND_SESSION_RETIRED);
     CHECK(nfs4_assoc_find(&c.ca, sess_a)->dir == NFS4_ASSOC_FORE);
     atomic_store(&sess_a->state, NFS4_SESSION_ACTIVE);
@@ -269,16 +269,16 @@ test_bind_refused_conn_closing(void)
 
     fake_conn_init(&c);
     c.ca.closing = true;
-    CHECK(bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_CONN_CLOSING);
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_CONN_CLOSING);
     CHECK(c.ca.count == 0 && sess_a->nfs4_session_assocs == NULL);
     CHECK(refs(sess_a) == base);
 
     /* The disconnect walk sets the bit itself, so a bind after it fails. */
     fake_conn_init(&c);
-    CHECK(bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     nfs4_assoc_conn_close(thread, &c.conn, &c.ca, NULL, NULL);
     CHECK(c.ca.closing);
-    CHECK(bind(&c, sess_b, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_CONN_CLOSING);
+    CHECK(assoc_bind(&c, sess_b, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_CONN_CLOSING);
     CHECK(c.ca.count == 0 && refs(sess_a) == base);
 } /* test_bind_refused_conn_closing */
 
@@ -293,9 +293,9 @@ test_detach_all_then_queued_removal(void)
 
     fake_conn_init(&c1);
     fake_conn_init(&c2);
-    CHECK(bind(&c1, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
-    CHECK(bind(&c2, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
-    CHECK(bind(&c1, sess_b, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c1, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c2, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c1, sess_b, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     CHECK(refs(sess_a) == base + 2);
     CHECK(queue_len() == 0);
 
@@ -352,8 +352,8 @@ test_walk_takes_queued(void)
     uint32_t         base_b = refs(sess_b);
 
     fake_conn_init(&c);
-    CHECK(bind(&c, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
-    CHECK(bind(&c, sess_b, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c, sess_b, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     lost_calls = 0;
     set_state(sess_a, NFS4_SESSION_RETIRING);
     CHECK(nfs4_session_assoc_detach_all(sess_a, NULL) == 1);
@@ -386,8 +386,8 @@ test_queued_outlives_conn(void)
     CHECK(c1 && c2);
     fake_conn_init(c1);
     fake_conn_init(c2);
-    CHECK(bind(c1, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
-    CHECK(bind(c2, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(c1, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(c2, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     set_state(sess_a, NFS4_SESSION_RETIRING);
     CHECK(nfs4_session_assoc_detach_all(sess_a, NULL) == 2);
     CHECK(queue_len() == 2);
@@ -426,7 +426,7 @@ test_queued_outlives_session(void)
     memcpy(id, s->nfs4_session_id, sizeof(id));
 
     fake_conn_init(&c);
-    CHECK(bind(&c, s, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c, s, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
     CHECK(refs(s) == 3);   /* table, caller, association */
 
     nfs4_destroy_session(&shared->nfs4_shared_clients, id);
@@ -448,7 +448,7 @@ test_queued_outlives_session(void)
         struct fake_conn c2;
 
         fake_conn_init(&c2);
-        CHECK(bind(&c2, s, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_SESSION_RETIRED);
+        CHECK(assoc_bind(&c2, s, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_SESSION_RETIRED);
         CHECK(c2.ca.count == 0);
     }
 
@@ -476,15 +476,15 @@ test_selection_and_fallback(void)
     fake_conn_init(&c3);
 
     CHECK(sel_conn(sess_a) == NULL);
-    CHECK(bind(&c1, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c1, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
     CHECK(sel_conn(sess_a) == &c1.conn);
-    CHECK(bind(&c2, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c2, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     CHECK(sel_conn(sess_a) == &c1.conn); /* FORE never */
-    CHECK(bind(&c3, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c3, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
     CHECK(sel_conn(sess_a) == &c3.conn); /* newest */
 
     /* Widening an older FORE association to BACK makes it the newest. */
-    CHECK(bind(&c2, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c2, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
     CHECK(nfs4_assoc_find(&c2.ca, sess_a)->dir == NFS4_ASSOC_BOTH);
     CHECK(sel_conn(sess_a) == &c2.conn);
 
@@ -525,16 +525,16 @@ test_retired_guard_states_and_refused_widen(void)
     fake_conn_init(&c2);
 
     set_state(sess_a, NFS4_SESSION_HYDRATING);
-    CHECK(bind(&c1, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c1, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     CHECK(refs(sess_a) == base + 1);
     set_state(sess_a, NFS4_SESSION_RECLAIMABLE);
-    CHECK(bind(&c2, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_SESSION_RETIRED);
+    CHECK(assoc_bind(&c2, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_SESSION_RETIRED);
     CHECK(c2.ca.count == 0 && refs(sess_a) == base + 1);
 
     /* Refused widen of the existing FORE association. */
     seq = sess_a->nfs4_session_back_seq;
     a   = nfs4_assoc_find(&c1.ca, sess_a);
-    CHECK(bind(&c1, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_SESSION_RETIRED);
+    CHECK(assoc_bind(&c1, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_SESSION_RETIRED);
     CHECK(a->dir == NFS4_ASSOC_FORE && a->back_stamp == 0);
     CHECK(sess_a->nfs4_session_back_seq == seq);
 
@@ -552,8 +552,8 @@ test_bad_dir(void)
     fake_conn_init(&c);
     CHECK(nfs4_assoc_dir_from_bcts(0) == NFS4_ASSOC_DIR_INVALID);
     CHECK(nfs4_assoc_dir_from_bcts(99) == NFS4_ASSOC_DIR_INVALID);
-    CHECK(bind(&c, sess_a, (enum nfs4_assoc_dir) 0) == NFS4_ASSOC_BIND_BAD_DIR);
-    CHECK(bind(&c, sess_a, (enum nfs4_assoc_dir) 4) == NFS4_ASSOC_BIND_BAD_DIR);
+    CHECK(assoc_bind(&c, sess_a, (enum nfs4_assoc_dir) 0) == NFS4_ASSOC_BIND_BAD_DIR);
+    CHECK(assoc_bind(&c, sess_a, (enum nfs4_assoc_dir) 4) == NFS4_ASSOC_BIND_BAD_DIR);
     CHECK(c.ca.count == 0 && refs(sess_a) == base);
     CHECK(sess_a->nfs4_session_assocs == NULL);
 } /* test_bad_dir */
@@ -567,7 +567,7 @@ test_still_selected(void)
 
     fake_conn_init(&c1);
     fake_conn_init(&c2);
-    CHECK(bind(&c1, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c1, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
     CHECK(nfs4_session_assoc_select_back(sess_a, &sel));
     CHECK(sel.conn == &c1.conn && sel.owner == thread->rpc2_thread);
     CHECK(nfs4_assoc_still_selected(thread, &c1.conn, &c1.ca, sess_a,
@@ -589,7 +589,7 @@ test_still_selected(void)
                                      sel.back_stamp));
 
     /* A FORE association is never a back selection. */
-    CHECK(bind(&c2, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c2, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     CHECK(!nfs4_assoc_still_selected(thread, &c2.conn, &c2.ca, sess_a, 0));
     nfs4_assoc_conn_close(thread, &c2.conn, &c2.ca, NULL, NULL);
 } /* test_still_selected */
@@ -601,7 +601,7 @@ static struct fake_conn *hook_conn;
 static void
 bind_back_hook(struct nfs4_session *s)
 {
-    CHECK(bind(hook_conn, s, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(hook_conn, s, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
 } /* bind_back_hook */
 
 static void
@@ -614,14 +614,14 @@ test_lost_stale(void)
     fake_conn_init(&c2);
 
     /* No interleaving: the last back channel's removal reports the loss. */
-    CHECK(bind(&c1, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c1, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
     lost_calls = 0;
     nfs4_assoc_conn_close(thread, &c1.conn, &c1.ca, lost_cb, NULL);
     CHECK(lost_calls == 1);
 
     /* A back channel is bound after the unlink: no call. */
     fake_conn_init(&c1);
-    CHECK(bind(&c1, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c1, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
     lost_calls = 0;
     hook_conn  = &c2;
     atomic_store(&chimera_nfs4_assoc_test_gate.window, bind_back_hook);
@@ -657,20 +657,20 @@ test_back_count(void)
     CHECK(!nfs4_session_back_ever(s));
 
     /* Fore only: no back channel, and none ever. */
-    CHECK(bind(&c1, s, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c1, s, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     counts(s, 1, 0, 0);
     CHECK(!nfs4_session_back_ever(s));
 
     /* Widen fore to both: counted once; widening again does not count. */
-    CHECK(bind(&c1, s, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c1, s, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
     counts(s, 0, 0, 1);
     CHECK(nfs4_session_back_ever(s));
-    CHECK(bind(&c1, s, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c1, s, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
     counts(s, 0, 0, 1);
 
     /* Add a back and a fore. */
-    CHECK(bind(&c2, s, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
-    CHECK(bind(&c3, s, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c2, s, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c3, s, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
     counts(s, 1, 1, 1);
 
     /* Remove one back, then the fore: the count follows the backs only. */
@@ -688,8 +688,8 @@ test_back_count(void)
      * walk that then cancels the queued removal does not count them again. */
     fake_conn_init(&c1);
     fake_conn_init(&c2);
-    CHECK(bind(&c1, s, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
-    CHECK(bind(&c2, s, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c1, s, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c2, s, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
     counts(s, 0, 1, 1);
     set_state(s, NFS4_SESSION_RETIRING);
     CHECK(nfs4_session_assoc_detach_all(s, NULL) == 2);
