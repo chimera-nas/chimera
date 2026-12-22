@@ -71,15 +71,22 @@ chimera_nfs4_destroy_session(
     }
 
     /* RFC 8881 §18.37.3: DESTROY_SESSION must arrive over a connection
-     * associated with the session.  The connection's own association with
-     * this session decides, not its client: a connection associated only with
-     * a sibling session of the same client is rejected with
-     * CONN_NOT_BOUND_TO_SESSION, as is an unbound one.  SP4_MACH_CRED still
-     * gates the principal below. */
+     * associated with the session.  A client that negotiated SP4_MACH_CRED has
+     * that enforced exactly: the connection's own association with this
+     * session decides.  Otherwise a connection associated with any session of
+     * the same client is accepted, as before, so a client can clean up a
+     * sibling session over its new connection.  A connection with no
+     * association with the client, or one with another client's session only,
+     * is rejected with CONN_NOT_BOUND_TO_SESSION.  SP4_MACH_CRED still gates
+     * the principal below. */
     {
         struct nfs4_conn_assocs *ca = nfs4_conn_assocs_get(thread, req->conn);
 
-        associated = ca && nfs4_assoc_find(ca, session);
+        associated = ca && (nfs4_assoc_find(ca, session) ||
+                            (!nfs4_session_mach_cred_enforced(
+                                 &shared->nfs4_shared_clients, session) &&
+                             nfs4_assoc_client_bound(
+                                 ca, session->nfs4_session_clientid)));
     }
 
     if (!associated) {

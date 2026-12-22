@@ -32,15 +32,18 @@
  *            older closes too, SEQUENCE reports CB_PATH_DOWN_SESSION until a
  *            back channel is bound again.
  *   p3       DESTROY_SESSION from a connection that is not associated with the
- *            session is NFS4ERR_CONN_NOT_BOUND_TO_SESSION, also when the
- *            connection is associated with another session of the same client;
- *            from an associated connection it succeeds.  A client that never
- *            asked for a back channel is told of no callback path down.
+ *            client is NFS4ERR_CONN_NOT_BOUND_TO_SESSION, also when the
+ *            connection is associated only with another client's session;
+ *            from a connection associated with the session, or, for a client
+ *            without SP4_MACH_CRED, with another session of the same client,
+ *            it succeeds.  A client that never asked for a back channel is
+ *            told of no callback path down.
  *   p4       BIND_CONN_TO_SESSION in each direction is answered FORE, BACK,
  *            BOTH and BOTH, and the dump records it.
  *   p5       SP4_MACH_CRED: SEQUENCE on a connection that is not associated
  *            with the session is refused, also when the connection is
- *            associated with another session of the same client.
+ *            associated with another session of the same client; so is
+ *            DESTROY_SESSION from such a connection.
  *   p6       destroying a session that has several connections: the later close
  *            of those connections is clean and the client's other session keeps
  *            working; the dump's counts drop with the retirement, and a
@@ -1138,9 +1141,10 @@ check_p3(struct mbt_env *env)
     struct aconn *c = a_connect(env);
     struct aconn *d = a_connect(env);
     struct aconn *e = a_connect(env);
-    struct asess  sa, sa2, sb;
-    uint64_t      cid;
-    uint32_t      csa_seq, st, flags;
+    struct aconn *f = a_connect(env);
+    struct asess  sa, sa2, sa3, sb, sf;
+    uint64_t      cid, fcid;
+    uint32_t      csa_seq, fseq, st, flags;
 
     cid = a_exchange_id(env, c, "assoc-p3", SP4_NONE, &csa_seq);
     a_create_session(env, c, cid, &csa_seq, 0, &sa);
@@ -1150,10 +1154,15 @@ check_p3(struct mbt_env *env)
     expect("p3", st == NFS4ERR_CONN_NOT_BOUND_TO_SESSION,
            "DESTROY_SESSION(A) from a connection with no association: %u "
            "(want %u)", st, NFS4ERR_CONN_NOT_BOUND_TO_SESSION);
-    st = a_destroy_session(env, d, &sa);
+    /* A connection associated only with another client's session is no
+     * better than an unassociated one. */
+    fcid = a_exchange_id(env, f, "assoc-p3-other", SP4_NONE, &fseq);
+    a_create_session(env, f, fcid, &fseq, 0, &sf);
+    st = a_destroy_session(env, f, &sa);
     expect("p3", st == NFS4ERR_CONN_NOT_BOUND_TO_SESSION,
-           "DESTROY_SESSION(A) from a connection associated with B only: %u "
-           "(want %u)", st, NFS4ERR_CONN_NOT_BOUND_TO_SESSION);
+           "DESTROY_SESSION(A) from a connection associated only with another "
+           "client's session: %u (want %u)", st,
+           NFS4ERR_CONN_NOT_BOUND_TO_SESSION);
     st = a_sequence(env, c, &sa, &flags);
     expect("p3", st == NFS4_OK, "the refused DESTROY_SESSION left A alive: %u",
            st);
@@ -1174,11 +1183,27 @@ check_p3(struct mbt_env *env)
     st = a_destroy_session(env, c, &sa2);
     expect("p3", st == NFS4ERR_BADSESSION,
            "DESTROY_SESSION(A2) again: %u (want %u)", st, NFS4ERR_BADSESSION);
+
+    /* Same client, no SP4_MACH_CRED: d, associated with B only, may do it. */
+    a_create_session(env, c, cid, &csa_seq, 0, &sa3);
+    st = a_destroy_session(env, d, &sa3);
+    expect("p3", st == NFS4_OK,
+           "DESTROY_SESSION(A3) from a connection associated with B only, "
+           "same client without SP4_MACH_CRED: %u", st);
+    st = a_destroy_session(env, c, &sa3);
+    expect("p3", st == NFS4ERR_BADSESSION,
+           "DESTROY_SESSION(A3) again: %u (want %u)", st, NFS4ERR_BADSESSION);
+    st = a_sequence(env, c, &sa, NULL);
+    expect("p3", st == NFS4_OK, "A is unaffected: %u", st);
     st = a_sequence(env, d, &sb, NULL);
     expect("p3", st == NFS4_OK, "B is unaffected: %u", st);
+    st = a_sequence(env, f, &sf, NULL);
+    expect("p3", st == NFS4_OK, "the other client's session is unaffected: %u",
+           st);
     a_close(env, c);
     a_close(env, d);
     a_close(env, e);
+    a_close(env, f);
 } /* check_p3 */
 
 /* ---- p4 ------------------------------------------------------------------- */
@@ -1257,6 +1282,19 @@ check_p5(struct mbt_env *env)
     st = a_sequence(env, d, &sa, NULL);
     expect("p5", st == NFS4ERR_CONN_NOT_BOUND_TO_SESSION,
            "and the refused SEQUENCE did not associate it: %u", st);
+    /* The same holds for DESTROY_SESSION: with SP4_MACH_CRED the connection's
+     * own association with the session decides, not its client's. */
+    st = a_destroy_session(env, d, &sa);
+    expect("p5", st == NFS4ERR_CONN_NOT_BOUND_TO_SESSION,
+           "DESTROY_SESSION(A) from a connection associated with B only: %u "
+           "(want %u)", st, NFS4ERR_CONN_NOT_BOUND_TO_SESSION);
+    st = a_destroy_session(env, e, &sa);
+    expect("p5", st == NFS4ERR_CONN_NOT_BOUND_TO_SESSION,
+           "DESTROY_SESSION(A) from a connection with no association: %u "
+           "(want %u)", st, NFS4ERR_CONN_NOT_BOUND_TO_SESSION);
+    st = a_sequence(env, c, &sa, NULL);
+    expect("p5", st == NFS4_OK, "the refused DESTROY_SESSION left A alive: %u",
+           st);
     st = a_bind(env, d, &sa, CDFC4_FORE, NULL);
     expect("p5", st == NFS4_OK, "BIND(A, FORE) on it: %u", st);
     st = a_sequence(env, d, &sa, NULL);

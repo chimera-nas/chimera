@@ -540,17 +540,19 @@ nfs4_cb_backchannel_lost(struct nfs4_session *session)
     if (nfs4_session_has_back_locked(session)) {
         return;
     }
-    atomic_store_explicit(&u->cb_path.cb_state, NFS4_CB_DOWN,
-                          memory_order_release);
+    uint8_t prev = atomic_exchange_explicit(&u->cb_path.cb_state, NFS4_CB_DOWN,
+                                            memory_order_acq_rel);
 
-    /* A back channel bound between the check and the store finds the path
-     * already re-armed by its own rebind, which the store has just undone:
-     * undo the store instead of latching a path that works. */
+    /* A back channel bound between the check and the exchange has already
+     * re-armed the path (for instance to UNINIT, so the channel is rebuilt),
+     * which the exchange has just overwritten: put back what it replaced, not
+     * a fixed UP, so a rebuild that was asked for still happens.  If another
+     * thread has moved the state on since, leave it. */
     if (nfs4_session_has_back_locked(session)) {
         uint8_t expected = NFS4_CB_DOWN;
 
         atomic_compare_exchange_strong_explicit(
-            &u->cb_path.cb_state, &expected, NFS4_CB_UP,
+            &u->cb_path.cb_state, &expected, prev,
             memory_order_acq_rel, memory_order_acquire);
         return;
     }

@@ -3399,6 +3399,21 @@ nfs4_assoc_find(
     return NULL;
 } /* nfs4_assoc_find */
 
+bool
+nfs4_assoc_client_bound(
+    const struct nfs4_conn_assocs *ca,
+    uint64_t                       clientid)
+{
+    const struct nfs4_assoc *a;
+
+    for (a = ca->head; a; a = a->conn_next) {
+        if (a->session->nfs4_session_clientid == clientid) {
+            return true;
+        }
+    }
+    return false;
+} /* nfs4_assoc_client_bound */
+
 enum nfs4_assoc_bind_result
 nfs4_assoc_bind(
     struct chimera_server_nfs_thread *thread,
