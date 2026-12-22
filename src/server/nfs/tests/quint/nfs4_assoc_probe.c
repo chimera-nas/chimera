@@ -1432,6 +1432,15 @@ check_p7(struct mbt_env *env)
 
 #define A_HELD_ROUNDS 8
 
+/* Progress marks, printed with the other check output, so a run that stops
+ * (a watchdog timeout in a slow environment) shows where. */
+static void
+p7b_mark(const char *what)
+{
+    fprintf(stderr, "  mark p7b: %s\n", what);
+    fflush(stderr);
+} /* p7b_mark */
+
 static void
 check_p7b(struct mbt_env *env)
 {
@@ -1470,21 +1479,28 @@ check_p7b(struct mbt_env *env)
            "while their removals are held: %lld (want %d)", held,
            A_HELD_ROUNDS);
 
+    p7b_mark("closing the connections");
     for (i = 0; i < A_HELD_ROUNDS; i++) {
         a_close(env, cs[i][0]);
         a_close(env, cs[i][1]);
     }
+    p7b_mark("connections closed");
     /* The client's callback channel still rides the last session destroyed
      * (a reference of its own, not an association's): move it. */
     st = a_bind(env, d, &sb, CDFC4_BACK_OR_BOTH, NULL);
     expect("p7b", st == NFS4_OK, "BIND(B, BACK_OR_BOTH) moves the callback "
            "channel off the destroyed sessions: %u", st);
-    after = a_reclaimable_settled(env);
+    p7b_mark("pumping before the count");
+    a_pump(env, 2500, -1);
+    p7b_mark("pumped; reading the count");
+    after = a_reclaimable(env);
+    p7b_mark("count read");
     expect("p7b", after == 0, "every retired session freed once its "
            "connections closed, with the removals still held: %lld", after);
 
     /* Let the threads drain whatever is left (nothing should be). */
     atomic_store(&chimera_nfs4_assoc_test_gate.hold, 0);
+    p7b_mark("hold released");
     st = a_sequence(env, d, &sb, NULL);
     expect("p7b", st == NFS4_OK, "the server still answers: %u", st);
     a_close(env, d);
