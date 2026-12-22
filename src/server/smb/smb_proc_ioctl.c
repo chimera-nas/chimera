@@ -60,23 +60,39 @@ chimera_smb_validate_negotiate_info_ok(
     return true;
 } /* chimera_smb_validate_negotiate_info_ok */
 
-/* FSCTL_PIPE_TRANSCEIVE: the pipe call is over (inline or after it parked);
- * the reply PDU, if any, is in request->ioctl.output_iov. */
+/* FSCTL_PIPE_TRANSCEIVE: the pipe call is over (inline or after it parked).
+ * The first reply fragment comes back, up to MaxOutputResponse.  A fragment
+ * that does not fit is returned in part with STATUS_BUFFER_OVERFLOW and the
+ * client READs the rest (MS-SMB2 3.3.5.15.8, MS-FSCC 2.3.49). */
 static void
 chimera_smb_ioctl_pipe_done(
     struct chimera_smb_request *request,
-    int                         status)
+    uint32_t                    status)
 {
-    chimera_smb_open_file_release(request, request->pipe.open_file);
+    struct chimera_smb_open_file *open_file = request->pipe.open_file;
+    uint32_t                      cap       = request->ioctl.max_output_response;
+    int                           more      = 0;
 
-    if (status != 0) {
-        evpl_iovec_release(request->compound->thread->evpl,
-                           &request->ioctl.output_iov);
-        chimera_smb_complete_request(request, SMB2_STATUS_INTERNAL_ERROR);
+    if (status != SMB2_STATUS_SUCCESS) {
+        chimera_smb_open_file_release(request, open_file);
+        chimera_smb_complete_request(request, status);
         return;
     }
 
-    chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+    if (cap > 65536) {
+        cap = 65536;   /* a fragment is at most 64KiB */
+    }
+
+    evpl_iovec_alloc(request->compound->thread->evpl, cap ? cap : 1, 8, 1, 0,
+                     &request->ioctl.output_iov);
+
+    request->ioctl.output_iov.length = chimera_smb_rpc_pipe_read(
+        open_file->rpc_pipe, request->ioctl.output_iov.data, cap, &more);
+
+    chimera_smb_open_file_release(request, open_file);
+
+    chimera_smb_complete_request(request, more ? SMB2_STATUS_BUFFER_OVERFLOW :
+                                 SMB2_STATUS_SUCCESS);
 } /* chimera_smb_ioctl_pipe_done */
 
 void
@@ -182,16 +198,17 @@ chimera_smb_ioctl(struct chimera_smb_request *request)
                 return;
             }
 
-            evpl_iovec_alloc(
-                thread->evpl,
-                65535,
-                8,
-                1,
-                0, &request->ioctl.output_iov);
+            /* A transceive is a request and its reply: with no input there is
+             * no request. */
+            if (unlikely(request->ioctl.input_count == 0)) {
+                chimera_smb_open_file_release(request, open_file);
+                evpl_iovecs_release(thread->evpl, request->ioctl.input_iov, request->ioctl.input_niov);
+                chimera_smb_complete_request(request, SMB2_STATUS_INVALID_PARAMETER);
+                return;
+            }
 
             chimera_smb_pipe_call(request, open_file, request->ioctl.input_iov,
                                   request->ioctl.input_niov,
-                                  &request->ioctl.output_iov,
                                   chimera_smb_ioctl_pipe_done);
             break;
 

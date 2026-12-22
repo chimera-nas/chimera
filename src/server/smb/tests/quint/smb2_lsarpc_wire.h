@@ -7,17 +7,15 @@
  * sends down an "lsarpc" named pipe, and the decoding of what comes back.
  * The pipe also serves DSSETUP (MS-DSSP), which a client adds on a second
  * presentation context with an alter-context; its one call is here too,
- * written from MS-DSSP and src/server/smb/idl/dssetup.idl.
+ * written from MS-DSSP.
  *
- * chimera generates its NDR code for the server's end of the pipe only: it
- * decodes requests and encodes replies.  Talking to the server needs the other
- * two directions, so they are written here by hand from
- * src/server/smb/idl/lsarpc.idl, deliberately sharing nothing with the
- * generated code, so that a mistake on one side cannot cancel out the same
- * mistake on the other.  smb2_lsarpc_probe.c's self-test (S0) holds the two
- * together: every request built here must decode through the server's
- * generated pull_in to the values it was built from, consuming all of it, and
- * every reply the generated push_out encodes must parse back here to the
+ * The server's NDR code is libdcerpc's, which could play the client too.  The
+ * client's directions are written here by hand instead, from the IDL,
+ * deliberately sharing nothing with it, so that a mistake on one side cannot
+ * cancel out the same mistake on the other.  smb2_lsarpc_probe.c's self-test
+ * (S0) holds the two together: every request built here must decode through
+ * libdcerpc's request coder to the values it was built from, consuming all of
+ * it, and every reply its reply coder encodes must parse back here to the
  * values it was encoded from.
  *
  * Encoding (NDR32, DCE C706 chapter 14), exactly as the IDL declares each
@@ -609,9 +607,9 @@ lsaw_w_wstring(
 
 /* ---- request stubs ------------------------------------------------------ */
 
-/* lsa_OpenPolicy2: [in, unique, string] system_name, [in] access_mask.  The
- * IDL leaves out the LSAPR_OBJECT_ATTRIBUTES a Windows client sends between
- * the two, so this stub does too. */
+/* LsarOpenPolicy2: [in, unique, string] system_name, [in]
+ * LSAPR_OBJECT_ATTRIBUTES, every pointer in it NULL as MS-LSAD 3.1.4.4.1 has
+ * it, [in] access_mask. */
 static inline int
 lsaw_stub_open_policy2(uint8_t *stub)
 {
@@ -620,6 +618,12 @@ lsaw_stub_open_policy2(uint8_t *stub)
     lsaw_w_init(&w, stub);
     lsaw_w_ref(&w, 1);                       /* system_name */
     lsaw_w_wstring(&w, LSAW_SYSTEM_NAME);
+    lsaw_w_u32(&w, 24);                      /* ObjectAttributes: Length */
+    lsaw_w_ref(&w, 0);                       /*   RootDirectory */
+    lsaw_w_ref(&w, 0);                       /*   ObjectName */
+    lsaw_w_u32(&w, 0);                       /*   Attributes */
+    lsaw_w_ref(&w, 0);                       /*   SecurityDescriptor */
+    lsaw_w_ref(&w, 0);                       /*   SecurityQualityOfService */
     lsaw_w_u32(&w, LSAW_ACCESS_MASK);        /* access_mask */
     return w.err ? -1 : w.off;
 } /* lsaw_stub_open_policy2 */
