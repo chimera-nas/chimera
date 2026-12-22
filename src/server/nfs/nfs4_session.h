@@ -1395,13 +1395,6 @@ enum nfs4_assoc_bind_result nfs4_assoc_bind(
 
 /* Owner thread only, no lock: the association of this connection with
  * session, or NULL. */
-/* Whether the connection is associated with any session of client `clientid`.
- * Owner thread only.  DESTROY_SESSION accepts this, rather than an association
- * with the session itself, for a client without SP4_MACH_CRED. */
-bool nfs4_assoc_client_bound(
-    const struct nfs4_conn_assocs *ca,
-    uint64_t                       clientid);
-
 struct nfs4_assoc * nfs4_assoc_find(
     const struct nfs4_conn_assocs *ca,
     const struct nfs4_session     *session);

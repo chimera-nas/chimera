@@ -3371,10 +3371,12 @@ nfs4_assoc_conn_unlink(
     struct nfs4_conn_assocs *ca,
     struct nfs4_assoc       *a)
 {
-    if (a->conn_prev) {
-        a->conn_prev->conn_next = a->conn_next;
-    } else {
+    /* The head has no previous entry; test that, not conn_prev, so the list
+     * head never keeps pointing at `a` once it is unlinked. */
+    if (ca->head == a) {
         ca->head = a->conn_next;
+    } else {
+        a->conn_prev->conn_next = a->conn_next;
     }
     if (a->conn_next) {
         a->conn_next->conn_prev = a->conn_prev;
@@ -3398,21 +3400,6 @@ nfs4_assoc_find(
     }
     return NULL;
 } /* nfs4_assoc_find */
-
-bool
-nfs4_assoc_client_bound(
-    const struct nfs4_conn_assocs *ca,
-    uint64_t                       clientid)
-{
-    const struct nfs4_assoc *a;
-
-    for (a = ca->head; a; a = a->conn_next) {
-        if (a->session->nfs4_session_clientid == clientid) {
-            return true;
-        }
-    }
-    return false;
-} /* nfs4_assoc_client_bound */
 
 enum nfs4_assoc_bind_result
 nfs4_assoc_bind(
