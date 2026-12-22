@@ -160,14 +160,55 @@ struct chimera_vfs_delegation_thread {
     struct evpl_poll           *poll;
 };
 
+struct chimera_vfs_close_thread;
+
+/* Closes the close thread's sweep has outstanding to one module.  The sweep
+ * takes an idle handle out of the open cache only while the module's slot has
+ * room, so a module with a small request queue is not handed thousands of
+ * closes at once. */
+struct chimera_vfs_close_slot {
+    struct chimera_vfs_close_thread *close_thread;
+    uint32_t                         inflight;
+    uint32_t                         window;        /* 0 until first needed */
+    uint32_t                         wake_at;       /* ring when inflight falls to this */
+    /* waiting: a sweep left an idle handle of this module in the cache for want
+     * of room, so a close that brings inflight down to wake_at should ring the
+     * doorbell.  woken: it did, and no pass has run since.  want_pass and
+     * refused_pass are the sweep pass (see pass_id below) that is after this
+     * module, and that was refused by it. */
+    uint8_t                          waiting;
+    uint8_t                          woken;
+    uint32_t                         want_pass;
+    uint32_t                         refused_pass;
+};
+
 struct chimera_vfs_close_thread {
-    struct evpl               *evpl;
-    struct chimera_vfs        *vfs;
-    struct evpl_thread        *evpl_thread;
-    struct chimera_vfs_thread *vfs_thread;
-    int                        shutdown;
-    int                        num_pending;
-    int                        signaled;
+    struct evpl                  *evpl;
+    struct chimera_vfs           *vfs;
+    struct evpl_thread           *evpl_thread;
+    struct chimera_vfs_thread    *vfs_thread;
+    int                           shutdown;
+    int                           num_pending;
+    int                           signaled;
+    /* Per-module windows for the sweep's closes, indexed by fh_magic.  Only
+     * the closes the sweep issues are counted here; num_pending above also
+     * counts the closes of unlinked files. */
+    struct chimera_vfs_close_slot slots[CHIMERA_VFS_MAX_MODULES];
+    /* A sweep that was woken by a freed slot is after the modules that are
+     * waiting or were just woken, and stops once each of them has refused a
+     * handle again (early_stop): the handles that remain are not ones it can
+     * close.  pass_want is how many such modules this pass has, pass_refused
+     * how many of them have refused so far.  The periodic sweep does not stop
+     * early, so a module that has room is never held up behind one that has
+     * not.  sweep_flip alternates which open cache is swept first.  All of this
+     * belongs to the close thread: close callbacks always run on it (a module
+     * that completes elsewhere hands the request back with
+     * chimera_vfs_complete_delegate). */
+    uint32_t                      pass_id;
+    uint32_t                      pass_want;
+    uint32_t                      pass_refused;
+    int                           early_stop;
+    int                           sweep_flip;
     /* Close fence.  A handle leaves the open cache into this thread's custody
      * before its backend CLOSE is issued, which makes it invisible to
      * chimera_vfs_open_cache_purge_by_mount -- so an umount sweeping the cache
@@ -177,16 +218,19 @@ struct chimera_vfs_close_thread {
      * closes_completed is bumped when the close finishes.  An umount snapshots
      * issued and waits for completed to reach it, which drains the closes in
      * flight at that moment without waiting for global quiescence. */
-    uint64_t                   closes_issued;
-    uint64_t                   closes_completed;
-    /* When the shutdown drain began, and whether a stalled drain has already
-     * logged what it is waiting on (see chimera_vfs_close_thread_wake_shutdown). */
-    uint64_t                   shutdown_started;
-    int                        shutdown_stall_logged;
-    struct evpl_doorbell       doorbell;
-    struct evpl_timer          timer;
-    evpl_mutex_t               lock;
-    evpl_cond_t                cond;
+    uint64_t                      closes_issued;
+    uint64_t                      closes_completed;
+    /* When the shutdown drain last made progress (and where it stood then), and
+     * whether a stalled drain has already logged what it is waiting on (see
+     * chimera_vfs_close_thread_wake_shutdown). */
+    uint64_t                      shutdown_started;      /* last time it made progress */
+    uint64_t                      shutdown_completed;
+    uint64_t                      shutdown_count;
+    int                           shutdown_stall_logged;
+    struct evpl_doorbell          doorbell;
+    struct evpl_timer             timer;
+    evpl_mutex_t                  lock;
+    evpl_cond_t                   cond;
 };
 
 struct chimera_vfs_mount_table;

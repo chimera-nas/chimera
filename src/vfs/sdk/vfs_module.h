@@ -518,6 +518,30 @@ struct chimera_vfs_module {
     uint64_t blocking_ops;
 
     /* Optional
+     * The most close requests the close thread keeps outstanding to this
+     * module at one time.  The close thread closes the open handles that have
+     * gone idle in a loop, which can be thousands of handles at once.  A
+     * module whose requests wait in a bounded queue (a submission ring, a
+     * connection's credits) may not be able to take them all; it sets this to
+     * a value that fits, and chimera issues the rest as earlier closes
+     * complete, leaving the handles that have to wait in the open cache.
+     *
+     * The limit applies to the closes of idle handles that this sweep issues.
+     * It does not cover the closes of unlinked files, the closes an umount
+     * issues for the handles of its mount, or the close of a handle evicted
+     * from a full open cache; those go to the module without regard to it, and
+     * the module can also be sent other requests meanwhile.  A module that
+     * sets it to the exact size of a queue can therefore still find the queue
+     * full, and should leave headroom and handle a full queue.
+     *
+     * 0 uses chimera's default, CHIMERA_VFS_CLOSE_WINDOW_DEFAULT, or the value
+     * of the CHIMERA_CLOSE_SWEEP_MAX_INFLIGHT environment variable when that
+     * is set.  A non-zero value set here takes precedence over both.  Closes of
+     * handles that never had a backend open are not counted.
+     */
+    uint32_t max_inflight_closes;
+
+    /* Optional
      * Called once at initialization to setup global state
      * Return a pointer to global state structure
      * Receives module-specific configuration JSON data as an argument.
