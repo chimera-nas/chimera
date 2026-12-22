@@ -655,6 +655,22 @@ nfs_server_init(
                          scope_hex, scope_len ? "configured" : "derived from machine ID",
                          major_hex, major_len ? "configured" : "derived from machine ID",
                          shared->node_id, shared->node_id);
+
+        /* A scope without an owner major (or the reverse) leaves one field on
+         * the machine ID, which servers on one machine share. */
+        if (scope_len && !major_len) {
+            chimera_nfs_error("server_scope is set but owner_major is not: the owner major ID is still "
+                              "derived from the machine ID, so servers on this machine share it. "
+                              "Set owner_major for servers that share no client state");
+        }
+
+        /* A machine ID that is not a 128-bit ID (no /etc/machine-id, so the
+         * host ID or an opaque string was used) may be the same on many hosts. */
+        if (mid_len != 16 && (!scope_len || !major_len)) {
+            chimera_nfs_error("The machine ID is not a 128-bit ID (%u bytes), so the derived server "
+                              "identity may be the same on other hosts. "
+                              "Set server_scope and owner_major explicitly", mid_len);
+        }
     }
 
     shared->nfs_verifier = now.tv_sec * 1000000000ULL + now.tv_nsec;
