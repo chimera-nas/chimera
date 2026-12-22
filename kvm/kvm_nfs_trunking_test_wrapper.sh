@@ -16,12 +16,16 @@
 #   2. ONE chimera instance reachable at two addresses (10.0.0.1 and 10.0.0.3,
 #      same port): the client must trunk them -- one server.
 #
-# Case 1 is a guard, not a proof of the identity rule: the two instances hand out
-# different client IDs, and the Linux client did not coalesce them even when a
-# test build gave both the same scope and owner major (a mutant run, December
-# 2026).  What EXCHANGE_ID returns for scope, owner major and minor is asserted
-# at the wire in nfs4_identity_limits_probe.  Case 2 does depend on the identity:
-# it is the positive trunking path.
+# The Linux client coalesces two mounts only when the client IDs the servers
+# return are equal as well as the server owner (nfs4_match_client), and a
+# mount's first EXCHANGE_ID is followed by a second one that sets the client ID
+# it keeps.  Case 1 therefore starts both instances with the same client ID
+# allocator settings, and primes the second one with a throwaway NFSv4.0 mount
+# so that its first EXCHANGE_ID returns the ID the first mount ended up with.
+# With identical identities the client then trunks the two instances, which this
+# test would report as a failure (a mutant run in December 2026 confirmed it).
+# The identity fields themselves are also asserted at the wire in
+# nfs4_identity_limits_probe.
 #
 # The client's view comes from /proc/fs/nfsfs/servers, which lists the
 # nfs_client behind each mount.  A trunked second mount shares the first's
@@ -130,7 +134,9 @@ EOF
 # (Node ID, Instance).
 start_chimera() {
     local log="${SESSION_DIR}/chimera_$2.log"
-    chimera_clientid_test_env "$4"
+    if [ -z "${KEEP_CLIENTID_ENV:-}" ]; then
+        chimera_clientid_test_env "$4"
+    fi
     ip netns exec "${NETNS_NAME}" "$CHIMERA_BINARY" -c "$1" > "$log" 2>&1 &
     local pid=$!
     CHIMERA_PIDS="$CHIMERA_PIDS $pid"
@@ -198,10 +204,15 @@ FAIL=0
 # --- case 1: two instances, different owners: NOT trunked ---
 generate_config "${SESSION_DIR}/a.json" 2049 1001 2001
 generate_config "${SESSION_DIR}/b.json" 2050 1002 2002
+# Both instances mint the same client IDs (same node, instance and generation).
+chimera_clientid_test_env 0
+KEEP_CLIENTID_ENV=1
 start_chimera "${SESSION_DIR}/a.json" a 2049 0 || exit 1
-start_chimera "${SESSION_DIR}/b.json" b 2050 1 || exit 1
+start_chimera "${SESSION_DIR}/b.json" b 2050 0 || exit 1
+KEEP_CLIENTID_ENV=
 
-G1=$(run_guest "mkdir -p /mnt2 && mount -t nfs -o vers=4.1,tcp 10.0.0.1:/share /mnt && mount -t nfs -o vers=4.1,tcp,port=2050 10.0.0.1:/share /mnt2 && ${LIST}" two_instances)
+# The NFSv4.0 mount of the second instance takes one client ID from it first.
+G1=$(run_guest "mkdir -p /mnt2 /mnt3 && mount -t nfs -o vers=4.0,tcp,port=2050 10.0.0.1:/share /mnt3 && umount /mnt3 && mount -t nfs -o vers=4.1,tcp 10.0.0.1:/share /mnt && mount -t nfs -o vers=4.1,tcp,port=2050 10.0.0.1:/share /mnt2 && ${LIST}" two_instances)
 RC1=$(guest_exit "$G1")
 N1=$(distinct_servers "$G1")
 echo "=== case 1 (two instances, different owners): guest exit ${RC1:-<none>}, distinct servers ${N1} (want 2) ==="
