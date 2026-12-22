@@ -249,6 +249,29 @@ registration for good.  The server also refuses a module whose `init()` failed
 as the source.  A module that does not supply an epoch leaves it NULL.  The module struct layout changes, so
 modules built against earlier SDK versions must be rebuilt.
 
+Version 10 adds the optional `chimera_vfs_module.max_inflight_closes`.  The
+close thread closes the open handles that have gone idle in the open cache in
+a loop, which can be thousands of handles in one pass.  A module whose requests
+wait in a bounded queue, such as a submission ring, sets it to a number of
+close requests that fits the queue with room to spare (see below), and the
+close thread keeps no more than that outstanding to the module: it issues the
+rest as earlier closes complete, and the handles that have to wait stay in the open cache, where an
+open can still find them.  A module that is at its limit does not hold up the
+closes of other modules.  The count is per module.  A module that leaves it 0
+gets chimera's default of 1000, or the value of the
+`CHIMERA_CLOSE_SWEEP_MAX_INFLIGHT` environment variable (a number from 1 to
+1000000; any other value is logged and ignored) when that is set; a non-zero
+value in the module takes precedence over both.  Closes of handles that never
+had a backend open are not counted.
+
+The limit covers only the closes of idle handles that the close thread issues.
+The closes of unlinked files, the closes an umount issues for its mount's
+handles, and the close of a handle evicted from a full open cache are not
+counted, and are sent to the module regardless.  A module should therefore set
+the limit below the size of its queue, leaving room for those, and still handle
+a request that finds the queue full.  The module struct layout
+changes, so modules built against earlier SDK versions must be rebuilt.
+
 ## Windows-identity ACLs (`CHIMERA_VFS_CAP_ACL_WINDOWS`)
 
 A module that stores ACLs natively (`CHIMERA_VFS_CAP_ACL_NATIVE`) may also

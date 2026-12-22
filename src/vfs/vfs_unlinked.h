@@ -121,6 +121,11 @@ struct chimera_vfs_unlinked_ctl {
     struct chimera_vfs_unlinked_work   *work_head;
     struct chimera_vfs_unlinked_work   *work_tail;
     struct evpl_doorbell               *doorbell;
+    /* Set, by any thread, together with a ring of the doorbell that asks the
+     * close thread for a pass that looks at every shard: the handle it is
+     * waiting for may be in a shard a sweep that stops early would not reach.
+     * The close thread clears it. */
+    uint32_t                            full_pass;
     uint64_t                           *fence_issued;
     uint64_t                           *fence_completed;
     uint64_t                            events[CHIMERA_VFS_UNLINKED_EV_NUM];
