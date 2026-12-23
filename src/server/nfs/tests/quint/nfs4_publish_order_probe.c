@@ -70,6 +70,7 @@
 #include "nfs3_mbt_common.h"
 #include "common/mbt_watchdog.h"
 #include "server/nfs/nfs4_compound_test_gate.h"
+#include "prometheus-c.h"
 
 #define PB_LOOP_ROUNDS 2000
 #define PB_CACHED_CAP  2048
@@ -1274,6 +1275,27 @@ check_cache_limit_no_side_effect_on_overflow(struct mbt_env *env)
     evpl_rpc2_client_disconnect(env->rpc2_thread, c);
 } /* check_cache_limit_no_side_effect_on_overflow */
 
+/* One sample of chimera_nfs4_replay_cache{op="<op>"}; -1 when it is not there. */
+static long long
+pb_replay_metric(
+    struct mbt_env *env,
+    const char     *op)
+{
+    static char buf[1 << 20];
+    char        want[160];
+    const char *p;
+    int         n;
+
+    n = prometheus_metrics_scrape(env->metrics, buf, sizeof(buf) - 1);
+    if (n <= 0) {
+        return -1;
+    }
+    buf[n] = '\0';
+    snprintf(want, sizeof(want), "\nchimera_nfs4_replay_cache{op=\"%s\"} ", op);
+    p = strstr(buf, want);
+    return p ? atoll(p + strlen(want)) : -1;
+} /* pb_replay_metric */
+
 /* A state-changing result that turns out larger than the bound the size table
  * gave it.  The result of an executed operation is never replaced by an error,
  * so the whole reply is sent, the rest of the compound runs, and the reply is
@@ -1294,6 +1316,7 @@ check_cache_limit_backstop(struct mbt_env *env)
     static struct pb_reply first, again, l;
     struct nfs_argop4      ops[5];
     int                    pass;
+    long long              demoted0, uncached0;
 
     printf("cache_limit_backstop: an executed operation whose result outgrew "
            "its bound keeps its result; the reply is not cached\n");
@@ -1307,6 +1330,8 @@ check_cache_limit_backstop(struct mbt_env *env)
     atomic_store(&chimera_nfs4_reply_bound_test_hook.override_op, OP_CREATE);
     atomic_store(&chimera_nfs4_reply_bound_test_hook.expect_backstop, 1);
     atomic_store(&chimera_nfs4_reply_bound_test_hook.backstop_hits, 0);
+    demoted0  = pb_replay_metric(env, "demoted");
+    uncached0 = pb_replay_metric(env, "retry_uncached");
 
     seq0 = s1.seq;
     for (pass = 0; pass < 2; pass++) {
@@ -1341,6 +1366,14 @@ check_cache_limit_backstop(struct mbt_env *env)
     expect(tag, atomic_load(&chimera_nfs4_reply_bound_test_hook.backstop_hits) == 1,
            "the backstop was reached once (%d)",
            atomic_load(&chimera_nfs4_reply_bound_test_hook.backstop_hits));
+    expect(tag, demoted0 >= 0 &&
+           pb_replay_metric(env, "demoted") == demoted0 + 1,
+           "the reply that was not cached was counted as demoted once "
+           "(%lld -> %lld)", demoted0, pb_replay_metric(env, "demoted"));
+    expect(tag, uncached0 >= 0 &&
+           pb_replay_metric(env, "retry_uncached") == uncached0 + 1,
+           "the retransmit was counted as an uncached retry once "
+           "(%lld -> %lld)", uncached0, pb_replay_metric(env, "retry_uncached"));
     s1.seq = seq0 + 1;
 
     atomic_store(&chimera_nfs4_reply_bound_test_hook.override_op, 0);
