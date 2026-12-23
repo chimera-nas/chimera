@@ -29,7 +29,16 @@
  *         `cross_thread` says whether the selected connection belongs to
  *         another thread than the caller.  `selected` tells whether `conn` is
  *         still the session's selected back channel, so a hook can wait for its
- *         connection to go.  Runs on a server thread with no lock held. */
+ *         connection to go.  Runs on a server thread with no lock held.
+ *
+ * lost    Called in nfs4_cb_backchannel_lost, which found the session without
+ *         a back channel and the callback path riding it:
+ *         NFS4_ASSOC_TEST_LOST_CHECKED after that first check and before the
+ *         path state is changed, and NFS4_ASSOC_TEST_LOST_MARKED once the
+ *         state was marked down, before the re-check that restores it when a
+ *         back channel was bound meanwhile.  A hook can bind a back channel
+ *         and rebuild the path at either point, as a rebind on another thread
+ *         would.  No lock is held. */
 
 #ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS
 
@@ -45,6 +54,11 @@ enum {
     NFS4_ASSOC_TEST_SELECTED = 1,
 };
 
+enum {
+    NFS4_ASSOC_TEST_LOST_CHECKED = 0,
+    NFS4_ASSOC_TEST_LOST_MARKED  = 1,
+};
+
 typedef void (*chimera_nfs4_assoc_test_window_fn)(
     struct nfs4_session *session);
 
@@ -57,10 +71,15 @@ typedef void (*chimera_nfs4_assoc_test_route_fn)(
         struct nfs4_session   *session,
         struct evpl_rpc2_conn *conn));
 
+typedef void (*chimera_nfs4_assoc_test_lost_fn)(
+    int                  point,
+    struct nfs4_session *session);
+
 struct chimera_nfs4_assoc_test_gate {
     atomic_int                                hold;
     _Atomic chimera_nfs4_assoc_test_window_fn window;
     _Atomic chimera_nfs4_assoc_test_route_fn  route;
+    _Atomic chimera_nfs4_assoc_test_lost_fn   lost;
 };
 
 /* CHIMERA_NFS_DATA, not SYMBOL_EXPORT: MSVC users must dllimport data. */

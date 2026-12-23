@@ -177,6 +177,19 @@ nfs4_cb_test_route(
         route(point, session, conn, cross_thread, nfs4_cb_test_selected);
     }
 } /* nfs4_cb_test_route */
+
+static void
+nfs4_cb_test_lost(
+    int                  point,
+    struct nfs4_session *session)
+{
+    chimera_nfs4_assoc_test_lost_fn lost = atomic_load_explicit(
+        &chimera_nfs4_assoc_test_gate.lost, memory_order_acquire);
+
+    if (lost) {
+        lost(point, session);
+    }
+} /* nfs4_cb_test_lost */
 #endif /* ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS */
 
 /*
@@ -540,20 +553,41 @@ nfs4_cb_backchannel_lost(struct nfs4_session *session)
     if (nfs4_session_has_back_locked(session)) {
         return;
     }
-    uint8_t prev = atomic_exchange_explicit(&u->cb_path.cb_state, NFS4_CB_DOWN,
-                                            memory_order_acq_rel);
 
-    /* A back channel bound between the check and the exchange has already
-     * re-armed the path (for instance to UNINIT, so the channel is rebuilt),
-     * which the exchange has just overwritten: put back what it replaced, not
-     * a fixed UP, so a rebuild that was asked for still happens.  If another
-     * thread has moved the state on since, leave it. */
-    if (nfs4_session_has_back_locked(session)) {
-        uint8_t expected = NFS4_CB_DOWN;
+#ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS
+    nfs4_cb_test_lost(NFS4_ASSOC_TEST_LOST_CHECKED, session);
+#endif /* ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS */
 
-        atomic_compare_exchange_strong_explicit(
-            &u->cb_path.cb_state, &expected, prev,
-            memory_order_acq_rel, memory_order_acquire);
+    /*
+     * Only a path that is UP is marked down here.  UNINIT or PROBING means a
+     * back channel was bound since the check above and the path is being
+     * rebuilt (nfs4_cb_resend_recalls_on_rebind resets it to UNINIT, then
+     * nfs4_cb_ensure_probe claims it): the rebuild decides UP or DOWN from the
+     * registry itself (nfs4_cb_channel_open), so it is left alone.  Writing
+     * DOWN over it, even briefly, could make that rebuild's probe find DOWN
+     * and give up, and restoring UNINIT afterwards would leave the path
+     * unbuilt with no one to build it.  A path already DOWN stays down.
+     */
+    uint8_t expected = NFS4_CB_UP;
+
+    if (atomic_compare_exchange_strong_explicit(
+            &u->cb_path.cb_state, &expected, NFS4_CB_DOWN,
+            memory_order_acq_rel, memory_order_acquire)) {
+#ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS
+        nfs4_cb_test_lost(NFS4_ASSOC_TEST_LOST_MARKED, session);
+#endif /* ifdef CHIMERA_NFS4_ASSOC_TEST_SEAMS */
+
+        /* A back channel bound between the check and the mark, whose rebuild
+         * finished before the mark, was marked down by it: put the path back
+         * UP.  If another thread has moved the state on since, leave it. */
+        if (nfs4_session_has_back_locked(session)) {
+            expected = NFS4_CB_DOWN;
+            atomic_compare_exchange_strong_explicit(
+                &u->cb_path.cb_state, &expected, NFS4_CB_UP,
+                memory_order_acq_rel, memory_order_acquire);
+            return;
+        }
+    } else if (expected != NFS4_CB_DOWN) {
         return;
     }
     chimera_nfs_info("NFS4 callback: client 0x%016llx lost its backchannel "

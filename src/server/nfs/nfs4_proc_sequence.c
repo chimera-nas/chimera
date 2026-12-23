@@ -96,7 +96,8 @@ chimera_nfs4_sequence(
     nfsstat4                    status;
     struct nfs4_conn_assocs    *ca;
     struct nfs4_assoc          *known;
-    enum nfs4_assoc_bind_result bind_rc = NFS4_ASSOC_BIND_OK;
+    enum nfs4_assoc_bind_result bind_rc  = NFS4_ASSOC_BIND_OK;
+    bool                        enforced = false;
 
     session = nfs4_session_lookup(
         &thread->shared->nfs4_shared_clients,
@@ -137,9 +138,14 @@ chimera_nfs4_sequence(
     ca    = nfs4_conn_assocs_get(thread, req->conn);
     known = ca ? nfs4_assoc_find(ca, session) : NULL;
 
-    if (!known &&
-        nfs4_session_mach_cred_enforced(&thread->shared->nfs4_shared_clients,
-                                        session)) {
+    /* Looked up only when the connection lacks the fore channel: an
+     * association that has it needs neither the refusal nor the bind below. */
+    if (!known || !(known->dir & NFS4_ASSOC_FORE)) {
+        enforced = nfs4_session_mach_cred_enforced(
+            &thread->shared->nfs4_shared_clients, session);
+    }
+
+    if (!known && enforced) {
         nfs4_session_put_for(session, NFS4_REF_CALLER);
         res->sr_status = NFS4ERR_CONN_NOT_BOUND_TO_SESSION;
         chimera_nfs4_compound_complete(req, NFS4ERR_CONN_NOT_BOUND_TO_SESSION);
@@ -160,18 +166,22 @@ chimera_nfs4_sequence(
 
     /* Without SP4_MACH_CRED a SEQUENCE associates its connection with the
      * session for the fore channel (RFC 8881 Section 2.10.3.1) when it is not
-     * yet.  Under SP4_MACH_CRED a connection reaching here is already
-     * associated (refused above), so only a back-channel-only association
-     * gains the fore channel, as a SEQUENCE on it implies (RFC 8881 Section
-     * 2.10.3.1).  The session becomes the connection's current one, as a
-     * compound without SEQUENCE starts on it.
+     * yet, widening a back-channel-only association to both.  The session
+     * becomes the connection's current one, as a compound without SEQUENCE
+     * starts on it.
+     *
+     * Under SP4_MACH_CRED a connection reaching here is already associated
+     * (refused above), and the fore channel is gained only through
+     * BIND_CONN_TO_SESSION, which checks the machine credential: a SEQUENCE on
+     * a back-channel-only association is served, but the association stays
+     * back only and does not become the connection's current one.
      *
      * Drop the +1 ref returned by nfs4_session_lookup -- the request now holds
      * its own ref, which keeps the session alive for the rest of this
      * compound. */
     if (known && (known->dir & NFS4_ASSOC_FORE)) {
         ca->cur = known;
-    } else {
+    } else if (!enforced) {
         bind_rc = nfs4_conn_bind(thread, req->conn, session, NFS4_ASSOC_FORE);
     }
     nfs4_request_set_session(req, session);

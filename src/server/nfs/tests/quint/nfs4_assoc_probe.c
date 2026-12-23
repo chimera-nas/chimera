@@ -42,7 +42,9 @@
  *   p5       SP4_MACH_CRED: SEQUENCE on a connection that is not associated
  *            with the session is refused, also when the connection is
  *            associated with another session of the same client; so is
- *            DESTROY_SESSION from such a connection.
+ *            DESTROY_SESSION from such a connection.  A SEQUENCE on a
+ *            connection bound for the back channel only is served, and the
+ *            association stays back only.
  *   p6       destroying a session that has several connections: the later close
  *            of those connections is clean and the client's other session keeps
  *            working; the dump's counts drop with the retirement, and a
@@ -1255,9 +1257,12 @@ check_p5(struct mbt_env *env)
     struct aconn *c = a_connect(env);
     struct aconn *d = a_connect(env);
     struct aconn *e = a_connect(env);
+    struct aconn *g = a_connect(env);
     struct asess  sa, sb;
     uint64_t      cid;
-    uint32_t      csa_seq, st;
+    uint32_t      csa_seq, st, bd = 0;
+    int           rc, fore = 0, back = 0, both = 0;
+    uint32_t      conns[A_MAX_ASSOC], nconn = 0;
 
     cid = a_exchange_id(env, c, "assoc-p5", SP4_MACH_CRED, &csa_seq);
     a_create_session(env, c, cid, &csa_seq, 0, &sa);
@@ -1296,9 +1301,29 @@ check_p5(struct mbt_env *env)
     expect("p5", st == NFS4_OK, "SEQUENCE(A) after the bind: %u", st);
     st = a_sequence(env, d, &sb, NULL);
     expect("p5", st == NFS4_OK, "and SEQUENCE(B) there still works: %u", st);
+
+    /* A connection bound for the back channel only, with the machine
+     * credential, is served a SEQUENCE, but under SP4_MACH_CRED the SEQUENCE
+     * does not add the fore channel: only BIND_CONN_TO_SESSION does that.  A
+     * has c and d for the fore channel; g stays back only. */
+    st = a_bind(env, g, &sa, CDFC4_BACK, &bd);
+    expect("p5", st == NFS4_OK && bd == CDFS4_BACK,
+           "BIND(A, BACK) on a fresh connection: status %u, reply direction "
+           "%u (want %u)", st, bd, CDFS4_BACK);
+    st = a_sequence(env, g, &sa, NULL);
+    expect("p5", st == NFS4_OK,
+           "SEQUENCE(A) on the back-channel-only connection: %u", st);
+    rc = assoc_dump_counts(env, &sa, &fore, &back, &both, conns, &nconn);
+    expect("p5", rc == 0, "the dump has session A");
+    expect("p5", fore == 2 && back == 1 && both == 0,
+           "after SEQUENCE(A) on it the back-channel-only connection is still "
+           "back only: the dump records FORE %d, BACK %d, BOTH %d (want 2, 1, "
+           "0)", fore, back, both);
+
     a_close(env, c);
     a_close(env, d);
     a_close(env, e);
+    a_close(env, g);
 } /* check_p5 */
 
 /* ---- p6 ------------------------------------------------------------------- */

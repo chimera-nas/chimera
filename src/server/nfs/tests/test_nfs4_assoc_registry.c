@@ -14,6 +14,9 @@
  * cancels it), it outlives every other reference on its session, and it is
  * never queued twice.  The lock-free back count SEQUENCE reads agrees with the
  * list after every bind, widen, removal, detach and cancelled queued removal.
+ * The callback path when a session's last back channel closes while a back
+ * channel is bound and the path rebuilt (nfs4_cb_backchannel_lost against a
+ * rebind, interleaved by the test hook).
  *
  * No network: connections are stand-ins owned by a fake rpc2 thread.
  */
@@ -705,6 +708,182 @@ test_back_count(void)
     nfs4_session_put_for(s, NFS4_REF_CALLER);
 } /* test_back_count */
 
+/* The callback path when a session's last back channel closes while a back
+ * channel is bound to it on another thread (nfs4_cb_backchannel_lost against
+ * a rebind).  The rebind is nfs4_cb_resend_recalls_on_rebind's sequence, done
+ * here in its two halves: the bind with the reset to UNINIT, then the probe
+ * that rebuilds the channel.  The test hook in nfs4_cb_backchannel_lost runs
+ * them at its two points, so the interleavings are exact. */
+static struct nfs4_session *lr_sess;
+static struct fake_conn    *lr_new;
+static struct nfs_request   lr_req;
+static int                  lr_request_at = -1, lr_probe_at = -1;
+static bool                 lr_requested, lr_probed, lr_probe_up;
+
+static struct nfs_client *
+lr_client(void)
+{
+    return lr_sess->client_unified;
+} /* lr_client */
+
+static uint8_t
+lr_state(void)
+{
+    return atomic_load(&lr_client()->cb_path.cb_state);
+} /* lr_state */
+
+/* The rebind's first half: the new back channel is linked, the channel torn
+ * down and the path reset to UNINIT so the probe rebuilds it. */
+static void
+lr_rebind_request(void)
+{
+    struct nfs_client *u = lr_client();
+
+    CHECK(assoc_bind(lr_new, lr_sess, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    nfs4_cb_path_teardown(&u->cb_path, true);
+    atomic_store(&u->cb_path.cb_state, NFS4_CB_UNINIT);
+    lr_requested = true;
+} /* lr_rebind_request */
+
+/* The rebind's second half: the probe that rebuilds the channel. */
+static void
+lr_rebind_probe(void)
+{
+    lr_probe_up = nfs4_cb_ensure_probe(thread, lr_client(), &lr_req);
+    lr_probed   = true;
+} /* lr_rebind_probe */
+
+static void
+lr_hook(
+    int                  point,
+    struct nfs4_session *s)
+{
+    CHECK(s == lr_sess);
+    if (point == lr_request_at && !lr_requested) {
+        lr_rebind_request();
+    }
+    if (point == lr_probe_at && lr_requested && !lr_probed) {
+        lr_rebind_probe();
+    }
+} /* lr_hook */
+
+static void
+lr_lost(
+    struct nfs4_session *s,
+    void                *arg)
+{
+    (void) arg;
+    nfs4_cb_backchannel_lost(s);
+} /* lr_lost */
+
+/* A session with one back channel, c, and the callback path built on it. */
+static void
+lr_setup(struct fake_conn *c)
+{
+    struct nfs_client *u = lr_client();
+
+    fake_conn_init(c);
+    CHECK(assoc_bind(c, lr_sess, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    atomic_store(&u->cb_path.cb_state, NFS4_CB_UNINIT);
+    CHECK(nfs4_cb_ensure_probe(thread, u, &lr_req));
+    CHECK(u->cb_path.cb_client != NULL);
+    CHECK(atomic_load(&u->cb_path.cb_session) == (uintptr_t) lr_sess);
+    lr_request_at = lr_probe_at = -1;
+    lr_requested  = lr_probed = lr_probe_up = false;
+} /* lr_setup */
+
+static void
+lr_check_rebuilt(void)
+{
+    struct nfs_client *u = lr_client();
+
+    CHECK(lr_requested && lr_probed);
+    CHECK(lr_probe_up);
+    CHECK(lr_state() == NFS4_CB_UP);
+    CHECK(u->cb_path.cb_client != NULL);
+    CHECK(atomic_load(&u->cb_path.cb_session) == (uintptr_t) lr_sess);
+    CHECK(!nfs4_cb_path_reported_down(u));
+} /* lr_check_rebuilt */
+
+static void
+lr_cleanup(void)
+{
+    struct nfs_client *u = lr_client();
+
+    nfs4_cb_path_teardown(&u->cb_path, true);
+    atomic_store(&u->cb_path.cb_state, NFS4_CB_UNINIT);
+} /* lr_cleanup */
+
+static void
+test_lost_against_rebind(void)
+{
+    struct fake_conn   c1, c2;
+    struct nfs_client *u;
+    uint32_t           saved_program;
+    uint8_t            saved_minor;
+    uint64_t           clientid = (1ULL << 60) | (1ULL << 48) |
+        (1ULL << 24) | 300000;
+
+    lr_sess = nfs4_create_session(&shared->nfs4_shared_clients, clientid,
+                                  0, 8, 4096, NULL, NULL, NULL, false);
+    CHECK(lr_sess && lr_sess->client_unified);
+    u             = lr_client();
+    saved_program = u->cb_path.cb_program;
+    saved_minor   = u->cb_path.cb_minorversion;
+    /* A 4.1 callback path: the channel rides the session's back channel. */
+    u->cb_path.cb_program      = 0x40000000u;
+    u->cb_path.cb_minorversion = 1;
+    memset(&lr_req, 0, sizeof(lr_req));
+    lr_req.thread  = thread;
+    lr_req.session = lr_sess;
+    lr_new         = &c2;
+    atomic_store(&chimera_nfs4_assoc_test_gate.lost, lr_hook);
+
+    /* No rebind: the last back channel closing marks the path down. */
+    lr_setup(&c1);
+    nfs4_assoc_conn_close(thread, &c1.conn, &c1.ca, lr_lost, NULL);
+    CHECK(lr_state() == NFS4_CB_DOWN);
+    CHECK(nfs4_cb_path_reported_down(u));
+    lr_cleanup();
+
+    /* The rebind runs whole between the check and the mark: the path it
+     * rebuilt is marked down, then put back UP by the re-check. */
+    lr_setup(&c1);
+    fake_conn_init(&c2);
+    lr_request_at = lr_probe_at = NFS4_ASSOC_TEST_LOST_CHECKED;
+    nfs4_assoc_conn_close(thread, &c1.conn, &c1.ca, lr_lost, NULL);
+    lr_check_rebuilt();
+    nfs4_assoc_conn_close(thread, &c2.conn, &c2.ca, NULL, NULL);
+    lr_cleanup();
+
+    /* The rebind resets the path to UNINIT between the check and the mark,
+     * and probes after the mark.  The path must not be marked down over the
+     * reset: the probe would find DOWN and not rebuild, and the re-check would
+     * put UNINIT back with no one left to build it. */
+    lr_setup(&c1);
+    fake_conn_init(&c2);
+    lr_request_at = NFS4_ASSOC_TEST_LOST_CHECKED;
+    lr_probe_at   = NFS4_ASSOC_TEST_LOST_MARKED;
+    nfs4_assoc_conn_close(thread, &c1.conn, &c1.ca, lr_lost, NULL);
+    if (!lr_probed) {
+        /* Not marked: the rebind's probe runs when it gets there. */
+        lr_rebind_probe();
+    }
+    lr_check_rebuilt();
+
+    /* The new back channel closing in turn marks the rebuilt path down. */
+    nfs4_assoc_conn_close(thread, &c2.conn, &c2.ca, lr_lost, NULL);
+    CHECK(lr_state() == NFS4_CB_DOWN);
+    CHECK(nfs4_cb_path_reported_down(u));
+    lr_cleanup();
+
+    atomic_store(&chimera_nfs4_assoc_test_gate.lost, NULL);
+    u->cb_path.cb_program      = saved_program;
+    u->cb_path.cb_minorversion = saved_minor;
+    nfs4_session_put_for(lr_sess, NFS4_REF_CALLER);
+    lr_sess = NULL;
+} /* test_lost_against_rebind */
+
 int
 main(void)
 {
@@ -746,6 +925,7 @@ main(void)
     test_queued_outlives_session();
     test_selection_and_fallback();
     test_back_count();
+    test_lost_against_rebind();
 
     /* Every association is gone: only the table and caller references remain
      * (the reference check aborts on any imbalance in a debug build). */
