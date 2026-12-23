@@ -116,7 +116,14 @@ chimera_nfs4_bind_conn_to_session(
      * are, the _OR_BOTH variants as both (chimera honors them as both,
      * matching Linux nfsd).  The reply reports the direction bound.  An
      * association already wider than asked keeps its extra direction and the
-     * reply still reports the direction of this request's mapping. */
+     * reply still reports the direction of this request's mapping.
+     *
+     * A bind on a connection that is already associated with the session is
+     * accepted, and its reply gives the direction of the request.  RFC 8881
+     * Section 18.34.3 lets the server return NFS4ERR_INVAL for a request that
+     * changes the connection's set of channels, as Linux nfsd does.  The
+     * protocol model in the specs repository predicts NFS4_OK for it, so the
+     * model has to change before this check can be made stricter. */
     dir = nfs4_assoc_dir_from_bcts(args->bctsa_dir);
 
     switch (dir) {

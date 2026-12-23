@@ -1502,6 +1502,14 @@ bool nfs4_session_has_back_locked(
 bool nfs4_session_back_ever(
     struct nfs4_session *session);
 
+/* Any thread.  Record that the session had a back channel before this
+ * instance knew it: a session rebuilt from its persisted record after a
+ * restart or failover (nfs4_drc_reconstruct_session) has no associations, so
+ * nothing here would set the latch, and its client would never be told the
+ * back channel it had is gone. */
+void nfs4_session_note_back_ever(
+    struct nfs4_session *session);
+
 /* The state report of a session's associations: the counts by direction and,
  * for each association on the session's list, the number of sessions that
  * association's connection is associated with (retired sessions excluded).

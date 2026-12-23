@@ -481,6 +481,16 @@ if(CAIRN_ENABLED)
             ENVIRONMENT "PYTHONUNBUFFERED=1")
     endforeach()
 
+    # A restored session that had a back channel is told it is gone
+    # (SEQ4_STATUS_CB_PATH_DOWN_SESSION) until one is bound again; one that
+    # never had a back channel is not told.
+    add_test(NAME chimera/pynfs/reply_persist_restart/backchan_cairn_nfs4.1
+        COMMAND bash ${REPLY_PERSIST_WRAPPER} ${CHIMERA_BINARY} ${PYNFS_DIR} ${REPLY_PERSIST_CLIENT} backchan)
+    set_tests_properties(chimera/pynfs/reply_persist_restart/backchan_cairn_nfs4.1 PROPERTIES
+        LABELS "pynfs;pynfs_reply_persist;cairn;nfs4.1"
+        TIMEOUT 120
+        ENVIRONMENT "PYTHONUNBUFFERED=1")
+
     # The same test with each reply-record put held back 200 ms by the test
     # hooks (LD_PRELOAD shim), so a server that sends before the put is durable
     # loses the record deterministically.

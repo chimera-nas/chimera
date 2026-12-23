@@ -49,6 +49,13 @@ Two phases, run against two boots of one daemon over one persistent store:
               with the record gone the slot has no seqid and adopts the
               client's.
 
+  backchan_send / backchan_check
+              Two persistent sessions, one created with CONN_BACK_CHAN and
+              one without, then a SIGKILL.  After the restart, on a new
+              connection, SEQUENCE must report CB_PATH_DOWN_SESSION for the
+              first and not for the second, and after BIND_CONN_TO_SESSION
+              (BACK) on that connection the bit is gone.
+
 Needs pynfs (nfs4.1 tree) and root.  Driven by
 scripts/nfs4_reply_persist_restart_test_wrapper.sh.
 """
@@ -68,6 +75,7 @@ import nfs4lib  # noqa: E402
 import nfs_ops  # noqa: E402
 import rpc  # noqa: E402
 from xdrdef.nfs4_const import (  # noqa: E402
+    CDFC4_BACK,
     CLAIM_NULL, CREATE_SESSION4_FLAG_CONN_BACK_CHAN,
     CREATE_SESSION4_FLAG_PERSIST, FATTR4_CHANGE, FATTR4_MODE, FATTR4_SIZE,
     FILE_SYNC4, GUARDED4, NF4DIR, OPEN4_CREATE, OPEN4_SHARE_ACCESS_BOTH,
@@ -374,9 +382,120 @@ def do_resync(args):
     return 0
 
 
+SEQ4_STATUS_CB_PATH_DOWN_SESSION = 0x200
+
+
+def seq_flags(c, sessionid, slot, seqid, what):
+    """SEQUENCE alone on `slot`, retried while the session hydrates.  Returns
+    sr_status_flags, or None (after printing why) when it did not succeed."""
+    for _ in range(100):
+        res = c.compound([op.sequence(sessionid, seqid, slot, slot, False)])
+        if res.status != NFS4ERR_DELAY:
+            break
+        time.sleep(0.1)
+    if res.status != NFS4_OK:
+        print("FAIL: SEQUENCE on %s got %s" % (what, nfs4lib.nfsstat4.get(res.status, res.status)))
+        return None
+    flags = res.resarray[0].sr_status_flags
+    print("%s: SEQUENCE slot %d seqid %d sr_status_flags 0x%x" % (what, slot, seqid, flags))
+    return flags
+
+
+def bind(c, sessionid, direction, what):
+    for _ in range(100):
+        res = c.compound([op.bind_conn_to_session(sessionid, direction, False)])
+        if res.status != NFS4ERR_DELAY:
+            break
+        time.sleep(0.1)
+    st = res.status
+    bd = res.resarray[0].bctsr_dir if st == NFS4_OK else None
+    print("%s: BIND_CONN_TO_SESSION(dir %d) -> %s, bctsr_dir %r"
+          % (what, direction, nfs4lib.nfsstat4.get(st, st), bd))
+    return st, bd
+
+
+def do_backchan_send(args):
+    """Boot 1: one persistent session created with CONN_BACK_CHAN, one
+    without, each by its own client; neither may be told its back channel is
+    down while this boot runs.  Then the daemon is SIGKILLed."""
+    sessions = {}
+    for tag, flags in (("back", CREATE_SESSION4_FLAG_CONN_BACK_CHAN |
+                        CREATE_SESSION4_FLAG_PERSIST),
+                       ("noback", CREATE_SESSION4_FLAG_PERSIST)):
+        c = connect(args.host, args.port)
+        rec = c.new_client(("%s_%s_%d" % (args.name, tag, os.getpid())).encode())
+        res = rec._create_session(flags=flags, max_retries=10)
+        nfs4lib.check(res)
+        csr = res.resarray[0]
+        if not csr.csr_flags & CREATE_SESSION4_FLAG_PERSIST:
+            print("FAIL: %s: CREATE_SESSION did not grant PERSIST (csr_flags 0x%x)"
+                  % (tag, csr.csr_flags))
+            return 1
+        if bool(csr.csr_flags & CREATE_SESSION4_FLAG_CONN_BACK_CHAN) != (tag == "back"):
+            print("FAIL: %s: csr_flags 0x%x" % (tag, csr.csr_flags))
+            return 1
+        sess = rec._add_session(csr)
+        nfs4lib.check(sess.compound([op.reclaim_complete(False)]))
+        flags = seq_flags(c, sess.sessionid, 1, 1, tag + " before the restart")
+        if flags is None:
+            return 1
+        if flags & SEQ4_STATUS_CB_PATH_DOWN_SESSION:
+            print("FAIL: %s: CB_PATH_DOWN_SESSION before the restart" % tag)
+            return 1
+        sessions[tag] = sess.sessionid.hex()
+    with open(args.state, "w") as f:
+        json.dump(sessions, f)
+    if args.kill_pid:
+        kill_daemon(args.kill_pid)
+    return 0
+
+
+def do_backchan_check(args):
+    """Boot 2: a new connection.  The restored session that had a back
+    channel is told it is down, the one that never had one is not, and a
+    BACK bind on the connection clears the bit."""
+    with open(args.state) as f:
+        state = json.load(f)
+    back = bytes.fromhex(state["back"])
+    noback = bytes.fromhex(state["noback"])
+    c = connect(args.host, args.port)
+
+    flags = seq_flags(c, back, 2, 1, "back after the restart")
+    if flags is None:
+        return 1
+    if not flags & SEQ4_STATUS_CB_PATH_DOWN_SESSION:
+        print("FAIL: the restored session that had a back channel is not told "
+              "it is down (sr_status_flags 0x%x)" % flags)
+        return 1
+    flags = seq_flags(c, noback, 2, 1, "noback after the restart")
+    if flags is None:
+        return 1
+    if flags & SEQ4_STATUS_CB_PATH_DOWN_SESSION:
+        print("FAIL: a restored session that never had a back channel is told "
+              "it is down (sr_status_flags 0x%x)" % flags)
+        return 1
+
+    # The reply direction is not checked: on a connection that SEQUENCE has
+    # already bound to the fore channel, BACK widens the association to both.
+    st, _bd = bind(c, back, CDFC4_BACK, "back")
+    if st != NFS4_OK:
+        print("FAIL: BIND_CONN_TO_SESSION(BACK) got %s"
+              % nfs4lib.nfsstat4.get(st, st))
+        return 1
+    flags = seq_flags(c, back, 2, 2, "back after the BACK bind")
+    if flags is None:
+        return 1
+    if flags & SEQ4_STATUS_CB_PATH_DOWN_SESSION:
+        print("FAIL: CB_PATH_DOWN_SESSION after a back channel was bound")
+        return 1
+    print("ok: restored back channel reported down, and cleared by a bind")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--phase", choices=["send", "retransmit", "pending", "deadline", "resync"],
+    ap.add_argument("--phase", choices=["send", "retransmit", "pending", "deadline", "resync",
+                                        "backchan_send", "backchan_check"],
                     required=True)
     ap.add_argument("--mode", choices=["create", "write"], default="create")
     ap.add_argument("--pause", type=float, default=1.0,
@@ -393,7 +512,8 @@ def main():
     args = ap.parse_args()
     return {"send": do_send, "retransmit": do_retransmit,
             "pending": do_pending, "deadline": do_deadline,
-            "resync": do_resync}[args.phase](args)
+            "resync": do_resync, "backchan_send": do_backchan_send,
+            "backchan_check": do_backchan_check}[args.phase](args)
 
 
 if __name__ == "__main__":
