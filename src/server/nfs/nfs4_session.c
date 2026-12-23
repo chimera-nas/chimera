@@ -3449,13 +3449,20 @@ nfs4_assoc_bind(
         chimera_nfs_abort_if(a->queued, "nfs4_assoc_bind: widening queued "
                              "association %p", (void *) a);
 
-        if (nd != a->dir) {
-            if ((nd & NFS4_ASSOC_BACK) && !nfs4_assoc_is_back(a)) {
-                a->back_stamp = ++session->nfs4_session_back_seq;
+        /* A bind that asks for the back channel makes this association the
+         * session's newest back channel, also when it already is one: a
+         * client that binds the back channel again on a connection is moving
+         * its callbacks there (say a newer back channel stopped answering
+         * while it is still open), as a rebind always did.  Only the count
+         * of back channels follows a new BACK direction.  A FORE bind
+         * (SEQUENCE's implicit one included) leaves the stamp alone. */
+        if (dir & NFS4_ASSOC_BACK) {
+            if (!nfs4_assoc_is_back(a)) {
                 nfs4_assoc_back_gained_locked(session);
             }
-            a->dir = nd;
+            a->back_stamp = ++session->nfs4_session_back_seq;
         }
+        a->dir = nd;
     } else {
         fresh->conn    = conn;
         fresh->ca      = ca;

@@ -1379,9 +1379,13 @@ nfsstat4 nfs4_assoc_bind_status(
     enum nfs4_assoc_bind_result rc);
 
 /* Owner thread only.  Associate conn with session in direction `dir`:
- * same pair and direction is a no-op, a new direction widens the existing
- * association (back_stamp is set only when it newly becomes a back channel),
- * a different session adds an association (one NFS4_REF_ASSOC reference).
+ * a new direction widens the existing association, a different session adds
+ * an association (one NFS4_REF_ASSOC reference).  Every bind whose `dir`
+ * includes BACK gives the association a new back_stamp, so it becomes the
+ * session's selected back channel (nfs4_session_assoc_select_back), also when
+ * it already was a back channel; the back count changes only when it newly
+ * becomes one.  A FORE bind on an existing association changes at most its
+ * direction, never its back_stamp.
  * Refused, with nothing changed, when the connection is closing (the
  * closing-connection guard) or, checked under the session's lock, the session
  * has been retired (the retired-session guard).  The caller holds a reference
@@ -1459,7 +1463,8 @@ struct nfs4_assoc_sel {
 };
 
 /* Any thread.  Select the most recently bound BACK or BOTH association
- * (highest back_stamp).  Returns false when there is none.  The connection can
+ * (highest back_stamp: the latest bind that asked for the back channel, see
+ * nfs4_assoc_bind).  Returns false when there is none.  The connection can
  * close, and the association be removed, as soon as the lock is released, so
  * callers MUST NOT use sel->conn directly: send the work to sel->owner and
  * there call nfs4_assoc_still_selected with the connection's own list before

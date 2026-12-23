@@ -551,7 +551,7 @@ target_include_directories(nfs4_assoc_probe PRIVATE
 target_link_libraries(nfs4_assoc_probe
     chimera_server chimera_nfs_common chimera_metrics jansson)
 mbt_add_krb5(nfs4_assoc_probe)
-foreach(acheck p1 p1chain p1alt p1multi p2 p2b p3 p4 p5 p6 p7 p7b p8 p8b p8c p8d p9 p10 p11)
+foreach(acheck p1 p1chain p1alt p1multi p2 p2b p3 p4 p5 p6 p7 p7b p8 p8b p8c p8d p9 p10 p11 p12)
     add_test(NAME chimera/server/nfs/mbt4/assoc_probe_${acheck}_memfs
         COMMAND $<TARGET_FILE:nfs4_assoc_probe> --check ${acheck})
     set_tests_properties(chimera/server/nfs/mbt4/assoc_probe_${acheck}_memfs PROPERTIES

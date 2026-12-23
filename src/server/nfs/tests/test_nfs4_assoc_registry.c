@@ -203,12 +203,25 @@ test_bind_noop_widen_add(void)
     CHECK(c.ca.count == 1 && refs(sess_a) == base_a + 1);
     counts(sess_a, 0, 0, 1);
 
-    /* Already BOTH: binding FORE or BACK again changes nothing, the stamp
-    * stays (a stamp is set only when it newly becomes a back channel). */
+    /* Already BOTH: binding FORE again changes nothing, the stamp stays. */
     CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
-    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
     CHECK(a->dir == NFS4_ASSOC_BOTH && a->back_stamp == seq + 1);
     CHECK(sess_a->nfs4_session_back_seq == seq + 1);
+    CHECK(c.ca.count == 1 && refs(sess_a) == base_a + 1);
+    counts(sess_a, 0, 0, 1);
+
+    /* Binding BACK again (BOTH too) makes it the newest back channel: a new
+     * stamp, nothing else; the back count does not change. */
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(a->dir == NFS4_ASSOC_BOTH && a->back_stamp == seq + 2);
+    CHECK(sess_a->nfs4_session_back_seq == seq + 2);
+    CHECK(assoc_bind(&c, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
+    CHECK(a->dir == NFS4_ASSOC_BOTH && a->back_stamp == seq + 3);
+    CHECK(sess_a->nfs4_session_back_seq == seq + 3);
+    CHECK(nfs4_assoc_find(&c.ca, sess_a) == a);
+    CHECK(c.ca.count == 1 && refs(sess_a) == base_a + 1);
+    CHECK_ASSOC_REFS(sess_a, 1);
+    counts(sess_a, 0, 0, 1);
 
     /* A different session adds a second association on the same connection. */
     CHECK(assoc_bind(&c, sess_b, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
@@ -513,6 +526,61 @@ test_selection_and_fallback(void)
     CHECK(sel_conn(sess_a) == NULL);
     CHECK(refs(sess_a) == base);
 } /* test_selection_and_fallback */
+
+/* Binding the back channel again on an older back channel makes it the one
+ * selected (a client moving its callbacks off a newer one that stopped
+ * answering); a FORE bind does not, and the newer one is still the fallback. */
+static void
+test_rebind_back_moves_selection(void)
+{
+    struct fake_conn c1, c2;
+    uint32_t         base = refs(sess_a);
+    uint64_t         seq  = sess_a->nfs4_session_back_seq;
+
+    fake_conn_init(&c1);
+    fake_conn_init(&c2);
+
+    CHECK(assoc_bind(&c1, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
+    CHECK(assoc_bind(&c2, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
+    CHECK(sel_conn(sess_a) == &c2.conn);
+
+    CHECK(assoc_bind(&c1, sess_a, NFS4_ASSOC_BACK) == NFS4_ASSOC_BIND_OK);
+    CHECK(sel_conn(sess_a) == &c1.conn);
+    CHECK(nfs4_assoc_find(&c1.ca, sess_a)->back_stamp == seq + 3);
+    CHECK(nfs4_assoc_find(&c2.ca, sess_a)->back_stamp == seq + 2);
+    counts(sess_a, 0, 0, 2);
+
+    /* A selection taken before a rebind of the same connection is stale after
+     * it (the sender selects again and finds the same connection). */
+    {
+        struct nfs4_assoc_sel sel;
+
+        CHECK(nfs4_session_assoc_select_back(sess_a, &sel));
+        CHECK(sel.conn == &c1.conn && sel.back_stamp == seq + 3);
+        CHECK(assoc_bind(&c1, sess_a, NFS4_ASSOC_BOTH) == NFS4_ASSOC_BIND_OK);
+        CHECK(!nfs4_assoc_still_selected(thread, &c1.conn, &c1.ca, sess_a,
+                                         sel.back_stamp));
+        CHECK(nfs4_session_assoc_select_back(sess_a, &sel));
+        CHECK(sel.conn == &c1.conn && sel.back_stamp == seq + 4);
+        CHECK(nfs4_assoc_still_selected(thread, &c1.conn, &c1.ca, sess_a,
+                                        sel.back_stamp));
+    }
+
+    /* FORE on the newer one leaves the selection where it is. */
+    CHECK(assoc_bind(&c2, sess_a, NFS4_ASSOC_FORE) == NFS4_ASSOC_BIND_OK);
+    CHECK(sel_conn(sess_a) == &c1.conn);
+    CHECK(sess_a->nfs4_session_back_seq == seq + 4);
+    counts(sess_a, 0, 0, 2);
+
+    /* The rebound one closing falls back to the other. */
+    lost_calls = 0;
+    nfs4_assoc_conn_close(thread, &c1.conn, &c1.ca, lost_cb, NULL);
+    CHECK(lost_calls == 0);
+    CHECK(sel_conn(sess_a) == &c2.conn);
+    nfs4_assoc_conn_close(thread, &c2.conn, &c2.ca, lost_cb, NULL);
+    CHECK(lost_calls == 1);
+    CHECK(refs(sess_a) == base);
+} /* test_rebind_back_moves_selection */
 
 /* The retired-session guard by state: a HYDRATING session links, a
  * RECLAIMABLE one refuses; a refused widen leaves direction and back_stamp alone. */
@@ -924,6 +992,7 @@ main(void)
     test_queued_outlives_conn();
     test_queued_outlives_session();
     test_selection_and_fallback();
+    test_rebind_back_moves_selection();
     test_back_count();
     test_lost_against_rebind();
 
