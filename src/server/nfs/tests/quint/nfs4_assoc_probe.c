@@ -444,7 +444,9 @@ a_tick_cb(
 } /* a_tick_cb */
 
 /* Pump the client's event loop for `ms` milliseconds, or until the gate holds
- * `parked` COMPOUNDs when `parked` is not negative. */
+ * `parked` COMPOUNDs when `parked` is not negative.  A long wait counts ticks
+ * of 50 ms, not 1 ms: where timers fire no finer than about 15 ms (Windows),
+ * 2500 ticks of 1 ms take close to 40 s, past the watchdog. */
 static int
 a_pump(
     struct mbt_env *env,
@@ -453,12 +455,14 @@ a_pump(
 {
     struct a_tick t;
     int           met;
+    int           coarse = ms >= 100;
+    int           want   = coarse ? (ms + 49) / 50 : ms;
 
     t.ticks = 0;
-    evpl_add_timer(env->evpl, &t.timer, a_tick_cb, 1000);
+    evpl_add_timer(env->evpl, &t.timer, a_tick_cb, coarse ? 50000 : 1000);
     while (!(met = parked >= 0 &&
                  atomic_load(&chimera_nfs4_compound_test_gate.parked) == parked) &&
-           t.ticks < ms) {
+           t.ticks < want) {
         evpl_continue(env->evpl);
     }
     evpl_remove_timer(env->evpl, &t.timer);
