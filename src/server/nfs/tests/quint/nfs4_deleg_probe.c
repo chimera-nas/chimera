@@ -39,7 +39,13 @@
 #define P_BLOCK      8192
 #define P_MAX_RECALL 16
 
-static int failures = 0;
+static int      failures = 0;
+
+/* What the next pc_setup() asks the session to cache, and whether the next
+* compounds ask for their reply to be cached.  The default is the roomy session
+* that never caches, which every check before the cache-limit ones uses. */
+static uint32_t g_cached_cap = 65536;
+static int      g_cachethis  = 0;
 
 static void
 expect(
@@ -149,6 +155,7 @@ struct prep {
     struct mbt_fh   fh;               /* last GETFH */
     struct stateid4 open_sid;         /* last OPEN stateid */
     uint32_t        deleg_type;       /* last OPEN delegation type */
+    uint32_t        deleg_why;        /* why none, when it is OPEN_DELEGATE_NONE_EXT */
     struct stateid4 deleg_sid;
     uint64_t        clientid;         /* EXCHANGE_ID */
     uint32_t        eir_seq;
@@ -199,6 +206,10 @@ prep_cb(
                         p->open_sid   = r->opopen.resok4.stateid;
                         p->deleg_type =
                             r->opopen.resok4.delegation.delegation_type;
+                        if (p->deleg_type == OPEN_DELEGATE_NONE_EXT) {
+                            p->deleg_why =
+                                r->opopen.resok4.delegation.od_whynone.ond_why;
+                        }
                         if (p->deleg_type == OPEN_DELEGATE_READ) {
                             p->deleg_sid =
                                 r->opopen.resok4.delegation.read.stateid;
@@ -283,7 +294,7 @@ pc_compound(
         argarray[0].opsequence.sa_sequenceid     = ++pc->slot_seq;
         argarray[0].opsequence.sa_slotid         = 0;
         argarray[0].opsequence.sa_highest_slotid = 0;
-        argarray[0].opsequence.sa_cachethis      = 0;
+        argarray[0].opsequence.sa_cachethis      = g_cachethis;
         base                                     = 1;
     }
     for (i = 0; i < nops; i++) {
@@ -324,7 +335,7 @@ pc_setup(
         .ca_headerpadsize          = 0,
         .ca_maxrequestsize         = 1048576,
         .ca_maxresponsesize        = 1048576,
-        .ca_maxresponsesize_cached = 65536,
+        .ca_maxresponsesize_cached = g_cached_cap,
         .ca_maxoperations          = 16,
         .ca_maxrequests            = 32,
         .num_ca_rdma_ird           = 0,
@@ -1053,6 +1064,58 @@ main(
             expect("NFS3 SETATTR completes after return", env->res.done &&
                    env->res.status == NFS3_OK, buf);
         }
+    }
+
+    /* CL1  a delegation is not offered when the reply has no room for it.
+     *
+     * The reply is asked to be cached, the session caches only a little, and
+     * the room the OPEN is left is more than its result takes but less than a
+     * delegation adds: the OPEN must still succeed, without the delegation,
+     * and say why.  The same compound on a session with room gets the
+     * delegation, so the decline is the cached-reply limit and not the grant
+     * policy; and a client that asked for none hears "not wanted", not "no
+     * resource".  The OPENs ask for any delegation so the reply carries a
+     * reason (a client that expressed no preference gets none).  The cap is chosen so the room falls in that window under
+     * AUTH_SYS and under each RPCSEC_GSS service. */
+    {
+        struct pc big, small;
+
+        printf("CL1 OPEN with little room left in a cached reply:\n");
+        g_cachethis  = 1;
+        g_cached_cap = 65536;
+        pc_setup(&big, env, 6);
+        g_cached_cap = 352;
+        pc_setup(&small, env, 7);
+
+        p = do_open(&big, &root, "cl-big", "cl1a",
+                    3 | OPEN4_SHARE_ACCESS_WANT_ANY_DELEG, 1);
+        snprintf(buf, sizeof(buf), "status=%u deleg=%s", p.st[2],
+                 dt_name(p.deleg_type));
+        expect("roomy cached session: the delegation is granted",
+               p.status == NFS4_OK && p.st[2] == NFS4_OK &&
+               p.deleg_type == OPEN_DELEGATE_WRITE, buf);
+
+        p = do_open(&small, &root, "cl-small", "cl1b",
+                    3 | OPEN4_SHARE_ACCESS_WANT_ANY_DELEG, 1);
+        snprintf(buf, sizeof(buf), "compound=%u open=%u type=%u why=%u",
+                 p.status, p.st[2], p.deleg_type, p.deleg_why);
+        expect("small cached session: OPEN succeeds, delegation declined "
+               "for lack of resource",
+               p.status == NFS4_OK && p.st[2] == NFS4_OK &&
+               p.deleg_type == OPEN_DELEGATE_NONE_EXT &&
+               p.deleg_why == WND4_RESOURCE, buf);
+
+        p = do_open(&small, &root, "cl-small", "cl1c",
+                    3 | OPEN4_SHARE_ACCESS_WANT_NO_DELEG, 1);
+        snprintf(buf, sizeof(buf), "compound=%u open=%u type=%u why=%u",
+                 p.status, p.st[2], p.deleg_type, p.deleg_why);
+        expect("small cached session, none wanted: reported as not wanted",
+               p.status == NFS4_OK && p.st[2] == NFS4_OK &&
+               p.deleg_type == OPEN_DELEGATE_NONE_EXT &&
+               p.deleg_why == WND4_NOT_WANTED, buf);
+
+        g_cachethis  = 0;
+        g_cached_cap = 65536;
     }
 
     mbt_env_stop(env);
