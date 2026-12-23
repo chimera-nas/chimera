@@ -1118,6 +1118,48 @@ main(
         g_cached_cap = 65536;
     }
 
+    /* CL2  the room a cached reply has left allows for the signature of the
+     * RPCSEC_GSS service it was sent under.
+     *
+     * The same OPEN, asking for any delegation, on sessions that cache a little
+     * more than CL1's: with AUTH_SYS the delegation is granted from a cap of
+     * about 462 bytes up, and each service needs what its signature takes on top
+     * (48 for krb5, 96 for krb5i, 160 for krb5p).  The caps here sit well clear of
+     * those edges, so the margin is checked and not the arithmetic of the rest
+     * of the reply. */
+    {
+        static const uint32_t caps[] = { 486, 534, 590, 650 };
+        uint32_t              margin = opts.sec == MBT_SEC_KRB5 ? 48 :
+            opts.sec == MBT_SEC_KRB5I ? 96 :
+            opts.sec == MBT_SEC_KRB5P ? 160 : 0;
+        int                   ci;
+
+        printf("CL2 OPEN with the room a signature leaves (%s):\n",
+               mbt_sec_name(opts.sec));
+        for (ci = 0; ci < 4; ci++) {
+            struct pc c2;
+            char      nm[16];
+            int       grant = caps[ci] - margin >= 462;
+
+            g_cachethis  = 0;
+            g_cached_cap = caps[ci];
+            pc_setup(&c2, env, 10 + ci);
+            g_cachethis = 1;
+            snprintf(nm, sizeof(nm), "e%d", ci);
+            p = do_open(&c2, &root, nm, nm,
+                        3 | OPEN4_SHARE_ACCESS_WANT_ANY_DELEG, 1);
+            snprintf(buf, sizeof(buf), "cap %u: open=%u type=%u why=%u",
+                     caps[ci], p.st[2], p.deleg_type, p.deleg_why);
+            expect(grant ? "delegation granted" : "delegation declined",
+                   p.st[2] == NFS4_OK &&
+                   (grant ? p.deleg_type == OPEN_DELEGATE_WRITE
+                    : (p.deleg_type == OPEN_DELEGATE_NONE_EXT &&
+                       p.deleg_why == WND4_RESOURCE)), buf);
+        }
+        g_cachethis  = 0;
+        g_cached_cap = 65536;
+    }
+
     mbt_env_stop(env);
     free(env);
 
