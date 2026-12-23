@@ -159,8 +159,8 @@ chimera_nfs4_sequence(
      * depend on slot state, so they can simply be evaluated first.
      */
     if (session->nfs4_session_fore_attrs.ca_maxrequestsize &&
-        marshall_length_COMPOUND4args(req->args_compound) >
-        (int) session->nfs4_session_fore_attrs.ca_maxrequestsize) {
+        (int64_t) marshall_length_COMPOUND4args(req->args_compound) >
+        (int64_t) session->nfs4_session_fore_attrs.ca_maxrequestsize) {
         res->sr_status = NFS4ERR_REQ_TOO_BIG;
         chimera_nfs4_compound_complete(req, NFS4ERR_REQ_TOO_BIG);
         return;
