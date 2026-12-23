@@ -847,6 +847,18 @@ nfs4_drc_reconstruct_session(
      * with AUTH_NONE until the client sends BACKCHANNEL_CTL. */
     session->nfs4_session_cb_program = rec->cb_program;
 
+    /* A session whose CREATE_SESSION connection became its back channel had
+     * one before the restart, and this instance has none for it yet: SEQUENCE
+     * then reports SEQ4_STATUS_CB_PATH_DOWN_SESSION until the client binds a
+     * new one (RFC 8881 Section 2.10.3.1).  The record carries the
+     * CREATE_SESSION reply flags, which drop CONN_BACK_CHAN when that bind
+     * failed.  A back channel first bound later with BIND_CONN_TO_SESSION is
+     * not in the record, so such a session is restored as one that never had
+     * a back channel and is not told. */
+    if (rec->flags & CREATE_SESSION4_FLAG_CONN_BACK_CHAN) {
+        nfs4_session_note_back_ever(session);
+    }
+
     /* Drop the +1 caller ref; the hash holds the session. */
     nfs4_session_put_for(session, NFS4_REF_CALLER);
     return unified;

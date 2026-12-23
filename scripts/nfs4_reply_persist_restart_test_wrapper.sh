@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: Unlicense
 
-# Usage: nfs4_reply_persist_restart_test_wrapper.sh <chimera_binary> <pynfs_dir> <client.py> [create|write|pending|deadline_late_put|deadline_late_put_after_advance]
+# Usage: nfs4_reply_persist_restart_test_wrapper.sh <chimera_binary> <pynfs_dir> <client.py> [create|write|pending|deadline_late_put|deadline_late_put_after_advance|backchan]
 #
 # A cachethis reply on a persistent NFSv4.1 session must be durable before the
 # client can see it.  One daemon (server.kv_module = cairn, nfs4_drc = true) is
@@ -28,6 +28,11 @@
 # slot right after the deadline reply, before the put lands, so the advance's
 # delete runs before the record exists; the late put must be deleted by its own
 # completion.  Takes about 15 s.
+#
+# Mode "backchan" restarts the daemon between a session created with
+# CONN_BACK_CHAN and one created without: after the restart the first must be
+# told its back channel is down (SEQ4_STATUS_CB_PATH_DOWN_SESSION) until a
+# back channel is bound again, the second must not be told.
 #
 # The race is real: the kill lands after the reply is read but the put may
 # already have completed, so on a server without the fix a single run can pass.
@@ -172,12 +177,12 @@ run_client() {
     timeout --foreground -k 5 60 \
         ip netns exec "${NETNS_NAME}" env PYNFS_DIR="${PYNFS_DIR}" \
         python3 "${CLIENT_PY}" --host 127.0.0.1 --export share \
-        --mode "$(case $MODE in pending|deadline_late_put|deadline_late_put_after_advance) echo create;; *) echo $MODE;; esac)" --state "$STATE_FILE" "$@"
+        --mode "$(case $MODE in pending|deadline_late_put|deadline_late_put_after_advance|backchan) echo create;; *) echo $MODE;; esac)" --state "$STATE_FILE" "$@"
 }
 
 export PYTHONPATH="${SCRIPT_DIR}/pynfs_pycompat:${PYNFS_DIR}:${PYTHONPATH:-}"
 
-case "$MODE" in create|write|pending|deadline_late_put|deadline_late_put_after_advance) ;; *) fail "mode must be create, write, pending, deadline_late_put or deadline_late_put_after_advance" ;; esac
+case "$MODE" in create|write|pending|deadline_late_put|deadline_late_put_after_advance|backchan) ;; *) fail "mode must be create, write, pending, deadline_late_put, deadline_late_put_after_advance or backchan" ;; esac
 
 ip netns add "${NETNS_NAME}"
 ip netns exec "${NETNS_NAME}" ip link set lo up
@@ -191,6 +196,23 @@ if [ "$MODE" = pending ]; then
     kill -0 "$CHIMERA_PID" 2>/dev/null || fail "the daemon is not running after the pending phase"
     check_logs
     echo "PASS: reply persist pending (${MODE})"
+    exit 0
+fi
+
+if [ "$MODE" = backchan ]; then
+    generate_config true
+    start_chimera
+    run_client --phase backchan_send --kill-pid "$CHIMERA_PID" || fail "backchan send phase failed"
+    wait "$CHIMERA_PID" 2>/dev/null
+    check_killed $?
+    CHIMERA_PID=""
+    check_logs
+    generate_config false
+    start_chimera
+    run_client --phase backchan_check || fail "restored back channel state is wrong"
+    kill -0 "$CHIMERA_PID" 2>/dev/null || fail "the daemon is not running after the backchan check"
+    check_logs
+    echo "PASS: reply persist backchan"
     exit 0
 fi
 

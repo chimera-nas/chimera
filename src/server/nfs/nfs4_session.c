@@ -3839,6 +3839,16 @@ nfs4_session_back_ever(struct nfs4_session *session)
 } /* nfs4_session_back_ever */
 
 void
+nfs4_session_note_back_ever(struct nfs4_session *session)
+{
+    /* Under the lock, as every other write of the latch. */
+    evpl_mutex_lock(&session->nfs4_session_assoc_lock);
+    atomic_store_explicit(&session->nfs4_session_back_ever, true,
+                          memory_order_relaxed);
+    evpl_mutex_unlock(&session->nfs4_session_assoc_lock);
+} /* nfs4_session_note_back_ever */
+
+void
 nfs4_session_assoc_counts(
     struct nfs4_session *session,
     uint32_t            *fore,

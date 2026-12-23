@@ -942,6 +942,69 @@ test_untrusted_session_record_bounded(void)
 } /* test_untrusted_session_record_bounded */
 
 /*
+ * A session rebuilt from a record whose CREATE_SESSION flags carry
+ * CONN_BACK_CHAN had a back channel before the restart and has none now:
+ * SEQUENCE reports CB_PATH_DOWN_SESSION for it (back_ever and no back
+ * association, nfs4_proc_sequence.c).  A record without the flag is a
+ * session that never asked for one, and is not told.  The record goes
+ * through serialize and deserialize, as the cold load reads it.
+ */
+static void
+test_restored_back_channel_reported_down(void)
+{
+    struct nfs4_client_table       table;
+    struct nfs4_drc_session_record srec;
+    struct nfs4_session           *session;
+    uint8_t                        sessionid[NFS4_SESSIONID_SIZE];
+    uint8_t                        sbuf[4096];
+    uint32_t                       slen;
+    static const uint8_t           owner[] = "co_owner_back_ever";
+
+    static const uint32_t          case_flags[] = {
+        0,
+        CREATE_SESSION4_FLAG_CONN_BACK_CHAN,
+        CREATE_SESSION4_FLAG_CONN_BACK_CHAN | CREATE_SESSION4_FLAG_PERSIST |
+        NFS4_DRC_SESSION_RECLAIM_COMPLETE,
+        CREATE_SESSION4_FLAG_PERSIST | NFS4_DRC_SESSION_RECLAIM_COMPLETE,
+    };
+    static const bool              case_back_ever[] = { false,true,true,false };
+
+    for (unsigned i = 0; i < sizeof(case_flags) / sizeof(case_flags[0]); i++) {
+        memset(sessionid,0x6A + i,NFS4_SESSIONID_SIZE);
+        memset(&srec,0,sizeof(srec));
+        srec.clientid              = TEST_T1(1,1,88 + i);
+        srec.verifier              = 0x8888ULL;
+        srec.princ_flavor          = 1;
+        srec.replay_max_slots      = 8;
+        srec.replay_maxresp_cached = 4096;
+        srec.cb_program            = 0x40000000;
+        srec.flags                 = case_flags[i];
+        srec.owner_len             = sizeof(owner) - 1;
+        memcpy(srec.owner,owner,srec.owner_len);
+        slen = nfs4_drc_session_serialize(sbuf,sizeof(sbuf),&srec);
+        CHECK(slen > 0);
+        CHECK(nfs4_drc_session_deserialize(sbuf,slen,&srec) == 0);
+        CHECK(srec.flags == case_flags[i]);
+
+        nfs4_client_table_init(&table);
+        nfs_client_put(nfs4_drc_reconstruct_session(&table,sessionid,&srec,
+                                                    0x9999ULL,
+                                                    NFS4_MAX_REPLY_CACHE_SLOTS));
+        session = nfs4_session_lookup(&table,sessionid);
+        CHECK(session != NULL);
+        CHECK(nfs4_session_back_ever(session) == case_back_ever[i]);
+        /* No connection is bound to the rebuilt session. */
+        CHECK(!nfs4_session_has_back(session));
+        nfs4_session_hydrate_done(session);
+        nfs4_session_put_for(session,NFS4_REF_CALLER);
+        nfs4_client_table_destroy_unified(&table,NULL,NULL);
+        nfs4_client_table_free(&table);
+    }
+
+    printf("ok: restored_back_channel_reported_down\n");
+} /* test_restored_back_channel_reported_down */
+
+/*
  * The reply scan meets a slot's records in key order, not seqid order, and a
  * crash between persisting seqid+1 and deleting seqid leaves both.  While the
  * scan runs, each slot keeps its newest record, even one whose bytes were not
@@ -3644,6 +3707,7 @@ main(void)
     test_repopulate_only_fills_a_resync_slot();
     test_unreplayable_hydrated_reply();
     test_untrusted_session_record_bounded();
+    test_restored_back_channel_reported_down();
     test_repopulate_keeps_newest_seqid();
     test_cross_reboot_reclaim_complete();
     test_failover_client_must_reclaim();
