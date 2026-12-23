@@ -39,6 +39,7 @@ static uint32_t p_cached_cap  = 65536;
 static int      p_cachethis   = 0;
 static uint32_t p_lg_maxcount = 65536;
 static uint32_t p_maxresp     = 1048576;
+static uint32_t p_maxreq      = 1048576;
 
 #define CHECK(cond) \
         do { \
@@ -623,7 +624,7 @@ pc_setup(
     struct prep                 p;
     struct channel_attrs4       chan = {
         .ca_headerpadsize          = 0,
-        .ca_maxrequestsize         = 1048576,
+        .ca_maxrequestsize         = p_maxreq,
         .ca_maxresponsesize        = p_maxresp,
         .ca_maxresponsesize_cached = p_cached_cap,
         .ca_maxoperations          = 16,
@@ -2710,9 +2711,10 @@ t_read_too_big(void)
     p_env_stop(env);
 } /* t_read_too_big */
 
-/* A session that negotiates a reply size of 2 GiB or more is not limited by
- * it: the limit must not be read as a negative number, which would refuse every
- * reply with NFS4ERR_REP_TOO_BIG. */
+/* A session that negotiates a request or reply size of 2 GiB or more is not
+ * limited by it: the limit must not be read as a negative number, which would
+ * refuse every request with NFS4ERR_REQ_TOO_BIG or reply with
+ * NFS4ERR_REP_TOO_BIG. */
 static void
 t_maxresp_huge(void)
 {
@@ -2729,8 +2731,10 @@ t_maxresp_huge(void)
 
         p_cachethis = 0;
         p_maxresp   = sizes[i];
+        p_maxreq    = sizes[i];
         pc_setup(&pc, env, (int) (i + 1), 1);
         p_maxresp = 1048576;
+        p_maxreq  = 1048576;
         snprintf(name, sizeof(name), "mrh%u", i);
         pc_open(&pc, &root, name, 1);
 
@@ -2747,6 +2751,8 @@ t_maxresp_huge(void)
         printf("reply size %u: READ status=%u (want %u)\n",
                sizes[i], p.status, NFS4_OK);
         CHECK(p.status == NFS4_OK);
+        CHECK(p.read_len == 1024);
+        CHECK(p.read_byte0 == 0x41);
     }
 
     p_env_stop(env);
