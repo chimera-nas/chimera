@@ -273,12 +273,19 @@ test_numeric_bounds(void)
 static void
 test_nss_buffer_grows(void)
 {
-    uint32_t id = 12345;
+    uint32_t      id = 12345;
+    struct group *gr = getgrgid(0);
+    char          gid0_name[256];
 
     assert(chimera_idmap_nss_lookup("root", 0, 1, &id) == 0);
     assert(id == 0);
+
+    /* gid 0 is not named "root" everywhere (macOS calls it "wheel"), so
+     * resolve whatever name the host gives it. */
+    assert(gr != NULL);
+    snprintf(gid0_name, sizeof(gid0_name), "%s", gr->gr_name);
     id = 12345;
-    assert(chimera_idmap_nss_lookup("root", 1, 1, &id) == 0);
+    assert(chimera_idmap_nss_lookup(gid0_name, 1, 1, &id) == 0);
     assert(id == 0);
 
     assert(chimera_idmap_nss_lookup("no-such-user-xyzzy", 0, 1, &id) == -1);
