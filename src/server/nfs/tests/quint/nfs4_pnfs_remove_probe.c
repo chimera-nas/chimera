@@ -28,7 +28,7 @@
 #define P_LAYOUT_FLEX 0x4   /* LAYOUT4_FLEX_FILES (RFC 8435) */
 #define P_MAX_OPS     10
 #define P_WATCHDOG_S  60    /* per-subtest watchdog, seconds */
-#define P_COUNT_CAP   520   /* room for one layout and not two */
+#define P_COUNT_CAP   520   /* room for a layout, but less than the 64k asked for */
 #define P_FANOUT      40    /* more holders than one recall batch (32) */
 
 /* What the next pc_setup() asks the session to cache, whether the compounds
@@ -2610,6 +2610,15 @@ t_layoutget_cache_limit(void)
     p             = pc_compound(&small, ops, 2);
     printf("small cached session, count 8: layoutget=%u (want %u)\n",
            p.st[2], NFS4ERR_TOOSMALL);
+    CHECK(p.st[2] == NFS4ERR_TOOSMALL);
+    /* A count that is held to the room and is still too small for the layout:
+     * the layout would not have fitted the client's own count either. */
+    p_lg_maxcount = 100;
+    ops[0]        = op_putfh(&small.fh);
+    ops[1]        = op_layoutget(&small.open_sid);
+    p             = pc_compound(&small, ops, 2);
+    printf("small cached session, count 100 (held to the room): layoutget=%u "
+           "(want %u)\n", p.st[2], NFS4ERR_TOOSMALL);
     CHECK(p.st[2] == NFS4ERR_TOOSMALL);
     p_lg_maxcount = 65536;
 

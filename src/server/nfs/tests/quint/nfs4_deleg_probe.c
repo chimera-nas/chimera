@@ -519,6 +519,7 @@ main(
     };
     struct mbt_env     *env = malloc(sizeof(*env));
     struct pc           a, b, g4c, c4c, mc;
+    struct pc           big, small, cl2[4];   /* live until the env stops */
     struct mbt_fh       root;
     struct prep         p;
     struct stateid4     a_f2_deleg, a_f4_deleg, a_f5_deleg, a_f6_deleg;
@@ -1078,13 +1079,11 @@ main(
      * reason (a client that expressed no preference gets none).  The cap is chosen so the room falls in that window under
      * AUTH_SYS and under each RPCSEC_GSS service. */
     {
-        struct pc big, small;
-
         printf("CL1 OPEN with little room left in a cached reply:\n");
         g_cachethis  = 1;
         g_cached_cap = 65536;
         pc_setup(&big, env, 6);
-        g_cached_cap = 352;
+        g_cached_cap = 396;
         pc_setup(&small, env, 7);
 
         p = do_open(&big, &root, "cl-big", "cl1a",
@@ -1114,21 +1113,37 @@ main(
                p.deleg_type == OPEN_DELEGATE_NONE_EXT &&
                p.deleg_why == WND4_NOT_WANTED, buf);
 
+        /* The same session, the reply no longer asked to be cached: the
+         * delegation is granted, so the decline above was the cached-reply
+         * limit and not the grant policy. */
+        g_cachethis = 0;
+        p           = do_open(&small, &root, "cl-small", "cl1d",
+                              3 | OPEN4_SHARE_ACCESS_WANT_ANY_DELEG, 1);
+        snprintf(buf, sizeof(buf), "open=%u type=%u", p.st[2], p.deleg_type);
+        expect("small cached session, reply not cached: delegation granted",
+               p.status == NFS4_OK && p.st[2] == NFS4_OK &&
+               p.deleg_type == OPEN_DELEGATE_WRITE, buf);
+
         g_cachethis  = 0;
         g_cached_cap = 65536;
     }
 
-    /* CL2  the room a cached reply has left allows for the signature of the
-     * RPCSEC_GSS service it was sent under.
+    /* CL2  the room a cached reply has left allows for what the RPCSEC_GSS
+     * service it was sent under adds to the reply (the signature or, for krb5p,
+     * the privacy wrap).
      *
      * The same OPEN, asking for any delegation, on sessions that cache a little
-     * more than CL1's: with AUTH_SYS the delegation is granted from a cap of
-     * about 462 bytes up, and each service needs what its signature takes on top
-     * (48 for krb5, 96 for krb5i, 160 for krb5p).  The caps here sit well clear of
-     * those edges, so the margin is checked and not the arithmetic of the rest
-     * of the reply. */
+     * more than CL1's.  With AUTH_SYS the delegation is granted from a cap of
+     * CL2_EDGE up: the COMPOUND header (12), the SEQUENCE result (44), PUTFH
+     * (8), the RPC reply header (24), the OPEN's bound (80) and what a
+     * delegation adds (296).  Each service needs its margin on top (48 for krb5,
+     * 96 for krb5i, 160 for krb5p).  The caps sit at least 24 bytes clear of
+     * every edge, so what is checked is which band each margin falls in, not the
+     * arithmetic of the rest of the reply: it separates the four services and
+     * would catch a margin that moved by more than that. */
     {
-        static const uint32_t caps[] = { 486, 534, 590, 650 };
+        enum { CL2_EDGE = 12 + 44 + 8 + 24 + 80 + 296 };
+        static const uint32_t caps[] = { 488, 536, 592, 656 };
         uint32_t              margin = opts.sec == MBT_SEC_KRB5 ? 48 :
             opts.sec == MBT_SEC_KRB5I ? 96 :
             opts.sec == MBT_SEC_KRB5P ? 160 : 0;
@@ -1137,16 +1152,16 @@ main(
         printf("CL2 OPEN with the room a signature leaves (%s):\n",
                mbt_sec_name(opts.sec));
         for (ci = 0; ci < 4; ci++) {
-            struct pc c2;
-            char      nm[16];
-            int       grant = caps[ci] - margin >= 462;
+            struct pc *c2 = &cl2[ci];
+            char       nm[16];
+            int        grant = caps[ci] - margin >= CL2_EDGE;
 
             g_cachethis  = 0;
             g_cached_cap = caps[ci];
-            pc_setup(&c2, env, 10 + ci);
+            pc_setup(c2, env, 10 + ci);
             g_cachethis = 1;
             snprintf(nm, sizeof(nm), "e%d", ci);
-            p = do_open(&c2, &root, nm, nm,
+            p = do_open(c2, &root, nm, nm,
                         3 | OPEN4_SHARE_ACCESS_WANT_ANY_DELEG, 1);
             snprintf(buf, sizeof(buf), "cap %u: open=%u type=%u why=%u",
                      caps[ci], p.st[2], p.deleg_type, p.deleg_why);
