@@ -236,12 +236,23 @@ chimera_test_remove_tree(const char *path)
 } // chimera_test_remove_tree
 #endif // ifdef _WIN32
 
-/* Heap-owned absolute fixture path, released with free(). */
+/* Heap-owned absolute fixture path, released with free().  On Windows the
+ * separators are forward slashes: the path is embedded in JSON module configs
+ * (where a backslash is an escape) and Windows accepts '/' everywhere. */
 static inline char *
 chimera_test_absolute_path(const char *path)
 {
 #ifdef _WIN32
-    return _fullpath(NULL, path, 0);
+    char *full = _fullpath(NULL, path, 0);
+    char *c;
+
+    for (c = full; c && *c; c++) {
+        if (*c == '\\') {
+            *c = '/';
+        }
+    }
+
+    return full;
 #else // ifdef _WIN32
     return realpath(path, NULL);
 #endif // ifdef _WIN32
