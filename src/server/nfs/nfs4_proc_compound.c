@@ -669,8 +669,8 @@ chimera_nfs4_compound_process(
             req->res_compound.status == NFS4_OK &&
             req->res_compound.num_resarray > 0 &&
             req->session->nfs4_session_fore_attrs.ca_maxresponsesize &&
-            marshall_length_COMPOUND4res(&req->res_compound) >
-            (int) req->session->nfs4_session_fore_attrs.ca_maxresponsesize) {
+            (int64_t) marshall_length_COMPOUND4res(&req->res_compound) >
+            (int64_t) req->session->nfs4_session_fore_attrs.ca_maxresponsesize) {
             req->index = req->res_compound.num_resarray - 1;
 
             /* The last result is about to be replaced by the error.  If it is

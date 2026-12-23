@@ -89,7 +89,7 @@ target_include_directories(nfs4_pnfs_remove_probe PRIVATE
 target_link_libraries(nfs4_pnfs_remove_probe
     chimera_server chimera_nfs_common chimera_metrics jansson)
 mbt_add_krb5(nfs4_pnfs_remove_probe)
-foreach(sub name fanout_setattr deferred revoke_decline fanout_remove shutdown_pending last_close putfh_after_close other_link link_back rename rename_self backing_gone register_race bump_race recall_delay layoutget_orphan several_layouts nfs3_remove open_during_recall last_close_foreign layoutget_last_strong stale_after_purge umount_layout combined recallable_no_ds layoutget_cache_limit layoutget_cache_count read_too_big)
+foreach(sub name fanout_setattr deferred revoke_decline fanout_remove shutdown_pending last_close putfh_after_close other_link link_back rename rename_self backing_gone register_race bump_race recall_delay layoutget_orphan several_layouts nfs3_remove open_during_recall last_close_foreign layoutget_last_strong stale_after_purge umount_layout combined recallable_no_ds layoutget_cache_limit layoutget_cache_count read_too_big maxresp_huge)
     add_test(NAME chimera/server/nfs/pnfs/remove_${sub}
         COMMAND $<TARGET_FILE:nfs4_pnfs_remove_probe> ${sub})
     set_tests_properties(chimera/server/nfs/pnfs/remove_${sub} PROPERTIES

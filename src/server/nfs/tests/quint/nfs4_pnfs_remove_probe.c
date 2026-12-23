@@ -2710,6 +2710,48 @@ t_read_too_big(void)
     p_env_stop(env);
 } /* t_read_too_big */
 
+/* A session that negotiates a reply size of 2 GiB or more is not limited by
+ * it: the limit must not be read as a negative number, which would refuse every
+ * reply with NFS4ERR_REP_TOO_BIG. */
+static void
+t_maxresp_huge(void)
+{
+    struct mbt_env   *env  = p_env_start();
+    struct mbt_fh     root = p_root(env);
+    struct pc         pc;
+    struct nfs_argop4 ops[2];
+    struct prep       p;
+    uint32_t          sizes[] = { 0x80000000u, 0xffffffffu };
+    unsigned          i;
+
+    for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        char name[16];
+
+        p_cachethis = 0;
+        p_maxresp   = sizes[i];
+        pc_setup(&pc, env, (int) (i + 1), 1);
+        p_maxresp = 1048576;
+        snprintf(name, sizeof(name), "mrh%u", i);
+        pc_open(&pc, &root, name, 1);
+
+        ops[0] = op_putfh(&pc.fh);
+        ops[1] = op_write_bytes(env->evpl, &pc.open_sid, 4096);
+        p      = pc_compound(&pc, ops, 2);
+        printf("reply size %u: WRITE status=%u (want %u)\n",
+               sizes[i], p.status, NFS4_OK);
+        CHECK(p.status == NFS4_OK);
+
+        ops[0] = op_putfh(&pc.fh);
+        ops[1] = op_read_bytes(&pc.open_sid, 1024);
+        p      = pc_compound(&pc, ops, 2);
+        printf("reply size %u: READ status=%u (want %u)\n",
+               sizes[i], p.status, NFS4_OK);
+        CHECK(p.status == NFS4_OK);
+    }
+
+    p_env_stop(env);
+} /* t_maxresp_huge */
+
 int
 main(
     int    argc,
@@ -2787,6 +2829,8 @@ main(
         run = t_combined;
     } else if (strcmp(argv[1], "layoutget_cache_count") == 0) {
         run = t_layoutget_cache_count;
+    } else if (strcmp(argv[1], "maxresp_huge") == 0) {
+        run = t_maxresp_huge;
     } else if (strcmp(argv[1], "read_too_big") == 0) {
         run = t_read_too_big;
     } else if (strcmp(argv[1], "layoutget_cache_limit") == 0) {
