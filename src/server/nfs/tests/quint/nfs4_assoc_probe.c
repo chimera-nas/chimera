@@ -96,6 +96,14 @@
  *            DESTROY_SESSION cycles: no destroyed session stays referenced by
  *            the connection (the sessions-by-state gauge has none left
  *            reclaimable), and the connection keeps working.
+ *   p12      two backchannel connections for one session; the newer one
+ *            stops answering callbacks while it stays open, with a recall
+ *            outstanding on it.  BIND_CONN_TO_SESSION(BACK) on the older one,
+ *            already a back channel, moves callbacks there: the outstanding
+ *            recall is sent again over it, and so is the next recall.  A
+ *            FORE bind or a SEQUENCE on the newer one does not move them back;
+ *            FORE_OR_BOTH and BACK_OR_BOTH do.  The late answer to the recall
+ *            on the newer one does not mark the path down.
  *
  * The registry's counts are read from the state dump (assoc_dump_counts).
  */
@@ -134,9 +142,15 @@ expect(
 /* ---- one client connection ------------------------------------------------ */
 
 struct aconn {
-    struct evpl_rpc2_conn *conn;
-    int                    nrecalls;
-    uint8_t                recalls[A_MAX_RECALL][12];
+    struct evpl_rpc2_conn     *conn;
+    int                        nrecalls;
+    uint8_t                    recalls[A_MAX_RECALL][12];
+    /* While `hold` is set, the next CB_COMPOUND is recorded but not answered
+     * (a back channel that stopped answering and is still open); its reply
+     * waits in held_* for a_release_held. */
+    int                        hold;
+    struct evpl               *held_evpl;
+    struct evpl_rpc2_encoding *held_enc;
 };
 
 static struct aconn *a_all[1024];
@@ -211,12 +225,38 @@ a_cb_compound(
                 break;
         } /* switch */
     }
+    if (ac->hold && !ac->held_enc) {
+        ac->held_evpl = evpl;
+        ac->held_enc  = encoding;
+        return;
+    }
     res.status       = NFS4_OK;
     res.num_resarray = args->num_argarray;
     res.resarray     = resarray;
     rc               = a_genv->nfs_v4_cb.send_reply_CB_COMPOUND(evpl, NULL, &res, encoding);
     (void) rc;
 } /* a_cb_compound */
+
+/* Answer the CB_COMPOUND ac held, late and with an error (NFS4ERR_DELAY), and
+ * stop holding. */
+static void
+a_release_held(struct aconn *ac)
+{
+    struct CB_COMPOUND4res res;
+    int                    rc;
+
+    ac->hold = 0;
+    if (!ac->held_enc) {
+        return;
+    }
+    memset(&res, 0, sizeof(res));
+    res.status = NFS4ERR_DELAY;
+    rc         = a_genv->nfs_v4_cb.send_reply_CB_COMPOUND(ac->held_evpl, NULL,
+                                                          &res, ac->held_enc);
+    (void) rc;
+    ac->held_enc  = NULL;
+    ac->held_evpl = NULL;
+} /* a_release_held */
 
 /* Everything a check reads out of one COMPOUND's reply. */
 struct areply {
@@ -1970,6 +2010,130 @@ check_p11(struct mbt_env *env)
     a_close(env, l);
 } /* check_p11 */
 
+/* ---- p12 ------------------------------------------------------------------ */
+
+/* Pump until ac has seen the recall of sid, for up to about two seconds, in
+ * 100 ms steps (which a_pump counts in 50 ms ticks). */
+static int
+a_wait_recalled(
+    struct mbt_env        *env,
+    const struct aconn    *ac,
+    const struct stateid4 *sid)
+{
+    int i;
+
+    for (i = 0; i < 20 && !a_recalled_on(ac, sid); i++) {
+        a_pump(env, 100, -1);
+    }
+    return a_recalled_on(ac, sid);
+} /* a_wait_recalled */
+
+static void
+check_p12(struct mbt_env *env)
+{
+    struct actx     x;
+    struct aconn   *c1, *c2;
+    struct aconn   *both[2];
+    struct asess    sa;
+    struct stateid4 sid1, sid2, sid3, sid4, sid5;
+    uint64_t        cid;
+    uint32_t        csa_seq, st, flags, bd, dt;
+
+    actx_init(&x, env);
+    c1      = a_connect(env);
+    c2      = a_connect(env);
+    both[0] = c1;
+    both[1] = c2;
+    cid     = a_exchange_id(env, c1, "assoc-p12", SP4_NONE, &csa_seq);
+    a_create_session(env, c1, cid, &csa_seq,
+                     CREATE_SESSION4_FLAG_CONN_BACK_CHAN, &sa);
+    a_reclaim_complete(env, c1, &sa);
+    st = a_bind(env, c2, &sa, CDFC4_BACK_OR_BOTH, NULL);
+    expect("p12", st == NFS4_OK, "BIND(A, BACK_OR_BOTH) on the newer "
+           "connection: %u", st);
+
+    /* The newer back channel is the one used. */
+    dt = a_deleg(&x, c1, &sa, cid, "p12-oo", "p12-1", &sid1);
+    expect("p12", dt == OPEN_DELEGATE_WRITE, "a delegation: %s", a_dt_name(dt));
+    (void) a_conflict(&x, "p12-1", &sid1, both, 2);
+    expect("p12", a_recalled_on(c2, &sid1) && !a_recalled_on(c1, &sid1),
+           "the recall uses the newer connection: newer %d, older %d",
+           a_recalled_on(c2, &sid1), a_recalled_on(c1, &sid1));
+
+    /* The newer one stops answering, open, with a recall outstanding on it. */
+    dt = a_deleg(&x, c1, &sa, cid, "p12-oo", "p12-2", &sid2);
+    expect("p12", dt == OPEN_DELEGATE_WRITE, "a second delegation: %s",
+           a_dt_name(dt));
+    c2->hold = 1;
+    (void) a_conflict(&x, "p12-2", &sid2, &c2, 1);
+    expect("p12", a_recalled_on(c2, &sid2) && c2->held_enc != NULL,
+           "the recall is outstanding on the newer connection: %d, held %d",
+           a_recalled_on(c2, &sid2), c2->held_enc != NULL);
+
+    /* The client moves its callbacks to the older one, already BOTH. */
+    st = a_bind(env, c1, &sa, CDFC4_BACK, &bd);
+    expect("p12", st == NFS4_OK && bd == CDFS4_BACK,
+           "BIND(A, BACK) on the older connection: %u dir %u", st, bd);
+    expect("p12", a_wait_recalled(env, c1, &sid2),
+           "the outstanding recall is sent again over the older connection");
+
+    /* FORE binds on the newer one do not move callbacks back to it. */
+    st = a_bind(env, c2, &sa, CDFC4_FORE, &bd);
+    expect("p12", st == NFS4_OK && bd == CDFS4_FORE,
+           "BIND(A, FORE) on the newer connection: %u dir %u", st, bd);
+    st = a_sequence(env, c2, &sa, &flags);
+    expect("p12", st == NFS4_OK && !(flags & A_DOWN_BITS),
+           "SEQUENCE(A) on the newer connection: %u flags 0x%x", st, flags);
+    dt = a_deleg(&x, c1, &sa, cid, "p12-oo", "p12-3", &sid3);
+    expect("p12", dt == OPEN_DELEGATE_WRITE, "a third delegation: %s",
+           a_dt_name(dt));
+    (void) a_conflict(&x, "p12-3", &sid3, both, 2);
+    expect("p12", a_recalled_on(c1, &sid3) && !a_recalled_on(c2, &sid3),
+           "the next recall uses the older connection: older %d, newer %d",
+           a_recalled_on(c1, &sid3), a_recalled_on(c2, &sid3));
+
+    /* The newer one answers its outstanding recall, late and with an error:
+     * the path stays up. */
+    a_release_held(c2);
+    a_pump(env, 300, -1);
+    st = a_sequence(env, c1, &sa, &flags);
+    expect("p12", st == NFS4_OK && !(flags & A_DOWN_BITS),
+           "the late error on the old channel leaves the path up: %u flags "
+           "0x%x", st, flags);
+
+    /* FORE_OR_BOTH (both directions) on the newer one moves them back there,
+     * BACK_OR_BOTH on the older one to the older again. */
+    st = a_bind(env, c2, &sa, CDFC4_FORE_OR_BOTH, &bd);
+    expect("p12", st == NFS4_OK && bd == CDFS4_BOTH,
+           "BIND(A, FORE_OR_BOTH) on the newer connection: %u dir %u", st, bd);
+    dt = a_deleg(&x, c1, &sa, cid, "p12-oo", "p12-4", &sid4);
+    expect("p12", dt == OPEN_DELEGATE_WRITE, "a fourth delegation: %s",
+           a_dt_name(dt));
+    (void) a_conflict(&x, "p12-4", &sid4, both, 2);
+    expect("p12", a_recalled_on(c2, &sid4) && !a_recalled_on(c1, &sid4),
+           "the recall uses the newer connection again: newer %d, older %d",
+           a_recalled_on(c2, &sid4), a_recalled_on(c1, &sid4));
+
+    st = a_bind(env, c1, &sa, CDFC4_BACK_OR_BOTH, &bd);
+    expect("p12", st == NFS4_OK && bd == CDFS4_BOTH,
+           "BIND(A, BACK_OR_BOTH) on the older connection: %u dir %u", st, bd);
+    dt = a_deleg(&x, c1, &sa, cid, "p12-oo", "p12-5", &sid5);
+    expect("p12", dt == OPEN_DELEGATE_WRITE, "a fifth delegation: %s",
+           a_dt_name(dt));
+    (void) a_conflict(&x, "p12-5", &sid5, both, 2);
+    expect("p12", a_recalled_on(c1, &sid5) && !a_recalled_on(c2, &sid5),
+           "the recall uses the older connection again: older %d, newer %d",
+           a_recalled_on(c1, &sid5), a_recalled_on(c2, &sid5));
+
+    st = a_sequence(env, c1, &sa, &flags);
+    expect("p12", st == NFS4_OK && !(flags & A_DOWN_BITS),
+           "the session still answers with its path up: %u flags 0x%x", st,
+           flags);
+    a_close(env, c2);
+    a_close(env, c1);
+    a_close(env, x.oc);
+} /* check_p12 */
+
 /* ---- p9 ------------------------------------------------------------------- */
 
 static struct areply p9_reply[A_ROUNDS];
@@ -2132,7 +2296,7 @@ main(
     if (!check) {
         fprintf(stderr,
                 "usage: %s --check p1|p1chain|p1alt|p1multi|p2|p2b|p3|p4|p5|p6|p7|p7b|"
-                "p8|p8b|p8c|p8d|p9|p10|p11\n",
+                "p8|p8b|p8c|p8d|p9|p10|p11|p12\n",
                 argv[0]);
         free(env);
         return 2;
@@ -2179,6 +2343,8 @@ main(
         check_p8d(env);
     } else if (strcmp(check, "p11") == 0) {
         check_p11(env);
+    } else if (strcmp(check, "p12") == 0) {
+        check_p12(env);
     } else if (strcmp(check, "p9") == 0) {
         check_p9(env);
     } else if (strcmp(check, "p10") == 0) {
