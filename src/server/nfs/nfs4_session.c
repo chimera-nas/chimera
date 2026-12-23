@@ -3410,7 +3410,9 @@ nfs4_replay_slot_acquire(
     /* Lock-free state machine.  Distinct slots never collide; the CAS only
      * ever actually contends on a same-slot retransmit racing the original
      * (possibly on another connection).  Losers re-read and observe
-     * IN_PROGRESS -> RETRY_UNCACHED_REP, exactly as the old lock produced. */
+     * IN_PROGRESS: a retransmit of the same seqid is answered NFS4ERR_DELAY
+     * and any other seqid NFS4ERR_SEQ_MISORDERED (see the IN_PROGRESS branch
+     * below). */
     for ( ;; ) {
         uint64_t             cur = atomic_load_explicit(&slot->state_word,
                                                         memory_order_acquire);
