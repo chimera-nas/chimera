@@ -30,6 +30,14 @@
 #define P_WATCHDOG_S  60    /* per-subtest watchdog, seconds */
 #define P_FANOUT      40    /* more holders than one recall batch (32) */
 
+/* What the next pc_setup() asks the session to cache, whether the compounds
+ * built by pc_fill() ask for their reply to be cached, and the count a
+ * LAYOUTGET asks for.  The defaults are the roomy, never-caching session the
+ * other subtests use. */
+static uint32_t p_cached_cap  = 65536;
+static int      p_cachethis   = 0;
+static uint32_t p_lg_maxcount = 65536;
+
 #define CHECK(cond) \
         do { \
             if (!(cond)) { \
@@ -320,7 +328,7 @@ pc_fill(
     argarray[0].opsequence.sa_sequenceid     = ++pc->slot_seq;
     argarray[0].opsequence.sa_slotid         = 0;
     argarray[0].opsequence.sa_highest_slotid = 0;
-    argarray[0].opsequence.sa_cachethis      = 0;
+    argarray[0].opsequence.sa_cachethis      = p_cachethis;
     for (i = 0; i < nops; i++) {
         argarray[i + 1] = ops[i];
     }
@@ -453,7 +461,7 @@ op_layoutget(const struct stateid4 *sid)
     a.oplayoutget.loga_length              = UINT64_MAX;
     a.oplayoutget.loga_minlength           = 0;
     a.oplayoutget.loga_stateid             = *sid;
-    a.oplayoutget.loga_maxcount            = 65536;
+    a.oplayoutget.loga_maxcount            = p_lg_maxcount;
     return a;
 } /* op_layoutget */
 
@@ -615,7 +623,7 @@ pc_setup(
         .ca_headerpadsize          = 0,
         .ca_maxrequestsize         = 1048576,
         .ca_maxresponsesize        = 1048576,
-        .ca_maxresponsesize_cached = 65536,
+        .ca_maxresponsesize_cached = p_cached_cap,
         .ca_maxoperations          = 16,
         .ca_maxrequests            = 32,
         .num_ca_rdma_ird           = 0,
@@ -2556,6 +2564,64 @@ t_recallable_no_ds(void)
     p_env_stop(env);
 } /* t_recallable_no_ds */
 
+/* A LAYOUTGET whose reply is asked to be cached.  The layout fits the count
+ * the client gave but not what is left of the cached reply: that is
+ * REP_TOO_BIG_TO_CACHE, the client is told it can ask again without caching.
+ * A count too small for the layout itself is still TOOSMALL, and without
+ * caching the same compound runs.  A roomy session gets the layout. */
+static void
+t_layoutget_cache_limit(void)
+{
+    struct mbt_env   *env  = p_env_start();
+    struct mbt_fh     root = p_root(env);
+    struct pc         big, small;
+    struct nfs_argop4 ops[2];
+    struct prep       p;
+
+    p_cachethis  = 0;
+    p_cached_cap = 65536;
+    pc_setup(&big, env, 1, 1);
+    p_cached_cap = 200;
+    pc_setup(&small, env, 2, 1);
+    p_cached_cap = 65536;
+
+    pc_open(&big, &root, "lgc-big", 1);
+    pc_open(&small, &root, "lgc-small", 1);
+
+    p_cachethis = 1;
+
+    ops[0] = op_putfh(&big.fh);
+    ops[1] = op_layoutget(&big.open_sid);
+    p      = pc_compound(&big, ops, 2);
+    printf("roomy session, cachethis: layoutget=%u\n", p.st[2]);
+    CHECK(p.st[2] == NFS4_OK);
+
+    ops[0] = op_putfh(&small.fh);
+    ops[1] = op_layoutget(&small.open_sid);
+    p      = pc_compound(&small, ops, 2);
+    printf("small cached session, count 64k: layoutget=%u (want %u)\n",
+           p.st[2], NFS4ERR_REP_TOO_BIG_TO_CACHE);
+    CHECK(p.st[2] == NFS4ERR_REP_TOO_BIG_TO_CACHE);
+
+    p_lg_maxcount = 8;
+    ops[0]        = op_putfh(&small.fh);
+    ops[1]        = op_layoutget(&small.open_sid);
+    p             = pc_compound(&small, ops, 2);
+    printf("small cached session, count 8: layoutget=%u (want %u)\n",
+           p.st[2], NFS4ERR_TOOSMALL);
+    CHECK(p.st[2] == NFS4ERR_TOOSMALL);
+    p_lg_maxcount = 65536;
+
+    p_cachethis = 0;
+    ops[0]      = op_putfh(&small.fh);
+    ops[1]      = op_layoutget(&small.open_sid);
+    p           = pc_compound(&small, ops, 2);
+    printf("small cached session, not cached: layoutget=%u\n", p.st[2]);
+    CHECK(p.st[2] == NFS4_OK);
+
+    p_env_stop(env);
+} /* t_layoutget_cache_limit */
+
 int
 main(
     int    argc,
@@ -2631,6 +2697,8 @@ main(
         run = t_umount_layout;
     } else if (strcmp(argv[1], "combined") == 0) {
         run = t_combined;
+    } else if (strcmp(argv[1], "layoutget_cache_limit") == 0) {
+        run = t_layoutget_cache_limit;
     } else if (strcmp(argv[1], "recallable_no_ds") == 0) {
         run = t_recallable_no_ds;
     }
