@@ -161,6 +161,22 @@ nfs4_fail_undispatched_op(
     }
 } /* nfs4_fail_undispatched_op */
 
+/* Drop the data references held by a successful READ result that will not be
+ * encoded.  Zeroing niov makes a second call a no-op. */
+static void
+nfs4_release_read_result(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs_resop4                *resop)
+{
+    if (resop->resop == OP_READ && resop->opread.status == NFS4_OK &&
+        resop->opread.resok4.data.niov) {
+        evpl_iovecs_release(thread->evpl,
+                            resop->opread.resok4.data.iov,
+                            resop->opread.resok4.data.niov);
+        resop->opread.resok4.data.niov = 0;
+    }
+} /* nfs4_release_read_result */
+
 /* Test-only seam (nfs4_compound_test_gate.h); never armed unless a test arms
  * it. */
 SYMBOL_EXPORT struct chimera_nfs4_compound_test_gate    chimera_nfs4_compound_test_gate;
@@ -558,12 +574,7 @@ nfs4_compound_reply_cap(
     /* The only result that owns references is READ's data (xdr_iovecr appears
      * on READ4resok only; the others live in the encoding's dbuf).  The encoder
      * would have taken them; it will not see them now, so drop them here, once. */
-    if (resop->resop == OP_READ && resop->opread.status == NFS4_OK &&
-        resop->opread.resok4.data.niov) {
-        evpl_iovecs_release(thread->evpl,
-                            resop->opread.resok4.data.iov,
-                            resop->opread.resok4.data.niov);
-    }
+    nfs4_release_read_result(thread, resop);
 
     memset(resop, 0, sizeof(*resop));
     resop->resop            = req->args_compound->argarray[last].argop;
@@ -661,6 +672,13 @@ chimera_nfs4_compound_process(
             marshall_length_COMPOUND4res(&req->res_compound) >
             (int) req->session->nfs4_session_fore_attrs.ca_maxresponsesize) {
             req->index = req->res_compound.num_resarray - 1;
+
+            /* The last result is about to be replaced by the error.  If it is
+             * a READ its data references would never reach the encoder, so
+             * drop them here. */
+            nfs4_release_read_result(
+                thread, &req->res_compound.resarray[req->index]);
+
             chimera_nfs4_compound_complete(req, NFS4ERR_REP_TOO_BIG);
             return;
         }

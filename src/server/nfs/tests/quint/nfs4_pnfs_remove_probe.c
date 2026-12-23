@@ -38,6 +38,7 @@
 static uint32_t p_cached_cap  = 65536;
 static int      p_cachethis   = 0;
 static uint32_t p_lg_maxcount = 65536;
+static uint32_t p_maxresp     = 1048576;
 
 #define CHECK(cond) \
         do { \
@@ -623,7 +624,7 @@ pc_setup(
     struct channel_attrs4       chan = {
         .ca_headerpadsize          = 0,
         .ca_maxrequestsize         = 1048576,
-        .ca_maxresponsesize        = 1048576,
+        .ca_maxresponsesize        = p_maxresp,
         .ca_maxresponsesize_cached = p_cached_cap,
         .ca_maxoperations          = 16,
         .ca_maxrequests            = 32,
@@ -2666,6 +2667,49 @@ t_layoutget_cache_count(void)
     p_env_stop(env);
 } /* t_layoutget_cache_count */
 
+/* A COMPOUND whose last result is a READ that does not fit ca_maxresponsesize
+ * is answered NFS4ERR_REP_TOO_BIG, and the READ's data buffers are released
+ * (a sanitizer build reports them otherwise at stop).  The same session still
+ * serves a READ that fits. */
+static void
+t_read_too_big(void)
+{
+    struct mbt_env   *env  = p_env_start();
+    struct mbt_fh     root = p_root(env);
+    struct pc         pc;
+    struct nfs_argop4 ops[3];
+    struct prep       p;
+    int               i;
+
+    p_cachethis = 0;
+    p_maxresp   = 4096;
+    pc_setup(&pc, env, 1, 1);
+    p_maxresp = 1048576;
+    pc_open(&pc, &root, "rtb", 1);
+
+    ops[0] = op_putfh(&pc.fh);
+    ops[1] = op_write_bytes(env->evpl, &pc.open_sid, 16384);
+    p      = pc_compound(&pc, ops, 2);
+    CHECK(p.st[2] == NFS4_OK);
+
+    for (i = 0; i < 4; i++) {
+        ops[0] = op_putfh(&pc.fh);
+        ops[1] = op_read_bytes(&pc.open_sid, 16384);
+        p      = pc_compound(&pc, ops, 2);
+        printf("READ 16384 on a 4096 reply session: compound=%u (want %u)\n",
+               p.status, NFS4ERR_REP_TOO_BIG);
+        CHECK(p.status == NFS4ERR_REP_TOO_BIG);
+    }
+
+    ops[0] = op_putfh(&pc.fh);
+    ops[1] = op_read_bytes(&pc.open_sid, 1024);
+    p      = pc_compound(&pc, ops, 2);
+    printf("READ 1024: compound=%u (want %u)\n", p.status, NFS4_OK);
+    CHECK(p.status == NFS4_OK);
+
+    p_env_stop(env);
+} /* t_read_too_big */
+
 int
 main(
     int    argc,
@@ -2743,6 +2787,8 @@ main(
         run = t_combined;
     } else if (strcmp(argv[1], "layoutget_cache_count") == 0) {
         run = t_layoutget_cache_count;
+    } else if (strcmp(argv[1], "read_too_big") == 0) {
+        run = t_read_too_big;
     } else if (strcmp(argv[1], "layoutget_cache_limit") == 0) {
         run = t_layoutget_cache_limit;
     } else if (strcmp(argv[1], "recallable_no_ds") == 0) {
