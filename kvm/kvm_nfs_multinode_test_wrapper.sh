@@ -14,10 +14,13 @@
 #   1. node_id=1 (initialize=true): mount NFSv4.1, create /mnt/from_node1 + write
 #      state (=> a confirmed client => a recovery record under node 1's prefix).
 #      Abandon the mount (a crash, not a graceful unmount); stop the daemon.
-#   2. node_id=2 (initialize=false, SAME store): mount, confirm node 1's file is
-#      readable (the FS data is genuinely shared across instances), create
-#      /mnt/from_node2 (=> a recovery record under node 2's DISJOINT prefix);
-#      stop the daemon.
+#   2. node_id=2 (initialize=false, SAME store): mount AS A DIFFERENT CLIENT,
+#      confirm node 1's file is readable (the FS data is genuinely shared across
+#      instances), create /mnt/from_node2 (=> a recovery record owned by node 2);
+#      stop the daemon.  The guest boots the same rootfs every time, so without
+#      its own nfs4_unique_id it would be the SAME client as in step 1: recovery
+#      records are keyed by client owner, so node 2 would take that client's
+#      record over (client failover) and node 1 would rightly find none left.
 #   3. node_id=1 again (initialize=false): mount, confirm BOTH files survive, and
 #      check node 1's cold-start log reloaded >= 1 recovery record -- i.e. node
 #      1's records survived node 2's run untouched, and node 1 reloads only its
@@ -200,9 +203,10 @@ stop_chimera() {
 run_guest() {
     local guest_cmd="$1"
     local label="$2"
+    local pre_mount="${3:-:}"   # run in the guest before the mount
     local log="${SESSION_DIR}/guest_${label}.log"
     local mount_opts="vers=4.1,tcp,nconnect=16"
-    local full="mount -t nfs -o ${mount_opts} 10.0.0.1:/share /mnt && ${guest_cmd}"
+    local full="${pre_mount} && mount -t nfs -o ${mount_opts} 10.0.0.1:/share /mnt && ${guest_cmd}"
 
     ip netns exec "${NETNS_NAME}" timeout --foreground --kill-after=10s "${KVM_QEMU_DEADLINE}" "$QEMU_BIN" \
         -enable-kvm -smp 4 -m 1G -cpu host \
@@ -241,7 +245,8 @@ stop_chimera
 # --- boot 2: node 2 on the SAME store; must see node 1's data, add its own ---
 generate_config "false" 2
 start_chimera || exit 1
-RC2=$(run_guest "cat /mnt/from_node1/marker && mkdir -p /mnt/from_node2 && echo n2 > /mnt/from_node2/marker && sync" n2)
+RC2=$(run_guest "cat /mnt/from_node1/marker && mkdir -p /mnt/from_node2 && echo n2 > /mnt/from_node2/marker && sync" n2 \
+    "modprobe nfs 2>/dev/null; echo node2-client > /sys/module/nfs/parameters/nfs4_unique_id")
 echo "=== node2 boot guest exit: ${RC2:-<none>} ==="
 [ "${RC2:-1}" = "0" ] || { echo "FAIL: node2 could not read node1 data / write its own"; cat "$CHIMERA_LOG"; exit 1; }
 sleep 1
