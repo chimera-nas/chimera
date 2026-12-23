@@ -28,6 +28,7 @@
 #define P_LAYOUT_FLEX 0x4   /* LAYOUT4_FLEX_FILES (RFC 8435) */
 #define P_MAX_OPS     10
 #define P_WATCHDOG_S  60    /* per-subtest watchdog, seconds */
+#define P_COUNT_CAP   520   /* room for one layout and not two */
 #define P_FANOUT      40    /* more holders than one recall batch (32) */
 
 /* What the next pc_setup() asks the session to cache, whether the compounds
@@ -2622,6 +2623,40 @@ t_layoutget_cache_limit(void)
     p_env_stop(env);
 } /* t_layoutget_cache_limit */
 
+/* What a LAYOUTGET was asked for is per operation.  The first LAYOUTGET here
+ * asks for more than the reply has room for, is held to the room, and its
+ * layout fits: it succeeds.  The second asks for a count too small for the
+ * layout, which is TOOSMALL.  It must not be answered as if the first one's
+ * larger count were its own, which would be REP_TOO_BIG_TO_CACHE. */
+static void
+t_layoutget_cache_count(void)
+{
+    struct mbt_env   *env  = p_env_start();
+    struct mbt_fh     root = p_root(env);
+    struct pc         pc;
+    struct nfs_argop4 ops[3];
+    struct prep       p;
+
+    p_cachethis  = 0;
+    p_cached_cap = P_COUNT_CAP;
+    pc_setup(&pc, env, 1, 1);
+    p_cached_cap = 65536;
+    pc_open(&pc, &root, "lgn", 1);
+
+    p_cachethis                      = 1;
+    ops[0]                           = op_putfh(&pc.fh);
+    ops[1]                           = op_layoutget(&pc.open_sid);
+    ops[2]                           = op_layoutget(&pc.open_sid);
+    ops[2].oplayoutget.loga_maxcount = 8;
+    p                                = pc_compound(&pc, ops, 3);
+    printf("two LAYOUTGETs, second asks for 8: first=%u second=%u "
+           "(want %u, %u)\n", p.st[2], p.st[3], NFS4_OK, NFS4ERR_TOOSMALL);
+    CHECK(p.st[2] == NFS4_OK);
+    CHECK(p.st[3] == NFS4ERR_TOOSMALL);
+
+    p_env_stop(env);
+} /* t_layoutget_cache_count */
+
 int
 main(
     int    argc,
@@ -2697,6 +2732,8 @@ main(
         run = t_umount_layout;
     } else if (strcmp(argv[1], "combined") == 0) {
         run = t_combined;
+    } else if (strcmp(argv[1], "layoutget_cache_count") == 0) {
+        run = t_layoutget_cache_count;
     } else if (strcmp(argv[1], "layoutget_cache_limit") == 0) {
         run = t_layoutget_cache_limit;
     } else if (strcmp(argv[1], "recallable_no_ds") == 0) {
