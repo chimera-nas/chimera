@@ -30,10 +30,20 @@
  * derived from the file handle that is stable but not stored.
  */
 
-#define CHIMERA_SMB_OID_XATTR        "chimera.objectid"
+/* The names carry the "user." namespace because that is the only one an
+ * unprivileged caller can set on a Linux filesystem.  The linux and io_uring
+ * modules hand the name to fsetxattr() as it is, and the kernel refuses any
+ * other prefix with EOPNOTSUPP, which reached the client as
+ * STATUS_INVALID_DEVICE_REQUEST. */
+#define CHIMERA_SMB_OID_XATTR        "user.chimera.objectid"
 #define CHIMERA_SMB_OID_XATTR_LEN    (sizeof(CHIMERA_SMB_OID_XATTR) - 1)
-#define CHIMERA_SMB_OID_INDEX_PREFIX "chimera.objid."
+#define CHIMERA_SMB_OID_INDEX_PREFIX "user.chimera.objid."
 #define CHIMERA_SMB_OID_SIZE         64
+
+/* An index name is the prefix, the ObjectId as 32 hex digits and a NUL. */
+_Static_assert(sizeof(CHIMERA_SMB_OID_INDEX_PREFIX) + 32 <=
+               sizeof(((struct chimera_smb_request *) 0)->ioctl.oid_index_name),
+               "oid_index_name too small for the index prefix");
 
 static const uint8_t chimera_smb_oid_zero[16];
 
