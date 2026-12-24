@@ -7,12 +7,10 @@
 #                         makes only of a local volume
 # allocation-accounting   allocation not reported at NTFS cluster granularity
 #                         after zeroing a range
-# disk-ioctl              IOCTL_DISK_GET_DRIVE_GEOMETRY is not answered
 # no-compression          chimera has no file compression
 # no-privilege-model      no SeSecurityPrivilege, so SACL access is refused
 # ntfs-lazy-dirent-times  NTFS updates a directory entry's times only at close
 # reparse-delete-validation  DELETE_REPARSE_POINT parameter checks differ
-# section-sharing         an open while a mapped section is still alive
 # sparse-attribute        FILE_ATTRIBUTE_SPARSE_FILE on the unnamed stream
 # stream-notify           FILE_NOTIFY_CHANGE_STREAM_NAME on stream delete
 # time-semantics          last-access time after a directory query
@@ -31,7 +29,6 @@ CloseCleanupDelete:UpdateOnCloseDirTest,*,ntfs-lazy-dirent-times
 CloseCleanupDelete:UpdateOnCloseTest,*,ntfs-lazy-dirent-times
 DefragEnhancements:MoveDirTest,*,fails-over-windows-smb
 DefragEnhancements:MoveViewTest,*,fails-over-windows-smb
-DeviceControl:DeviceIoControlTest,*,disk-ioctl
 DirectoryInformation:FileDirectoryInformationTest,*,time-semantics
 Encryption:CreateEncryptedFileTest,*,fails-over-windows-smb
 Encryption:DirectoryEncryptedNewFileTest,*,fails-over-windows-smb
@@ -81,7 +78,6 @@ ReparsePoints:DelPointInvalidBufferSizeTest,*,reparse-delete-validation
 ReparsePoints:DelPointInvalidParmTest,*,reparse-delete-validation
 ReparsePoints:GetPointInvalidUserBufferTest,*,fails-over-windows-smb
 ReparsePoints:SetPointExAttributeConflictTest,*,fails-over-windows-smb
-SectionsCaching:MaintainSectionMappingTest,*,section-sharing
 Security:SetSaclSecurityTest,*,no-privilege-model
 SparseFiles:FileInformationSparseAttrTest,*,sparse-attribute
 SparseFiles:SparseStreamDirTest,diskfs memfs,allocation-accounting

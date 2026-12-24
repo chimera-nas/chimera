@@ -21,9 +21,15 @@ import re
 import sys
 from xml.sax.saxutils import quoteattr
 
-# Tests IFSTest reports for a share, with the Virus group excluded as
-# ifstest_run.py runs it, for the kit that fetch_kit.ps1 fetches.
-EXPECTED_REPORTED = 245
+# The fewest tests IFSTest reports for a share when it runs to the end, with the
+# Virus group excluded as ifstest_run.py runs it, for the kit that
+# fetch_kit.ps1 fetches.  A run that stops early reports far fewer (a crash of
+# ifstest.exe left 97).  A complete run reports 203 or 204, the count moving by
+# one with a timing-sensitive test, so leave a little room below that.  It was
+# 245 until chimera stopped refusing generic-access opens (ec4f42c7): IFSTest
+# then no longer runs the groups that need a local volume (change journal,
+# defrag, EFS and the like), as it does not over Windows' own SMB server.
+EXPECTED_REPORTED = 200
 
 PATTERN = re.compile(r"\+TEST\+(PASS|SEV[123]|BLOCK|WARN|ABORT)\s*:\s*Test\s*:(\S+)\s*\n"
                      r"Group\s*:(\S+)\s*\nStatus\s*:(\S+)\s*(\([^)]*\))?")
