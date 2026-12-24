@@ -44,6 +44,37 @@ test_is_user(void)
     return 0;
 } /* test_is_user */
 
+/* The server's own "user.chimera." names are not client attributes. */
+static int
+test_internal_names(void)
+{
+    char buf[CHIMERA_VFS_XATTR_NAME_MAX + 1];
+
+    CHECK(chimera_vfs_xattr_is_internal("user.chimera.objectid", 21) == 1);
+    CHECK(chimera_vfs_xattr_is_internal("user.chimera.reparse", 20) == 1);
+    CHECK(chimera_vfs_xattr_is_internal("user.chimera.objid.00", 21) == 1);
+
+    /* EA names are case-insensitive, so the match is too */
+    CHECK(chimera_vfs_xattr_is_internal("USER.CHIMERA.reparse", 20) == 1);
+
+    /* other names, near misses and short names are not internal */
+    CHECK(chimera_vfs_xattr_is_internal("user.test", 9) == 0);
+    CHECK(chimera_vfs_xattr_is_internal("user.chimerax", 13) == 0);
+    CHECK(chimera_vfs_xattr_is_internal("user.chimera", 12) == 0);
+    CHECK(chimera_vfs_xattr_is_internal("trusted.chimera.x", 17) == 0);
+
+    /* internal names do not count as user attributes ... */
+    CHECK(chimera_vfs_xattr_is_user("user.chimera.objectid", 21) == 0);
+    CHECK(chimera_vfs_xattr_is_user("user.chimera.reparse", 20) == 0);
+    CHECK(chimera_vfs_xattr_is_user("user.chimerax", 13) == 1);
+
+    /* ... and a client cannot create one under any spelling */
+    CHECK(chimera_vfs_xattr_build_user(buf, sizeof(buf), "chimera.reparse", 15) == -1);
+    CHECK(chimera_vfs_xattr_build_user(buf, sizeof(buf), "CHIMERA.objectid", 16) == -1);
+    CHECK(chimera_vfs_xattr_build_user(buf, sizeof(buf), "chimerax", 8) == 13);
+    return 0;
+} /* test_internal_names */
+
 /* chimera_vfs_xattr_build_user: prepend "user." with length validation. */
 static int
 test_build_user(void)
@@ -118,7 +149,8 @@ test_list_strip_filter(void)
 int
 main(void)
 {
-    if (test_is_user() || test_build_user() || test_list_strip_filter()) {
+    if (test_is_user() || test_internal_names() || test_build_user() ||
+        test_list_strip_filter()) {
         return 1;
     }
     printf("test_xattr_name: all checks passed\n");

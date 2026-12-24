@@ -30,16 +30,54 @@
  * These helpers are pure so they can be unit tested without a dbuf.
  */
 
-#define CHIMERA_VFS_XATTR_USER_PREFIX     "user."
-#define CHIMERA_VFS_XATTR_USER_PREFIX_LEN 5
+#define CHIMERA_VFS_XATTR_USER_PREFIX         "user."
+#define CHIMERA_VFS_XATTR_USER_PREFIX_LEN     5
 
 /* Longest fully-qualified xattr name the Linux backends accept (XATTR_NAME_MAX). */
-#define CHIMERA_VFS_XATTR_NAME_MAX        255
+#define CHIMERA_VFS_XATTR_NAME_MAX            255
 
 /*
- * True iff a fully-qualified name belongs to the user namespace and has a
- * non-empty key after the prefix.  A bare "user." (len == prefix len) is not a
- * valid user attribute and returns false.
+ * Names under "user.chimera." are the server's own bookkeeping (the SMB object
+ * id and reparse data).  They live in the user.* namespace because the Linux
+ * backends only accept names in the kernel's four namespaces, but they are not
+ * attributes a client set, so they never count as EAs, never appear in an EA or
+ * NFS xattr listing, and a client cannot create or overwrite one.  EA names are
+ * case-insensitive, so the match ignores case.
+ */
+#define CHIMERA_VFS_XATTR_INTERNAL_PREFIX     "user.chimera."
+#define CHIMERA_VFS_XATTR_INTERNAL_PREFIX_LEN 13
+
+static inline int
+chimera_vfs_xattr_is_internal(
+    const char *name,
+    uint32_t    len)
+{
+    const char *prefix = CHIMERA_VFS_XATTR_INTERNAL_PREFIX;
+    uint32_t    i;
+
+    if (len < CHIMERA_VFS_XATTR_INTERNAL_PREFIX_LEN) {
+        return 0;
+    }
+
+    for (i = 0; i < CHIMERA_VFS_XATTR_INTERNAL_PREFIX_LEN; i++) {
+        char c = name[i];
+
+        if (c >= 'A' && c <= 'Z') {
+            c = (char) (c - 'A' + 'a');
+        }
+        if (c != prefix[i]) {
+            return 0;
+        }
+    }
+
+    return 1;
+} /* chimera_vfs_xattr_is_internal */
+
+/*
+ * True iff a fully-qualified name belongs to the user namespace, has a
+ * non-empty key after the prefix, and is not one of the server's own
+ * "user.chimera." names.  A bare "user." (len == prefix len) is not a valid
+ * user attribute and returns false.
  */
 static inline int
 chimera_vfs_xattr_is_user(
@@ -48,7 +86,8 @@ chimera_vfs_xattr_is_user(
 {
     return len > CHIMERA_VFS_XATTR_USER_PREFIX_LEN &&
            memcmp(name, CHIMERA_VFS_XATTR_USER_PREFIX,
-                  CHIMERA_VFS_XATTR_USER_PREFIX_LEN) == 0;
+                  CHIMERA_VFS_XATTR_USER_PREFIX_LEN) == 0 &&
+           !chimera_vfs_xattr_is_internal(name, len);
 } /* chimera_vfs_xattr_is_user */
 
 /*
@@ -83,6 +122,11 @@ chimera_vfs_xattr_build_user(
     memcpy(dst, CHIMERA_VFS_XATTR_USER_PREFIX,
            CHIMERA_VFS_XATTR_USER_PREFIX_LEN);
     memcpy(dst + CHIMERA_VFS_XATTR_USER_PREFIX_LEN, key, keylen);
+
+    /* A client may not create or overwrite the server's own attributes. */
+    if (chimera_vfs_xattr_is_internal(dst, (uint32_t) total)) {
+        return -1;
+    }
 
     return (int) total;
 } /* chimera_vfs_xattr_build_user */
