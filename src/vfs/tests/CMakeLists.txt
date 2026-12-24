@@ -169,6 +169,19 @@ if(CAIRN_ENABLED)
              COMMAND vfs_inode_scoped_remove_test cairn)
 endif()
 
+# A file's EA size counts the attributes a client set, not the server's own
+# "user.chimera." ones (SMB object ids and reparse data).
+add_executable(vfs_ea_size_test vfs_ea_size_test.c)
+target_link_libraries(vfs_ea_size_test chimera_vfs evpl)
+add_test(NAME chimera/vfs/ea_size_memfs COMMAND vfs_ea_size_test memfs)
+if(CHIMERA_LINUX AND CHIMERA_VFS_IO_URING)
+    add_test(NAME chimera/vfs/ea_size_diskfs_io_uring
+             COMMAND vfs_ea_size_test diskfs_io_uring)
+endif()
+if(CAIRN_ENABLED)
+    add_test(NAME chimera/vfs/ea_size_cairn COMMAND vfs_ea_size_test cairn)
+endif()
+
 add_executable(vfs_idmap_test vfs_idmap_test.c)
 target_link_libraries(vfs_idmap_test chimera_vfs)
 add_test(chimera/vfs/idmap_test vfs_idmap_test)
