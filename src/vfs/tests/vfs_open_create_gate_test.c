@@ -438,8 +438,15 @@ sid_handler(
 {
     uint32_t uid;
 
-    (void) id;
     (void) private_data;
+
+    /* UID_OWNER is a plain local id with no SID.  NSS says so authoritatively
+     * where it exists; Windows has no NSS handler, so say it here, or the
+     * lookup reads as an outage and the setattr fails with EIO. */
+    if ((key == CHIMERA_VFS_IDENTITY_BY_UID ||
+         key == CHIMERA_VFS_IDENTITY_BY_GID) && id == UID_OWNER) {
+        return CHIMERA_VFS_IDENTITY_NOT_FOUND;
+    }
 
     if (key != CHIMERA_VFS_IDENTITY_BY_SID || !name) {
         return CHIMERA_VFS_IDENTITY_PASS;

@@ -437,6 +437,13 @@ test_grace_settle(void)
 int
 main(void)
 {
+#ifdef _WIN32
+    WSADATA wsa;
+
+    /* gethostname() fails on Windows until Winsock is up, which would leave
+    * both the test's expected name and the state's name as the fallback. */
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+#endif /* ifdef _WIN32 */
     test_state_value_roundtrip();
     test_monitor_value_roundtrip();
     test_monitor_value_legacy();

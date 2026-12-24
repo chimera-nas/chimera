@@ -220,11 +220,15 @@ fixture_identity_handler(
         out->group.groupname_len = (int) strlen(out->group.groupname);
         return CHIMERA_VFS_IDENTITY_OK;
     }
-    /* Mirror the NSS handler: it has no notion of a SID, so it passes. */
-    if (key == CHIMERA_VFS_IDENTITY_BY_SID) {
-        return CHIMERA_VFS_IDENTITY_PASS;
+    /* Mirror the NSS handler: it answers only the uid, gid and name keys.  It
+     * has no notion of a SID or of an account, so it passes on those, and a
+     * lookup that only passing handlers saw reads as unavailable. */
+    if (key == CHIMERA_VFS_IDENTITY_BY_UID ||
+        key == CHIMERA_VFS_IDENTITY_BY_GID ||
+        key == CHIMERA_VFS_IDENTITY_BY_NAME) {
+        return CHIMERA_VFS_IDENTITY_NOT_FOUND;
     }
-    return CHIMERA_VFS_IDENTITY_NOT_FOUND;
+    return CHIMERA_VFS_IDENTITY_PASS;
 } /* fixture_identity_handler */
 #endif /* ifdef _WIN32 */
 
