@@ -52,8 +52,10 @@
 #define SMB2_MAX_NEGOTIATE_CONTEXTS   16
 
 /* A reparse point chimera keeps verbatim: the file's whole
- * REPARSE_[GUID_]DATA_BUFFER (see smb_proc_reparse.c). */
-#define CHIMERA_SMB_REPARSE_XATTR     "chimera.reparse"
+ * REPARSE_[GUID_]DATA_BUFFER (see smb_proc_reparse.c).  The name carries the
+ * "user." namespace, the only one an unprivileged caller can set on a Linux
+ * filesystem. */
+#define CHIMERA_SMB_REPARSE_XATTR     "user.chimera.reparse"
 #define CHIMERA_SMB_REPARSE_XATTR_LEN (sizeof(CHIMERA_SMB_REPARSE_XATTR) - 1)
 /* Room for the largest reparse buffer a SET accepts. */
 #define CHIMERA_SMB_REPARSE_READ_MAX  (16384 + 64)
@@ -1129,7 +1131,7 @@ struct chimera_smb_request {
             uint8_t                         oid_in[64];
             struct chimera_smb_open_file   *oid_open_file;
             struct chimera_vfs_open_handle *oid_root;
-            char                            oid_index_name[48];
+            char                            oid_index_name[64];
             /* FSCTL_LMR_REQUEST_RESILIENCY (NETWORK_RESILIENCY_REQUEST,
              * MS-SMB2 2.2.31.3): requested resiliency Timeout in milliseconds. */
             uint32_t                        rr_timeout_ms;
