@@ -2,8 +2,6 @@
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
-#include <xxhash.h>
-
 #include "nfs4_procs.h"
 #include "nfs4_status.h"
 #include "nfs4_attr.h"
@@ -150,23 +148,14 @@ nfs4_remove_lookup_complete(
     void                     *private_data)
 {
     struct nfs4_remove_ctx *ctx = private_data;
-    struct nfs_request     *req = ctx->req;
 
     if (error_code == CHIMERA_VFS_OK &&
         (attr->va_set_mask & CHIMERA_VFS_ATTR_FH)) {
-        uint64_t fh_hash = XXH3_64bits(attr->va_fh, attr->va_fh_len) & INT64_MAX;
-
-        /* RFC 7530 §10.4.4: a REMOVE of a delegated file must recall the
-         * delegation first; if a caching lease is held, kick the recall and
-         * tell the client to retry (NFS4ERR_DELAY).  The retry finds no lease
-         * and the remove proceeds. */
-        if (chimera_vfs_claim_break_caching(req->thread->vfs->vfs_state,
-                                            attr->va_fh, attr->va_fh_len,
-                                            fh_hash)) {
-            nfs4_remove_finish(ctx, NFS4ERR_DELAY);
-            return;
-        }
-
+        /* RFC 7530 section 10.4.4: a REMOVE of a delegated file recalls the
+         * delegation first.  The child's FH goes to the VFS, which does the
+         * recall and waits for the holders to return the delegation (or for
+         * the recall deadline to revoke it) before it unlinks, so the compound
+         * is answered once, with the remove's own result. */
         if (attr->va_fh_len <= sizeof(ctx->child_fh)) {
             memcpy(ctx->child_fh, attr->va_fh, attr->va_fh_len);
             ctx->child_fh_len = attr->va_fh_len;

@@ -240,6 +240,21 @@ struct chimera_vfs {
     char                                  machine_id[64];
 };
 
+/* A function to run on a VFS thread's own thread, posted from any thread.
+ * The call is owned by the poster and must stay valid until it has run; the
+ * function may free it. */
+struct chimera_vfs_thread_call {
+    struct chimera_vfs_thread_call *next;
+    void                            (*fn)(
+        void *private_data);
+    void                           *private_data;
+};
+
+SYMBOL_EXPORT void
+chimera_vfs_thread_call_post(
+    struct chimera_vfs_thread      *thread,
+    struct chimera_vfs_thread_call *call);
+
 struct chimera_vfs_thread {
     struct evpl                         *evpl;
     struct chimera_vfs                  *vfs;
@@ -259,6 +274,7 @@ struct chimera_vfs_thread {
      * pump runs on whatever thread released/broke a lease, but a request's
      * dispatch+reply must run on the thread that owns its connection iovecs). */
     struct chimera_vfs_request          *pending_io_resume;
+    struct chimera_vfs_thread_call      *pending_calls; /* guarded by lock */
     /* Monotonic seconds of the last watchdog stuck-request report. */
     time_t                               watchdog_last_report;
     struct evpl_doorbell                 doorbell;

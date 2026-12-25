@@ -132,7 +132,8 @@ struct chimera_vfs_mount_options {
 #define CHIMERA_VFS_OP_WRITE_SAME               45
 #define CHIMERA_VFS_OP_RENAME_STREAM            46
 #define CHIMERA_VFS_OP_CLAIM_SESSION_END        47
-#define CHIMERA_VFS_OP_NUM                      48
+#define CHIMERA_VFS_OP_CLAIM_RECLAIM_DONE       48
+#define CHIMERA_VFS_OP_NUM                      49
 
 /* chimera_vfs_module.blocking_ops holds one bit per opcode. */
 _Static_assert(CHIMERA_VFS_OP_NUM <= 64,
@@ -228,8 +229,8 @@ _Static_assert(CHIMERA_VFS_OP_NUM <= 64,
 /* The caller wants the VFS to recall any cross-protocol caching holder on the
  * victim before the unlink.  When set (and caching is enabled and no child_fh
  * was supplied), the remove path resolves the name to its FH and drives a
- * synchronous recall.  Callers with their own recall scheme (e.g. NFSv4, which
- * breaks the delegation and returns NFS4ERR_DELAY) leave it clear. */
+ * synchronous recall.  NFSv4 rename sets it so the request waits for the
+ * delegation holders to return instead of failing with NFS4ERR_DELAY. */
 #define CHIMERA_VFS_REMOVE_RECALL               (1U << 2)
 /* The child_fh the caller supplies only identifies the victim (an inode-scoped
 * remove, chimera_vfs_remove_at_match_fh): the VFS recalls no caching holder
@@ -713,6 +714,16 @@ struct chimera_vfs_request {
      * state_put); 1 = the legacy path that takes and drops its own per-I/O ref. */
     struct chimera_vfs_open_handle    *io_handle;
     uint8_t                            io_owns_lease_ref;
+    /* A metadata operation waiting for, or holding, the node's token cover
+     * (chimera_vfs_io_cover_acquire).  io_cover_file non-NULL means the cover
+     * is held and this request owns a reference on that file. */
+    uint8_t                            io_cover_need;
+    uint8_t                            io_want_need; /* bits this parked ticket asked the backend for */
+    uint8_t                            io_cover_hold;
+    uint32_t                           io_cover_bound_ms;
+    uint64_t                           io_cover_park_ticks; /* first park, 0 = not parked yet */
+    uint32_t                           io_cover_mode; /* file type hint, 0 = none */
+    struct chimera_vfs_file_state     *io_cover_file;
     struct chimera_vfs_pending_acquire io_lease_ticket;
 
     /* pNFS data redirect: when this file is DS-resident its bytes live in a
@@ -1235,31 +1246,41 @@ struct chimera_vfs_request {
         } readlink;
 
         struct {
-            const char              *name;
-            int                      namelen;
-            uint64_t                 name_hash;
-            uint64_t                 new_fh_hash;
-            const void              *new_fh;
-            int                      new_fhlen;
-            uint64_t                 new_name_hash;
-            const char              *new_name;
-            int                      new_namelen;
-            unsigned int             flags;  /* CHIMERA_VFS_REMOVE_* (RECALL) */
-            const uint8_t           *target_fh; /* Optional: target FH if known (for silly rename) */
-            int                      target_fh_len; /* 0 if target_fh not provided */
+            const char                    *name;
+            int                            namelen;
+            uint64_t                       name_hash;
+            uint64_t                       new_fh_hash;
+            const void                    *new_fh;
+            int                            new_fhlen;
+            uint64_t                       new_name_hash;
+            const char                    *new_name;
+            int                            new_namelen;
+            unsigned int                   flags; /* CHIMERA_VFS_REMOVE_* (RECALL) */
+            const uint8_t                 *target_fh; /* Optional: target FH if known (for silly rename) */
+            int                            target_fh_len; /* 0 if target_fh not provided */
             /* Backing store for a target FH the VFS resolved itself (RECALL). */
-            uint8_t                  resolved_target_fh[CHIMERA_VFS_FH_SIZE];
-            uint8_t                  source_fh[CHIMERA_VFS_FH_SIZE]; /* resolved source FH, for delegation recall */
-            int                      source_fh_len; /* 0 if source FH could not be resolved */
+            uint8_t                        resolved_target_fh[CHIMERA_VFS_FH_SIZE];
+            uint8_t                        source_fh[CHIMERA_VFS_FH_SIZE]; /* resolved source FH, for delegation recall */
+            int                            source_fh_len; /* 0 if source FH could not be resolved */
+            /* Write cover on the source and on the replaced file, taken in file
+             * handle order: the second one, the first one kept aside, and the
+             * file types the lookups saw (0 = unknown). */
+            const uint8_t                 *w_second_fh;
+            int                            w_second_fh_len;
+            uint32_t                       w_second_mode;
+            struct chimera_vfs_file_state *w_first_file;
+            uint8_t                        target_no_recall; /* target found only to take W on it */
+            uint32_t                       source_mode;
+            uint32_t                       target_mode;
             /* SMB3 directory-lease self-exemption (see link_at): spare the dir
              * lease named by the operating open's ParentLeaseKey from the RENAMED
              * break on the source/dest parent.  NULL caller = no skip. */
-            uint8_t                  parent_lease_skip[16];
-            uint8_t                  parent_lease_skip_valid;
-            struct chimera_vfs_attrs r_fromdir_pre_attr;
-            struct chimera_vfs_attrs r_fromdir_post_attr;
-            struct chimera_vfs_attrs r_todir_pre_attr;
-            struct chimera_vfs_attrs r_todir_post_attr;
+            uint8_t                        parent_lease_skip[16];
+            uint8_t                        parent_lease_skip_valid;
+            struct chimera_vfs_attrs       r_fromdir_pre_attr;
+            struct chimera_vfs_attrs       r_fromdir_post_attr;
+            struct chimera_vfs_attrs       r_todir_pre_attr;
+            struct chimera_vfs_attrs       r_todir_post_attr;
         } rename_at;
 
         struct {
@@ -1430,8 +1451,11 @@ struct chimera_vfs_request {
             /* Backend lease acquire (CHIMERA_VFS_OP_CLAIM_ACQUIRE).  Kindless
              * wire: masks + a cluster-meaningful owner, never a protocol
              * construct.  klass selects the claim shape. */
-            uint8_t                         klass; /* CHIMERA_VFS_CLAIM_KLASS_AGGREGATE
-                                                    * / CHIMERA_VFS_CLAIM_KLASS_RANGE  */
+            uint8_t                         klass; /* CHIMERA_VFS_CLAIM_KLASS_AGGREGATE,
+                                                    * _RANGE or _RECORD.  For RECORD,
+                                                    * rev_used is the claim's used
+                                                    * mask, exclusive is 0 and owner
+                                                    * carries the claim session id */
             uint8_t                         rev_used; /* AGGREGATE: revocable use
                                                        * union (CHIMERA_CLAIM_R|W)  */
             uint8_t                         bind_deny; /* AGGREGATE: binding deny
@@ -1478,10 +1502,11 @@ struct chimera_vfs_request {
                 uint64_t       token,
                 uint8_t        retain);
             void                           *recall_arg;
-            /* RANGE, CHIMERA_VFS_CAP_CLAIM_SESSION modules only (zero for any
-             * other).  The claim session of the client taking the lock, and
-             * how long, in milliseconds, the module should keep the claim if
-             * the server goes away without releasing it. */
+            /* RANGE and RECORD, CHIMERA_VFS_CAP_CLAIM_SESSION modules only
+             * (zero for any other).  The claim session of the client taking
+             * the lock or holding the record, and how long, in milliseconds,
+             * the module should keep the claim if the server goes away
+             * without releasing it (RANGE only). */
             uint64_t                        session_id;
             uint32_t                        keep_ms;
             /* RANGE only.  The open handle the caller already holds for this
@@ -1502,11 +1527,19 @@ struct chimera_vfs_request {
              * A RANGE acquire may instead complete with CHIMERA_VFS_ERETRY
              * (no decision yet): the claim is denied with the retry flag set,
              * a blocking acquire is not requeued, and the protocol layer
-             * decides when to ask again. */
-            uint8_t                         r_conflict_type;
-            uint64_t                        r_conflict_offset;
-            uint64_t                        r_conflict_length;
-            uint32_t                        r_conflict_pid;
+             * decides when to ask again.
+             * An AGGREGATE acquire that completes with an error
+             * code (not OK), or is refused, is remembered for a short while,
+             * and every request that needs the missing bits is answered with
+             * that code without asking the module again: access denied for a
+             * refusal, the module's own code for a failure.  A module that
+             * wants the caller to try again completes with
+             * CHIMERA_VFS_ERETRY. */
+            uint8_t  r_conflict_type;
+            uint64_t r_conflict_offset;
+            uint64_t r_conflict_length;
+            uint32_t r_conflict_pid;
+            uint8_t  r_outcome;                        /* CHIMERA_VFS_CLAIM_OUTCOME_*; AGGREGATE and RECORD */
         } claim_acquire;
 
         struct {
@@ -1547,6 +1580,17 @@ struct chimera_vfs_request {
              * the module holds for it may be dropped. */
             uint64_t session_id;
         } claim_session_end;
+
+        struct {
+            /* Backend claim reclaim done (CHIMERA_VFS_OP_CLAIM_RECLAIM_DONE),
+             * sent only to modules with CHIMERA_VFS_CAP_CLAIM_SESSION.  The
+             * client of this claim session has finished reclaiming.  The
+             * session is still live: whatever the module kept for it and the
+             * client did not reclaim may be dropped, and nothing else.  The
+             * module answers success always.  A session the module does not
+             * know, or one it already dropped, is a success. */
+            uint64_t session_id;
+        } claim_reclaim_done;
 
         struct {
             struct chimera_vfs_open_handle *handle;

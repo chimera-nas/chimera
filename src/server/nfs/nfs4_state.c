@@ -10,6 +10,7 @@
 
 #include "nfs4_state.h"
 #include "nfs4_callback.h"
+#include "nfs4_lease.h"
 #include "nfs4_session.h"
 #include "nfs4_layout_table.h"
 #include "nfs4_cb.h"
@@ -735,15 +736,16 @@ lock_state_cleanup(
     struct chimera_vfs_thread *vfs_thread);
 static void
 delegation_cleanup(
-    struct nfs_delegation     *deleg,
-    struct chimera_vfs_thread *vfs_thread);
+    struct nfs_delegation    *deleg,
+    struct chimera_vfs_state *vfs_state);
 static void
 delegation_destroy_common(
     struct nfs_delegation     *deleg,
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread,
     bool                       expire,
-    bool                       unlink_client);
+    bool                       unlink_client,
+    bool                       keep);
 
 void
 nfs_state_table_release(
@@ -782,7 +784,7 @@ nfs_state_table_release(
                              "delegation refcount underflow on %p", d);
         if (prev == 1 && atomic_load_explicit(&d->destroyed,
                                               memory_order_acquire)) {
-            delegation_cleanup(d, vfs_thread);
+            delegation_cleanup(d, vfs_thread ? vfs_thread->vfs->vfs_state : NULL);
         }
     } else if (type == NFS4_SLOT_TYPE_LAYOUT) {
         struct nfs_layout_state *s = state;
@@ -838,6 +840,17 @@ nfs_state_table_test(
 *  Lifecycle: client / open_owner / open_state / lock_owner / lock_state
 * ---------------------------------------------------------------------- */
 
+uint64_t
+nfs_claim_session_id(
+    const char *owner,
+    uint32_t    owner_len,
+    uint64_t    verifier)
+{
+    uint64_t id = XXH3_64bits_withSeed(owner, owner_len, verifier);
+
+    return id ? id : 1;
+} /* nfs_claim_session_id */
+
 struct nfs_client *
 nfs_client_alloc(
     uint64_t    client_id,
@@ -860,11 +873,8 @@ nfs_client_alloc(
     }
     memcpy(c->owner_string, owner_string, owner_len);
     c->owner_len        = owner_len;
-    c->claim_session_id = XXH3_64bits_withSeed(c->owner_string, c->owner_len,
-                                               verifier);
-    if (c->claim_session_id == 0) {
-        c->claim_session_id = 1;
-    }
+    c->claim_session_id = nfs_claim_session_id((const char *) c->owner_string,
+                                               c->owner_len, verifier);
     atomic_init(&c->refcount, 1);
     evpl_mutex_init(&c->lock, NULL);
     return c;
@@ -1082,7 +1092,7 @@ nfs_client_destroy_impl(
     while (client->delegations) {
         struct nfs_delegation *deleg = client->delegations;
         LL_DELETE2(client->delegations, deleg, next_in_client);
-        delegation_destroy_common(deleg, table, vfs_thread, true, false);
+        delegation_destroy_common(deleg, table, vfs_thread, true, false, keep);
     }
 
     /* Free the delegation callback channel (and disconnect its outbound 4.0
@@ -1175,7 +1185,7 @@ nfs_client_expire_state(
     while (client->delegations) {
         struct nfs_delegation *deleg = client->delegations;
         LL_DELETE2(client->delegations, deleg, next_in_client);
-        delegation_destroy_common(deleg, table, vfs_thread, true, false);
+        delegation_destroy_common(deleg, table, vfs_thread, true, false, false);
     }
 
     /* Runtime lease expiry: the owner thread is still alive, so marshal the
@@ -2834,7 +2844,10 @@ nfs_delegation_create(
                                &shard, &slot_idx, &gen);
     chimera_nfs_abort_if(rc != 0, "state table exhausted");
 
-    deleg->client = client;
+    /* The delegation names its client for as long as it exists: a claim
+     * callback or a recall can run after the client's teardown has dropped
+     * the table's reference. */
+    deleg->client = nfs_client_get(client);
     deleg->type   = deleg_type;
     memcpy(deleg->fh, fh, fh_len);
     deleg->fh_len     = fh_len;
@@ -2864,6 +2877,7 @@ nfs_delegation_create(
         evpl_mutex_unlock(&client->lock);
         nfs_state_table_free_slot(table, shard, slot_idx);
         evpl_mutex_destroy(&deleg->combine_lock);
+        nfs_client_put(deleg->client);
         free(deleg);
         return NULL;
     }
@@ -2879,12 +2893,9 @@ nfs_delegation_create(
 
 static void
 delegation_cleanup(
-    struct nfs_delegation     *deleg,
-    struct chimera_vfs_thread *vfs_thread)
+    struct nfs_delegation    *deleg,
+    struct chimera_vfs_state *vfs_state)
 {
-    struct chimera_vfs_state *vfs_state =
-        vfs_thread ? vfs_thread->vfs->vfs_state : NULL;
-
     if (vfs_state && deleg->lease_held) {
         chimera_vfs_claim_release(vfs_state, deleg->file_state, &deleg->claim);
         deleg->lease_held = false;
@@ -2894,6 +2905,7 @@ delegation_cleanup(
         deleg->file_state = NULL;
     }
     evpl_mutex_destroy(&deleg->combine_lock);
+    nfs_client_put(deleg->client);
     free(deleg);
 } /* delegation_cleanup */
 
@@ -2907,7 +2919,8 @@ delegation_destroy_common(
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread,
     bool                       expire,
-    bool                       unlink_client)
+    bool                       unlink_client,
+    bool                       keep)
 {
     uint8_t  prev_destroyed;
     uint32_t prev;
@@ -2932,6 +2945,15 @@ delegation_destroy_common(
         evpl_mutex_unlock(&deleg->client->lock);
     }
 
+    if (keep && deleg->lease_held && deleg->file_state && vfs_thread) {
+        /* The claim is dropped from this process; the backend keeps its
+         * record for the client to reclaim after the restart.  When the claim
+         * is not of a claim session, this releases it as usual. */
+        (void) chimera_vfs_claim_release_keep(vfs_thread,
+                                              vfs_thread->vfs->vfs_state,
+                                              deleg->file_state, &deleg->claim);
+    }
+
     if (expire) {
         nfs_state_table_expire_slot(table, deleg->shard, deleg->slot_idx);
     } else {
@@ -2940,9 +2962,61 @@ delegation_destroy_common(
 
     prev = atomic_fetch_sub_explicit(&deleg->refcount, 1, memory_order_acq_rel);
     if (prev == 1) {
-        delegation_cleanup(deleg, vfs_thread);
+        delegation_cleanup(deleg, vfs_thread ? vfs_thread->vfs->vfs_state : NULL);
     }
 } /* delegation_destroy_common */
+
+/* Take a reference only from a non-zero count.  A count of 0 means the
+ * last reference was dropped and the cleanup is waiting for file->lock to
+ * release the claim.  Takes no lock, so it is safe under file->lock and
+ * under a client's lock. */
+SYMBOL_EXPORT bool
+nfs_delegation_try_get(struct nfs_delegation *deleg)
+{
+    uint32_t cur = atomic_load_explicit(&deleg->refcount, memory_order_relaxed);
+
+    do {
+        if (cur == 0) {
+            return false;
+        }
+    } while (!atomic_compare_exchange_weak_explicit(&deleg->refcount, &cur, cur + 1,
+                                                    memory_order_acq_rel,
+                                                    memory_order_relaxed));
+    return true;
+} /* nfs_delegation_try_get */
+
+/* Claim hold_cb. */
+SYMBOL_EXPORT bool
+nfs_delegation_hold(
+    struct chimera_vfs_claim *claim,
+    void                     *private_data)
+{
+    (void) claim;
+
+    return nfs_delegation_try_get(private_data);
+} /* nfs_delegation_hold */
+
+/* Claim unhold_cb: drop the hold.  When it was the last reference of a
+ * destroyed delegation the cleanup runs here, with the state it was given. */
+SYMBOL_EXPORT void
+nfs_delegation_unhold(
+    struct chimera_vfs_state *state,
+    struct chimera_vfs_claim *claim,
+    void                     *private_data)
+{
+    struct nfs_delegation *deleg = private_data;
+    uint32_t               prev;
+
+    (void) claim;
+
+    prev = atomic_fetch_sub_explicit(&deleg->refcount, 1, memory_order_acq_rel);
+    chimera_nfs_abort_if(prev == 0,
+                         "delegation refcount underflow on %p", deleg);
+    if (prev == 1 && atomic_load_explicit(&deleg->destroyed,
+                                          memory_order_acquire)) {
+        delegation_cleanup(deleg, state);
+    }
+} /* nfs_delegation_unhold */
 
 void
 nfs_delegation_destroy(
@@ -2950,8 +3024,144 @@ nfs_delegation_destroy(
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread)
 {
-    delegation_destroy_common(deleg, table, vfs_thread, false, true);
+    delegation_destroy_common(deleg, table, vfs_thread, false, true, false);
 } /* nfs_delegation_destroy */
+
+SYMBOL_EXPORT void
+nfs_delegation_destroy_keep(
+    struct nfs_delegation     *deleg,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread)
+{
+    delegation_destroy_common(deleg, table, vfs_thread, false, true, true);
+} /* nfs_delegation_destroy_keep */
+
+SYMBOL_EXPORT bool
+chimera_nfs4_deleg_open_unsent(struct nfs_delegation *deleg)
+{
+    uint8_t phase = atomic_load_explicit(&deleg->open_phase, memory_order_acquire);
+
+    return phase == NFS4_DELEG_OPEN_PENDING || phase == NFS4_DELEG_OPEN_BROKEN;
+} /* chimera_nfs4_deleg_open_unsent */
+
+SYMBOL_EXPORT bool
+chimera_nfs4_deleg_break_pending(struct nfs_delegation *deleg)
+{
+    uint8_t expected = NFS4_DELEG_OPEN_PENDING;
+
+    /* Mark a pending delegation broken; one that is already broken stays so.
+     * Either way the client has no stateid to recall. */
+    (void) atomic_compare_exchange_strong_explicit(
+        &deleg->open_phase, &expected, NFS4_DELEG_OPEN_BROKEN,
+        memory_order_acq_rel, memory_order_acquire);
+
+    return chimera_nfs4_deleg_open_unsent(deleg);
+} /* chimera_nfs4_deleg_break_pending */
+
+SYMBOL_EXPORT uint8_t
+chimera_nfs4_deleg_settle(
+    struct nfs_delegation *deleg,
+    uint8_t                outcome)
+{
+    uint8_t phase = atomic_load_explicit(&deleg->open_phase, memory_order_acquire);
+
+    if (outcome != CHIMERA_VFS_CLAIM_OUTCOME_GRANTED) {
+        return outcome;
+    }
+    if (phase == NFS4_DELEG_OPEN_BROKEN ||
+        atomic_load_explicit(&deleg->revoked, memory_order_acquire) ||
+        atomic_load_explicit(&deleg->destroyed, memory_order_acquire)) {
+        /* Dropped while the backend decided.  The claim is released with the
+         * delegation, and the record goes with it. */
+        return CHIMERA_VFS_CLAIM_OUTCOME_REFUSED;
+    }
+    return CHIMERA_VFS_CLAIM_OUTCOME_GRANTED;
+} /* chimera_nfs4_deleg_settle */
+
+SYMBOL_EXPORT bool
+chimera_nfs4_deleg_open_end(struct nfs_delegation *deleg)
+{
+    uint8_t phase = atomic_exchange_explicit(&deleg->open_phase,
+                                             NFS4_DELEG_OPEN_NONE,
+                                             memory_order_acq_rel);
+
+    return phase == NFS4_DELEG_OPEN_BROKEN ||
+           atomic_load_explicit(&deleg->revoked, memory_order_acquire) ||
+           atomic_load_explicit(&deleg->destroyed, memory_order_acquire);
+} /* chimera_nfs4_deleg_open_end */
+
+SYMBOL_EXPORT void
+chimera_nfs4_deleg_reclaim(
+    struct chimera_vfs_thread     *vfs_thread,
+    struct chimera_vfs_state      *vfs_state,
+    struct chimera_vfs_file_state *file_state,
+    struct nfs_delegation         *deleg,
+    chimera_vfs_claim_record_cb_t  cb,
+    void                          *private_data)
+{
+    chimera_vfs_claim_record_reclaim(vfs_thread, vfs_state, file_state,
+                                     &deleg->claim, cb, private_data);
+} /* chimera_nfs4_deleg_reclaim */
+
+SYMBOL_EXPORT void
+chimera_nfs4_deleg_reclaim_broken(struct nfs_delegation *deleg)
+{
+    chimera_vfs_claim_recall_arm(deleg->file_state, &deleg->claim);
+} /* chimera_nfs4_deleg_reclaim_broken */
+
+SYMBOL_EXPORT enum chimera_nfs4_reclaim_action
+chimera_nfs4_deleg_reclaim_settle(
+    struct nfs_delegation *deleg,
+    uint8_t                outcome)
+{
+    uint8_t settled;
+
+    if (outcome == CHIMERA_VFS_CLAIM_OUTCOME_WAITING) {
+        return CHIMERA_NFS4_RECLAIM_DELAY;
+    }
+
+    settled = chimera_nfs4_deleg_settle(deleg, outcome);
+
+    if (settled == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED) {
+        return CHIMERA_NFS4_RECLAIM_LIVE;
+    }
+
+    /* A revoked or destroyed delegation cannot be handed back, whatever the
+     * backend said: the destroy releases the claim and its record.  A broken
+     * one can: the client is told to return it, and a granted record stays
+     * held until it does. */
+    if (atomic_load_explicit(&deleg->revoked, memory_order_acquire) ||
+        atomic_load_explicit(&deleg->destroyed, memory_order_acquire)) {
+        return CHIMERA_NFS4_RECLAIM_DELAY;
+    }
+
+    chimera_vfs_claim_recall_arm(deleg->file_state, &deleg->claim);
+    return CHIMERA_NFS4_RECLAIM_RECALL;
+} /* chimera_nfs4_deleg_reclaim_settle */
+
+SYMBOL_EXPORT enum chimera_nfs4_reclaim_action
+chimera_nfs4_deleg_reclaim_covered(
+    struct chimera_vfs_thread *vfs_thread,
+    struct nfs_delegation     *deleg,
+    enum chimera_vfs_error     cover)
+{
+    uint64_t token;
+
+    if (cover == CHIMERA_VFS_OK) {
+        return CHIMERA_NFS4_RECLAIM_LIVE;
+    }
+
+    /* Not covered in the bound.  The record is given back with the ordinary
+     * release and the claim stays linked, so nothing is dropped while a record
+     * is live. */
+    token = chimera_vfs_claim_backend_take_token(deleg->file_state, &deleg->claim);
+    if (token) {
+        (void) chimera_vfs_claim_backend_release_record_wait(
+            vfs_thread->vfs->vfs_state, deleg->file_state, token, NULL);
+    }
+    chimera_vfs_claim_recall_arm(deleg->file_state, &deleg->claim);
+    return CHIMERA_NFS4_RECLAIM_RECALL;
+} /* chimera_nfs4_deleg_reclaim_covered */
 
 /* Claim revoked_cb (wired onto every delegation claim).  Marks the
  * delegation revoked so its stateid reports NFS4ERR_DELEG_REVOKED, and bumps
@@ -3005,6 +3215,38 @@ nfs_client_lease_revoked_cb(
      * then its other claims stay reclaimable (still in courtesy). */
     atomic_store_explicit(&client->reclaim_pending, 1, memory_order_release);
 } /* nfs_client_lease_revoked_cb */
+
+/* The one place a delegation's claim is wired to the server's state: the
+ * grant path and the tests both use it.  The claim is already initialised for
+ * the owner.  The delegation's own reference on its client (taken when it was
+ * created, dropped by its cleanup) keeps deleg->client valid for every one of
+ * these callbacks, including after the client's teardown. */
+SYMBOL_EXPORT void
+chimera_nfs4_deleg_claim_wire(
+    struct nfs_delegation                  *deleg,
+    const struct chimera_server_nfs_shared *shared,
+    const struct nfs_client                *client)
+{
+    struct chimera_vfs_claim *claim = &deleg->claim;
+
+    /* A recall the backend starts gets one lease period of the client's
+     * time; the lease sweep revokes the delegation after that. */
+    claim->recall_deadline_ms = nfs_deleg_recall_deadline_ms(shared);
+    claim->break_cb           = nfs4_delegation_break_cb;
+    /* Courteous server: report the delegation dead once the owning client's
+     * lease lapses, so a conflicting open revokes it outright rather than
+     * attempting a CB_RECALL to a client that is gone. */
+    claim->is_alive_cb = nfs_delegation_lease_alive;
+    claim->revoked_cb  = nfs_delegation_revoked_cb;
+    /* A recall the backend starts runs callbacks on the claim with no lock
+     * held: the hold keeps the delegation alive across them. */
+    claim->hold_cb    = nfs_delegation_hold;
+    claim->unhold_cb  = nfs_delegation_unhold;
+    claim->cb_private = deleg;
+    /* The record request names the client's claim session, as a byte-range
+     * lock does; the owner itself stays unstamped. */
+    claim->record_session_id = client->claim_session_id;
+} /* chimera_nfs4_deleg_claim_wire */
 
 SYMBOL_EXPORT bool
 nfs_delegation_lease_alive(

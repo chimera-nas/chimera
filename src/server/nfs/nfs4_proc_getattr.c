@@ -11,6 +11,7 @@
 #include "nfs4_state.h"
 #include "nfs4_callback.h"
 #include "server/server.h"
+#include "vfs/vfs_claim.h"
 #include "vfs/vfs_procs.h"
 #include "vfs/vfs_release.h"
 
@@ -362,6 +363,35 @@ chimera_nfs4_getattr_attrdir_open_callback(
                         req);
 } /* chimera_nfs4_getattr_attrdir_open_callback */
 
+static void
+chimera_nfs4_getattr_open(struct nfs_request *req)
+{
+    chimera_vfs_open_fh(req->thread->vfs_thread, &req->cred,
+                        req->fh,
+                        req->fhlen,
+                        CHIMERA_VFS_OPEN_INFERRED | CHIMERA_VFS_OPEN_PATH,
+                        chimera_nfs4_getattr_open_callback,
+                        req);
+} /* chimera_nfs4_getattr_open */
+
+static void
+chimera_nfs4_getattr_cover_done(
+    enum chimera_vfs_error result,
+    void                  *private_data)
+{
+    struct nfs_request *req = private_data;
+
+    if (result == CHIMERA_VFS_OK) {
+        chimera_nfs4_getattr_open(req);
+        return;
+    }
+
+    nfsstat4            status = chimera_nfs4_cover_status(result);
+
+    req->res_compound.resarray[req->index].opgetattr.status = status;
+    chimera_nfs4_compound_complete(req, status);
+} /* chimera_nfs4_getattr_cover_done */
+
 void
 chimera_nfs4_getattr(
     struct chimera_server_nfs_thread *thread,
@@ -412,10 +442,17 @@ chimera_nfs4_getattr(
         return;
     }
 
-    chimera_vfs_open_fh(thread->vfs_thread, &req->cred,
-                        req->fh,
-                        req->fhlen,
-                        CHIMERA_VFS_OPEN_INFERRED | CHIMERA_VFS_OPEN_PATH,
-                        chimera_nfs4_getattr_open_callback,
-                        req);
+    /* A backend that keeps a token must see the attribute read before the
+    * attribute cache answers it.  The wait only waits: it takes nothing that
+    * would need undoing.  Any other backend goes straight to the open. */
+    if (chimera_vfs_backend_has_token(thread->vfs_thread, req->fh, req->fhlen)) {
+        chimera_vfs_cover_wait(thread->vfs_thread, &req->cred,
+                               req->fh, req->fhlen,
+                               chimera_vfs_hash(req->fh, req->fhlen),
+                               CHIMERA_CLAIM_R, CHIMERA_VFS_COVER_BOUND_MS,
+                               chimera_nfs4_getattr_cover_done, req);
+        return;
+    }
+
+    chimera_nfs4_getattr_open(req);
 } /* chimera_nfs4_getattr */

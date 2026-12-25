@@ -28,7 +28,7 @@ struct chimera_vfs_request;
  * chimera_vfs_register() refuses a module built against a different
  * version, so a stale out-of-tree binary fails loudly at load time
  * instead of corrupting memory. */
-#define CHIMERA_VFS_SDK_VERSION            9
+#define CHIMERA_VFS_SDK_VERSION            10
 
 /* If set, module requires open handles for path operations
  * such as mkdir, remove, open_at, etc.  Equivalent to POSIX open
@@ -383,8 +383,16 @@ struct chimera_vfs_handle_state {
  * file just to open one.
  *
  * A backend implements the same two ops (CHIMERA_VFS_OP_CLAIM_ACQUIRE /
- * _RELEASE) for whichever bits it sets, and invokes the recall callback --
- * AGGREGATE only -- from whatever context it likes (the core marshals). */
+ * _RELEASE) for whichever bits it sets.  The module invokes the recall
+ * callback, recall_cb(arg, fh, fh_len, fh_hash, token, retain), when another
+ * node needs the holder of `token` to give it up.  It is passed with an
+ * AGGREGATE acquire and with a RECORD acquire (a RECORD recall names the
+ * record's token), and may be called from any thread and any context (the
+ * core marshals), but never with a lock of the module's held across the
+ * call.  `token` names a live token: a token value is not reused while the
+ * token exists.  `retain` is the bits the holder may keep (0: give it all
+ * back).  The server gives the token back with a release request; the module
+ * does not assume a reply. */
 #define CHIMERA_VFS_CAP_CLAIM_AGGREGATE       (1U << 26)
 #define CHIMERA_VFS_CAP_CLAIM_RANGE           (1U << 8)
 
@@ -394,12 +402,31 @@ struct chimera_vfs_handle_state {
  * a protocol client that has one), a keep time in milliseconds, and the
  * CHIMERA_VFS_CLAIM_RECLAIM flag when the claim re-establishes one held
  * before a restart.  The module is told through CHIMERA_VFS_OP_CLAIM_SESSION_END
- * when a claim session ends.  When the server shuts down cleanly chimera does
+ * when a claim session ends, and through CHIMERA_VFS_OP_CLAIM_RECLAIM_DONE
+ * when the client of a live session has finished reclaiming.  When the server shuts down cleanly chimera does
  * not release the claims of a claim session and does not call the module: it
  * drops its own records and leaves the module's, so the module can keep them
  * for the client to reclaim after the restart.  Bit 33: bit 32 is
  * ACL_WINDOWS. */
 #define CHIMERA_VFS_CAP_CLAIM_SESSION         (1ULL << 33)
+
+/* If set, the module can hold cache records: a binding record of one cache
+ * claim (a delegation) per claim session, arbitrated across every node that
+ * uses the same store.  CHIMERA_VFS_OP_CLAIM_ACQUIRE / _RELEASE with klass
+ * CHIMERA_VFS_CLAIM_KLASS_RECORD are addressed to it, and carry the claim
+ * session id, the keep time and the reclaim flag exactly as a range acquire
+ * does on a CHIMERA_VFS_CAP_CLAIM_SESSION module.  A RECORD acquire carries
+ * the session id under the same rule as a RANGE acquire, and a module may
+ * refuse a record whose session id is 0.  Needs
+ * CHIMERA_VFS_CAP_CLAIM_AGGREGATE: a record is only requested after the node
+ * holds the token bits it needs.  Bit 34. */
+#define CHIMERA_VFS_CAP_CLAIM_RECORD          (1ULL << 34)
+
+/* If set, other parties than this server can change the backend's files, so
+ * a cache claim granted here proves nothing about what the client may cache.
+ * With this bit and without CHIMERA_VFS_CAP_CLAIM_AGGREGATE, chimera grants
+ * no cache claims.  Bit 35. */
+#define CHIMERA_VFS_CAP_SHARED_STORE          (1ULL << 35)
 
 /* If set, the module can natively answer a sparse READ_PLUS (RFC 7862 15.10):
  * given an offset it classifies the leading byte-run as DATA or HOLE from its

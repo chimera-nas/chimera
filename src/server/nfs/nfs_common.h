@@ -227,7 +227,28 @@ struct nfs_request {
      * chimera_nfs4_open_complete) so a denied OPEN cannot destroy the
      * file's contents. */
     bool                              open_trunc_pending;
+    /* The delegation this OPEN offers while its record is confirmed; kept
+     * until the reply is queued (see chimera_nfs4_open_finish). */
+    struct nfs_delegation            *open_deleg;
+    /* This OPEN reclaims `open_deleg`: the client named it with CLAIM_PREVIOUS.
+     * open_reclaim_recall is set when it is handed back with the recall flag;
+     * open_reclaim_flags is the access the OPEN asked for. */
+    bool                              open_reclaim;
+    bool                              open_reclaim_recall;
+    unsigned int                      open_reclaim_flags;
     struct chimera_vfs_attrs          open_trunc_attr;
+    /* An OPEN on a backend with a token waits for the token to cover its access
+     * before it installs any state (see chimera_nfs4_open_cover_start).  What the
+     * rest of the OPEN needs from the VFS callback it was parked out of: the
+     * opened handle, a copy of the file attributes without their pointers, and
+     * the trace parent the wait's carrier request consumed. */
+    struct chimera_vfs_open_handle   *open_cover_handle;
+    uint64_t                          open_cover_change;
+    struct otel_span                 *open_cover_otel;
+    bool                              open_cover_change_valid;
+    bool                              open_cover_created; /* the VFS open created the file */
+    bool                              open_cover_token;   /* this OPEN went through the cover wait */
+    bool                              open_cover_no_deleg; /* offer no delegation (see the back half) */
     /* Per-owner seqid bookkeeping for the 4.0 LOCK flow.  For
      * new_lock_owner=true both open_owner (open_seqid) and lock_owner
      * (lock_seqid) advance; for new_lock_owner=false only the lock_owner

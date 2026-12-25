@@ -106,7 +106,7 @@ nfs4_cb_recall_holder(
  * Run deferred-operation resumes that were bounced to `thread` (their home
  * thread) by nfs4_cb_resume_bounce.  Called from the cb_doorbell drain.
  */
-void
+SYMBOL_EXPORT void
 nfs4_cb_drain_resume_queue(
     struct chimera_server_nfs_thread *thread);
 

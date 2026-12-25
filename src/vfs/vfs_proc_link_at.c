@@ -22,6 +22,7 @@ chimera_vfs_link_at_complete(struct chimera_vfs_request *request)
     struct chimera_vfs_attr_cache *attr_cache = thread->vfs->vfs_attr_cache;
     chimera_vfs_link_at_callback_t callback   = request->proto_callback;
 
+    chimera_vfs_io_cover_release(request);
 
     if (request->status == CHIMERA_VFS_OK) {
         /* A hard link (or an SMB rename, which lands here) adds a name to the
@@ -90,6 +91,22 @@ chimera_vfs_link_at_complete(struct chimera_vfs_request *request)
     chimera_vfs_request_free(request->thread, request);
 } /* chimera_vfs_link_at_complete */
 
+/* W on the linked file, after the recall; no type hint, the attribute cache
+ * answers. */
+static void
+chimera_vfs_link_at_take_w(struct chimera_vfs_request *request)
+{
+    if (!chimera_vfs_backend_has_token(request->thread, request->fh,
+                                       request->fh_len)) {
+        chimera_vfs_dispatch(request);
+        return;
+    }
+    chimera_vfs_io_cover_acquire(request, request->fh, request->fh_len,
+                                 request->fh_hash, CHIMERA_CLAIM_W, true,
+                                 CHIMERA_VFS_COVER_UNBOUNDED,
+                                 chimera_vfs_dispatch);
+} /* chimera_vfs_link_at_take_w */
+
 static void
 chimera_vfs_link_at_dispatch(
     struct chimera_vfs_thread      *thread,
@@ -152,7 +169,7 @@ chimera_vfs_link_at_dispatch(
      * delegation first.  request->fh is the source file being linked. */
     chimera_vfs_io_recall(request, request->fh, request->fh_len,
                           request->fh_hash, 0 /* namespace recall: revoke fully */,
-                          chimera_vfs_dispatch);
+                          chimera_vfs_link_at_take_w);
 } /* chimera_vfs_link_at_dispatch */
 
 /*

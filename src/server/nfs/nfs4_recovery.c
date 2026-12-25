@@ -18,6 +18,7 @@
 #include "nfs_internal.h"
 #include "nfs_kv_keys.h"
 #include "vfs/vfs.h"
+#include "vfs/vfs_claim.h"
 #include "vfs/vfs_procs.h"
 
 /* Record magics (little-endian first word of each value blob). */
@@ -187,6 +188,7 @@ nfs_recovery_deserialize(
     memcpy(out->owner_string, buf + p, owner_len);
     out->reclaimed = false;
     out->returned  = false;
+    out->done_sent = false;
 
     return 0;
 } /* nfs_recovery_deserialize */
@@ -459,12 +461,26 @@ nfs_recovery_close_grace_locked(
 
     rec->in_grace     = false;
     rec->grace_end_ns = 0;
+    chimera_vfs_claim_set_grace(rec->vfs ? rec->vfs->vfs_state : NULL, false);
 
 #ifndef __clang_analyzer__
     struct nfs_recovery_record *r, *tmp;
 
     HASH_ITER(hh, rec->to_reclaim, r, tmp)
     {
+        if (r->returned && !r->done_sent && rec->vfs && rec->vfs->vfs_state) {
+            /* The client came back to this node but did not finish reclaiming
+             * through RECLAIM_COMPLETE (a 4.0 client has none).  Whatever the
+             * backend kept for the session the record names and was not
+             * reclaimed is dropped.  A client that did not come back, and an
+             * imported record, are left to the keep time, as lock state is:
+             * the notice names a session, not a node, so sending it for a
+             * client still reclaiming elsewhere would drop state kept for it. */
+            chimera_vfs_claim_backend_reclaim_done(
+                rec->vfs->vfs_state,
+                nfs_claim_session_id(r->owner_string, r->owner_len, r->verifier));
+            r->done_sent = true;
+        }
         if (!r->reclaimed && !r->returned) {
             if (vfs_thread) {
                 /* An imported record is still owned by the dead peer; the
@@ -506,6 +522,7 @@ nfs_recovery_begin_grace(
         rec->in_grace     = true;
         rec->grace_end_ns = nfs_lease_now_ns() +
             (uint64_t) grace_time_s * 1000000000ULL;
+        chimera_vfs_claim_set_grace(rec->vfs ? rec->vfs->vfs_state : NULL, true);
     }
     evpl_mutex_unlock(&rec->lock);
 } /* nfs_recovery_begin_grace */
@@ -531,6 +548,14 @@ nfs_recovery_in_grace(struct nfs_recovery *rec)
 
     return in_grace;
 } /* nfs_recovery_in_grace */
+
+uint32_t
+nfs_recovery_session_keep_ms(
+    const struct nfs_recovery *rec,
+    uint32_t                   grace_time_s)
+{
+    return rec->persistence_disabled ? 0 : grace_time_s * 1000;
+} /* nfs_recovery_session_keep_ms */
 
 /* ------------------------------------------------------------------ *
 *  persist / forget (fire-and-forget KV writes)                      *
@@ -882,6 +907,7 @@ nfs_recovery_add_loaded(
             existing->last_renew_ns  = r->last_renew_ns;
             existing->reclaimed      = false;
             existing->returned       = false;
+            existing->done_sent      = false;
             replaced                 = true;
         }
         evpl_mutex_unlock(&rec->lock);
@@ -1322,6 +1348,8 @@ nfs_recovery_reclaim_complete(
 {
     struct nfs_recovery_record *r;
     bool                        loading;
+    uint64_t                    old_id  = 0;
+    uint64_t                    done_id = 0;
 
     if (!client) {
         return;
@@ -1340,6 +1368,16 @@ nfs_recovery_reclaim_complete(
     HASH_FIND(hh, rec->to_reclaim, client->owner_string, client->owner_len, r);
     if (r && !r->reclaimed) {
         r->reclaimed = true;
+        /* A client that came back with a new verifier has a new claim session;
+         * the one the record names is over once the client is done reclaiming. */
+        if (r->verifier != client->verifier) {
+            old_id = nfs_claim_session_id(r->owner_string, r->owner_len,
+                                          r->verifier);
+        }
+        r->done_sent = true;
+        if (r->verifier == client->verifier) {
+            done_id = client->claim_session_id;
+        }
         if (rec->pending_reclaim) {
             rec->pending_reclaim--;
         }
@@ -1348,6 +1386,14 @@ nfs_recovery_reclaim_complete(
         }
     }
     evpl_mutex_unlock(&rec->lock);
+
+    if (old_id && old_id != client->claim_session_id &&
+        rec->vfs && rec->vfs->vfs_state) {
+        chimera_vfs_claim_backend_session_end(rec->vfs->vfs_state, old_id);
+    }
+    if (done_id && rec->vfs && rec->vfs->vfs_state) {
+        chimera_vfs_claim_backend_reclaim_done(rec->vfs->vfs_state, done_id);
+    }
 } /* nfs_recovery_reclaim_complete */
 
 /* An imported client still owed a reclaim, whose record is re-read to see
@@ -1874,6 +1920,7 @@ nfs_recovery_import_epoch_cb(
         rec->grace_end_ns = end;
     }
     rec->in_grace = true;
+    chimera_vfs_claim_set_grace(rec->vfs ? rec->vfs->vfs_state : NULL, true);
     evpl_mutex_unlock(&rec->lock);
 
     nfs_kv_type_prefix(ctx->fstart, CHIMERA_KV_TYPE_NFS4_CLIENT);

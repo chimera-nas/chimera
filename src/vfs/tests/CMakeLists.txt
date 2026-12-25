@@ -135,6 +135,14 @@ target_link_libraries(vfs_claim_session_test chimera_vfs chimera_vfs_memfs_objs 
 set_target_properties(vfs_claim_session_test PROPERTIES ENABLE_EXPORTS ON)
 add_test(chimera/vfs/claim_session_test vfs_claim_session_test)
 
+# A shim module over memfs that arbitrates the token and the cache record in a
+# table shared by every VFS instance in the process: two instances are two
+# nodes.  Found in the executable's own exports, like claim_session_test.
+add_executable(vfs_claim_record_test vfs_claim_record_test.c)
+target_link_libraries(vfs_claim_record_test chimera_vfs chimera_vfs_memfs_objs evpl)
+set_target_properties(vfs_claim_record_test PROPERTIES ENABLE_EXPORTS ON)
+add_test(chimera/vfs/claim_record_test vfs_claim_record_test)
+
 add_executable(vfs_clone_range_test vfs_clone_range_test.c)
 target_link_libraries(vfs_clone_range_test chimera_vfs evpl)
 # Pooled request lifetime is outside the sequential protocol models.

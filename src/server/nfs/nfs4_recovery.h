@@ -5,6 +5,7 @@
 #pragma once
 
 #include "common/thread.h"
+#include "common/export.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -50,6 +51,7 @@ struct nfs_recovery_record {
     uint16_t       owner_node;
     bool           reclaimed;
     bool           returned;  /* re-established this boot (its record was re-persisted) */
+    bool           done_sent; /* the backend was told the client finished reclaiming */
     UT_hash_handle hh;
 };
 
@@ -216,6 +218,17 @@ nfs_recovery_in_grace(
     struct nfs_recovery *rec);
 
 /*
+ * How long, in milliseconds, a backend keeps a restarted client's claims.  Zero
+ * when the recovery store is the in-memory one: nothing survives a restart
+ * then, so a kept claim could never be reclaimed and would only block other
+ * clients until its timer ran out.  The grace window otherwise.
+ */
+uint32_t
+nfs_recovery_session_keep_ms(
+    const struct nfs_recovery *rec,
+    uint32_t                   grace_time_s);
+
+/*
  * Persist a newly-confirmed client's recovery record to the KV store
  * (fire-and-forget).  No-op when persistence is disabled (memkv backend) or
  * client is NULL.  Safe to call from any NFSv4 compound (uses vfs_thread).
@@ -366,9 +379,11 @@ nfs_recovery_io_check(
 
 /*
  * Mark `client` as having completed reclaim.  When the pending_reclaim
- * count drops to zero the grace window ends early.
+ * count drops to zero the grace window ends early.  A client that came back
+ * with a new verifier also has its old claim session ended here.  Exported so
+ * a test that links the server library can drive it.
  */
-void
+SYMBOL_EXPORT void
 nfs_recovery_reclaim_complete(
     struct nfs_recovery     *rec,
     const struct nfs_client *client);
@@ -382,7 +397,7 @@ nfs_recovery_reclaim_complete(
  * clients still owed a reclaim, and retires those another node has taken over
  * since: with several survivors, a client reclaims on only one of them.
  */
-void
+SYMBOL_EXPORT void
 nfs_recovery_sweep_once(
     struct nfs_recovery       *rec,
     struct chimera_vfs_thread *vfs_thread);

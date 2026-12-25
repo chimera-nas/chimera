@@ -46,6 +46,7 @@
 #include "prometheus-c.h"
 
 #include "nfs4_state.h"
+#include "nfs4_recovery.h"
 #include "nfs4_stateid.h"
 #include "nfs4_status.h"
 
@@ -73,6 +74,16 @@ struct shim_rec {
     _Atomic int      n_events;
     _Atomic int      ev_set[EV_MAX];
     _Atomic uint64_t ev_token[EV_MAX];
+
+    /* Claim session ends, written the same way. */
+    _Atomic int      n_ends;
+    _Atomic int      end_set[EV_MAX];
+    _Atomic uint64_t end_id[EV_MAX];
+
+    /* Reclaim-done notices, written the same way. */
+    _Atomic int      n_dones;
+    _Atomic int      done_set[EV_MAX];
+    _Atomic uint64_t done_id[EV_MAX];
 };
 
 static struct shim_rec shim;
@@ -88,11 +99,35 @@ shim_release_event(uint64_t token)
 } /* shim_release_event */
 
 static void
+shim_end_event(uint64_t session_id)
+{
+    int i = atomic_fetch_add(&shim.n_ends, 1);
+
+    CHECK(i < EV_MAX, "shim: end table not full");
+    atomic_store_explicit(&shim.end_id[i], session_id, memory_order_relaxed);
+    atomic_store_explicit(&shim.end_set[i], 1, memory_order_release);
+} /* shim_end_event */
+
+static void
 claimmod_dispatch(
     struct chimera_vfs_request *request,
     void                       *private_data)
 {
     if (request->opcode == CHIMERA_VFS_OP_CLAIM_SESSION_END) {
+        uint64_t session_id = request->claim_session_end.session_id;
+
+        request->status = CHIMERA_VFS_OK;
+        request->complete(request);
+        shim_end_event(session_id);
+        return;
+    }
+    if (request->opcode == CHIMERA_VFS_OP_CLAIM_RECLAIM_DONE) {
+        int i = atomic_fetch_add(&shim.n_dones, 1);
+
+        CHECK(i < EV_MAX, "shim: done table not full");
+        atomic_store_explicit(&shim.done_id[i], request->claim_reclaim_done.session_id,
+                              memory_order_relaxed);
+        atomic_store_explicit(&shim.done_set[i], 1, memory_order_release);
         request->status = CHIMERA_VFS_OK;
         request->complete(request);
         return;
@@ -564,6 +599,296 @@ run_scenario(
     env_close(&env);
 } /* run_scenario */
 
+/* ---- the old claim session ends at reclaim complete ---------------------- */
+
+static void
+rec_add(
+    struct nfs_recovery *rec,
+    const char          *owner,
+    uint64_t             verifier)
+{
+    struct nfs_recovery_record *r = calloc(1, sizeof(*r));
+
+    CHECK(r != NULL, "record allocated");
+    r->owner_len = (uint16_t) strlen(owner);
+    memcpy(r->owner_string, owner, r->owner_len);
+    r->verifier = verifier;
+
+    evpl_mutex_lock(&rec->lock);
+    HASH_ADD_KEYPTR(hh, rec->to_reclaim, r->owner_string, r->owner_len, r);
+    rec->pending_reclaim++;
+    evpl_mutex_unlock(&rec->lock);
+} /* rec_add */
+
+static void
+client_init(
+    struct nfs_client *c,
+    const char        *owner,
+    uint64_t           verifier)
+{
+    memset(c, 0, sizeof(*c));
+    c->owner_len = (uint16_t) strlen(owner);
+    memcpy(c->owner_string, owner, c->owner_len);
+    c->verifier         = verifier;
+    c->claim_session_id = nfs_claim_session_id(owner, c->owner_len, verifier);
+} /* client_init */
+
+/* Forget the session ends and done notices seen so far. */
+static void
+shim_reset_counts(void)
+{
+    int i;
+
+    atomic_store(&shim.n_ends, 0);
+    atomic_store(&shim.n_dones, 0);
+    for (i = 0; i < EV_MAX; i++) {
+        atomic_store(&shim.end_set[i], 0);
+        atomic_store(&shim.done_set[i], 0);
+    }
+} /* shim_reset_counts */
+
+/* True when a done notice naming `id` was dispatched. */
+static bool
+done_seen(uint64_t id)
+{
+    int i, n = atomic_load(&shim.n_dones);
+
+    for (i = 0; i < n && i < EV_MAX; i++) {
+        if (atomic_load_explicit(&shim.done_set[i], memory_order_acquire) &&
+            atomic_load_explicit(&shim.done_id[i], memory_order_relaxed) == id) {
+            return true;
+        }
+    }
+    return false;
+} /* done_seen */
+
+/* What nfs_recovery_note_returned does for a client that persisted on this
+ * node, applied to the record of `owner`. */
+static void
+rec_mark_returned(
+    struct nfs_recovery *rec,
+    const char          *owner)
+{
+    struct nfs_recovery_record *r, *tmp;
+
+    HASH_ITER(hh, rec->to_reclaim, r, tmp)
+    {
+        if (r->owner_len == strlen(owner) && memcmp(r->owner_string, owner, r->owner_len) == 0) {
+            r->returned = true;
+        }
+    }
+} /* rec_mark_returned */
+
+#define SENTINEL_SESSION 0x5e47117e1ULL
+
+/* The session ends are delivered by the service thread: wait, bounded, until
+ * `want` of them have been published, then check that there are exactly
+ * `want`. */
+static void
+shim_wait_ends(
+    struct env *env,
+    int         want)
+{
+    int tries = 0;
+
+    while (atomic_load(&shim.n_ends) < want ||
+           (want > 0 &&
+            !atomic_load_explicit(&shim.end_set[want - 1], memory_order_acquire))) {
+        usleep(1000);
+        if (++tries > 5000) {
+            fprintf(stderr, "  FAIL: timed out, %d of %d session ends (%s:%d)\n",
+                    atomic_load(&shim.n_ends), want, __FILE__, __LINE__);
+            abort();
+        }
+    }
+    /* No extra end may follow.  A sentinel end goes down the same lane: once
+     * it has run, anything queued before it has too, so the count is final.
+     * The sentinel is then taken back out of the record. */
+    chimera_vfs_claim_backend_session_end(env->vfs->vfs_state, SENTINEL_SESSION);
+    tries = 0;
+    while (!atomic_load_explicit(&shim.end_set[want], memory_order_acquire)) {
+        usleep(1000);
+        if (++tries > 5000) {
+            fprintf(stderr, "  FAIL: timed out waiting for the sentinel end (%s:%d)\n",
+                    __FILE__, __LINE__);
+            abort();
+        }
+    }
+    CHECK(atomic_load(&shim.n_ends) == want + 1 &&
+          atomic_load_explicit(&shim.end_id[want], memory_order_relaxed) == SENTINEL_SESSION,
+          "session end count");
+    atomic_store(&shim.n_ends, want);
+    atomic_store_explicit(&shim.end_set[want], 0, memory_order_relaxed);
+} /* shim_wait_ends */
+
+/* A client that returns with a new verifier gets its old claim session ended
+ * exactly once, when it finishes reclaiming.  A client that returns with the
+ * same verifier, or one with no persisted record, ends nothing. */
+static void
+test_old_session_ended_at_reclaim_complete(void)
+{
+    struct env                  env;
+    struct nfs_recovery         rec;
+    static struct nfs_client    c_new, c_same, c_none;
+    struct nfs_recovery_record *r, *tmp;
+    uint64_t                    old_id;
+
+    fprintf(stderr, "\nold claim session ends at reclaim complete\n");
+    env_open(&env, CAPS_SESSION);
+
+    memset(&rec, 0, sizeof(rec));
+    evpl_mutex_init(&rec.lock, NULL);
+    rec.vfs = env.vfs;
+    atomic_store(&rec.load_state, NFS_REC_LOAD_READY);
+
+    /* owner "o1": persisted with verifier 10, comes back with verifier 11 */
+    rec_add(&rec, "o1", 10);
+    client_init(&c_new, "o1", 11);
+    /* owner "o2": persisted with verifier 20, comes back with 20 */
+    rec_add(&rec, "o2", 20);
+    client_init(&c_same, "o2", 20);
+    /* owner "o3": never persisted */
+    client_init(&c_none, "o3", 30);
+
+    /* Enough owners outstanding that the window does not close mid-test. */
+    rec.pending_reclaim = 99;
+
+    old_id = nfs_claim_session_id("o1", 2, 10);
+    CHECK(old_id != c_new.claim_session_id, "ids differ");
+
+    nfs_recovery_reclaim_complete(&rec, &c_same);
+    nfs_recovery_reclaim_complete(&rec, &c_none);
+    shim_wait_ends(&env, 0);
+
+    nfs_recovery_reclaim_complete(&rec, &c_new);
+    shim_wait_ends(&env, 1);
+    CHECK(atomic_load_explicit(&shim.end_id[0], memory_order_relaxed) == old_id,
+          "the old session id was ended");
+
+    nfs_recovery_reclaim_complete(&rec, &c_new);
+    shim_wait_ends(&env, 1);
+
+    HASH_ITER(hh, rec.to_reclaim, r, tmp)
+    {
+        HASH_DEL(rec.to_reclaim, r);
+        free(r);
+    }
+    env_close(&env);
+} /* test_old_session_ended_at_reclaim_complete */
+
+/* RECLAIM_COMPLETE of a client with a record and the same verifier sends the
+ * done notice for its current session; a different verifier ends the old
+ * session instead; a client with no record sends nothing; a second call sends
+ * nothing more. */
+static void
+test_done_at_reclaim_complete(void)
+{
+    struct env                  env;
+    struct nfs_recovery         rec;
+    static struct nfs_client    c_new, c_same, c_none;
+    struct nfs_recovery_record *r, *tmp;
+
+    fprintf(stderr, "\ndone notice at reclaim complete\n");
+    shim_reset_counts();
+    env_open(&env, CAPS_SESSION);
+
+    memset(&rec, 0, sizeof(rec));
+    evpl_mutex_init(&rec.lock, NULL);
+    rec.vfs = env.vfs;
+    atomic_store(&rec.load_state, NFS_REC_LOAD_READY);
+
+    rec_add(&rec, "o1", 10);
+    client_init(&c_new, "o1", 11);   /* new verifier */
+    rec_add(&rec, "o2", 20);
+    client_init(&c_same, "o2", 20);  /* same verifier */
+    client_init(&c_none, "o3", 30);  /* no record */
+    rec.pending_reclaim = 99;
+
+    nfs_recovery_reclaim_complete(&rec, &c_none);
+    nfs_recovery_reclaim_complete(&rec, &c_new);
+    shim_wait_ends(&env, 1);
+    CHECK(atomic_load(&shim.n_dones) == 0,
+          "no record, or a new verifier: no done notice");
+
+    nfs_recovery_reclaim_complete(&rec, &c_same);
+    shim_wait_ends(&env, 1);
+    CHECK(atomic_load(&shim.n_dones) == 1 &&
+          atomic_load_explicit(&shim.done_id[0], memory_order_relaxed) ==
+          c_same.claim_session_id,
+          "the same verifier sends the done notice for the current session");
+
+    nfs_recovery_reclaim_complete(&rec, &c_same);
+    shim_wait_ends(&env, 1);
+    CHECK(atomic_load(&shim.n_dones) == 1, "a second call sends nothing more");
+
+    HASH_ITER(hh, rec.to_reclaim, r, tmp)
+    {
+        HASH_DEL(rec.to_reclaim, r);
+        free(r);
+    }
+    env_close(&env);
+} /* test_done_at_reclaim_complete */
+
+/* When the window closes, every recorded client that came back to this node and
+ * was not notified gets the done notice, for the session the record names: one
+ * that never sent RECLAIM_COMPLETE (a 4.0 client, including one that returned
+ * with a new verifier).  A client notified at RECLAIM_COMPLETE is not notified
+ * again.  A client that did not come back, and an imported record, are not
+ * notified: the keep time covers them.  A second close sends nothing. */
+static void
+test_done_at_the_end_of_grace(void)
+{
+    struct env               env;
+    struct nfs_recovery      rec;
+    static struct nfs_client c_done;
+
+    fprintf(stderr, "\ndone notice at the end of grace\n");
+    shim_reset_counts();
+    env_open(&env, CAPS_SESSION);
+
+    memset(&rec, 0, sizeof(rec));
+    evpl_mutex_init(&rec.lock, NULL);
+    rec.vfs = env.vfs;
+    atomic_store(&rec.load_state, NFS_REC_LOAD_READY);
+
+    rec_add(&rec, "a", 1);   /* reclaimed with RECLAIM_COMPLETE */
+    client_init(&c_done, "a", 1);
+    rec_add(&rec, "b", 2);   /* never came back */
+    rec_add(&rec, "c", 3);   /* 4.0 style: came back, no RECLAIM_COMPLETE */
+    rec_add(&rec, "d", 4);   /* imported from another node, not back here */
+    rec_add(&rec, "e", 5);   /* 4.0 style, came back with a new verifier */
+    rec_mark_returned(&rec, "a");
+    rec_mark_returned(&rec, "c");
+    rec_mark_returned(&rec, "e");
+    rec.pending_reclaim = 5;
+    rec.in_grace        = true;
+    rec.grace_end_ns    = 1; /* already over: the next sweep closes the window */
+
+    nfs_recovery_reclaim_complete(&rec, &c_done);
+    shim_wait_ends(&env, 0);
+    CHECK(atomic_load(&shim.n_dones) == 1, "a was notified at reclaim complete");
+
+    nfs_recovery_sweep_once(&rec, NULL);
+    shim_wait_ends(&env, 0);
+    CHECK(atomic_load(&shim.n_dones) == 3,
+          "c and e are notified at the end of grace; a is not notified again");
+    CHECK(done_seen(nfs_claim_session_id("c", 1, 3)) &&
+          done_seen(nfs_claim_session_id("e", 1, 5)),
+          "the notices name the sessions the records carry");
+    CHECK(!done_seen(nfs_claim_session_id("b", 1, 2)) &&
+          !done_seen(nfs_claim_session_id("d", 1, 4)),
+          "a client that did not come back, and an imported record, are not notified");
+
+    /* The window is closed and the records are gone: a second sweep, and a
+     * RECLAIM_COMPLETE that arrives late, send nothing. */
+    nfs_recovery_sweep_once(&rec, NULL);
+    nfs_recovery_reclaim_complete(&rec, &c_done);
+    shim_wait_ends(&env, 0);
+    CHECK(atomic_load(&shim.n_dones) == 3, "a second close sends nothing more");
+
+    env_close(&env);
+} /* test_done_at_the_end_of_grace */
+
 int
 main(
     int    argc,
@@ -591,6 +916,10 @@ main(
     /* Shutdown teardown on a backend without the claim session capability. */
     run_scenario(CAPS_PLAIN, 77, TEARDOWN_SHUTDOWN, all_tokens, 4,
                  "shutdown releases the claims of a backend without the capability");
+
+    test_old_session_ended_at_reclaim_complete();
+    test_done_at_reclaim_complete();
+    test_done_at_the_end_of_grace();
 
     fprintf(stderr, "All keep-claims teardown tests passed!\n");
     return 0;

@@ -16,7 +16,7 @@
  * from it: the reply the client should have received is reconstructible from
  * the session and the args alone.
  */
-static void
+SYMBOL_EXPORT void
 nfs4_sequence_fill_resok(
     struct SEQUENCE4res  *res,
     struct nfs4_session  *session,

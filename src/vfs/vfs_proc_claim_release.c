@@ -47,9 +47,7 @@ chimera_vfs_claim_release_backend(
     request = chimera_vfs_request_alloc_common(thread, NULL, module,
                                                mount_private,
                                                fh, fh_len, fh_hash,
-                                               klass == CHIMERA_VFS_CLAIM_KLASS_RANGE
-                                               ? CHIMERA_VFS_CAP_CLAIM_RANGE
-                                               : CHIMERA_VFS_CAP_CLAIM_AGGREGATE);
+                                               chimera_vfs_claim_klass_cap(klass));
 
     if (CHIMERA_VFS_IS_ERR(request)) {
         if (callback) {

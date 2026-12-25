@@ -14,6 +14,26 @@
  * backing cache claim (which lets any conflicting acquirer that
  * triggered a recall make progress) and tear the delegation state down.
  */
+/* Give the claim back for a delegation the client returned.  The state is
+ * marked RETURNED first: once the claim is released, a recall the backend
+ * starts on it still reaches the break callback, which must find the
+ * delegation returned and send nothing.  Releasing the claim lets a
+ * conflicting open or IO awaiting the recall proceed on its next attempt;
+ * clearing lease_held keeps the delegation cleanup from touching the claim
+ * again.  All of these run on this client's connection thread. */
+SYMBOL_EXPORT void
+chimera_nfs4_deleg_return_claim(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs_delegation    *deleg)
+{
+    atomic_store_explicit(&deleg->cb_recall_state, NFS4_DELEG_RETURNED,
+                          memory_order_release);
+    if (deleg->lease_held) {
+        chimera_vfs_claim_release(vfs_state, deleg->file_state, &deleg->claim);
+        deleg->lease_held = false;
+    }
+} /* chimera_nfs4_deleg_return_claim */
+
 void
 chimera_nfs4_delegreturn(
     struct chimera_server_nfs_thread *thread,
@@ -59,16 +79,7 @@ chimera_nfs4_delegreturn(
 
     deleg = state_void;
 
-    /* Release the claim now so a conflicting open/IO awaiting the recall can
-     * proceed on its next attempt.  Clearing lease_held first keeps the
-     * delegation cleanup (and any racing recall completion) from touching it
-     * again.  All of these run on this client's connection thread. */
-    if (deleg->lease_held) {
-        chimera_vfs_claim_release(vfs_state, deleg->file_state, &deleg->claim);
-        deleg->lease_held = false;
-    }
-    atomic_store_explicit(&deleg->cb_recall_state, NFS4_DELEG_RETURNED,
-                          memory_order_release);
+    chimera_nfs4_deleg_return_claim(vfs_state, deleg);
 
     /* Destroy under the acquire-ref (pins it across teardown), then drop the
      * ref; final cleanup (state_put on file_state, free) runs on the last
