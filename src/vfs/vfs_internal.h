@@ -228,6 +228,28 @@ chimera_vfs_get_module(
     return chimera_vfs_resolve_mount(thread, fh, fhlen, 1, NULL);
 } /* chimera_vfs_get_module */
 
+/* The capability a claim klass is addressed to. */
+static inline uint64_t
+chimera_vfs_claim_klass_cap(uint8_t klass)
+{
+    switch (klass) {
+        case CHIMERA_VFS_CLAIM_KLASS_RANGE:
+            return CHIMERA_VFS_CAP_CLAIM_RANGE;
+        case CHIMERA_VFS_CLAIM_KLASS_RECORD:
+            return CHIMERA_VFS_CAP_CLAIM_RECORD;
+        default:
+            return CHIMERA_VFS_CAP_CLAIM_AGGREGATE;
+    } // switch
+} /* chimera_vfs_claim_klass_cap */
+
+/* Does a request of this klass carry the claim session fields? */
+static inline bool
+chimera_vfs_claim_klass_has_session(uint8_t klass)
+{
+    return klass == CHIMERA_VFS_CLAIM_KLASS_RANGE ||
+           klass == CHIMERA_VFS_CLAIM_KLASS_RECORD;
+} /* chimera_vfs_claim_klass_has_session */
+
 /* True when the mount that owns `fh` is served by a path-only module (no
  * persistent file handles -- see chimera_vfs_module_is_path_only). */
 static inline int
@@ -386,6 +408,13 @@ chimera_vfs_request_alloc_common(
     request->io_lease_file        = NULL;
     request->io_handle            = NULL;
     request->io_owns_lease_ref    = 0;
+    request->io_cover_need        = 0;
+    request->io_want_need         = 0;
+    request->io_cover_hold        = 0;
+    request->io_cover_bound_ms    = 0;
+    request->io_cover_park_ticks  = 0;
+    request->io_cover_mode        = 0;
+    request->io_cover_file        = NULL;
     request->io_pnfs_backing      = NULL;
 
     /* Likewise the windows-identity ACL wrapper state (unwrapped, no

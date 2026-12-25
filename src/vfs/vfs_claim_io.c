@@ -3,11 +3,14 @@
 // SPDX-License-Identifier: LGPL-2.1-only
 
 #include "common/atomic.h"
+#include "common/platform.h"
+#include "common/misc.h"
 #include "common/thread.h"
 #include <stdlib.h>
 #include <string.h>
 
 #include "vfs_claim.h"
+#include "vfs_attr_cache.h"
 #include "vfs_claim_internal.h"
 #include "vfs_internal.h"
 #include "common/macros.h"
@@ -33,6 +36,12 @@ chimera_vfs_implicit_finish_drain(
 
 static void
 chimera_vfs_io_try(
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_request    *request);
+
+static void
+chimera_vfs_io_cover_try(
     struct chimera_vfs_state      *state,
     struct chimera_vfs_file_state *file,
     struct chimera_vfs_request    *request);
@@ -132,7 +141,7 @@ chimera_vfs_claim_drive_breaks(
 
             chimera_vfs_claim_begin_break_ex(
                 state, conflict, io_floor, deadline_ms, false);
-        } else if (chimera_vfs_claim_deadline_passed(conflict)) {
+        } else if (chimera_vfs_claim_holder_deadline_passed(file, conflict)) {
             chimera_vfs_claim_revoke(conflict);
         } else {
             break;
@@ -190,6 +199,22 @@ chimera_vfs_io_park_locked(
     file->io_wait_tail = ticket;
 } /* chimera_vfs_io_park_locked */
 
+/* The want is derived: the union of the bits the tickets still parked have
+ * asked the backend for.  Recomputed whenever a ticket leaves the queue, so no
+ * waiter edits it on the way out and a bit nobody waits for cannot linger.
+ * Caller holds file->lock. */
+static void
+chimera_vfs_io_want_recompute_locked(struct chimera_vfs_file_state *file)
+{
+    struct chimera_vfs_pending_acquire *t;
+    uint8_t                             want = 0;
+
+    for (t = file->io_wait_head; t; t = t->next) {
+        want |= ((struct chimera_vfs_request *) t->private_data)->io_want_need;
+    }
+    file->bl_want_used = want;
+} /* chimera_vfs_io_want_recompute_locked */
+
 /* Unlink `request`'s ticket from the wait queue if present.  Caller holds
  * file->lock.  Returns true when it was queued: the caller must then pump
  * (outside the lock) so the next-in-line waiter blocked on the departing
@@ -215,10 +240,12 @@ chimera_vfs_io_unpark_locked(
     } else {
         file->io_wait_tail = ticket->prev;
     }
-    ticket->prev   = NULL;
-    ticket->next   = NULL;
-    ticket->queued = false;
-    ticket->wait   = false;
+    ticket->prev          = NULL;
+    ticket->next          = NULL;
+    ticket->queued        = false;
+    ticket->wait          = false;
+    request->io_want_need = 0;
+    chimera_vfs_io_want_recompute_locked(file);
     return true;
 } /* chimera_vfs_io_unpark_locked */
 
@@ -470,6 +497,13 @@ chimera_vfs_io_try(
         return;
     }
 
+    /* A metadata operation waiting for the node's token to cover W (the
+     * recall step of the operation has finished: the flags above are 0). */
+    if (request->io_cover_need) {
+        chimera_vfs_io_cover_try(state, file, request);
+        return;
+    }
+
     need = (request->opcode == CHIMERA_VFS_OP_WRITE)
         ? CHIMERA_CLAIM_W : CHIMERA_CLAIM_R;
 
@@ -512,14 +546,16 @@ chimera_vfs_io_try(
 
     if (result == CHIMERA_CLAIM_GRANTED) {
         /* Backend cover gate (CAP_LEASE): the implicit claim's bits must be
-        * inside the node's aggregate token before the I/O proceeds.  Not
-        * covered: park (want recorded so the union in flight includes it)
-        * unless the backend already refused the bit -- then fail EACCES. */
+         * inside the node's aggregate token before the I/O proceeds.  Not
+         * covered: park (want recorded so the union in flight includes it)
+         * unless the backend refused or failed the bit lately -- then answer
+         * with the status it stored, whatever the token state. */
         if (!file->bl_disabled &&
             (need & (uint8_t) ~file->bl_held_used) &&
             chimera_vfs_claim_backend_capable(state)) {
-            if (file->bl_state == CHIMERA_VFS_BL_HELD &&
-                (file->bl_refused & need)) {
+            if (chimera_vfs_bl_refused_locked(file) & need) {
+                enum chimera_vfs_error answer = file->bl_refused_status;
+
                 repump = chimera_vfs_io_unpark_locked(file, request);
                 evpl_mutex_unlock(&file->lock);
                 if (repump) {
@@ -529,11 +565,12 @@ chimera_vfs_io_try(
                 if (request->io_owns_lease_ref) {
                     chimera_vfs_state_put(state, file);
                 }
-                request->status = CHIMERA_VFS_EACCES;
+                request->status = answer;
                 request->complete(request);
                 return;
             }
-            file->bl_want_used |= need;
+            request->io_want_need = need;
+            file->bl_want_used   |= need;
             chimera_vfs_io_park_locked(file, request);
             request->io_lease_file = file;
             evpl_mutex_unlock(&file->lock);
@@ -552,8 +589,8 @@ chimera_vfs_io_try(
         }
         file->implicit_inflight++;
         file->implicit_last_used = chimera_vfs_now_ticks();
-        file->bl_want_used      &= (uint8_t) ~need;
         file->bl_last_used       = chimera_vfs_now_ticks();
+        file->bl_idle_now        = 0;
         repump                   = chimera_vfs_io_unpark_locked(file, request);
         evpl_mutex_unlock(&file->lock);
 
@@ -919,7 +956,8 @@ chimera_vfs_state_reap_idle(
                  file = file->bucket_next) {
                 if (file->implicit_active || file->io_wait_head ||
                     file->claims[CHIMERA_CLAIM_CLASS_CACHE] ||
-                    file->bl_state != CHIMERA_VFS_BL_NONE) {
+                    file->bl_state != CHIMERA_VFS_BL_NONE ||
+                    file->bl_retry) {
                     file->refcount++;
                     cand[n++] = file;
                 }
@@ -931,6 +969,7 @@ chimera_vfs_state_reap_idle(
             bool reapable;
             bool has_waiters;
             bool has_caching;
+            bool retry;
 
             file = cand[i];
 
@@ -957,13 +996,28 @@ chimera_vfs_state_reap_idle(
                 chimera_vfs_claim_pump_io(state, file);
             }
 
-            /* An idle backend cover is released lazily: post the file so
-             * the service step re-derives the union and drops an empty,
-             * idle token (escalate-or-reuse keeps a live one). */
+            /* A refusal that says "try again" means the request may succeed
+             * later, so once its window has passed the file is asked again,
+             * if a claim still needs the bit (the reeval decides).  The flag
+             * makes such a file a candidate; any other refusal status is left
+             * alone, and the next request that needs the bit asks.  If the
+             * new request is refused the same way, the flag is set again.
+             * While a wait gate holds a needed bit the reeval cannot ask, so
+             * the flag stays for the next pass. */
             evpl_mutex_lock(&file->lock);
-            if (file->bl_state == CHIMERA_VFS_BL_HELD &&
-                chimera_vfs_claim_elapsed_ms(file->bl_last_used, now) >=
-                idle_ms) {
+            retry = file->bl_retry &&
+                chimera_vfs_claim_elapsed_ms(file->bl_refused_at, now) >=
+                CHIMERA_VFS_BL_REFUSED_MS;
+            if (retry && !file->bl_waiting) {
+                file->bl_retry = 0;
+            }
+            if (retry ||
+                /* An idle backend cover is released lazily: post the file so
+                 * the service step re-derives the union and drops an empty,
+                 * idle token (escalate-or-reuse keeps a live one). */
+                (file->bl_state == CHIMERA_VFS_BL_HELD &&
+                 chimera_vfs_claim_elapsed_ms(file->bl_last_used, now) >=
+                 idle_ms)) {
                 evpl_mutex_unlock(&file->lock);
                 chimera_vfs_claim_backend_reeval(state, file);
             } else {
@@ -975,3 +1029,367 @@ chimera_vfs_state_reap_idle(
     }
 #undef CHIMERA_VFS_CLAIM_REAP_BATCH
 } /* chimera_vfs_state_reap_idle */
+
+/* A token protects cached file data, so only a regular file waits for one.
+ * `mode` is the file type the caller already has (0 when it has none).  With
+ * no type, the handle's cached attributes answer: an RCU read, no lock, no
+ * backend call.  A handle's type never changes, so a cached type is never
+ * stale.  When nobody knows, the answer is yes: the wait is right for any
+ * file, only slower for a directory. */
+SYMBOL_EXPORT bool
+chimera_vfs_cover_is_regular(
+    struct chimera_vfs_thread *thread,
+    uint32_t                   mode,
+    const uint8_t             *fh,
+    int                        fh_len,
+    uint64_t                   fh_hash)
+{
+    struct chimera_vfs_attrs cached;
+
+    if ((mode & S_IFMT) == 0 && thread->vfs->vfs_attr_cache &&
+        chimera_vfs_attr_cache_lookup(thread->vfs->vfs_attr_cache, fh_hash, fh,
+                                      fh_len, &cached) == 0 &&
+        (cached.va_set_mask & CHIMERA_VFS_ATTR_MODE)) {
+        mode = cached.va_mode;
+    }
+
+    if ((mode & S_IFMT) == 0) {
+        return true;
+    }
+    return S_ISREG(mode);
+} /* chimera_vfs_cover_is_regular */
+
+/* Take `need` into the node's token for the duration of one operation, then
+ * call `next`.  `hold` says the operation keeps the cover until
+ * chimera_vfs_io_cover_release (every caller so far passes true: the file
+ * counter is the hold; false only waits for the cover and takes nothing).
+ * `bound_ms` is how long the request may stay parked, measured from its first
+ * park and tested whenever it resumes: CHIMERA_VFS_COVER_UNBOUNDED never gives
+ * up, any other value answers ERETRY once it has passed.  A backend without
+ * the token capability, or a file that is not a regular file, costs next to
+ * nothing. */
+SYMBOL_EXPORT void
+chimera_vfs_io_cover_acquire(
+    struct chimera_vfs_request *request,
+    const uint8_t              *fh,
+    int                         fh_len,
+    uint64_t                    fh_hash,
+    uint8_t                     need,
+    bool                        hold,
+    uint32_t                    bound_ms,
+    void (                     *next )(
+        struct chimera_vfs_request *request))
+{
+    struct chimera_vfs_state      *state = request->thread->vfs->vfs_state;
+    struct chimera_vfs_file_state *file;
+    uint32_t                       mode = request->io_cover_mode;
+
+    request->io_cover_mode    = 0; /* a hint is good for one acquire */
+    request->io_next          = next;
+    request->io_lease_file    = NULL;
+    request->io_recall_all    = 0;
+    request->io_recall_single = 0;
+    request->io_recall_retain = 0;
+
+    if (!state || fh_len <= 0 ||
+        !chimera_vfs_backend_has_token(request->thread, fh, fh_len) ||
+        !chimera_vfs_cover_is_regular(request->thread, mode, fh, fh_len, fh_hash)) {
+        next(request);
+        return;
+    }
+
+    file = chimera_vfs_state_get(state, fh, fh_len, fh_hash, true);
+    if (!file) {
+        next(request);
+        return;
+    }
+
+    request->io_cover_need       = need;
+    request->io_cover_hold       = hold ? 1 : 0;
+    request->io_cover_bound_ms   = bound_ms;
+    request->io_cover_park_ticks = 0;
+    request->io_owns_lease_ref   = 1;
+    chimera_vfs_io_cover_try(state, file, request);
+} /* chimera_vfs_io_cover_acquire */
+
+static void
+chimera_vfs_io_cover_try(
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_request    *request)
+{
+    uint8_t need = request->io_cover_need;
+    bool    repump;
+
+    evpl_mutex_lock(&file->lock);
+
+    if (!file->bl_cache_probed) {
+        /* Resolve the file's cache mode before deciding anything: a file
+         * nobody has asked about yet reads as "not a record file" until
+         * then.  Only a cold file pays the extra lock round. */
+        evpl_mutex_unlock(&file->lock);
+        (void) chimera_vfs_claim_cache_mode(request->thread, file);
+        evpl_mutex_lock(&file->lock);
+    }
+
+    if (file->bl_disabled || !chimera_vfs_claim_backend_capable(state) ||
+        !file->bl_cache_probed || file->bl_cache_mode != CHIMERA_VFS_CACHE_RECORD) {
+        /* The module does not arbitrate this file, or has not said so yet
+         * (an unresolved module is no verdict, and nothing parks on it):
+         * nothing to take. */
+        repump = chimera_vfs_io_unpark_locked(file, request);
+        evpl_mutex_unlock(&file->lock);
+        if (repump) {
+            chimera_vfs_claim_pump_io(state, file);
+        }
+        request->io_lease_file     = NULL;
+        request->io_owns_lease_ref = 0;
+        request->io_cover_need     = 0;
+        chimera_vfs_state_put(state, file);
+        request->io_next(request);
+        return;
+    }
+
+    /* An escalation (more used bits, or deny bits) names the token it replaces
+     * in prev_token.  The backend swaps it only when it grants the replacement;
+     * a refused or waiting answer keeps the old one (see
+     * chimera_vfs_bl_acquire_complete).  So a read need inside the held bits
+     * may ride the old token while the escalation is in flight (bl_token != 0
+     * tells it from a first acquire).  A write need may not: the answer can
+     * install a deny, or come back without W, so it waits for it.  A token
+     * that a recall drains or a release drops covers nothing. */
+    if (((file->bl_state == CHIMERA_VFS_BL_HELD) ||
+         (file->bl_state == CHIMERA_VFS_BL_ACQUIRING && file->bl_token != 0 &&
+          !(need & CHIMERA_CLAIM_W))) &&
+        (file->bl_held_used & need) == need) {
+        /* Covered.  A holding operation is counted in: the target now
+         * includes the bits, so the token stays until the operation has given
+         * the count up.  A wait-only one takes nothing, and leaves the same
+         * idle hold an I/O leaves. */
+        if (request->io_cover_hold) {
+            file->meta_w_inflight++;
+            file->bl_idle_now = 0;
+        }
+        file->bl_last_used = chimera_vfs_now_ticks();
+        repump             = chimera_vfs_io_unpark_locked(file, request);
+        evpl_mutex_unlock(&file->lock);
+        if (repump) {
+            chimera_vfs_claim_pump_io(state, file);
+        }
+        request->io_lease_file     = NULL;
+        request->io_owns_lease_ref = 0;
+        if (request->io_cover_hold) {
+            request->io_cover_file = file; /* the request's reference moves here */
+        } else {
+            request->io_cover_need = 0;
+            chimera_vfs_state_put(state, file);
+        }
+        request->io_next(request);
+        return;
+    }
+
+    if (chimera_vfs_bl_refused_locked(file) & need) {
+        /* Refused or failed lately, whatever the token state: the same
+         * answer an I/O gets, with the status the ask ended with. */
+        enum chimera_vfs_error answer = file->bl_refused_status;
+
+        repump = chimera_vfs_io_unpark_locked(file, request);
+        evpl_mutex_unlock(&file->lock);
+        if (repump) {
+            chimera_vfs_claim_pump_io(state, file);
+        }
+        request->io_lease_file     = NULL;
+        request->io_owns_lease_ref = 0;
+        request->io_cover_need     = 0;
+        chimera_vfs_state_put(state, file);
+        request->status = answer;
+        request->complete(request);
+        return;
+    }
+
+    /* Not covered (a first acquire, an escalation and a need with W, recalling,
+     * releasing, or a token without the bits).
+     * The bound runs from the first park and is tested at every resume; the
+     * idle sweep resumes every parked request, so no timer is needed. */
+    if (request->io_cover_bound_ms != CHIMERA_VFS_COVER_UNBOUNDED) {
+        uint64_t now = chimera_vfs_now_ticks();
+
+        if (request->io_cover_park_ticks == 0) {
+            request->io_cover_park_ticks = now ? now : 1;
+        }
+        if (chimera_vfs_claim_elapsed_ms(request->io_cover_park_ticks, now) >=
+            request->io_cover_bound_ms) {
+            /* Give up.  The backend request already in flight keeps the bits
+             * it was sent with and its grant idles out; leaving the queue
+             * drops this request's bits from the want, and only those. */
+            repump = chimera_vfs_io_unpark_locked(file, request);
+            evpl_mutex_unlock(&file->lock);
+            chimera_vfs_claim_backend_reeval(state, file);
+            if (repump) {
+                chimera_vfs_claim_pump_io(state, file);
+            }
+            request->io_lease_file     = NULL;
+            request->io_owns_lease_ref = 0;
+            request->io_cover_need     = 0;
+            chimera_vfs_state_put(state, file);
+            request->status = CHIMERA_VFS_ERETRY;
+            request->complete(request);
+            return;
+        }
+    }
+    request->io_want_need = need;
+    file->bl_want_used   |= need;
+    chimera_vfs_io_park_locked(file, request);
+    request->io_lease_file = file;
+    evpl_mutex_unlock(&file->lock);
+    chimera_vfs_claim_backend_reeval(state, file);
+} /* chimera_vfs_io_cover_try */
+
+/* Give the count up as soon as the operation is done.  Safe to call when
+ * nothing was taken.  Posts the service step; an empty, covered token is then
+ * released by the HELD arm without the idle wait (bl_idle_now). */
+SYMBOL_EXPORT void
+chimera_vfs_io_cover_release(struct chimera_vfs_request *request)
+{
+    struct chimera_vfs_state      *state;
+    struct chimera_vfs_file_state *file = request->io_cover_file;
+
+    request->io_cover_need = 0;
+    request->io_cover_file = NULL;
+    if (!file) {
+        return;
+    }
+
+    state = request->thread->vfs->vfs_state;
+
+    evpl_mutex_lock(&file->lock);
+    if (file->meta_w_inflight > 0) {
+        file->meta_w_inflight--;
+    }
+    if (file->meta_w_inflight == 0) {
+        file->bl_idle_now  = 1;
+        file->bl_last_used = chimera_vfs_now_ticks();
+    }
+    evpl_mutex_unlock(&file->lock);
+
+    chimera_vfs_claim_backend_reeval(state, file);
+    chimera_vfs_state_put(state, file);
+} /* chimera_vfs_io_cover_release */
+
+/* The state of a cover wait that has no VFS request of its own. */
+struct chimera_vfs_cover_wait_ctx {
+    chimera_vfs_cover_wait_cb cb;
+    void                     *private_data;
+};
+
+/* Both the covered and the refused or timed out exits land here: the cover
+ * request is only a carrier, so free it and tell the caller. */
+static void
+chimera_vfs_cover_wait_finish(struct chimera_vfs_request *request)
+{
+    struct chimera_vfs_cover_wait_ctx ctx;
+    struct chimera_vfs_thread        *thread = request->thread;
+    enum chimera_vfs_error            result = request->status;
+
+    memcpy(&ctx, request->plugin_data, sizeof(ctx));
+    chimera_vfs_request_free(thread, request);
+    ctx.cb(result, ctx.private_data);
+} /* chimera_vfs_cover_wait_finish */
+
+/* Carrier request for a wait: wait-only, so nothing outlives the callback. */
+static void
+chimera_vfs_cover_wait_start(
+    struct chimera_vfs_request    *request,
+    struct chimera_vfs_file_state *file,
+    uint8_t                        need,
+    uint32_t                       bound_ms,
+    chimera_vfs_cover_wait_cb      cb,
+    void                          *private_data)
+{
+    struct chimera_vfs_cover_wait_ctx ctx = { .cb = cb, .private_data = private_data };
+
+    memcpy(request->plugin_data, &ctx, sizeof(ctx));
+    request->status   = CHIMERA_VFS_OK;
+    request->complete = chimera_vfs_cover_wait_finish;
+    request->io_next  = chimera_vfs_cover_wait_finish;
+
+    request->io_lease_file       = NULL;
+    request->io_recall_all       = 0;
+    request->io_recall_single    = 0;
+    request->io_recall_retain    = 0;
+    request->io_cover_mode       = 0;
+    request->io_cover_need       = need;
+    request->io_cover_hold       = 0;
+    request->io_cover_bound_ms   = bound_ms;
+    request->io_cover_park_ticks = 0;
+    request->io_owns_lease_ref   = 1;
+    chimera_vfs_io_cover_try(request->thread->vfs->vfs_state, file, request);
+} /* chimera_vfs_cover_wait_start */
+
+SYMBOL_EXPORT void
+chimera_vfs_cover_wait(
+    struct chimera_vfs_thread     *thread,
+    const struct chimera_vfs_cred *cred,
+    const uint8_t                 *fh,
+    int                            fh_len,
+    uint64_t                       fh_hash,
+    uint8_t                        need,
+    uint32_t                       bound_ms,
+    chimera_vfs_cover_wait_cb      cb,
+    void                          *private_data)
+{
+    struct chimera_vfs_state      *state = thread->vfs->vfs_state;
+    struct chimera_vfs_file_state *file;
+    struct chimera_vfs_request    *request;
+
+    /* The same gates as the operations that hold a cover, ahead of any
+     * allocation: a backend without a token pays nothing here, and a handle
+     * known not to be a regular file is not covered.  An unknown type waits. */
+    if (!state || fh_len <= 0 ||
+        !chimera_vfs_backend_has_token(thread, fh, fh_len) ||
+        !chimera_vfs_cover_is_regular(thread, 0, fh, fh_len, fh_hash)) {
+        cb(CHIMERA_VFS_OK, private_data);
+        return;
+    }
+
+    file = chimera_vfs_state_get(state, fh, fh_len, fh_hash, true);
+    if (!file) {
+        cb(CHIMERA_VFS_ERETRY, private_data);
+        return;
+    }
+
+    request = chimera_vfs_request_alloc(thread, cred, fh, fh_len);
+    if (CHIMERA_VFS_IS_ERR(request)) {
+        chimera_vfs_state_put(state, file);
+        cb(CHIMERA_VFS_PTR_ERR(request), private_data);
+        return;
+    }
+
+    chimera_vfs_cover_wait_start(request, file, need, bound_ms, cb, private_data);
+} /* chimera_vfs_cover_wait */
+
+SYMBOL_EXPORT void
+chimera_vfs_cover_wait_for_claim(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_file_state *file,
+    uint8_t                        need,
+    uint32_t                       bound_ms,
+    chimera_vfs_cover_wait_cb      cb,
+    void                          *private_data)
+{
+    struct chimera_vfs_state   *state = thread->vfs->vfs_state;
+    struct chimera_vfs_request *request;
+
+    /* The caller holds the file, so it cannot go away; the wait needs a
+     * reference of its own, which the carrier gives back when it ends. */
+    chimera_vfs_state_ref(state, file);
+
+    request = chimera_vfs_request_alloc(thread, NULL, file->fh, file->fh_len);
+    if (CHIMERA_VFS_IS_ERR(request)) {
+        chimera_vfs_state_put(state, file);
+        cb(CHIMERA_VFS_PTR_ERR(request), private_data);
+        return;
+    }
+
+    chimera_vfs_cover_wait_start(request, file, need, bound_ms, cb, private_data);
+} /* chimera_vfs_cover_wait_for_claim */

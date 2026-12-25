@@ -105,6 +105,12 @@ claimmod_dispatch(
         request->complete(request);
         return;
     }
+    if (request->opcode == CHIMERA_VFS_OP_CLAIM_RECLAIM_DONE) {
+        shim_event(EV_SESSION_END, request->claim_reclaim_done.session_id);
+        request->status = CHIMERA_VFS_OK;
+        request->complete(request);
+        return;
+    }
     if (request->opcode == CHIMERA_VFS_OP_CLAIM_RELEASE) {
         /* memfs completes inline, and the request is gone once it has.  The
          * event is recorded after the dispatch returns, so a waiter that sees
@@ -744,6 +750,7 @@ test_range_only_backend_sees_no_session_tracking(void)
      * correctly hears nothing about the session ending either: */
     env_open(&env, CAPS_PLAIN);
     chimera_vfs_claim_backend_session_end(env.vfs->vfs_state, 77);
+    chimera_vfs_claim_backend_reclaim_done(env.vfs->vfs_state, 77);
     sentinel_release(&env);
     settle_events(1, "only the sentinel release reached the backend");
     CHECK(atomic_load(&shim.ev_kind[0]) == EV_RELEASE,

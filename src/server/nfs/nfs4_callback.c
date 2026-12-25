@@ -705,6 +705,20 @@ struct nfs4_cb_recall_retry {
     struct chimera_server_nfs_thread *thread;
 };
 
+SYMBOL_EXPORT bool
+nfs4_cb_recall_rearm(struct nfs_delegation *deleg)
+{
+    uint8_t expected = NFS4_DELEG_ACTIVE;
+
+    /* Only from ACTIVE, and only while the claim is still held and
+     * breaking.  RETURNED is never overwritten. */
+    return deleg->lease_held &&
+           deleg->claim.break_state == CHIMERA_CLAIM_BREAK_BREAKING &&
+           atomic_compare_exchange_strong_explicit(
+        &deleg->cb_recall_state, &expected, NFS4_DELEG_RECALLING,
+        memory_order_acq_rel, memory_order_acquire);
+} /* nfs4_cb_recall_rearm */
+
 /* One-shot timer (owner thread): retransmit the recall over the client's
  * current callback channel. */
 static void
@@ -720,9 +734,10 @@ nfs4_cb_recall_retry_fire(
 
     (void) evpl;
 
-    atomic_store_explicit(&deleg->cb_recall_state, NFS4_DELEG_RECALLING,
-                          memory_order_release);
-    nfs4_cb_recall_enqueue(deleg);
+    /* The delegation may have been returned or revoked while the timer ran. */
+    if (nfs4_cb_recall_rearm(deleg)) {
+        nfs4_cb_recall_enqueue(deleg);
+    }
 
     nfs_state_table_release(&thread->shared->nfs4_state_table, deleg,
                             NFS4_SLOT_TYPE_DELEG, thread->vfs_thread);
@@ -1543,7 +1558,7 @@ nfs4_cb_doorbell_drain(
  * Invoked (under file->lock release) when a conflicting acquirer needs the
  * delegation dropped.  Kicks the CB_RECALL; the claim stays BREAKING until
  * the client's DELEGRETURN releases it (or the recall fails and we revoke). */
-void
+SYMBOL_EXPORT void
 nfs4_delegation_break_cb(
     struct chimera_vfs_claim *claim,
     uint8_t                   needed_mode,
@@ -1553,6 +1568,13 @@ nfs4_delegation_break_cb(
 
     (void) claim;
     (void) needed_mode;
+
+    /* The client has no stateid for a delegation whose record is still
+     * pending: recalling it would name a stateid it never received.  The OPEN
+     * drops the delegation instead and that completes the break. */
+    if (chimera_nfs4_deleg_break_pending(deleg)) {
+        return;
+    }
 
     nfs4_cb_recall(deleg);
 } /* nfs4_delegation_break_cb */
@@ -1667,6 +1689,12 @@ nfs4_cb_resend_recalls_on_rebind(
         }
         if (!deleg->lease_held ||
             deleg->claim.break_state != CHIMERA_CLAIM_BREAK_BREAKING) {
+            continue;
+        }
+
+        /* The client has no stateid for a delegation whose OPEN reply is not
+         * out yet; the OPEN drops it instead. */
+        if (chimera_nfs4_deleg_open_unsent(deleg)) {
             continue;
         }
 

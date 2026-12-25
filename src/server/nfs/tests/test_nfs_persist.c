@@ -3685,6 +3685,50 @@ test_cb_path_reported_down(void)
     printf("ok: cb_path_reported_down\n");
 } /* test_cb_path_reported_down */
 
+/* The keep time the server hands the claim layer is zero when the recovery
+ * store is the in-memory one, and the grace window in milliseconds otherwise. */
+static void
+test_session_keep_ms_follows_store(void)
+{
+    struct nfs_recovery rec;
+
+    memset(&rec,0,sizeof(rec));
+    rec.persistence_disabled = true;
+    CHECK(nfs_recovery_session_keep_ms(&rec,180) == 0);
+    rec.persistence_disabled = false;
+    CHECK(nfs_recovery_session_keep_ms(&rec,180) == 180000);
+    CHECK(nfs_recovery_session_keep_ms(&rec,0) == 0);
+
+    printf("ok: session_keep_ms_follows_store\n");
+} /* test_session_keep_ms_follows_store */
+
+/* The grace window tells the claim layer when it opens and closes, but a
+ * recovery set built with no VFS must not crash on either edge. */
+static void
+test_grace_hooks_tolerate_no_vfs(void)
+{
+    struct nfs_recovery        rec;
+    struct nfs_recovery_record*r;
+
+    memset(&rec,0,sizeof(rec));
+    evpl_mutex_init(&rec.lock,NULL);
+    rec.vfs = NULL;
+
+    r = calloc(1,sizeof(*r));
+    CHECK(r != NULL);
+    r->owner_len       = 1;
+    r->owner_string[0] = 'o';
+    HASH_ADD_KEYPTR(hh,rec.to_reclaim,r->owner_string,r->owner_len,r);
+    rec.pending_reclaim = 1;
+
+    nfs_recovery_begin_grace(&rec,30);
+    CHECK(nfs_recovery_in_grace(&rec));
+    nfs_recovery_end_grace(&rec);
+    CHECK(!nfs_recovery_in_grace(&rec));
+
+    printf("ok: grace_hooks_tolerate_no_vfs\n");
+} /* test_grace_hooks_tolerate_no_vfs */
+
 /* ------------------------------------------------------------------ *
 *  Client records scoped by acceptor                                 *
 * ------------------------------------------------------------------ */
@@ -4032,6 +4076,13 @@ main(void)
     test_grace_deadline_purges_unreclaimed_records();
     test_grace_held_during_peer_import();
     test_cold_start_counts_store_errors();
+    test_session_keep_ms_follows_store();
+    test_grace_hooks_tolerate_no_vfs();
+    test_owner_scope();
+    test_same_owner_two_acceptors();
+    test_acceptor_ok_without_acceptor();
+    test_session_record_acceptor();
+    test_hydrated_client_keeps_acceptor();
 
     test_nfs3_key_encoding();
     test_nfs3_checksum_and_cacheable();

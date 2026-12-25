@@ -936,13 +936,6 @@ nfs_server_init(
      * lasts up to a lease (nfs3_drc.c). */
     nfs3_drc_set_lease_time(&shared->nfs3_drc, shared->nfs_lease_time_s);
 
-    /* A backend that keeps range claims for a client across a server restart
-     * keeps them for the grace period, no longer. */
-    if (shared->vfs && shared->vfs->vfs_state) {
-        chimera_vfs_claim_set_session_keep_ms(shared->vfs->vfs_state,
-                                              (uint32_t) shared->nfs_grace_time_s * 1000);
-    }
-
     /* Server-reboot recovery / grace window.  Records the VFS, lease and
      * grace times for the cold-start load, which nfs_server_start runs
      * synchronously before the listeners are bound (nfs_recovery_cold_start). */
@@ -952,6 +945,16 @@ nfs_server_init(
                       shared->nfs_lease_time_s,
                       shared->nfs_grace_time_s,
                       chimera_server_config_get_nfs4_drc(config));
+
+    /* A backend that keeps range claims for a client across a server restart
+     * keeps them for the grace period, no longer, and keeps none when the
+     * recovery store is the in-memory one (known only after the load above). */
+    if (shared->vfs && shared->vfs->vfs_state) {
+        chimera_vfs_claim_set_session_keep_ms(
+            shared->vfs->vfs_state,
+            nfs_recovery_session_keep_ms(&shared->nfs4_recovery,
+                                         (uint32_t) shared->nfs_grace_time_s));
+    }
 
     /* Client recovery records name their owner by node_id.  A derived id
      * changes with the machine name, chimera version included: after an

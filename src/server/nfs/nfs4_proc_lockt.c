@@ -112,13 +112,11 @@ chimera_nfs4_lockt_claim_session(
     return id;
 } /* chimera_nfs4_lockt_claim_session */
 
+/* The probe proper, once the file is known to be a regular file and, for a
+ * backend that keeps a token, the token covers the probe. */
 static void
-chimera_nfs4_lockt_probe(
-    enum chimera_vfs_error    error_code,
-    struct chimera_vfs_attrs *attr,
-    void                     *private_data)
+chimera_nfs4_lockt_run_probe(struct nfs_request *req)
 {
-    struct nfs_request               *req       = private_data;
     struct LOCKT4args                *args      = &req->args_compound->argarray[req->index].oplockt;
     struct LOCKT4res                 *res       = &req->res_compound.resarray[req->index].oplockt;
     struct chimera_vfs_open_handle   *handle    = req->handle;
@@ -130,23 +128,6 @@ chimera_nfs4_lockt_probe(
     enum chimera_vfs_claim_result     result;
     uint64_t                          vfs_length;
     uint8_t                           exclusive;
-
-    if (error_code != CHIMERA_VFS_OK) {
-        chimera_vfs_release(req->thread->vfs_thread, handle);
-        res->status = chimera_nfs4_errno_to_nfsstat4(error_code);
-        chimera_nfs4_compound_complete(req, res->status);
-        return;
-    }
-
-    /* RFC 7530 §16.11.4: byte-range locking is defined only for regular
-     * files.  A directory target is NFS4ERR_ISDIR; any other non-regular
-     * type is NFS4ERR_INVAL. */
-    if ((attr->va_set_mask & CHIMERA_VFS_ATTR_MODE) && !S_ISREG(attr->va_mode)) {
-        chimera_vfs_release(req->thread->vfs_thread, handle);
-        res->status = chimera_nfs4_data_nonreg_status(attr->va_mode);
-        chimera_nfs4_compound_complete(req, res->status);
-        return;
-    }
 
     /* NFSv4 and the claim core both use UINT64_MAX as the "to EOF"
      * sentinel, so the wire length passes through unchanged. */
@@ -216,6 +197,70 @@ chimera_nfs4_lockt_probe(
     if (file_state) {
         chimera_vfs_state_put(vfs_state, file_state);
     }
+} /* chimera_nfs4_lockt_run_probe */
+
+static void
+chimera_nfs4_lockt_cover_done(
+    enum chimera_vfs_error result,
+    void                  *private_data)
+{
+    struct nfs_request *req = private_data;
+
+    if (result == CHIMERA_VFS_OK) {
+        chimera_nfs4_lockt_run_probe(req);
+        return;
+    }
+
+    nfsstat4            status = chimera_nfs4_cover_status(result);
+
+    chimera_vfs_release(req->thread->vfs_thread, req->handle);
+    req->handle                                           = NULL;
+    req->res_compound.resarray[req->index].oplockt.status = status;
+    chimera_nfs4_compound_complete(req, status);
+} /* chimera_nfs4_lockt_cover_done */
+
+static void
+chimera_nfs4_lockt_probe(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *attr,
+    void                     *private_data)
+{
+    struct nfs_request             *req    = private_data;
+    struct LOCKT4args              *args   = &req->args_compound->argarray[req->index].oplockt;
+    struct LOCKT4res               *res    = &req->res_compound.resarray[req->index].oplockt;
+    struct chimera_vfs_open_handle *handle = req->handle;
+
+    if (error_code != CHIMERA_VFS_OK) {
+        chimera_vfs_release(req->thread->vfs_thread, handle);
+        res->status = chimera_nfs4_errno_to_nfsstat4(error_code);
+        chimera_nfs4_compound_complete(req, res->status);
+        return;
+    }
+
+    /* RFC 7530 §16.11.4: byte-range locking is defined only for regular
+     * files.  A directory target is NFS4ERR_ISDIR; any other non-regular
+     * type is NFS4ERR_INVAL. */
+    if ((attr->va_set_mask & CHIMERA_VFS_ATTR_MODE) && !S_ISREG(attr->va_mode)) {
+        chimera_vfs_release(req->thread->vfs_thread, handle);
+        res->status = chimera_nfs4_data_nonreg_status(attr->va_mode);
+        chimera_nfs4_compound_complete(req, res->status);
+        return;
+    }
+
+    /* A backend that keeps a token must see the probe before it answers: the
+     * wait takes nothing, so no claim exists and nothing is kept after the
+     * token's idle stamp.  Any other backend goes straight to the probe. */
+    if (chimera_vfs_backend_has_token(req->thread->vfs_thread, handle->fh, handle->fh_len)) {
+        chimera_vfs_cover_wait(req->thread->vfs_thread, &req->cred,
+                               handle->fh, handle->fh_len, handle->fh_hash,
+                               (args->locktype == READ_LT || args->locktype == READW_LT) ?
+                               CHIMERA_CLAIM_R : CHIMERA_CLAIM_W,
+                               CHIMERA_VFS_COVER_BOUND_MS,
+                               chimera_nfs4_lockt_cover_done, req);
+        return;
+    }
+
+    chimera_nfs4_lockt_run_probe(req);
 } /* chimera_nfs4_lockt_probe */
 
 static void

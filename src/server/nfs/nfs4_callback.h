@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "nfs4_xdr.h"
+#include "common/export.h"
 
 struct chimera_server_nfs_thread;
 struct nfs_client;
@@ -179,6 +180,15 @@ void nfs4_cb_recall(
     struct nfs_delegation *deleg);
 
 /*
+ * Move `deleg` from ACTIVE back to RECALLING so its recall can be sent again.
+ * Only while the claim is held and breaking: a returned (RETURNED) or revoked
+ * delegation is left as it is.  Returns whether the state moved; the caller
+ * then queues the recall.
+ */
+SYMBOL_EXPORT bool nfs4_cb_recall_rearm(
+    struct nfs_delegation *deleg);
+
+/*
  * Re-drive any outstanding (un-returned) delegation recalls for `client` over
  * the backchannel `req->session` just bound by CREATE_SESSION, BIND_CONN_TO_SESSION
  * or BACKCHANNEL_CTL (RFC 8881 §20.4.1 -- a recall the client did not answer over
@@ -194,7 +204,7 @@ void nfs4_cb_resend_recalls_on_rebind(
     struct nfs_request               *req);
 
 /* Claim break_cb wired onto every delegation's cache claim. */
-void nfs4_delegation_break_cb(
+SYMBOL_EXPORT void nfs4_delegation_break_cb(
     struct chimera_vfs_claim *claim,
     uint8_t                   needed_mode,
     void                     *private_data);

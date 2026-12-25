@@ -29,6 +29,8 @@ chimera_vfs_remove_at_complete(struct chimera_vfs_request *request)
     struct chimera_vfs_name_cache   *name_cache = thread->vfs->vfs_name_cache;
     chimera_vfs_remove_at_callback_t callback   = request->proto_callback;
 
+    chimera_vfs_io_cover_release(request);
+
     if (request->status == CHIMERA_VFS_OK && !request->remove_at.r_unmatched) {
         /* Pick FILE_REMOVED vs DIR_REMOVED based on the removed
          * object's mode.  Clients filtering only SMB2_NOTIFY_CHANGE_DIR_NAME
@@ -176,6 +178,71 @@ chimera_vfs_remove_at_complete(struct chimera_vfs_request *request)
 } /* chimera_vfs_remove_at_complete */
 
 static void
+chimera_vfs_remove_at_w_lookup_complete(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *attr,
+    void                     *private_data)
+{
+    struct chimera_vfs_request *request = private_data;
+
+    if (error_code == CHIMERA_VFS_OK && (attr->va_set_mask & CHIMERA_VFS_ATTR_FH) &&
+        attr->va_fh_len > 0) {
+        if (attr->va_set_mask & CHIMERA_VFS_ATTR_MODE) {
+            request->io_cover_mode = attr->va_mode & S_IFMT; /* the type, for the gate */
+        }
+        chimera_vfs_io_cover_acquire(request, attr->va_fh, attr->va_fh_len,
+                                     chimera_vfs_hash(attr->va_fh, attr->va_fh_len),
+                                     CHIMERA_CLAIM_W, true,
+                                     CHIMERA_VFS_COVER_UNBOUNDED,
+                                     chimera_vfs_dispatch);
+        return;
+    }
+    chimera_vfs_dispatch(request); /* the backend reports the real error */
+} /* chimera_vfs_remove_at_w_lookup_complete */
+
+/* W on the file about to be unlinked.  No recall: a caller that did not ask
+ * for one (name-based callers, SMB delete-on-close) must not get one. */
+static void
+chimera_vfs_remove_at_take_w(struct chimera_vfs_request *request)
+{
+    struct chimera_vfs_state *state   = request->thread->vfs->vfs_state;
+    const char               *name    = request->remove_at.name;
+    int                       namelen = request->remove_at.namelen;
+
+    if (!state || (request->remove_at.flags & CHIMERA_VFS_REMOVE_ISDIR) ||
+        !chimera_vfs_backend_has_token(request->thread,
+                                       request->remove_at.handle->fh,
+                                       request->remove_at.handle->fh_len)) {
+        chimera_vfs_dispatch(request);
+        return;
+    }
+
+    if (request->remove_at.child_fh_len > 0) {
+        chimera_vfs_io_cover_acquire(request, request->remove_at.child_fh,
+                                     request->remove_at.child_fh_len,
+                                     chimera_vfs_hash(request->remove_at.child_fh,
+                                                      request->remove_at.child_fh_len),
+                                     CHIMERA_CLAIM_W, true,
+                                     CHIMERA_VFS_COVER_UNBOUNDED,
+                                     chimera_vfs_dispatch);
+        return;
+    }
+
+    if (namelen < 1 || namelen >= CHIMERA_VFS_NAME_MAX ||
+        (namelen == 1 && name[0] == '.') ||
+        (namelen == 2 && name[0] == '.' && name[1] == '.')) {
+        chimera_vfs_dispatch(request);
+        return;
+    }
+
+    chimera_vfs_lookup(request->thread, request->cred,
+                       request->remove_at.handle->fh,
+                       request->remove_at.handle->fh_len, name, namelen,
+                       CHIMERA_VFS_ATTR_FH | CHIMERA_VFS_ATTR_MODE, 0,
+                       chimera_vfs_remove_at_w_lookup_complete, request);
+} /* chimera_vfs_remove_at_take_w */
+
+static void
 chimera_vfs_remove_at_dispatch(
     struct chimera_vfs_thread       *thread,
     const struct chimera_vfs_cred   *cred,
@@ -237,12 +304,12 @@ chimera_vfs_remove_at_dispatch(
     /* Recall any delegation/oplock on the file being removed before unlinking
      * it (the caller supplies its FH when known). */
     if (flags & CHIMERA_VFS_REMOVE_NO_RECALL) {
-        chimera_vfs_io_recall(request, NULL, 0, 0, 0, chimera_vfs_dispatch);
+        chimera_vfs_io_recall(request, NULL, 0, 0, 0, chimera_vfs_remove_at_take_w);
     } else {
         chimera_vfs_io_recall(request, child_fh, child_fh_len,
                               child_fh_len ? chimera_vfs_hash(child_fh, child_fh_len) : 0,
                               0 /* namespace recall: revoke fully */,
-                              chimera_vfs_dispatch);
+                              chimera_vfs_remove_at_take_w);
     }
 
 } /* chimera_vfs_remove_at_dispatch */

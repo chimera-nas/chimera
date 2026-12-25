@@ -94,6 +94,17 @@ chimera_vfs_claim_range_overlap_i(
  * revocable per-node AGGREGATE token vs a binding per-owner RANGE record. */
 #define CHIMERA_VFS_CLAIM_KLASS_AGGREGATE 1
 #define CHIMERA_VFS_CLAIM_KLASS_RANGE     2
+#define CHIMERA_VFS_CLAIM_KLASS_RECORD    3
+
+/* What a backend decided about an acquire, in chimera_claim_range_conflict
+ * .outcome.  DEFAULT (0) is a backend that does not say: a non-OK status is a
+ * refusal and an OK status is a grant, as before.  WAITING means the backend
+ * asked the holders to give the bits back and has not decided; nothing is
+ * held, and the caller may ask again later. */
+#define CHIMERA_VFS_CLAIM_OUTCOME_DEFAULT 0
+#define CHIMERA_VFS_CLAIM_OUTCOME_GRANTED 1
+#define CHIMERA_VFS_CLAIM_OUTCOME_REFUSED 2
+#define CHIMERA_VFS_CLAIM_OUTCOME_WAITING 3
 
 /* A conflicting byte range as a backend describes it: the answer to a TEST
  * (F_GETLK), and the detail a refused RANGE acquire carries when the
@@ -105,6 +116,7 @@ struct chimera_claim_range_conflict {
     uint64_t offset;
     uint64_t length;
     uint32_t pid;
+    uint8_t  outcome;   /* CHIMERA_VFS_CLAIM_OUTCOME_*; AGGREGATE and RECORD only */
 };
 
 /* Identity block.  client_key is the node-local fast compare; the canonical

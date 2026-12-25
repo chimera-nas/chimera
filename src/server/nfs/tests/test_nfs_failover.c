@@ -22,6 +22,8 @@
 #include "evpl/evpl.h"
 #include "vfs/vfs.h"
 #include "vfs/vfs_procs.h"
+#include "vfs/vfs_claim.h"
+#include "vfs/vfs_internal.h"
 #include "nfs_common.h"
 #include "nfs4_session.h"
 #include "nfs4_session_internal.h"
@@ -774,6 +776,41 @@ test_import_only_dead_peer(void)
     printf("ok: import_only_dead_peer\n");
 } /* test_import_only_dead_peer */
 
+/* A window opened by importing a dead peer's clients also opens the claim
+ * layer's window, so a recall that starts during it is held; closing the
+ * window closes both.  The flag is read straight from the claim state: the
+ * test needs no exported reader. */
+static void
+test_import_raises_the_claim_grace_flag(void)
+{
+    struct kv_env       env;
+    struct nfs_recovery rec;
+
+    kv_env_init(&env);
+    seed_client(&env, "dead_a", 2);
+    seed_epoch(&env, 2, 3600);
+    node_start(&rec, &env, 1);
+    CHECK(!atomic_load(&env.vfs->vfs_state->grace_open));
+
+    CHECK(import(&env, &rec, 2, "dead_a") == NFS_RECOVERY_LIVENESS_PENDING);
+    CHECK(!atomic_load(&env.vfs->vfs_state->grace_open));
+    age_watch(&rec, 2);
+    CHECK(import(&env, &rec, 2, "dead_a") == NFS_RECOVERY_FAILOVER);
+    CHECK(rec.in_grace);
+    CHECK(atomic_load(&env.vfs->vfs_state->grace_open));
+
+    evpl_mutex_lock(&rec.lock);
+    rec.grace_end_ns = 0;
+    evpl_mutex_unlock(&rec.lock);
+    nfs_recovery_sweep_once(&rec, env.vfs_thread);
+    CHECK(!rec.in_grace);
+    CHECK(!atomic_load(&env.vfs->vfs_state->grace_open));
+
+    nfs_recovery_free(&rec);
+    kv_env_destroy(&env);
+    printf("ok: import_raises_the_claim_grace_flag\n");
+} /* test_import_raises_the_claim_grace_flag */
+
 /* A peer that restarted lost the state its earlier boot held: those clients
  * fail over, while the ones its running boot wrote are still its own.  The
  * earlier boot's client last renewed an hour ago, long before the restart;
@@ -1460,6 +1497,7 @@ main(
     test_migration_keeps_peer_record();
     test_courtesy_not_refreshed();
     test_import_only_dead_peer();
+    test_import_raises_the_claim_grace_flag();
     test_restarted_peer();
     test_slow_restart_then_dead();
     test_first_read_cannot_prove_alive();

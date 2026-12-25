@@ -733,6 +733,18 @@ add_test(NAME chimera/server/nfs/gss_metrics COMMAND test_gss_metrics)
 set_tests_properties(chimera/server/nfs/gss_metrics PROPERTIES TIMEOUT 30)
 set(CHIMERA_TEST_TIER extended)
 
+# The OPEN path's delegation confirmation against a backend that confirms
+# cache records: a test backend over memfs, two VFS instances on one arbiter.
+add_executable(test_deleg_record test_deleg_record.c)
+target_link_libraries(test_deleg_record chimera_nfs chimera_server chimera_vfs chimera_vfs_memfs_objs chimera_nfs_common chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB})
+target_include_directories(test_deleg_record PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/server/nfs
+    ${NFS_COMMON_INCLUDE_DIR})
+set_target_properties(test_deleg_record PROPERTIES ENABLE_EXPORTS ON)
+add_test(NAME chimera/server/nfs/deleg_record COMMAND test_deleg_record)
+set_tests_properties(chimera/server/nfs/deleg_record PROPERTIES TIMEOUT 60)
+
 # The cached-reply size table must be an upper bound for every state-changing
 # result: fills each result's variable fields to their limit and measures it.
 add_executable(test_nfs4_reply_bound

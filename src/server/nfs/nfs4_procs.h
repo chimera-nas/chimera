@@ -296,7 +296,7 @@ chimera_nfs4_rename(
     struct nfs_argop4                *argop,
     struct nfs_resop4                *resop);
 
-void
+SYMBOL_EXPORT void
 chimera_nfs4_getattr(
     struct chimera_server_nfs_thread *thread,
     struct nfs_request               *req,
@@ -496,6 +496,13 @@ chimera_nfs4_destroy_clientid(
     struct nfs_argop4                *argop,
     struct nfs_resop4                *resop);
 
+/* The reply of a successful SEQUENCE (exported for the tests of its flags). */
+SYMBOL_EXPORT void
+nfs4_sequence_fill_resok(
+    struct SEQUENCE4res  *res,
+    struct nfs4_session  *session,
+    struct SEQUENCE4args *args);
+
 void
 chimera_nfs4_sequence(
     struct chimera_server_nfs_thread *thread,
@@ -686,14 +693,14 @@ chimera_nfs4_removexattr(
     struct nfs_argop4                *argop,
     struct nfs_resop4                *resop);
 
-void
+SYMBOL_EXPORT void
 chimera_nfs4_lock(
     struct chimera_server_nfs_thread *thread,
     struct nfs_request               *req,
     struct nfs_argop4                *argop,
     struct nfs_resop4                *resop);
 
-void
+SYMBOL_EXPORT void
 chimera_nfs4_lockt(
     struct chimera_server_nfs_thread *thread,
     struct nfs_request               *req,

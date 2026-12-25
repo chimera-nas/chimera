@@ -21,10 +21,11 @@ chimera_vfs_claim_acquire_backend_complete(struct chimera_vfs_request *request)
     chimera_vfs_complete(request);
 
     struct chimera_claim_range_conflict    conflict = {
-        .type   = request->claim_acquire.r_conflict_type,
-        .offset = request->claim_acquire.r_conflict_offset,
-        .length = request->claim_acquire.r_conflict_length,
-        .pid    = request->claim_acquire.r_conflict_pid,
+        .type    = request->claim_acquire.r_conflict_type,
+        .offset  = request->claim_acquire.r_conflict_offset,
+        .length  = request->claim_acquire.r_conflict_length,
+        .pid     = request->claim_acquire.r_conflict_pid,
+        .outcome = request->claim_acquire.r_outcome,
     };
 
     callback(request->status,
@@ -72,9 +73,7 @@ chimera_vfs_claim_acquire_backend(
     request = chimera_vfs_request_alloc_common(thread, NULL, module,
                                                mount_private,
                                                fh, fh_len, fh_hash,
-                                               klass == CHIMERA_VFS_CLAIM_KLASS_RANGE
-                                               ? CHIMERA_VFS_CAP_CLAIM_RANGE
-                                               : CHIMERA_VFS_CAP_CLAIM_AGGREGATE);
+                                               chimera_vfs_claim_klass_cap(klass));
 
     if (CHIMERA_VFS_IS_ERR(request)) {
         callback(CHIMERA_VFS_PTR_ERR(request), 0, 0, NULL, private_data);
@@ -107,9 +106,10 @@ chimera_vfs_claim_acquire_backend(
     request->claim_acquire.r_conflict_offset = 0;
     request->claim_acquire.r_conflict_length = 0;
     request->claim_acquire.r_conflict_pid    = 0;
+    request->claim_acquire.r_outcome         = CHIMERA_VFS_CLAIM_OUTCOME_DEFAULT;
     request->claim_acquire.session_id        = 0;
     request->claim_acquire.keep_ms           = 0;
-    if (klass == CHIMERA_VFS_CLAIM_KLASS_RANGE &&
+    if (chimera_vfs_claim_klass_has_session(klass) &&
         (module->capabilities & CHIMERA_VFS_CAP_CLAIM_SESSION)) {
         struct chimera_vfs_state *vs = thread->vfs->vfs_state;
 

@@ -29,7 +29,8 @@
  *   C2  read delegation held by A; B's WRITE open: recall + DELAY, same
  *       cycle.
  *   C3  non-OPEN triggers against A's write delegation: REMOVE and
- *       SETATTR(size) from B -- recall + DELAY (or completion), probed.
+ *       SETATTR(size) from B -- each recalls and waits for the holder
+ *       (parked in the VFS, no DELAY) until A returns the delegation.
  */
 
 #include "nfs3_mbt_common.h"
@@ -271,20 +272,20 @@ prep_cb(
     p->done = 1;
 } /* prep_cb */
 
-static struct prep
-pc_compound(
+static void
+pc_compound_start(
     struct pc         *pc,
     struct nfs_argop4 *ops,
     int                nops,
-    int                with_seq)
+    int                with_seq,
+    struct prep       *p)
 {
     struct nfs_argop4    argarray[9];
     struct COMPOUND4args args;
-    struct prep          p;
     int                  base = 0;
     int                  i;
 
-    memset(&p, 0, sizeof(p));
+    memset(p, 0, sizeof(*p));
     memset(&args, 0, sizeof(args));
 
     if (with_seq) {
@@ -308,14 +309,34 @@ pc_compound(
                                                 pc->env->evpl, pc->conn,
                                                 &pc->env->cred, &args,
                                                 0, 0, NULL, 0, 0,
-                                                prep_cb, &p);
-    while (!p.done) {
+                                                prep_cb, p);
+} /* pc_compound_start */
+
+static void
+pc_compound_wait(
+    struct pc   *pc,
+    struct prep *p)
+{
+    while (!p->done) {
         evpl_continue(pc->env->evpl);
     }
-    if (p.rpc_err) {
-        fprintf(stderr, "transport error %d\n", p.rpc_err);
+    if (p->rpc_err) {
+        fprintf(stderr, "transport error %d\n", p->rpc_err);
         exit(2);
     }
+} /* pc_compound_wait */
+
+static struct prep
+pc_compound(
+    struct pc         *pc,
+    struct nfs_argop4 *ops,
+    int                nops,
+    int                with_seq)
+{
+    struct prep p;
+
+    pc_compound_start(pc, ops, nops, with_seq, &p);
+    pc_compound_wait(pc, &p);
     return p;
 } /* pc_compound */
 
@@ -708,19 +729,39 @@ main(
     a_f4_deleg = p.deleg_sid;
     a.nrecalls = 0;
     {
-        struct nfs_argop4 ops[2];
+        struct nfs_argop4 ops[2], lops[3], rops[2];
+        struct prep       remove;
 
         ops[0] = op_putfh(&root);
         ops[1] = op_remove("f4");
-        p      = pc_compound(&b, ops, 2, 1);
+        pc_compound_start(&b, ops, 2, 1, &remove);
+        for (i = 0; i < 100 && !remove.done &&
+             !recall_seen(&a, &a_f4_deleg); i++) {
+            evpl_continue(env->evpl);
+        }
+        expect("B REMOVE recalls A's delegation",
+               recall_seen(&a, &a_f4_deleg), "recall arrived");
+        expect("B REMOVE waits for A to return the delegation",
+               !remove.done, "REMOVE is still pending");
+
+        memset(lops, 0, sizeof(lops));
+        lops[0]                       = op_putfh(&root);
+        lops[1].argop                 = OP_LOOKUP;
+        lops[1].oplookup.objname.data = "f4";
+        lops[1].oplookup.objname.len  = 2;
+        lops[2].argop                 = OP_GETFH;
+        p                             = pc_compound(&a, lops, 3, 1);
+        rops[0]                       = op_putfh(&p.fh);
+        rops[1]                       = op_delegreturn(&a_f4_deleg);
+        p                             = pc_compound(&a, rops, 2, 1);
+        expect("A DELEGRETURN releases the waiting REMOVE",
+               p.st[2] == NFS4_OK, "delegreturn");
+        pc_compound_wait(&b, &remove);
+        snprintf(buf, sizeof(buf), "REMOVE st=%u recall=%d",
+                 remove.st[2], recall_seen(&a, &a_f4_deleg));
+        expect("B REMOVE completes after DELEGRETURN, no DELAY",
+               remove.st[2] == NFS4_OK && recall_seen(&a, &a_f4_deleg), buf);
     }
-    for (i = 0; i < 100 && !recall_seen(&a, &a_f4_deleg); i++) {
-        evpl_continue(env->evpl);
-    }
-    snprintf(buf, sizeof(buf), "REMOVE st=%u recall=%d",
-             p.st[2], recall_seen(&a, &a_f4_deleg));
-    expect("B REMOVE vs A write deleg: DELAY + recall",
-           p.st[2] == P_DELAY && recall_seen(&a, &a_f4_deleg), buf);
 
     p          = do_open(&a, &root, "a-oo1", "f6", 3, 1);
     a_f6_deleg = p.deleg_sid;
@@ -729,7 +770,8 @@ main(
     a.nrecalls = 0;
     {
         /* SETATTR size=0 from B via anon stateid. */
-        struct nfs_argop4 lops[3], ops[2];
+        struct nfs_argop4 lops[3], ops[2], rops[2];
+        struct prep       setattr;
         static uint32_t   bm[2]   = { 1U << FATTR4_SIZE, 0 };
         static uint8_t    blob[8] = { 0 };
 
@@ -748,37 +790,33 @@ main(
         ops[1].opsetattr.obj_attributes.attrmask       = bm;
         ops[1].opsetattr.obj_attributes.attr_vals.data = blob;
         ops[1].opsetattr.obj_attributes.attr_vals.len  = 8;
-        p                                              = pc_compound(&b, ops, 2, 1);
-    }
-    for (i = 0; i < 100 && !recall_seen(&a, &a_f6_deleg); i++) {
-        evpl_continue(env->evpl);
-    }
-    snprintf(buf, sizeof(buf), "SETATTR st=%u recall=%d",
-             p.st[2], recall_seen(&a, &a_f6_deleg));
-    expect("B SETATTR(size) vs A write deleg: completes AND recalls",
-           p.st[2] == NFS4_OK && recall_seen(&a, &a_f6_deleg), buf);
-
-    /* Return the C3 delegations (recalled but never returned) so the
-     * remaining sections start with no outstanding recalls against A. */
-    {
-        struct nfs_argop4 lops[3], rops[2];
+        pc_compound_start(&b, ops, 2, 1, &setattr);
+        for (i = 0; i < 100 && !setattr.done &&
+             !recall_seen(&a, &a_f6_deleg); i++) {
+            evpl_continue(env->evpl);
+        }
+        expect("B SETATTR recalls A's delegation",
+               recall_seen(&a, &a_f6_deleg), "recall arrived");
+        expect("B SETATTR waits for A to return the delegation",
+               !setattr.done, "SETATTR is still pending");
 
         memset(lops, 0, sizeof(lops));
         lops[0]                       = op_putfh(&root);
         lops[1].argop                 = OP_LOOKUP;
-        lops[1].oplookup.objname.data = "f4";
+        lops[1].oplookup.objname.data = "f6";
         lops[1].oplookup.objname.len  = 2;
         lops[2].argop                 = OP_GETFH;
         p                             = pc_compound(&a, lops, 3, 1);
         rops[0]                       = op_putfh(&p.fh);
-        rops[1]                       = op_delegreturn(&a_f4_deleg);
-        pc_compound(&a, rops, 2, 1);
-
-        lops[1].oplookup.objname.data = "f6";
-        p                             = pc_compound(&a, lops, 3, 1);
-        rops[0]                       = op_putfh(&p.fh);
         rops[1]                       = op_delegreturn(&a_f6_deleg);
-        pc_compound(&a, rops, 2, 1);
+        p                             = pc_compound(&a, rops, 2, 1);
+        expect("A DELEGRETURN releases the waiting SETATTR",
+               p.st[2] == NFS4_OK, "delegreturn");
+        pc_compound_wait(&b, &setattr);
+        snprintf(buf, sizeof(buf), "SETATTR st=%u recall=%d",
+                 setattr.st[2], recall_seen(&a, &a_f6_deleg));
+        expect("B SETATTR completes after DELEGRETURN",
+               setattr.st[2] == NFS4_OK && recall_seen(&a, &a_f6_deleg), buf);
     }
 
     printf("G4 self namespace ops vs OWN write delegation (D4-13):\n");
@@ -798,37 +836,16 @@ main(
         }
         snprintf(buf, sizeof(buf), "self REMOVE st=%u self-recall=%d",
                  p.st[2], recall_seen(&g4c, &f8_deleg));
-        expect("A REMOVE of its own write-delegated file: DELAY + "
-               "self-recall (D4-13; RFC intent: no self-conflict)",
-               p.st[2] == P_DELAY && recall_seen(&g4c, &f8_deleg), buf);
-        {
-            struct nfs_argop4 lops[3], rops[2];
-
-            memset(lops, 0, sizeof(lops));
-            lops[0]                       = op_putfh(&root);
-            lops[1].argop                 = OP_LOOKUP;
-            lops[1].oplookup.objname.data = "f8";
-            lops[1].oplookup.objname.len  = 2;
-            lops[2].argop                 = OP_GETFH;
-            p                             = pc_compound(&g4c, lops, 3, 1);
-            rops[0]                       = op_putfh(&p.fh);
-            rops[1]                       = op_delegreturn(&f8_deleg);
-            p                             = pc_compound(&g4c, rops, 2, 1);
-            expect("A returns the self-recalled delegation",
-                   p.st[2] == NFS4_OK, "delegreturn");
-        }
-        for (i = 0; i < 200; i++) {
-            ops[0] = op_putfh(&root);
-            ops[1] = op_remove("f8");
-            p      = pc_compound(&g4c, ops, 2, 1);
-            if (p.st[2] != P_DELAY) {
-                break;
-            }
-            usleep(10000);
-        }
+        expect("A REMOVE of its own write-delegated file: self-recall, "
+               "waits, no DELAY (D4-13)",
+               p.st[2] == NFS4_OK && recall_seen(&g4c, &f8_deleg), buf);
+        /* The file is gone; the self-recalled delegation was revoked. */
+        ops[0] = op_putfh(&root);
+        ops[1] = op_remove("f8");
+        p      = pc_compound(&g4c, ops, 2, 1);
         snprintf(buf, sizeof(buf), "st=%u", p.st[2]);
-        expect("self REMOVE succeeds after the return",
-               p.st[2] == NFS4_OK, buf);
+        expect("second REMOVE finds the file gone",
+               p.st[2] == 2 /* NFS4ERR_NOENT */, buf);
     }
 
     printf("C4 anonymous-stateid I/O vs A's write delegation:\n");

@@ -140,6 +140,21 @@ typedef void (*chimera_vfs_claim_revoked_cb_t)(
     struct chimera_vfs_claim *claim,
     void                     *private_data);
 
+/* Pin the protocol object that owns `claim` so it stays valid once file->lock
+ * is dropped.  Called with file->lock held, so it must be a try-get that takes
+ * no lock: false means the owner is going away and the claim is about to be
+ * released. */
+typedef bool (*chimera_vfs_claim_hold_cb_t)(
+    struct chimera_vfs_claim *claim,
+    void                     *private_data);
+
+/* Drop the pin.  Called with no lock held, on any thread.  `state` is passed
+ * so that the last drop can release the claim and the file state. */
+typedef void (*chimera_vfs_claim_unhold_cb_t)(
+    struct chimera_vfs_state *state,
+    struct chimera_vfs_claim *claim,
+    void                     *private_data);
+
 /* -------------------------------------------------------------------- */
 /* The claim                                                            */
 /* -------------------------------------------------------------------- */
@@ -153,8 +168,13 @@ struct chimera_vfs_claim {
                                                  * chimera_claim_advertise_drop */
     uint8_t                         denied;     /* ACCESS only: explicit
                                                  * share-deny bits (R/W/D)  */
+    uint8_t                         token_extra; /* access bits the owner gained
+                                                  * after admission (an open
+                                                  * upgraded in place); they
+                                                  * count for the backend token
+                                                  * target and for nothing else */
 
-    uint64_t                        offset;     /* RANGE only; others 0     */
+    uint64_t                        offset;    /* RANGE only; others 0     */
     uint64_t                        length;     /* UINT64_MAX = to-EOF,
                                                  * 0 = genuine zero-byte    */
 
@@ -188,12 +208,15 @@ struct chimera_vfs_claim {
     uint8_t                         break_floor;
     uint8_t                         break_notified;
     uint64_t                        break_deadline; /* stopwatch ticks      */
+    uint64_t                        break_start_ticks; /* tick the deadline was armed */
 
     /* Callbacks (per-claim; a grant's members share the grant's).  A claim
      * with no break_cb is unbreakable (binding). */
     chimera_vfs_claim_break_cb_t    break_cb;
     chimera_vfs_claim_is_alive_cb_t is_alive_cb;
     chimera_vfs_claim_revoked_cb_t  revoked_cb;
+    chimera_vfs_claim_hold_cb_t     hold_cb;   /* NULL: the claim is not pinned */
+    chimera_vfs_claim_unhold_cb_t   unhold_cb; /* both set, or both NULL */
     void                           *cb_private;
 
     /* Node-local tag the protocol may stamp for conflict reporting (e.g.
@@ -205,6 +228,23 @@ struct chimera_vfs_claim {
      * records; 0 = not projected).  Written by the projection layer under
      * file->lock; released fire-and-forget on claim release. */
     uint64_t                        backend_token;
+
+    /* The backend asked for this claim's record back.  Set under file->lock
+     * when the break starts.  recall_deadline_ms is how long the holder has
+     * (0: the default break deadline); recall_started is the stopwatch tick at
+     * which the recall was received. */
+    uint8_t                         recall_from_backend;
+    uint32_t                        recall_deadline_ms;
+    uint64_t                        recall_started;
+
+    /* Session id sent with this claim's record request; not part of the
+     * owner.  0 sends the owner's own session id. */
+    uint64_t                        record_session_id;
+
+    /* Set by the caller before the claim is linked: the claim's data bits are
+     * not asked for in the file's token until the record has been answered by
+     * chimera_vfs_claim_record_reclaim.  Cleared there on a grant or a refusal. */
+    uint8_t                         reclaim_first;
 
     struct chimera_vfs_file_state  *file;
 
@@ -252,6 +292,7 @@ struct chimera_vfs_claim_conflict {
     uint8_t                    breaking;     /* holder is mid-break         */
     uint8_t                    revocable;    /* holder could be recalled    */
     uint8_t                    retry;        /* backend gave no answer yet; try later */
+    uint8_t                    refused;      /* backend refused the bits; a retry will not help */
     uint64_t                   offset;
     uint64_t                   length;
     uint64_t                   policy_tag;   /* node-local consumer stamp   */

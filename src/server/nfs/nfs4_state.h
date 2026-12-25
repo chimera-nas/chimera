@@ -665,6 +665,14 @@ struct nfs_delegation {
     struct chimera_vfs_file_state *file_state;
     bool                           lease_held;
 
+    /* An OPEN parked until the backend confirms the delegation's record.
+     * open_phase says whether a break reached the delegation meanwhile. */
+    struct nfs_request            *open_req;
+    struct stateid4                open_stateid;
+    struct chimera_vfs_thread_call open_call;
+    uint8_t                        open_outcome;
+    _Atomic uint8_t                open_phase;
+
     /*
      * RFC 7530/8881 §10.4.3 server-side change-attribute combine state.  The
      * server caches the file's NFSv4 change attribute at grant time (`sc`) and,
@@ -1239,6 +1247,15 @@ nfs_client_alloc(
     uint64_t    verifier,
     uint8_t     minor);
 
+/* The claim session id of a client: a hash of its owner string and verifier,
+ * never zero.  nfs_client_alloc and the reclaim-complete hook both derive it
+ * here, so the id a client was given and the id its record names agree. */
+SYMBOL_EXPORT uint64_t
+nfs_claim_session_id(
+    const char *owner,
+    uint32_t    owner_len,
+    uint64_t    verifier);
+
 /* Give a new state client the scope of its record, before publishing it. */
 SYMBOL_EXPORT void
 nfs_client_set_scope(
@@ -1582,9 +1599,163 @@ nfs_delegation_destroy(
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread);
 
+/* Like nfs_delegation_destroy, for a server shutdown: when the claim belongs
+ * to a claim session on a module that keeps claims, the claim is dropped from
+ * this process and the module is not told. */
+SYMBOL_EXPORT void
+nfs_delegation_destroy_keep(
+    struct nfs_delegation     *deleg,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread);
+
+/* The phases of a delegation whose record the backend has not yet confirmed.
+ * The client has no stateid for it until the OPEN replies, so a break that
+ * arrives in PENDING must not send a recall: it moves the phase to BROKEN
+ * and the OPEN then declines the delegation. */
+#define NFS4_DELEG_OPEN_NONE    0
+#define NFS4_DELEG_OPEN_PENDING 1
+#define NFS4_DELEG_OPEN_BROKEN  2
+
+/* How a new delegation is confirmed by the backend behind its file. */
+enum chimera_nfs4_confirm {
+    CHIMERA_NFS4_CONFIRM_DONE,    /* nothing to wait for: grant now */
+    CHIMERA_NFS4_CONFIRM_PENDING, /* cb fires once, on any thread */
+    CHIMERA_NFS4_CONFIRM_REFUSED, /* no delegation on this file */
+};
+
+SYMBOL_EXPORT enum chimera_nfs4_confirm
+chimera_nfs4_deleg_confirm(
+    struct chimera_vfs_thread     *vfs_thread,
+    struct chimera_vfs_state      *vfs_state,
+    struct chimera_vfs_file_state *file_state,
+    struct nfs_delegation         *deleg,
+    chimera_vfs_claim_record_cb_t  cb,
+    void                          *private_data);
+
+/* A write OPEN fires the WRITE trigger on the file: read delegations are
+ * recalled, the opener's own included.  A read-only OPEN fires nothing. */
+SYMBOL_EXPORT void
+chimera_nfs4_open_fire_write_trigger(
+    struct chimera_vfs_state             *vfs_state,
+    const struct chimera_vfs_open_handle *handle,
+    const struct chimera_claim_owner     *owner,
+    uint8_t                               granted);
+
+/* The two halves of an OPEN on a backend with a token.  cover_start parks the
+ * OPEN until the token covers its access (the handle is the +1 reference the
+ * VFS open returned; the parent handle stays on req->handle); the wait's answer
+ * then runs install_and_finish, or answers and releases both handles.
+ * install_and_finish is the tail the OPEN also runs without a wait. */
+SYMBOL_EXPORT void
+chimera_nfs4_open_cover_start(
+    struct nfs_request             *req,
+    struct chimera_vfs_open_handle *handle,
+    const struct chimera_vfs_attrs *attr,
+    bool                            file_created);
+
+SYMBOL_EXPORT void
+chimera_nfs4_open_install_and_finish(
+    struct nfs_request *req);
+
+/* True when an OPEN adds write access to an open state that held `held`. */
+SYMBOL_EXPORT bool
+chimera_nfs4_open_adds_write(
+    uint32_t held_share_access,
+    uint32_t share_access);
+
+/* True while the OPEN that created `deleg` has not yet queued its reply: the
+ * client has no stateid for it, so no recall may name it. */
+SYMBOL_EXPORT bool
+chimera_nfs4_deleg_open_unsent(
+    struct nfs_delegation *deleg);
+
+/* A break reached `deleg`.  True when it was swallowed because the OPEN reply
+ * is still to be sent: no recall is due, the OPEN declines the delegation. */
+SYMBOL_EXPORT bool
+chimera_nfs4_deleg_break_pending(
+    struct nfs_delegation *deleg);
+
+/* The backend answered `outcome` for a pending delegation.  Returns the
+ * outcome the OPEN acts on: GRANTED only when the delegation is still whole
+ * (no break, revoke or destroy since the ask).  Does not end the pending
+ * phase: the reply is not out yet. */
+SYMBOL_EXPORT uint8_t
+chimera_nfs4_deleg_settle(
+    struct nfs_delegation *deleg,
+    uint8_t                outcome);
+
+/* The OPEN reply is being queued: end the pending phase.  True when a break
+ * reached the delegation since the ask, so the reply must decline it. */
+SYMBOL_EXPORT bool
+chimera_nfs4_deleg_open_end(
+    struct nfs_delegation *deleg);
+
+/* What an OPEN that reclaims a delegation does with the backend's answer. */
+enum chimera_nfs4_reclaim_action {
+    CHIMERA_NFS4_RECLAIM_LIVE,      /* hand the delegation back as it is */
+    CHIMERA_NFS4_RECLAIM_RECALL,    /* hand it back with the recall flag */
+    CHIMERA_NFS4_RECLAIM_DELAY      /* answer NFS4ERR_DELAY, the client retries */
+};
+
+/* Ask the backend to confirm the reclaimed delegation's record before any
+ * token.  `cb` fires once, on `vfs_thread`.  The claim must be linked and have
+ * reclaim_first set. */
+SYMBOL_EXPORT void
+chimera_nfs4_deleg_reclaim(
+    struct chimera_vfs_thread     *vfs_thread,
+    struct chimera_vfs_state      *vfs_state,
+    struct chimera_vfs_file_state *file_state,
+    struct nfs_delegation         *deleg,
+    chimera_vfs_claim_record_cb_t  cb,
+    void                          *private_data);
+
+/* Map the backend's answer to what the OPEN does.  A refusal arms the recall
+ * clock.  A grant for a delegation that was broken meanwhile is a recall with
+ * the record still held; one that was revoked or destroyed is a delay. */
+SYMBOL_EXPORT enum chimera_nfs4_reclaim_action
+chimera_nfs4_deleg_reclaim_settle(
+    struct nfs_delegation *deleg,
+    uint8_t                outcome);
+
+/* The cover wait for the token ended with `cover`.  OK: live.  Anything else:
+ * the record is released with the ordinary release, the claim stays linked,
+ * and the delegation is handed back with the recall flag. */
+SYMBOL_EXPORT enum chimera_nfs4_reclaim_action
+chimera_nfs4_deleg_reclaim_covered(
+    struct chimera_vfs_thread *vfs_thread,
+    struct nfs_delegation     *deleg,
+    enum chimera_vfs_error     cover);
+
+/* A reclaimed delegation was broken while its OPEN was pending: it is handed
+ * back with the recall flag; the record stays held and the revoke clock runs. */
+SYMBOL_EXPORT void
+chimera_nfs4_deleg_reclaim_broken(
+    struct nfs_delegation *deleg);
+
 /* Claim revoked_cb for delegation claims; marks the delegation revoked. */
 SYMBOL_EXPORT void
 nfs_delegation_revoked_cb(
+    struct chimera_vfs_claim *claim,
+    void                     *private_data);
+
+/* Take a reference on a delegation only while it has one.  False means its
+ * last reference was dropped and its cleanup is under way.  Takes no lock. */
+SYMBOL_EXPORT bool
+nfs_delegation_try_get(
+    struct nfs_delegation *deleg);
+
+/* Claim hold_cb / unhold_cb for delegation claims (private_data is the
+ * delegation).  The hold is a try-get; the unhold is the matching release, and
+ * when it is the last reference of a destroyed delegation it runs the cleanup
+ * with the VFS state it is given. */
+SYMBOL_EXPORT bool
+nfs_delegation_hold(
+    struct chimera_vfs_claim *claim,
+    void                     *private_data);
+
+SYMBOL_EXPORT void
+nfs_delegation_unhold(
+    struct chimera_vfs_state *state,
     struct chimera_vfs_claim *claim,
     void                     *private_data);
 
@@ -1610,6 +1781,25 @@ SYMBOL_EXPORT bool
 nfs_delegation_lease_alive(
     const struct chimera_vfs_claim *claim,
     void                           *private_data);
+
+/* DELEGRETURN's claim step: mark the delegation RETURNED, then release the
+ * claim, in that order. */
+SYMBOL_EXPORT void
+chimera_nfs4_deleg_return_claim(
+    struct chimera_vfs_state *vfs_state,
+    struct nfs_delegation    *deleg);
+
+struct chimera_server_nfs_shared;
+
+/* Wire a delegation's claim (already initialised for its owner) to the
+ * server: the recall deadline, the break, liveness, revoke, hold and unhold
+ * callbacks, the callback argument and the client's claim session.  The grant
+ * path and the tests use this one function. */
+SYMBOL_EXPORT void
+chimera_nfs4_deleg_claim_wire(
+    struct nfs_delegation                  *deleg,
+    const struct chimera_server_nfs_shared *shared,
+    const struct nfs_client                *client);
 
 /* FREE_STATEID: free a force-revoked delegation named by `sid`.  Returns
  * NFS4_OK on success, NFS4ERR_LOCKS_HELD for a live state, or a BAD/STALE/

@@ -1451,6 +1451,10 @@ typedef void (*chimera_vfs_claim_session_end_backend_cb_t)(
     enum chimera_vfs_error error_code,
     void                  *private_data);
 
+typedef void (*chimera_vfs_claim_reclaim_done_backend_cb_t)(
+    enum chimera_vfs_error error_code,
+    void                  *private_data);
+
 SYMBOL_EXPORT void
 chimera_vfs_claim_acquire_backend(
     struct chimera_vfs_thread             *thread,
@@ -1528,3 +1532,13 @@ chimera_vfs_claim_session_end_backend(
     uint64_t                                   session_id,
     chimera_vfs_claim_session_end_backend_cb_t callback,
     void                                      *private_data);
+
+/* Tell one module with CHIMERA_VFS_CAP_CLAIM_SESSION that a claim session has
+* finished reclaiming.  The session is still live.  `callback` may be NULL. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_reclaim_done_backend(
+    struct chimera_vfs_thread                  *thread,
+    struct chimera_vfs_module                  *module,
+    uint64_t                                    session_id,
+    chimera_vfs_claim_reclaim_done_backend_cb_t callback,
+    void                                       *private_data);

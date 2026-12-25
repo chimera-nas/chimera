@@ -23,6 +23,11 @@ chimera_vfs_rename_at_complete(struct chimera_vfs_request *request)
     struct chimera_vfs_attr_cache   *attr_cache = thread->vfs->vfs_attr_cache;
     chimera_vfs_rename_at_callback_t callback   = request->proto_callback;
 
+    chimera_vfs_io_cover_release(request);
+    request->io_cover_file          = request->rename_at.w_first_file;
+    request->rename_at.w_first_file = NULL;
+    chimera_vfs_io_cover_release(request);
+
     if (request->status == CHIMERA_VFS_OK) {
         int cross_dir = (request->fh_len != request->rename_at.new_fhlen) ||
             memcmp(request->fh, request->rename_at.new_fh,
@@ -210,9 +215,100 @@ chimera_vfs_rename_at_complete(struct chimera_vfs_request *request)
  * Recall any delegation/oplock on the doomed destination (the file being
  * overwritten, if any) before it is replaced, then perform the rename.
  */
+/* True when file handle a sorts before b: one fixed order for every node. */
+static bool
+chimera_vfs_rename_fh_before(
+    const uint8_t *a,
+    int            alen,
+    const uint8_t *b,
+    int            blen)
+{
+    int n = alen < blen ? alen : blen;
+    int c = memcmp(a, b, n);
+
+    return c < 0 || (c == 0 && alen < blen);
+} /* chimera_vfs_rename_fh_before */
+
+static void
+chimera_vfs_rename_at_w_second(struct chimera_vfs_request *request)
+{
+    /* Keep the first hold aside (NULL when the first file was gated out): the
+     * second take reuses io_cover_file. */
+    request->rename_at.w_first_file = request->io_cover_file;
+    request->io_cover_file          = NULL;
+    request->io_cover_mode          = request->rename_at.w_second_mode;
+    chimera_vfs_io_cover_acquire(request, request->rename_at.w_second_fh,
+                                 request->rename_at.w_second_fh_len,
+                                 chimera_vfs_hash(request->rename_at.w_second_fh,
+                                                  request->rename_at.w_second_fh_len),
+                                 CHIMERA_CLAIM_W, true,
+                                 CHIMERA_VFS_COVER_UNBOUNDED,
+                                 chimera_vfs_dispatch);
+} /* chimera_vfs_rename_at_w_second */
+
+/* W on the renamed file and on the file the rename replaces, taken in file
+ * handle order.  Two nodes renaming files over each other would otherwise
+ * each hold one and wait for the other: a recall of a token waits for the
+ * operation that holds W (bl_target_locked), so the wait would never end. */
+static void
+chimera_vfs_rename_at_take_w(struct chimera_vfs_request *request)
+{
+    const uint8_t *src     = request->rename_at.source_fh;
+    int            src_len = request->rename_at.source_fh_len;
+    const uint8_t *tgt     = request->rename_at.target_fh;
+    int            tgt_len = request->rename_at.target_fh_len;
+    const uint8_t *first, *second = NULL;
+    int            first_len, second_len = 0;
+    uint32_t       first_mode, second_mode = 0;
+
+    /* Only a module that keeps the token needs W on the files. */
+    if (!chimera_vfs_backend_has_token(request->thread, request->fh,
+                                       request->fh_len)) {
+        chimera_vfs_dispatch(request);
+        return;
+    }
+
+    if (src_len > 0 && tgt_len > 0 &&
+        (src_len != tgt_len || memcmp(src, tgt, src_len) != 0)) {
+        if (chimera_vfs_rename_fh_before(src, src_len, tgt, tgt_len)) {
+            first  = src; first_len = src_len; first_mode = request->rename_at.source_mode;
+            second = tgt; second_len = tgt_len; second_mode = request->rename_at.target_mode;
+        } else {
+            first  = tgt; first_len = tgt_len; first_mode = request->rename_at.target_mode;
+            second = src; second_len = src_len; second_mode = request->rename_at.source_mode;
+        }
+    } else if (src_len > 0) {
+        first = src; first_len = src_len; first_mode = request->rename_at.source_mode;
+    } else if (tgt_len > 0) {
+        first = tgt; first_len = tgt_len; first_mode = request->rename_at.target_mode;
+    } else {
+        chimera_vfs_dispatch(request);
+        return;
+    }
+
+    if (second) {
+        request->rename_at.w_second_fh     = second;
+        request->rename_at.w_second_fh_len = second_len;
+        request->rename_at.w_second_mode   = second_mode;
+    }
+    request->io_cover_mode = first_mode;
+    chimera_vfs_io_cover_acquire(request, first, first_len,
+                                 chimera_vfs_hash(first, first_len),
+                                 CHIMERA_CLAIM_W, true,
+                                 CHIMERA_VFS_COVER_UNBOUNDED,
+                                 second ? chimera_vfs_rename_at_w_second
+                                        : chimera_vfs_dispatch);
+} /* chimera_vfs_rename_at_take_w */
+
 static void
 chimera_vfs_rename_at_recall_target(struct chimera_vfs_request *request)
 {
+    if (request->rename_at.target_no_recall) {
+        /* Found only to take W on it: the caller did not ask for a recall. */
+        chimera_vfs_rename_at_take_w(request);
+        return;
+    }
+
     chimera_vfs_io_recall(request,
                           request->rename_at.target_fh,
                           request->rename_at.target_fh_len,
@@ -220,7 +316,7 @@ chimera_vfs_rename_at_recall_target(struct chimera_vfs_request *request)
                           chimera_vfs_hash(request->rename_at.target_fh,
                                            request->rename_at.target_fh_len) : 0,
                           0 /* namespace recall: revoke fully */,
-                          chimera_vfs_dispatch);
+                          chimera_vfs_rename_at_take_w);
 } /* chimera_vfs_rename_at_recall_target */
 
 /*
@@ -240,6 +336,8 @@ chimera_vfs_rename_at_source_lookup_complete(
     if (error_code == CHIMERA_VFS_OK && attr->va_fh_len) {
         memcpy(request->rename_at.source_fh, attr->va_fh, attr->va_fh_len);
         request->rename_at.source_fh_len = attr->va_fh_len;
+        request->rename_at.source_mode   =
+            (attr->va_set_mask & CHIMERA_VFS_ATTR_MODE) ? (attr->va_mode & S_IFMT) : 0;
 
         /* How hard to recall the source's caching holders depends on the caller:
          *
@@ -298,7 +396,10 @@ chimera_vfs_rename_at_recall_source(struct chimera_vfs_request *request)
     if (thread->vfs->vfs_state) {
         chimera_vfs_lookup(thread, request->cred, request->fh, request->fh_len,
                            request->rename_at.name, request->rename_at.namelen,
-                           CHIMERA_VFS_ATTR_FH, 0,
+                           CHIMERA_VFS_ATTR_FH |
+                           (chimera_vfs_backend_has_token(thread, request->fh,
+                                                          request->fh_len)
+                            ? CHIMERA_VFS_ATTR_MODE : 0), 0,
                            chimera_vfs_rename_at_source_lookup_complete,
                            request);
     } else {
@@ -323,6 +424,10 @@ chimera_vfs_rename_at_target_lookup_complete(
         memcpy(request->rename_at.resolved_target_fh, attr->va_fh, attr->va_fh_len);
         request->rename_at.target_fh     = request->rename_at.resolved_target_fh;
         request->rename_at.target_fh_len = attr->va_fh_len;
+        request->rename_at.target_mode   =
+            (attr->va_set_mask & CHIMERA_VFS_ATTR_MODE) ? (attr->va_mode & S_IFMT) : 0;
+        request->rename_at.target_no_recall =
+            !(request->rename_at.flags & CHIMERA_VFS_REMOVE_RECALL);
     }
 
     chimera_vfs_rename_at_recall_source(request);
@@ -394,6 +499,10 @@ chimera_vfs_rename_at_dispatch(
     request->proto_callback                            = callback;
     request->proto_private_data                        = private_data;
     request->rename_at.source_fh_len                   = 0;
+    request->rename_at.w_first_file                    = NULL;
+    request->rename_at.target_no_recall                = 0;
+    request->rename_at.source_mode                     = 0;
+    request->rename_at.target_mode                     = 0;
     if (parent_lease_skip) {
         memcpy(request->rename_at.parent_lease_skip, parent_lease_skip, 16);
         request->rename_at.parent_lease_skip_valid = 1;
@@ -416,10 +525,13 @@ chimera_vfs_rename_at_dispatch(
      * delegation/lease on the doomed target is recalled before it is replaced
      * -- rather than making every by-name caller (NFSv3 RENAME) do that lookup
      * itself.  Only when a caching protocol is enabled. */
-    if ((flags & CHIMERA_VFS_REMOVE_RECALL) && thread->vfs->caching_enabled &&
-        !target_fh) {
+    if (!target_fh && thread->vfs->vfs_state &&
+        (((flags & CHIMERA_VFS_REMOVE_RECALL) && thread->vfs->caching_enabled) ||
+         chimera_vfs_backend_has_token(thread, new_fh, new_fhlen))) {
         chimera_vfs_lookup(thread, cred, new_fh, new_fhlen, new_name, new_namelen,
-                           CHIMERA_VFS_ATTR_FH, 0,
+                           CHIMERA_VFS_ATTR_FH |
+                           (chimera_vfs_backend_has_token(thread, new_fh, new_fhlen)
+                            ? CHIMERA_VFS_ATTR_MODE : 0), 0,
                            chimera_vfs_rename_at_target_lookup_complete,
                            request);
         return;

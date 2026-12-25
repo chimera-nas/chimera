@@ -12,6 +12,7 @@
 #include "nfs_internal.h"
 #include "vfs/sdk/vfs_error.h"
 #include "vfs/vfs_claim_types.h"
+#include "vfs/vfs_claim.h"
 
 static inline nfsstat4
 chimera_nfs4_errno_to_nfsstat4(enum chimera_vfs_error err)
@@ -81,12 +82,79 @@ chimera_nfs4_errno_to_nfsstat4(enum chimera_vfs_error err)
     } /* switch */
 } /* chimera_nfs4_errno_to_nfsstat4 */
 
-/* A refused range claim is DENIED, unless the backend only has no answer yet:
- * then the client is told to try again. */
+/* What a wait for the backend token ended with, as an NFS status.  OK, a bound
+ * that passed (or a backend that asked the caller to try again) and a refusal
+ * have their own answers; any other error is the generic mapping. */
+static inline nfsstat4
+chimera_nfs4_cover_status(enum chimera_vfs_error result)
+{
+    switch (result) {
+        case CHIMERA_VFS_OK:
+            return NFS4_OK;
+        case CHIMERA_VFS_ERETRY:
+            return NFS4ERR_DELAY;
+        case CHIMERA_VFS_EACCES:
+            return NFS4ERR_ACCESS;
+        default:
+            return chimera_nfs4_errno_to_nfsstat4(result);
+    } /* switch */
+} /* chimera_nfs4_cover_status */
+
+/* The token bits an OPEN needs: the access it asks for, without the
+ * want-delegation field that shares the word. */
+static inline uint8_t
+chimera_nfs4_open_cover_need(uint32_t share_access)
+{
+    uint8_t need = 0;
+
+    if (share_access & OPEN4_SHARE_ACCESS_READ) {
+        need |= CHIMERA_CLAIM_R;
+    }
+    if (share_access & OPEN4_SHARE_ACCESS_WRITE) {
+        need |= CHIMERA_CLAIM_W;
+    }
+    return need;
+} /* chimera_nfs4_open_cover_need */
+
+/* A file the OPEN just created has no other holder and cannot be created a
+ * second time, so its wait has no bound; any other OPEN can be retried. */
+static inline uint32_t
+chimera_nfs4_open_cover_bound(bool created)
+{
+    return created ? CHIMERA_VFS_COVER_UNBOUNDED : CHIMERA_VFS_COVER_BOUND_MS;
+} /* chimera_nfs4_open_cover_bound */
+
+enum chimera_nfs4_open_cover_outcome {
+    CHIMERA_NFS4_OPEN_COVER_PROCEED,           /* install the state, offer a delegation */
+    CHIMERA_NFS4_OPEN_COVER_PROCEED_NO_DELEG,  /* install the state, offer none */
+    CHIMERA_NFS4_OPEN_COVER_ANSWER,            /* install nothing, answer the status */
+};
+
+/* What an OPEN does with the end of its wait.  An OPEN that created the file
+ * must not answer an error: the create is done and a retry would find the
+ * file already there. */
+static inline enum chimera_nfs4_open_cover_outcome
+chimera_nfs4_open_cover_outcome(
+    bool                   created,
+    enum chimera_vfs_error result)
+{
+    if (result == CHIMERA_VFS_OK) {
+        return CHIMERA_NFS4_OPEN_COVER_PROCEED;
+    }
+    return created ? CHIMERA_NFS4_OPEN_COVER_PROCEED_NO_DELEG
+                   : CHIMERA_NFS4_OPEN_COVER_ANSWER;
+} /* chimera_nfs4_open_cover_outcome */
+
+/* A refused range claim is DENIED, unless the backend only has no answer yet
+ * (the client is told to try again) or refused the cover outright (a retry
+ * would not help, so ACCESS). */
 static inline nfsstat4
 chimera_nfs4_claim_denied_status(const struct chimera_vfs_claim_conflict *c)
 {
-    return (c && c->retry) ? NFS4ERR_DELAY : NFS4ERR_DENIED;
+    if (c && c->retry) {
+        return NFS4ERR_DELAY;
+    }
+    return (c && c->refused) ? NFS4ERR_ACCESS : NFS4ERR_DENIED;
 } /* chimera_nfs4_claim_denied_status */
 
 /*

@@ -42,6 +42,7 @@
 #include "vfs/vfs_identity.h"
 #include "vfs/vfs_notify.h"
 #include "vfs/vfs_claim.h"
+#include "vfs/vfs_claim_metrics.h"
 #include "vfs/vfs_pnfs.h"
 #include "vfs/vfs_mount_table.h"
 #include "common/misc.h"
@@ -969,9 +970,10 @@ chimera_vfs_init(
     vfs->vfs_user_cache = chimera_vfs_user_cache_create(8192, 600);
     vfs->identity       = chimera_vfs_identity_create(vfs, 4);
 
-    vfs->vfs_notify = chimera_vfs_notify_init(vfs);
-    vfs->vfs_state  = chimera_vfs_state_init();
-    vfs->pnfs       = chimera_vfs_pnfs_create();
+    vfs->vfs_notify               = chimera_vfs_notify_init(vfs);
+    vfs->vfs_state                = chimera_vfs_state_init();
+    vfs->vfs_state->claim_metrics = chimera_vfs_claim_metrics_create(metrics);
+    vfs->pnfs                     = chimera_vfs_pnfs_create();
 
     /* Until a mount is placed at "/", the built-in rootfs is the namespace
      * root (see vfs_rootfs.h). */
@@ -1335,6 +1337,8 @@ chimera_vfs_destroy(struct chimera_vfs *vfs)
     }
 
     if (vfs->vfs_state) {
+        chimera_vfs_claim_metrics_destroy(vfs->metrics.metrics, vfs->vfs_state->claim_metrics);
+        vfs->vfs_state->claim_metrics = NULL;
         chimera_vfs_state_destroy(vfs->vfs_state);
     }
 
@@ -1375,18 +1379,34 @@ chimera_vfs_destroy(struct chimera_vfs *vfs)
     free(vfs);
 } /* chimera_vfs_destroy */
 
+SYMBOL_EXPORT void
+chimera_vfs_thread_call_post(
+    struct chimera_vfs_thread      *thread,
+    struct chimera_vfs_thread_call *call)
+{
+    /* Ring under the lock; see chimera_vfs_complete_delegate. */
+    evpl_mutex_lock(&thread->lock);
+    call->next = NULL;
+    LL_APPEND(thread->pending_calls, call);
+    evpl_ring_doorbell(&thread->doorbell);
+    evpl_mutex_unlock(&thread->lock);
+} /* chimera_vfs_thread_call_post */
+
 static void
 chimera_vfs_process_completion(
     struct evpl          *evpl,
     struct evpl_doorbell *doorbell)
 {
-    struct chimera_vfs_thread  *thread = container_of(doorbell, struct chimera_vfs_thread, doorbell);
-    struct chimera_vfs_request *complete_requests, *unblocked_requests, *io_resume_requests, *request;
+    struct chimera_vfs_thread      *thread = container_of(doorbell, struct chimera_vfs_thread, doorbell);
+    struct chimera_vfs_request     *complete_requests, *unblocked_requests, *io_resume_requests, *request;
+    struct chimera_vfs_thread_call *calls, *call;
 
     evpl_mutex_lock(&thread->lock);
     complete_requests                 = thread->pending_complete_requests;
     unblocked_requests                = thread->unblocked_requests;
     io_resume_requests                = thread->pending_io_resume;
+    calls                             = thread->pending_calls;
+    thread->pending_calls             = NULL;
     thread->pending_complete_requests = NULL;
     thread->unblocked_requests        = NULL;
     thread->pending_io_resume         = NULL;
@@ -1416,6 +1436,13 @@ chimera_vfs_process_completion(
         } else {
             chimera_vfs_state_io_resume(request);
         }
+    }
+
+    /* The next is read before fn runs: fn may free the call. */
+    while (calls) {
+        call  = calls;
+        calls = calls->next;
+        call->fn(call->private_data);
     }
 
     /* Deliver any identity-resolver jobs that completed for this thread. */
@@ -1618,7 +1645,29 @@ chimera_vfs_thread_destroy(struct chimera_vfs_thread *thread)
     struct chimera_vfs_request     *request;
     struct chimera_vfs_open_handle *handle;
     struct chimera_vfs_find_result *find_result;
+    struct chimera_vfs_thread_call *calls, *call;
     int                             i;
+
+    /* Run the calls still queued for this thread: a record answer travels
+     * as a call, and dropping it would leave the asker waiting and its file
+     * reference held.  A call may post another, so repeat until the queue is
+     * empty.  The caller promises that no thread posts to this thread once
+     * it has called destroy. */
+    for (;;) {
+        evpl_mutex_lock(&thread->lock);
+        calls                 = thread->pending_calls;
+        thread->pending_calls = NULL;
+        evpl_mutex_unlock(&thread->lock);
+
+        if (!calls) {
+            break;
+        }
+        while (calls) {
+            call  = calls;
+            calls = calls->next; /* read before fn runs: fn may free the call */
+            call->fn(call->private_data);
+        }
+    }
 
     evpl_remove_doorbell(thread->evpl, &thread->doorbell);
 

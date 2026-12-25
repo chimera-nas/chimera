@@ -8,6 +8,7 @@
 #include "nfs4_procs.h"
 #include "nfs4_status.h"
 #include "nfs4_attr.h"
+#include "nfs4_lease.h"
 #include "nfs4_state.h"
 #include "nfs4_session.h"
 #include "nfs4_callback.h"
@@ -19,6 +20,61 @@
 #include "vfs/sdk/vfs_access.h"
 #include "vfs/sdk/vfs_acl.h"
 #include "vfs/vfs_idmap.h"
+
+/*
+ * The claim owner of an NFSv4 open owner: the client and a hash of the owner
+ * string.
+ */
+static void
+chimera_nfs4_open_claim_owner(
+    const struct nfs_open_owner *oo,
+    struct chimera_claim_owner  *owner)
+{
+    memset(owner, 0, sizeof(*owner));
+    owner->proto      = CHIMERA_CLAIM_PROTO_NFSV4;
+    owner->client_key = oo->client->client_id;
+    owner->owner_lo   = XXH3_64bits(oo->owner, oo->owner_len);
+    owner->owner_hi   = 0;
+} /* chimera_nfs4_open_claim_owner */
+
+/*
+ * A write OPEN stales every read cache on the file, the way a WRITE does, so
+ * it recalls a read delegation held by another client and the opener's own.
+ * An OPEN that asks only for read access fires nothing.
+ */
+SYMBOL_EXPORT void
+chimera_nfs4_open_fire_write_trigger(
+    struct chimera_vfs_state             *vfs_state,
+    const struct chimera_vfs_open_handle *handle,
+    const struct chimera_claim_owner     *owner,
+    uint8_t                               granted)
+{
+    struct chimera_claim_actor actor;
+
+    if (!(granted & CHIMERA_CLAIM_W)) {
+        return;
+    }
+
+    memset(&actor, 0, sizeof(actor));
+    actor.owner     = *owner;
+    actor.op_handle = 0;
+    chimera_vfs_claim_invalidate(vfs_state, handle->fh, handle->fh_len,
+                                 handle->fh_hash, CHIMERA_TRIGGER_WRITE,
+                                 &actor, 0);
+} /* chimera_nfs4_open_fire_write_trigger */
+
+/*
+ * Whether an OPEN that finds an open state already holding `held` access adds
+ * write access to it.  Only that fires the trigger on the coalesced path.
+ */
+SYMBOL_EXPORT bool
+chimera_nfs4_open_adds_write(
+    uint32_t held_share_access,
+    uint32_t share_access)
+{
+    return (share_access & OPEN4_SHARE_ACCESS_WRITE) &&
+           !(held_share_access & OPEN4_SHARE_ACCESS_WRITE);
+} /* chimera_nfs4_open_adds_write */
 
 /*
  * Acquire a cross-protocol SHARE reservation in the claim core for a freshly
@@ -75,12 +131,7 @@ chimera_nfs4_open_acquire_share(
         return NFS4ERR_SERVERFAULT;
     }
 
-    memset(&owner, 0, sizeof(owner));
-    owner.proto      = CHIMERA_CLAIM_PROTO_NFSV4;
-    owner.client_key = state->owner->client->client_id;
-    owner.owner_lo   = XXH3_64bits(state->owner->owner,
-                                   state->owner->owner_len);
-    owner.owner_hi = 0;
+    chimera_nfs4_open_claim_owner(state->owner, &owner);
 
     chimera_vfs_claim_init_nfs4_open(&state->share_claim, granted, denied,
                                      &owner);
@@ -109,6 +160,7 @@ chimera_nfs4_open_acquire_share(
 
     state->share_file_state = file_state;
     state->share_claim_held = true;
+    chimera_nfs4_open_fire_write_trigger(vfs_state, handle, &owner, granted);
     return NFS4_OK;
 } /* chimera_nfs4_open_acquire_share */
 
@@ -158,6 +210,340 @@ chimera_nfs4_open_deleg_none(
     return false;
 } /* chimera_nfs4_open_deleg_none */
 
+static void
+chimera_nfs4_open_complete(
+    struct nfs_request *req,
+    nfsstat4            status);
+
+static void
+chimera_nfs4_open_claim_fh_complete(
+    enum chimera_vfs_error          error_code,
+    struct chimera_vfs_open_handle *handle,
+    struct chimera_vfs_attrs       *attr,
+    void                           *private_data);
+
+SYMBOL_EXPORT enum chimera_nfs4_confirm
+chimera_nfs4_deleg_confirm(
+    struct chimera_vfs_thread     *vfs_thread,
+    struct chimera_vfs_state      *vfs_state,
+    struct chimera_vfs_file_state *file_state,
+    struct nfs_delegation         *deleg,
+    chimera_vfs_claim_record_cb_t  cb,
+    void                          *private_data)
+{
+    switch (chimera_vfs_claim_cache_mode(vfs_thread, file_state)) {
+        case CHIMERA_VFS_CACHE_RECORD:
+            chimera_vfs_claim_record_acquire(vfs_thread, vfs_state, file_state,
+                                             &deleg->claim, cb, private_data);
+            return CHIMERA_NFS4_CONFIRM_PENDING;
+        case CHIMERA_VFS_CACHE_NONE:
+            return CHIMERA_NFS4_CONFIRM_REFUSED;
+        default:
+            return CHIMERA_NFS4_CONFIRM_DONE;
+    } /* switch */
+} /* chimera_nfs4_deleg_confirm */
+
+/* Put the granted delegation into the OPEN reply. */
+static void
+chimera_nfs4_open_deleg_fill(
+    struct nfs_request    *req,
+    struct OPEN4res       *res,
+    uint8_t                deleg_type,
+    const struct stateid4 *deleg_stateid,
+    bool                   recall)
+{
+    struct nfsace4          *perms;
+    struct chimera_principal who;
+    char                    *who_str;
+    int                      who_len;
+
+    res->resok4.delegation.delegation_type = deleg_type;
+
+    if (deleg_type == OPEN_DELEGATE_WRITE) {
+        res->resok4.delegation.write.stateid = *deleg_stateid;
+        res->resok4.delegation.write.recall  = recall;
+        /* No space guarantee enforced -- advertise "no limit". */
+        res->resok4.delegation.write.space_limit.limitby  = NFS_LIMIT_SIZE;
+        res->resok4.delegation.write.space_limit.filesize = UINT64_MAX;
+        perms                                             = &res->resok4.delegation.write.permissions;
+    } else {
+        res->resok4.delegation.read.stateid = *deleg_stateid;
+        res->resok4.delegation.read.recall  = recall;
+        perms                               = &res->resok4.delegation.read.permissions;
+    }
+
+    /* RFC 7530 §16.16: the permissions ACE names the users that may open the
+     * delegated file without an ACCESS call.  It therefore has to name the
+     * principal this delegation was handed to and carry the rights the
+     * delegation actually conveys: an EVERYONE@ ACE invites the client to skip
+     * the server's per-user check for every other local user, and READ_DATA on
+     * a write delegation sends the holder back for an ACCESS round trip to
+     * write -- the very round trip the field exists to eliminate.  The who
+     * string is rendered like FATTR4_OWNER (numeric form, no domain) and lives
+     * in the reply's dbuf so it outlives this frame. */
+    who     = chimera_idmap_uid_principal(req->cred.uid);
+    who_str = xdr_dbuf_alloc_space(CHIMERA_IDMAP_WHO_MAX,
+                                   req->encoding->dbuf);
+    chimera_nfs_abort_if(who_str == NULL, "Failed to allocate space");
+    who_len = chimera_idmap_principal_to_who(&who, NULL, who_str,
+                                             CHIMERA_IDMAP_WHO_MAX);
+
+    perms->type        = ACE4_ACCESS_ALLOWED_ACE_TYPE;
+    perms->flag        = 0;
+    perms->access_mask = ACE4_GENERIC_READ;
+
+    if (deleg_type == OPEN_DELEGATE_WRITE) {
+        /* The data/attribute rights a write delegation conveys; not WRITE_ACL
+         * or WRITE_OWNER, which it does not. */
+        perms->access_mask |= ACE4_WRITE_DATA | ACE4_APPEND_DATA |
+            ACE4_WRITE_ATTRIBUTES;
+    }
+
+    perms->who.len  = who_len > 0 ? who_len : 0;
+    perms->who.data = who_str;
+} /* chimera_nfs4_open_deleg_fill */
+
+/* Runs on the OPEN's own thread, posted by chimera_nfs4_open_record_done. */
+static void
+chimera_nfs4_open_record_resume(void *private_data)
+{
+    struct nfs_delegation            *deleg   = private_data;
+    struct nfs_request               *req     = deleg->open_req;
+    struct chimera_server_nfs_thread *thread  = req->thread;
+    struct nfs_state_table           *table   = &thread->shared->nfs4_state_table;
+    struct OPEN4res                  *res     = &req->res_compound.resarray[req->index].opopen;
+    uint8_t                           raw     = deleg->open_outcome;
+    uint8_t                           outcome = chimera_nfs4_deleg_settle(deleg, raw);
+
+    deleg->open_req = NULL;
+
+    if (outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED) {
+        chimera_nfs4_open_deleg_fill(req, res, deleg->type, &deleg->open_stateid, false);
+
+        /* The delegation stays pending, and the OPEN keeps its reference,
+         * until the reply is queued: the OPEN may still truncate the file, and
+         * a break in that time must not recall a stateid the client has not
+         * seen.  chimera_nfs4_open_finish ends the phase. */
+        req->open_deleg = deleg;
+    } else {
+        /* Releases the claim, and the record with it, on the last reference.
+         * A no-op when a client expiry destroyed the delegation already. */
+        nfs_delegation_destroy(deleg, table, thread->vfs_thread);
+        (void) chimera_nfs4_open_deleg_none(
+            req, res,
+            outcome == CHIMERA_VFS_CLAIM_OUTCOME_WAITING ? WND4_RESOURCE
+                                                         : WND4_CONTENTION);
+
+        /* The reference the OPEN took before asking; may free the delegation. */
+        nfs_state_table_release(table, deleg, NFS4_SLOT_TYPE_DELEG, thread->vfs_thread);
+    }
+
+    chimera_nfs4_open_complete(req, NFS4_OK);
+} /* chimera_nfs4_open_record_resume */
+
+/* The backend's answer: any thread.  Hand it to the OPEN's thread. */
+static void
+chimera_nfs4_open_record_done(
+    uint8_t outcome,
+    void   *private_data)
+{
+    struct nfs_delegation *deleg = private_data;
+
+    deleg->open_outcome           = outcome;
+    deleg->open_call.fn           = chimera_nfs4_open_record_resume;
+    deleg->open_call.private_data = deleg;
+    chimera_vfs_thread_call_post(deleg->open_req->thread->vfs_thread, &deleg->open_call);
+} /* chimera_nfs4_open_record_done */
+
+static void
+chimera_nfs4_open_reclaim_proceed(
+    struct nfs_request *req);
+
+/* The OPEN of a reclaimed delegation ends here without opening the file.  The
+ * destroy releases the claim and, if it holds one, the record. */
+static void
+chimera_nfs4_open_reclaim_delay(
+    struct nfs_request    *req,
+    struct nfs_delegation *deleg)
+{
+    struct nfs_state_table *table = &req->thread->shared->nfs4_state_table;
+    struct OPEN4res        *res   = &req->res_compound.resarray[req->index].opopen;
+
+    req->open_deleg   = NULL;
+    req->open_reclaim = false;
+    nfs_delegation_destroy(deleg, table, req->thread->vfs_thread);
+
+    /* The reference the OPEN took before asking; may free the delegation. */
+    nfs_state_table_release(table, deleg, NFS4_SLOT_TYPE_DELEG, req->thread->vfs_thread);
+    chimera_vfs_release(req->thread->vfs_thread, req->handle);
+    res->status = NFS4ERR_DELAY;
+    chimera_nfs4_open_complete(req, NFS4ERR_DELAY);
+} /* chimera_nfs4_open_reclaim_delay */
+
+static void
+chimera_nfs4_open_reclaim_covered(
+    enum chimera_vfs_error result,
+    void                  *private_data)
+{
+    struct nfs_delegation *deleg = private_data;
+    struct nfs_request    *req   = deleg->open_req;
+
+    deleg->open_req = NULL;
+
+    /* Covered: live.  Not covered, for any reason: the record was released and
+     * the delegation goes back with the recall flag.  Never a delay here. */
+    req->open_reclaim_recall =
+        chimera_nfs4_deleg_reclaim_covered(req->thread->vfs_thread, deleg,
+                                           result) != CHIMERA_NFS4_RECLAIM_LIVE;
+    chimera_nfs4_open_reclaim_proceed(req);
+} /* chimera_nfs4_open_reclaim_covered */
+
+/* Runs on the OPEN's own thread, posted by chimera_nfs4_open_reclaim_done. */
+static void
+chimera_nfs4_open_reclaim_resume(void *private_data)
+{
+    struct nfs_delegation *deleg = private_data;
+    struct nfs_request    *req   = deleg->open_req;
+
+    switch (chimera_nfs4_deleg_reclaim_settle(deleg, deleg->open_outcome)) {
+        case CHIMERA_NFS4_RECLAIM_LIVE:
+            /* The token is asked for now; the reply waits for it to cover. */
+            chimera_vfs_cover_wait_for_claim(
+                req->thread->vfs_thread, deleg->file_state,
+                (uint8_t) (deleg->claim.used & (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W)),
+                CHIMERA_VFS_COVER_BOUND_MS,
+                chimera_nfs4_open_reclaim_covered, deleg);
+            return;
+        case CHIMERA_NFS4_RECLAIM_RECALL:
+            deleg->open_req          = NULL;
+            req->open_reclaim_recall = true;
+            chimera_nfs4_open_reclaim_proceed(req);
+            return;
+        default:
+            deleg->open_req = NULL;
+            chimera_nfs4_open_reclaim_delay(req, deleg);
+            return;
+    } /* switch */
+} /* chimera_nfs4_open_reclaim_resume */
+
+/* The backend's answer: any thread.  Hand it to the OPEN's thread. */
+static void
+chimera_nfs4_open_reclaim_done(
+    uint8_t outcome,
+    void   *private_data)
+{
+    struct nfs_delegation *deleg = private_data;
+
+    deleg->open_outcome           = outcome;
+    deleg->open_call.fn           = chimera_nfs4_open_reclaim_resume;
+    deleg->open_call.private_data = deleg;
+    chimera_vfs_thread_call_post(deleg->open_req->thread->vfs_thread, &deleg->open_call);
+} /* chimera_nfs4_open_reclaim_done */
+
+/* The delegation of a CLAIM_PREVIOUS is reclaimed before the file is opened,
+ * so a delay leaves no open state behind.  Returns true when the OPEN is
+ * parked or ended; false when there is nothing to reclaim and the caller opens
+ * the file as before. */
+static bool
+chimera_nfs4_open_reclaim_begin(
+    struct nfs_request *req,
+    unsigned int        flags)
+{
+    struct chimera_server_nfs_thread *thread = req->thread;
+    struct OPEN4args                 *args   = &req->args_compound->argarray[req->index].opopen;
+    struct nfs_client                *client = req->session ? req->session->client_unified : NULL;
+    struct chimera_vfs_state         *vstate = thread->vfs->vfs_state;
+    struct chimera_vfs_file_state    *file_state;
+    struct chimera_claim_owner        owner;
+    struct nfs_delegation            *deleg, *d;
+    struct stateid4                   stateid;
+    uint64_t                          fh_hash;
+    uint8_t                           type   = (uint8_t) args->claim.delegate_type;
+    bool                              exists = false;
+
+    if (!client || (type != OPEN_DELEGATE_READ && type != OPEN_DELEGATE_WRITE) ||
+        !chimera_server_config_get_nfs4_delegations(thread->shared->config)) {
+        return false;
+    }
+
+    fh_hash    = XXH3_64bits(req->fh, req->fhlen) & INT64_MAX;
+    file_state = chimera_vfs_state_get(vstate, req->fh, req->fhlen, fh_hash, true);
+    if (!file_state) {
+        return false;
+    }
+    if (chimera_vfs_claim_cache_mode(thread->vfs_thread, file_state) !=
+        CHIMERA_VFS_CACHE_RECORD) {
+        chimera_vfs_state_put(vstate, file_state);
+        return false;
+    }
+
+    evpl_mutex_lock(&client->lock);
+    LL_FOREACH2(client->delegations, d, next_in_client)
+    {
+        if (d->fh_len == req->fhlen && memcmp(d->fh, req->fh, req->fhlen) == 0) {
+            exists = true;
+            break;
+        }
+    }
+    evpl_mutex_unlock(&client->lock);
+    if (exists) {
+        chimera_vfs_state_put(vstate, file_state);
+        return false;
+    }
+
+    deleg = nfs_delegation_create(client, req->acceptor_principal, type, req->fh, req->fhlen, fh_hash,
+                                  req->export_id,
+                                  &thread->shared->nfs4_state_table, &stateid);
+
+    memset(&owner, 0, sizeof(owner));
+    owner.proto      = CHIMERA_CLAIM_PROTO_NFSV4;
+    owner.client_key = client->client_id;
+    owner.owner_lo   = fh_hash;
+    chimera_vfs_claim_init_delegation(&deleg->claim, type == OPEN_DELEGATE_WRITE, &owner);
+    chimera_nfs4_deleg_claim_wire(deleg, thread->shared, client);
+    deleg->claim.reclaim_first = 1;
+    deleg->file_state          = file_state;
+    atomic_store_explicit(&deleg->open_phase, NFS4_DELEG_OPEN_PENDING,
+                          memory_order_release);
+
+    if (chimera_vfs_claim_try_acquire(vstate, file_state, &deleg->claim, NULL) !=
+        CHIMERA_CLAIM_GRANTED) {
+        /* Another claim holds the file: local contention answers delay and
+         * the client retries inside grace.  Nothing is held at the backend.
+         * Undo what the ordinary grant undoes on the same failure. */
+        chimera_vfs_state_put(vstate, file_state);
+        deleg->file_state = NULL;
+        nfs_delegation_destroy(deleg, &thread->shared->nfs4_state_table, thread->vfs_thread);
+        chimera_vfs_release(thread->vfs_thread, req->handle);
+        req->res_compound.resarray[req->index].opopen.status = NFS4ERR_DELAY;
+        chimera_nfs4_open_complete(req, NFS4ERR_DELAY);
+        return true;
+    }
+    deleg->lease_held = true;
+
+    /* The OPEN keeps the delegation alive while the backend decides. */
+    atomic_fetch_add_explicit(&deleg->refcount, 1, memory_order_acq_rel);
+    deleg->open_req          = req;
+    deleg->open_stateid      = stateid;
+    req->open_deleg          = deleg;
+    req->open_reclaim        = true;
+    req->open_reclaim_flags  = flags;
+    req->open_reclaim_recall = false;
+
+    chimera_nfs4_deleg_reclaim(thread->vfs_thread, vstate, file_state, deleg,
+                               chimera_nfs4_open_reclaim_done, deleg);
+    return true;
+} /* chimera_nfs4_open_reclaim_begin */
+
+static void
+chimera_nfs4_open_reclaim_proceed(struct nfs_request *req)
+{
+    chimera_vfs_open(req->thread->vfs_thread, &req->cred,
+                     req->fh, req->fhlen, "", 0, req->open_reclaim_flags, NULL, 0,
+                     chimera_nfs4_open_claim_fh_complete, req);
+} /* chimera_nfs4_open_reclaim_proceed */
+
+
 /*
  * Decide whether to grant an OPEN delegation and, if so, mint it and populate
  * the OPEN response.  A read open is offered an OPEN_DELEGATE_READ; an open
@@ -173,11 +559,13 @@ chimera_nfs4_open_deleg_none(
  * chimera_nfs4_open_deleg_none().  Must be called on the
  * client's connection thread (it may kick a CB_NULL probe).
  *
- * Returns true when the OPEN's response has been parked on the cb_path's
+ * Returns true when the OPEN's response has been parked: on the cb_path's
  * probe-waiters list (a CB_NULL probe is in flight for this client and a
- * concurrent earlier OPEN already triggered it).  In that case the caller
+ * concurrent earlier OPEN already triggered it), or until the backend has
+ * confirmed the delegation's record.  In that case the caller
  * MUST NOT call chimera_nfs4_open_complete -- the probe completion will
- * resume the OPEN via chimera_nfs4_open_resume_after_probe.  Returns false
+ * resume the OPEN via chimera_nfs4_open_resume_after_probe, and the record
+ * answer via chimera_nfs4_open_record_resume.  Returns false
  * for the normal path (granted or not), where the caller continues with
  * chimera_nfs4_open_complete.
  */
@@ -201,13 +589,21 @@ chimera_nfs4_open_grant_delegation(
     bool                              exists = false;
     uint8_t                           deleg_type;
     uint32_t                          want;
-    struct nfsace4                   *perms;
-    struct chimera_principal          who;
-    char                             *who_str;
-    int                               who_len;
 
     res->resok4.delegation.delegation_type = OPEN_DELEGATE_NONE;
 
+    if (req->open_reclaim && req->open_deleg) {
+        /* A reclaimed delegation was settled before the file was opened.
+         * chimera_nfs4_open_finish ends its pending phase. */
+        chimera_nfs4_open_deleg_fill(req, res, req->open_deleg->type,
+                                     &req->open_deleg->open_stateid,
+                                     req->open_reclaim_recall);
+        return false;
+    }
+
+    if (req->open_cover_no_deleg) {
+        return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
+    }
     if (!chimera_server_config_get_nfs4_delegations(thread->shared->config)) {
         return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
     }
@@ -316,13 +712,7 @@ chimera_nfs4_open_grant_delegation(
     chimera_vfs_claim_init_delegation(&deleg->claim,
                                       deleg_type == OPEN_DELEGATE_WRITE,
                                       &owner);
-    deleg->claim.break_cb = nfs4_delegation_break_cb;
-    /* Courteous server: report the delegation dead once the owning client's
-     * lease lapses, so a conflicting open revokes it outright rather than
-     * attempting a CB_RECALL to a client that is gone. */
-    deleg->claim.is_alive_cb = nfs_delegation_lease_alive;
-    deleg->claim.revoked_cb  = nfs_delegation_revoked_cb;
-    deleg->claim.cb_private  = deleg;
+    chimera_nfs4_deleg_claim_wire(deleg, thread->shared, client);
 
     file_state = chimera_vfs_state_get(vfs_state, req->fh, req->fhlen,
                                        fh_hash, true);
@@ -332,6 +722,14 @@ chimera_nfs4_open_grant_delegation(
         return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
     }
     deleg->file_state = file_state;
+
+    /* A record-confirmed delegation is pending from the moment its claim is
+     * linked: a break in that time must not recall an unsent stateid. */
+    if (chimera_vfs_claim_cache_mode(thread->vfs_thread, file_state) ==
+        CHIMERA_VFS_CACHE_RECORD) {
+        atomic_store_explicit(&deleg->open_phase, NFS4_DELEG_OPEN_PENDING,
+                              memory_order_release);
+    }
 
     result = chimera_vfs_claim_try_acquire(vfs_state, file_state,
                                            &deleg->claim, NULL);
@@ -361,52 +759,67 @@ chimera_nfs4_open_grant_delegation(
         evpl_mutex_unlock(&deleg->combine_lock);
     }
 
-    res->resok4.delegation.delegation_type = deleg_type;
+    /* The OPEN keeps the delegation alive while the backend decides: a client
+     * expiry in that time destroys it, but the claim the record request points
+     * at is freed only with the last reference. */
+    atomic_fetch_add_explicit(&deleg->refcount, 1, memory_order_acq_rel);
+    deleg->open_req     = req;
+    deleg->open_stateid = deleg_stateid;
 
-    if (deleg_type == OPEN_DELEGATE_WRITE) {
-        res->resok4.delegation.write.stateid = deleg_stateid;
-        res->resok4.delegation.write.recall  = 0;
-        /* No space guarantee enforced -- advertise "no limit". */
-        res->resok4.delegation.write.space_limit.limitby  = NFS_LIMIT_SIZE;
-        res->resok4.delegation.write.space_limit.filesize = UINT64_MAX;
-        perms                                             = &res->resok4.delegation.write.permissions;
-    } else {
-        res->resok4.delegation.read.stateid = deleg_stateid;
-        res->resok4.delegation.read.recall  = 0;
-        perms                               = &res->resok4.delegation.read.permissions;
-    }
+    switch (chimera_nfs4_deleg_confirm(thread->vfs_thread, vfs_state, file_state,
+                                       deleg, chimera_nfs4_open_record_done, deleg)) {
+        case CHIMERA_NFS4_CONFIRM_PENDING:
+            /* chimera_nfs4_open_record_resume completes the OPEN. */
+            return true;
+        case CHIMERA_NFS4_CONFIRM_REFUSED:
+            deleg->open_req = NULL;
+            nfs_delegation_destroy(deleg, &thread->shared->nfs4_state_table,
+                                   thread->vfs_thread);
+            nfs_state_table_release(&thread->shared->nfs4_state_table, deleg,
+                                    NFS4_SLOT_TYPE_DELEG, thread->vfs_thread);
+            return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
+        case CHIMERA_NFS4_CONFIRM_DONE:
+            break;
+    } /* switch */
 
-    /* RFC 7530 §16.16: the permissions ACE names the users that may open the
-     * delegated file without an ACCESS call.  It therefore has to name the
-     * principal this delegation was handed to and carry the rights the
-     * delegation actually conveys: an EVERYONE@ ACE invites the client to skip
-     * the server's per-user check for every other local user, and READ_DATA on
-     * a write delegation sends the holder back for an ACCESS round trip to
-     * write -- the very round trip the field exists to eliminate.  The who
-     * string is rendered like FATTR4_OWNER (numeric form, no domain) and lives
-     * in the reply's dbuf so it outlives this frame. */
-    who     = chimera_idmap_uid_principal(req->cred.uid);
-    who_str = xdr_dbuf_alloc_space(CHIMERA_IDMAP_WHO_MAX,
-                                   req->encoding->dbuf);
-    chimera_nfs_abort_if(who_str == NULL, "Failed to allocate space");
-    who_len = chimera_idmap_principal_to_who(&who, NULL, who_str,
-                                             CHIMERA_IDMAP_WHO_MAX);
-
-    perms->type        = ACE4_ACCESS_ALLOWED_ACE_TYPE;
-    perms->flag        = 0;
-    perms->access_mask = ACE4_GENERIC_READ;
-
-    if (deleg_type == OPEN_DELEGATE_WRITE) {
-        /* The data/attribute rights a write delegation conveys; not WRITE_ACL
-         * or WRITE_OWNER, which it does not. */
-        perms->access_mask |= ACE4_WRITE_DATA | ACE4_APPEND_DATA |
-            ACE4_WRITE_ATTRIBUTES;
-    }
-
-    perms->who.len  = who_len > 0 ? who_len : 0;
-    perms->who.data = who_str;
+    deleg->open_req = NULL;
+    nfs_state_table_release(&thread->shared->nfs4_state_table, deleg,
+                            NFS4_SLOT_TYPE_DELEG, thread->vfs_thread);
+    chimera_nfs4_open_deleg_fill(req, res, deleg_type, &deleg_stateid, false);
     return false;
 } /* chimera_nfs4_open_grant_delegation */
+
+/*
+ * Enforce the object's ACL against the access an OPEN asks for.  A create that
+ * actually made the file grants the creator the requested access regardless of
+ * the mode it was created with (POSIX/RFC: the access check is bypassed for the
+ * creating open), so it is skipped when file_created.  `attr` NULL skips it.
+ */
+static nfsstat4
+chimera_nfs4_open_check_access(
+    struct nfs_request             *req,
+    const struct chimera_vfs_attrs *attr,
+    bool                            file_created)
+{
+    struct OPEN4args *args     = &req->args_compound->argarray[req->index].opopen;
+    uint32_t          required = 0;
+
+    if (!attr || file_created) {
+        return NFS4_OK;
+    }
+
+    if (args->share_access & OPEN4_SHARE_ACCESS_READ) {
+        required |= CHIMERA_ACE_READ_DATA;
+    }
+    if (args->share_access & OPEN4_SHARE_ACCESS_WRITE) {
+        required |= CHIMERA_ACE_WRITE_DATA;
+    }
+
+    if (required && !chimera_vfs_access_allowed(attr, &req->cred, required)) {
+        return NFS4ERR_ACCESS;
+    }
+    return NFS4_OK;
+} /* chimera_nfs4_open_check_access */
 
 /*
  * Install a freshly-opened VFS handle into the unified state model, returning
@@ -453,25 +866,12 @@ chimera_nfs4_open_install_state(
     /* Enforce the object's ACL against the requested share access before the
      * share-reservation check, so a permission failure surfaces as
      * NFS4ERR_ACCESS (not NFS4ERR_SHARE_DENIED).  `attr` is NULL on a reopen by
-     * filehandle (CLAIM_FH), where access was already established.  A create
-     * that actually made the file grants the creator the requested access
-     * regardless of the mode it was created with (POSIX/RFC: the access check
-     * is bypassed for the creating open), so skip it when file_created. */
-    if (attr && !file_created) {
-        uint32_t required = 0;
-
-        if (args->share_access & OPEN4_SHARE_ACCESS_READ) {
-            required |= CHIMERA_ACE_READ_DATA;
-        }
-        if (args->share_access & OPEN4_SHARE_ACCESS_WRITE) {
-            required |= CHIMERA_ACE_WRITE_DATA;
-        }
-
-        if (required &&
-            !chimera_vfs_access_allowed(attr, &req->cred, required)) {
-            chimera_vfs_release(req->thread->vfs_thread, handle);
-            return NFS4ERR_ACCESS;
-        }
+     * filehandle (CLAIM_FH), where access was already established, and on the
+     * path that checked it before waiting for the token. */
+    status = chimera_nfs4_open_check_access(req, attr, file_created);
+    if (status != NFS4_OK) {
+        chimera_vfs_release(req->thread->vfs_thread, handle);
+        return status;
     }
 
     /* Resolve the open_owner on the completion path.  For a 4.0 OPEN the
@@ -533,6 +933,29 @@ chimera_nfs4_open_install_state(
                                     existing, NFS4_SLOT_TYPE_OPEN,
                                     req->thread->vfs_thread);
             goto err_release_handle;
+        }
+        /* The share claim stays as the first OPEN made it, so an upgrade to
+         * write fires the write trigger here, once, for this OPEN. */
+        if (chimera_nfs4_open_adds_write(existing->share_access,
+                                         args->share_access)) {
+            struct chimera_claim_owner claim_owner;
+
+            chimera_nfs4_open_claim_owner(owner, &claim_owner);
+            chimera_nfs4_open_fire_write_trigger(req->thread->vfs->vfs_state,
+                                                 handle, &claim_owner,
+                                                 CHIMERA_CLAIM_W);
+        }
+        /* On a backend with a token the share claim's access is what keeps the
+         * token's bits, and it stays as the first OPEN made it.  Widen it by
+         * the access this OPEN adds, whatever the first one asked for, so the
+         * token keeps the bits of the union.  The open state is pinned by the
+         * reference find_state took, which keeps the share claim and its file
+         * state alive; no owner lock is held here, the same
+         * rule as the downgrade's shrink. */
+        if (req->open_cover_token && existing->share_claim_held) {
+            chimera_vfs_claim_token_widen(existing->share_file_state,
+                                          &existing->share_claim,
+                                          chimera_nfs4_open_cover_need(args->share_access));
         }
         nfs_open_state_coalesce(existing,
                                 args->share_access, args->share_deny,
@@ -721,6 +1144,43 @@ chimera_nfs4_open_finish(
         chimera_nfs4_set_current_stateid(req, &res->resok4.stateid);
     }
 
+    /* The reply is queued from here: a delegation offered under a record
+     * stops being pending.  One that a conflicting open broke meanwhile, or
+     * an OPEN that failed after offering it, hands nothing to the client. */
+    if (req->open_deleg) {
+        struct nfs_delegation  *deleg  = req->open_deleg;
+        struct nfs_state_table *table  = &req->thread->shared->nfs4_state_table;
+        bool                    broken = chimera_nfs4_deleg_open_end(deleg);
+
+        req->open_deleg = NULL;
+
+        if (req->open_reclaim && status == NFS4_OK && broken) {
+            struct OPEN4res *res =
+                &req->res_compound.resarray[req->index].opopen;
+
+            /* A reclaim that names a delegation always gets one back.  It was
+             * broken while the OPEN was pending: the reply carries it with the
+             * recall flag, the claim stays linked in its broken state, and the
+             * revoke clock (counted from the close of grace) or DELEGRETURN
+             * ends it.  The record stays held until then. */
+            chimera_nfs4_deleg_reclaim_broken(deleg);
+            chimera_nfs4_open_deleg_fill(req, res, deleg->type,
+                                         &deleg->open_stateid, true);
+        } else if (broken || status != NFS4_OK) {
+            struct OPEN4res *res =
+                &req->res_compound.resarray[req->index].opopen;
+
+            nfs_delegation_destroy(deleg, table, req->thread->vfs_thread);
+            if (status == NFS4_OK) {
+                (void) chimera_nfs4_open_deleg_none(req, res, WND4_CONTENTION);
+            }
+        }
+
+        /* The reference the OPEN took before asking; may free the delegation. */
+        nfs_state_table_release(table, deleg, NFS4_SLOT_TYPE_DELEG,
+                                req->thread->vfs_thread);
+    }
+
     chimera_nfs4_compound_complete(req, status);
 } /* chimera_nfs4_open_finish */
 
@@ -820,13 +1280,42 @@ chimera_nfs4_open_complete(
             req->open_trunc_attr.va_req_mask = CHIMERA_VFS_ATTR_SIZE;
             req->open_trunc_attr.va_size     = 0;
 
-            chimera_vfs_fsetattr(req->thread->vfs_thread, &req->cred,
-                                 open_state->handle,
-                                 &req->open_trunc_attr,
-                                 0,
-                                 0,
-                                 chimera_nfs4_open_trunc_complete,
-                                 req);
+            /* The truncate is this OPEN's own: name the opening client as
+             * the claim actor, the same identity its own delegation (if any
+             * was just granted) was created with, so the size-change recall
+             * leaves it alone.  Without this a write OPEN that truncates an
+             * existing file recalls the write delegation it just handed
+             * itself, and the OPEN -- waiting on this very truncate to
+             * finish -- cannot answer the recall until the metadata-recall
+             * deadline gives up on it. */
+            {
+                struct nfs_client         *owner_client =
+                    nfs_state_owner_client(open_state, NFS4_SLOT_TYPE_OPEN);
+                struct chimera_claim_actor trunc_actor = { 0 };
+
+                if (owner_client) {
+                    trunc_actor.owner.proto      = CHIMERA_CLAIM_PROTO_NFSV4;
+                    trunc_actor.owner.client_key = owner_client->client_id;
+                    trunc_actor.owner.owner_lo   = open_state->handle->fh_hash;
+
+                    chimera_vfs_fsetattr_owned(req->thread->vfs_thread, &req->cred,
+                                               open_state->handle,
+                                               &req->open_trunc_attr,
+                                               0,
+                                               0,
+                                               chimera_nfs4_open_trunc_complete,
+                                               req,
+                                               &trunc_actor);
+                } else {
+                    chimera_vfs_fsetattr(req->thread->vfs_thread, &req->cred,
+                                         open_state->handle,
+                                         &req->open_trunc_attr,
+                                         0,
+                                         0,
+                                         chimera_nfs4_open_trunc_complete,
+                                         req);
+                }
+            }
             return;
         }
         /* The state was reaped before the truncate could run (a lease sweep
@@ -856,8 +1345,11 @@ chimera_nfs4_open_resume_after_probe(struct nfs_request *req)
     /* No file attrs available on the probe-deferred resume; sc is captured
      * lazily on the first peer CB_GETATTR (combine_valid stays false). */
     deferred = chimera_nfs4_open_grant_delegation(req, res, NULL);
-    chimera_nfs_abort_if(deferred,
-                         "OPEN resume after probe re-deferred");
+    if (deferred) {
+        /* Parked for the backend's record: the answer completes the OPEN.
+         * The probe cannot defer a second time. */
+        return;
+    }
     chimera_nfs4_open_complete(req, NFS4_OK);
 } /* chimera_nfs4_open_resume_after_probe */
 
@@ -907,6 +1399,140 @@ chimera_nfs4_open_excl_attrset(
         (1U << (FATTR4_TIME_MODIFY - 32));
     res->resok4.num_attrset = 2;
 } /* chimera_nfs4_open_excl_attrset */
+
+/*
+ * An OPEN on a backend with a token waits for the token to cover its access
+ * before it installs any state, so a conflicting holder behind another node is
+ * recalled before the reply and an answer of DELAY or ACCESS leaves nothing to
+ * undo.  The front half runs in the VFS callback, where `attr` is valid, and
+ * parks; the back half runs when the wait ends and installs the state.
+ */
+static void
+chimera_nfs4_open_cover_done(
+    enum chimera_vfs_error result,
+    void                  *private_data);
+
+/* Park an OPEN until the token covers its access.  The caller has released
+ * nothing and has put the reply parts that read `attr` into `res`. */
+SYMBOL_EXPORT void
+chimera_nfs4_open_cover_start(
+    struct nfs_request             *req,
+    struct chimera_vfs_open_handle *handle,
+    const struct chimera_vfs_attrs *attr,
+    bool                            file_created)
+{
+    struct OPEN4args *args = &req->args_compound->argarray[req->index].opopen;
+
+    req->open_cover_handle  = handle;
+    req->open_cover_created = file_created;
+    /* The delegation grant reads only the change value of the attributes; the
+     * pointer members of `attr` are valid only inside the VFS callback. */
+    req->open_cover_change_valid = attr &&
+        (attr->va_set_mask & (CHIMERA_VFS_ATTR_CHANGE | CHIMERA_VFS_ATTR_CTIME));
+    if (req->open_cover_change_valid) {
+        req->open_cover_change = chimera_nfs4_change_from_attrs(attr);
+    }
+
+    /* The wait's carrier request takes the trace parent and clears it; the
+     * back half puts it back before the VFS calls that follow. */
+    req->open_cover_otel     = req->thread->vfs_thread->otel_parent;
+    req->open_cover_token    = true;
+    req->open_cover_no_deleg = false;
+
+    chimera_vfs_cover_wait(req->thread->vfs_thread, &req->cred,
+                           handle->fh, handle->fh_len, handle->fh_hash,
+                           chimera_nfs4_open_cover_need(args->share_access),
+                           /* A reclaim already released its record and armed a
+                           * fresh recall to get here (chimera_nfs4_deleg_
+                           * reclaim_covered): the comment on that path reads
+                           * "Never a delay here", so this second wait -- for
+                           * the plain OPEN that follows a RECLAIM_RECALL --
+                           * must not cut a client that is reclaiming inside
+                           * grace off with NFS4ERR_DELAY on an arbitrary
+                           * 1-second bound.  A genuine VFS error still
+                           * answers (open_cover_created stays false below). */
+                           req->open_reclaim ? CHIMERA_VFS_COVER_UNBOUNDED
+                                             : chimera_nfs4_open_cover_bound(file_created),
+                           chimera_nfs4_open_cover_done, req);
+} /* chimera_nfs4_open_cover_start */
+
+/* The old tail of an OPEN from install_state on, reading what the front half
+ * saved.  The access check was made before the wait, so install_state gets no
+ * attributes. */
+SYMBOL_EXPORT void
+chimera_nfs4_open_install_and_finish(struct nfs_request *req)
+{
+    struct OPEN4res                *res            = &req->res_compound.resarray[req->index].opopen;
+    struct chimera_vfs_open_handle *parent_handle  = req->handle;
+    uint32_t                        install_rflags = 0;
+    struct chimera_vfs_attrs        change_attr;
+    nfsstat4                        status;
+
+    status = chimera_nfs4_open_install_state(req, req->open_cover_handle, NULL,
+                                             req->open_cover_created,
+                                             NULL, 0,
+                                             &res->resok4.stateid,
+                                             &install_rflags);
+    if (status != NFS4_OK) {
+        res->status = status;
+        chimera_vfs_release(req->thread->vfs_thread, parent_handle);
+        chimera_nfs4_open_complete(req, status);
+        return;
+    }
+
+    res->status        = NFS4_OK;
+    res->resok4.rflags = install_rflags | OPEN4_RESULT_LOCKTYPE_POSIX;
+
+    /* Release the parent handle before grant_delegation so the cb-probe defer
+     * path (which returns without completing the OPEN) does not leak it. */
+    chimera_vfs_release(req->thread->vfs_thread, parent_handle);
+    if (req->open_cover_change_valid) {
+        memset(&change_attr, 0, sizeof(change_attr));
+        change_attr.va_set_mask = CHIMERA_VFS_ATTR_CHANGE;
+        change_attr.va_change   = req->open_cover_change;
+    }
+    if (chimera_nfs4_open_grant_delegation(req, res,
+                                           req->open_cover_change_valid ? &change_attr : NULL)) {
+        return; /* parked; resume from nfs4_cb_null_complete */
+    }
+    chimera_nfs4_open_complete(req, NFS4_OK);
+} /* chimera_nfs4_open_install_and_finish */
+
+static void
+chimera_nfs4_open_cover_done(
+    enum chimera_vfs_error result,
+    void                  *private_data)
+{
+    struct nfs_request *req = private_data;
+    struct OPEN4res    *res = &req->res_compound.resarray[req->index].opopen;
+
+    /* The wait's carrier consumed the trace parent. */
+    req->thread->vfs_thread->otel_parent = req->open_cover_otel;
+
+    switch (chimera_nfs4_open_cover_outcome(req->open_cover_created, result)) {
+        case CHIMERA_NFS4_OPEN_COVER_ANSWER:
+            /* Nothing was installed.  Drop the handles and answer; the client
+             * retries. */
+            chimera_vfs_release(req->thread->vfs_thread, req->open_cover_handle);
+            chimera_vfs_release(req->thread->vfs_thread, req->handle);
+            res->status = chimera_nfs4_cover_status(result);
+            chimera_nfs4_open_complete(req, res->status);
+            return;
+        case CHIMERA_NFS4_OPEN_COVER_PROCEED_NO_DELEG:
+            /* The OPEN made the file, so it cannot answer an error that asks
+             * the client to repeat it: the repeat would find the file already
+             * there.  Go on without the cover and offer no delegation.  Data
+             * operations wait for their own cover and answer the backend's
+             * status, and the open's access is asked for again by the share
+             * claim, so nothing is lost but the delegation. */
+            req->open_cover_no_deleg = true;
+            break;
+        case CHIMERA_NFS4_OPEN_COVER_PROCEED:
+            break;
+    } /* switch */
+
+    chimera_nfs4_open_install_and_finish(req);
+} /* chimera_nfs4_open_cover_done */
 
 static void
 chimera_nfs4_open_exclusive_verify(
@@ -973,6 +1599,27 @@ chimera_nfs4_open_exclusive_verify(
         memcpy(req->fh, handle->fh, handle->fh_len);
         req->fhlen = handle->fh_len;
 
+        if (chimera_vfs_backend_has_token(req->thread->vfs_thread,
+                                          handle->fh, handle->fh_len)) {
+            /* Wait for the token before any state is installed: check the
+             * access now, while `attr` is valid, and write the reply parts
+             * that read the attributes.  This puts the access answer ahead of
+             * the client-expired answer; a lapsed client learns of its lapse
+             * on its next stateful operation, so the order costs it nothing. */
+            status = chimera_nfs4_open_check_access(req, attr, handle->r_created);
+            if (status != NFS4_OK) {
+                res->status = status;
+                chimera_vfs_release(req->thread->vfs_thread, handle);
+                chimera_vfs_release(req->thread->vfs_thread, parent_handle);
+                chimera_nfs4_open_complete(req, status);
+                return;
+            }
+            chimera_nfs4_set_changeinfo(&res->resok4.cinfo, dir_pre_attr, dir_post_attr);
+            chimera_nfs4_open_excl_attrset(req, args, res);
+            chimera_nfs4_open_cover_start(req, handle, attr, handle->r_created);
+            return;
+        }
+
         status = chimera_nfs4_open_install_state(req, handle, attr,
                                                  handle->r_created,
                                                  NULL, 0,
@@ -1009,6 +1656,43 @@ chimera_nfs4_open_exclusive_verify(
     chimera_nfs4_open_complete(req, NFS4_OK);
 } /* chimera_nfs4_open_exclusive_verify */
 
+/* The parts of an OPEN reply that read the file and directory attributes:
+ * which attributes the create set, and the directory's change info.  Written
+ * into the reply, so they outlive the VFS callback the attributes came in. */
+static void
+chimera_nfs4_open_at_reply_parts(
+    struct nfs_request       *req,
+    struct OPEN4args         *args,
+    struct OPEN4res          *res,
+    struct chimera_vfs_attrs *set_attr,
+    struct chimera_vfs_attrs *attr,
+    struct chimera_vfs_attrs *dir_pre_attr,
+    struct chimera_vfs_attrs *dir_post_attr)
+{
+    int rc;
+
+    res->resok4.num_attrset = 0;
+
+    if (args->openhow.opentype == OPEN4_CREATE &&
+        (args->openhow.how.mode == UNCHECKED4 || args->openhow.how.mode == GUARDED4)) {
+        rc = xdr_dbuf_alloc_array(&res->resok4, attrset, 4, req->encoding->dbuf);
+        chimera_nfs_abort_if(rc, "Failed to allocate array");
+        res->resok4.num_attrset = chimera_nfs4_mask2attr(set_attr,
+                                                         attr,
+                                                         args->openhow.how.createattrs.num_attrmask,
+                                                         args->openhow.how.createattrs.attrmask,
+                                                         res->resok4.attrset);
+    } else if (args->openhow.opentype == OPEN4_CREATE &&
+               (args->openhow.how.mode == EXCLUSIVE4 ||
+                args->openhow.how.mode == EXCLUSIVE4_1)) {
+        chimera_nfs4_open_excl_attrset(req, args, res);
+    } else {
+        res->resok4.num_attrset = 0;
+    }
+
+    chimera_nfs4_set_changeinfo(&res->resok4.cinfo, dir_pre_attr, dir_post_attr);
+} /* chimera_nfs4_open_at_reply_parts */
+
 static void
 chimera_nfs4_open_at_complete(
     enum chimera_vfs_error          error_code,
@@ -1023,7 +1707,6 @@ chimera_nfs4_open_at_complete(
     struct OPEN4args               *args          = &req->args_compound->argarray[req->index].opopen;
     struct OPEN4res                *res           = &req->res_compound.resarray[req->index].opopen;
     struct chimera_vfs_open_handle *parent_handle = req->handle;
-    int                             rc;
 
     if (error_code != CHIMERA_VFS_OK) {
         if (error_code == CHIMERA_VFS_EEXIST &&
@@ -1077,6 +1760,27 @@ chimera_nfs4_open_at_complete(
         memcpy(req->fh, handle->fh, handle->fh_len);
         req->fhlen = handle->fh_len;
 
+        if (chimera_vfs_backend_has_token(req->thread->vfs_thread,
+                                          handle->fh, handle->fh_len)) {
+            /* Wait for the token before any state is installed: check the
+             * access now, while `attr` is valid, and write the reply parts
+             * that read the attributes.  This puts the access answer ahead of
+             * the client-expired answer; a lapsed client learns of its lapse
+             * on its next stateful operation, so the order costs it nothing. */
+            status = chimera_nfs4_open_check_access(req, attr, handle->r_created);
+            if (status != NFS4_OK) {
+                res->status = status;
+                chimera_vfs_release(req->thread->vfs_thread, handle);
+                chimera_vfs_release(req->thread->vfs_thread, parent_handle);
+                chimera_nfs4_open_complete(req, status);
+                return;
+            }
+            chimera_nfs4_open_at_reply_parts(req, args, res, set_attr, attr,
+                                             dir_pre_attr, dir_post_attr);
+            chimera_nfs4_open_cover_start(req, handle, attr, handle->r_created);
+            return;
+        }
+
         status = chimera_nfs4_open_install_state(req, handle, attr,
                                                  handle->r_created,
                                                  NULL, 0,
@@ -1096,26 +1800,9 @@ chimera_nfs4_open_at_complete(
         res->resok4.rflags       = install_rflags |
             OPEN4_RESULT_LOCKTYPE_POSIX;
     }
-    res->resok4.num_attrset = 0;
 
-    if (args->openhow.opentype == OPEN4_CREATE &&
-        (args->openhow.how.mode == UNCHECKED4 || args->openhow.how.mode == GUARDED4)) {
-        rc = xdr_dbuf_alloc_array(&res->resok4, attrset, 4, req->encoding->dbuf);
-        chimera_nfs_abort_if(rc, "Failed to allocate array");
-        res->resok4.num_attrset = chimera_nfs4_mask2attr(set_attr,
-                                                         attr,
-                                                         args->openhow.how.createattrs.num_attrmask,
-                                                         args->openhow.how.createattrs.attrmask,
-                                                         res->resok4.attrset);
-    } else if (args->openhow.opentype == OPEN4_CREATE &&
-               (args->openhow.how.mode == EXCLUSIVE4 ||
-                args->openhow.how.mode == EXCLUSIVE4_1)) {
-        chimera_nfs4_open_excl_attrset(req, args, res);
-    } else {
-        res->resok4.num_attrset = 0;
-    }
-
-    chimera_nfs4_set_changeinfo(&res->resok4.cinfo, dir_pre_attr, dir_post_attr);
+    chimera_nfs4_open_at_reply_parts(req, args, res, set_attr, attr,
+                                     dir_pre_attr, dir_post_attr);
 
     /* Release the parent handle before grant_delegation so the cb-probe
     * defer path (which returns without completing the OPEN) does not leak
@@ -1280,6 +1967,18 @@ chimera_nfs4_open_claim_fh_complete(
     /* CLAIM_FH/CLAIM_PREVIOUS: req->fh already carries the FH that was put
      * on the wire; no need to overwrite from handle->fh.  Capture lock caps
      * before install_state may release the handle. */
+    if (chimera_vfs_backend_has_token(req->thread->vfs_thread,
+                                      handle->fh, handle->fh_len)) {
+        /* Wait for the token before any state is installed.  There are no
+         * attributes to check or keep on a reopen by filehandle. */
+        res->resok4.cinfo.atomic = 0;
+        res->resok4.cinfo.before = 0;
+        res->resok4.cinfo.after  = 0;
+        res->resok4.num_attrset  = 0;
+        chimera_nfs4_open_cover_start(req, handle, NULL, false);
+        return;
+    }
+
     {
         uint32_t install_rflags = 0;
 
@@ -1691,6 +2390,11 @@ chimera_nfs4_open_parent_complete(
                                 req);
             break;
         case CLAIM_PREVIOUS:
+            if (chimera_nfs4_open_reclaim_begin(req, flags)) {
+                break; /* parked or ended: the reclaim opens the file */
+            }
+        /* No delegation to reclaim: open the file as CLAIM_FH does. */
+        /* fall through */
         case CLAIM_FH:
         case CLAIM_DELEG_CUR_FH:
             /* CLAIM_DELEG_CUR_FH (RFC 8881 §18.16): the client is converting an
@@ -1874,7 +2578,14 @@ chimera_nfs4_open(
     struct OPEN4args *args = &argop->opopen;
     struct OPEN4res  *res  = &resop->opopen;
 
-    req->open_trunc_pending = false;
+    req->open_trunc_pending      = false;
+    req->open_deleg              = NULL;
+    req->open_reclaim            = false;
+    req->open_reclaim_recall     = false;
+    req->open_reclaim_flags      = 0;
+    req->open_cover_token        = false;
+    req->open_cover_no_deleg     = false;
+    req->open_cover_change_valid = false;
 
     if (req->fhlen == 0) {
         res->status = NFS4ERR_NOFILEHANDLE;

@@ -9,6 +9,7 @@
 #include "vfs_claim.h"
 #include "vfs_claim_internal.h"
 #include "vfs_internal.h"
+#include "vfs_claim_metrics.h"
 #include "vfs_procs.h"
 #include "common/macros.h"
 
@@ -79,6 +80,7 @@ chimera_vfs_state_destroy(struct chimera_vfs_state *state)
                 next = file->bucket_next;
                 evpl_mutex_destroy(&file->lock);
                 free(file->delete_record);
+                chimera_vfs_claim_backend_free_rec_recalls(file);
                 free(file);
                 file = next;
             }
@@ -211,6 +213,21 @@ chimera_vfs_state_get(
     return file;
 } /* chimera_vfs_state_get */
 
+/* Take one more reference on a file the caller already holds a reference on:
+ * no lookup, so it cannot miss. */
+SYMBOL_EXPORT void
+chimera_vfs_state_ref(
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file)
+{
+    struct chimera_vfs_state_shard *shard = chimera_vfs_state_shard_for(state, file->fh_hash);
+
+    evpl_mutex_lock(&shard->lock);
+    chimera_vfs_abort_if(file->refcount == 0, "ref on a vfs_state file nobody holds");
+    file->refcount++;
+    evpl_mutex_unlock(&shard->lock);
+} /* chimera_vfs_state_ref */
+
 SYMBOL_EXPORT void
 chimera_vfs_state_put(
     struct chimera_vfs_state      *state,
@@ -268,6 +285,7 @@ chimera_vfs_state_put(
     /* A delete nobody took: its last SMB open left by a release that could
      * not report it, or a stream holder outlived every SMB open. */
     free(file->delete_record);
+    chimera_vfs_claim_backend_free_rec_recalls(file);
     free(file);
 } /* chimera_vfs_state_put */
 
@@ -602,6 +620,21 @@ chimera_vfs_claim_deadline_passed(const struct chimera_vfs_claim *claim)
 {
     return chimera_vfs_now_ticks() >= claim->break_deadline;
 } /* chimera_vfs_claim_deadline_passed */
+
+/* The deadline test of a conflicting acquirer for a holder that is breaking.
+ * A recall that came from the backend is held while the protocol layer's
+ * grace window is open and counts from its close, the same clock the expiry
+ * sweep uses; any other break keeps the plain deadline. */
+bool
+chimera_vfs_claim_holder_deadline_passed(
+    const struct chimera_vfs_file_state *file,
+    const struct chimera_vfs_claim      *holder)
+{
+    if (holder->recall_from_backend) {
+        return chimera_vfs_claim_recall_expired(file->state, holder);
+    }
+    return chimera_vfs_claim_deadline_passed(holder);
+} /* chimera_vfs_claim_holder_deadline_passed */
 
 bool
 chimera_vfs_claim_holder_reclaimable(
@@ -1283,7 +1316,7 @@ chimera_vfs_claim_admit_locked(
                         idle_break = cur;
                     }
                 } else if (cur->break_state == CHIMERA_CLAIM_BREAK_BREAKING) {
-                    if (chimera_vfs_claim_deadline_passed(cur)) {
+                    if (chimera_vfs_claim_holder_deadline_passed(file, cur)) {
                         if (!expired_break) {
                             expired_break = cur;
                         }
@@ -1306,7 +1339,7 @@ chimera_vfs_claim_admit_locked(
                         if (!idle_break) {
                             idle_break = escape;
                         }
-                    } else if (chimera_vfs_claim_deadline_passed(escape)) {
+                    } else if (chimera_vfs_claim_holder_deadline_passed(file, escape)) {
                         if (!expired_break) {
                             expired_break = escape;
                         }
@@ -1638,7 +1671,7 @@ chimera_vfs_claim_try_acquire(
                     ? CHIMERA_VFS_NFS_DELEG_RECALL_MS : 0;
                 floor    = chimera_vfs_claim_contended_floor(claim, conflict);
                 do_break = true;
-            } else if (chimera_vfs_claim_deadline_passed(conflict)) {
+            } else if (chimera_vfs_claim_holder_deadline_passed(file, conflict)) {
                 chimera_vfs_claim_revoke_locked(file, conflict,
                                                 &revoked_cb, &cb_private);
                 revoked_any = true;
@@ -1785,7 +1818,7 @@ chimera_vfs_claim_acquire_or_queue(
          * or reclaim it. Only an outstanding break can supply a future wake. */
         park = (current == CHIMERA_CLAIM_BREAKING && ticket->wait &&
                 holder->break_state == CHIMERA_CLAIM_BREAK_BREAKING &&
-                !chimera_vfs_claim_deadline_passed(holder)) ||
+                !chimera_vfs_claim_holder_deadline_passed(file, holder)) ||
             (current == CHIMERA_CLAIM_DENIED && ticket->wait_hard &&
              !chimera_vfs_claim_holder_reclaimable(holder, ticket->claim));
         if (park) {
@@ -1910,7 +1943,7 @@ chimera_vfs_claim_acquire(
     if (result == CHIMERA_CLAIM_GRANTED &&
         claim->klass == CHIMERA_CLAIM_CLASS_RANGE &&
         chimera_vfs_claim_backend_range_projects(state, file, thread, claim)) {
-        chimera_vfs_claim_backend_project_range(thread, state, ticket, false);
+        chimera_vfs_claim_backend_project_range_covered(thread, state, ticket);
         return;
     }
 
@@ -1948,7 +1981,7 @@ chimera_vfs_claim_project_held(
 
     if (claim->klass == CHIMERA_CLAIM_CLASS_RANGE &&
         chimera_vfs_claim_backend_range_projects(state, file, thread, claim)) {
-        chimera_vfs_claim_backend_project_range(thread, state, ticket, false);
+        chimera_vfs_claim_backend_project_range_covered(thread, state, ticket);
         return;
     }
 
@@ -2031,11 +2064,15 @@ chimera_vfs_claim_release_common(
     }
     token                = claim->backend_token;
     claim->backend_token = 0;
+    if (token && claim->recall_started) {
+        chimera_vfs_claim_metrics_recall_done(state, claim->recall_started);
+        claim->recall_started = 0;
+    }
     if (token) {
         /* Enqueued UNDER file->lock: any admit that sees these bytes free
          * happens-after this entry exists, so the inline-confirm drain
          * always finds it (release-then-relock ordering, all paths). */
-        queued = chimera_vfs_claim_backend_release_token_wait(state, file,
+        queued = chimera_vfs_claim_backend_release_claim_wait(state, file, claim,
                                                               token, wait);
     }
     evpl_mutex_unlock(&file->lock);
@@ -2115,7 +2152,7 @@ chimera_vfs_claim_release_keep(
     struct chimera_vfs_file_state *file,
     struct chimera_vfs_claim      *claim)
 {
-    if (claim->owner.session_id == 0 ||
+    if ((claim->owner.session_id == 0 && claim->record_session_id == 0) ||
         !(chimera_vfs_module_capabilities(thread, file->fh, file->fh_len) &
           CHIMERA_VFS_CAP_CLAIM_SESSION)) {
         chimera_vfs_claim_release(state, file, claim);
@@ -2126,6 +2163,8 @@ chimera_vfs_claim_release_keep(
     if (claim->file == file) {
         chimera_vfs_claim_unlink_locked(file, claim);
     }
+    /* Keeping means the backend holds the claim for the client to reclaim:
+     * intended for a cache record too, so the token is not released. */
     claim->backend_token = 0;
     evpl_mutex_unlock(&file->lock);
 
@@ -2141,9 +2180,10 @@ chimera_vfs_claim_shrink(
     uint8_t                        new_denied)
 {
     evpl_mutex_lock(&file->lock);
-    claim->used       = new_used;
-    claim->advertised = new_used;
-    claim->denied     = new_denied;
+    claim->used        = new_used;
+    claim->advertised  = new_used;
+    claim->denied      = new_denied;
+    claim->token_extra = 0; /* the new bits are the whole truth again */
     evpl_mutex_unlock(&file->lock);
 
     if (file->state) {
@@ -2152,6 +2192,32 @@ chimera_vfs_claim_shrink(
         chimera_vfs_claim_backend_reeval(file->state, file);
     }
 } /* chimera_vfs_claim_shrink */
+
+SYMBOL_EXPORT void
+chimera_vfs_claim_token_widen(
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim,
+    uint8_t                        bits)
+{
+    uint8_t before;
+    uint8_t after;
+
+    evpl_mutex_lock(&file->lock);
+    if (claim->file != file ||
+        claim->break_state == CHIMERA_CLAIM_BREAK_REVOKED) {
+        evpl_mutex_unlock(&file->lock);
+        return;
+    }
+    before              = claim->token_extra;
+    claim->token_extra |= bits & (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W) &
+        (uint8_t) ~claim->used;
+    after = claim->token_extra;
+    evpl_mutex_unlock(&file->lock);
+
+    if (after != before && file->state) {
+        chimera_vfs_claim_backend_reeval(file->state, file);
+    }
+} /* chimera_vfs_claim_token_widen */
 
 SYMBOL_EXPORT enum chimera_vfs_claim_result
 chimera_vfs_claim_test(
@@ -2616,6 +2682,22 @@ chimera_vfs_claim_grant_acquire(
     }
     if (conflict_out) {
         memset(conflict_out, 0, sizeof(*conflict_out));
+    }
+
+    /* A file whose backend confirms cache records, or that must not be cached
+     * at all, takes no lease or oplock from this path.  A grant without
+     * cache bits is unaffected. */
+    if (template_claim->used & (CHIMERA_CLAIM_CR | CHIMERA_CLAIM_CW | CHIMERA_CLAIM_H)) {
+        if (state->service_thread) {
+            if (chimera_vfs_claim_cache_mode(state->service_thread, file) !=
+                CHIMERA_VFS_CACHE_LOCAL) {
+                return CHIMERA_CLAIM_DENIED;
+            }
+        } else if (chimera_vfs_claim_backend_record_capable(state)) {
+            /* No service thread to resolve the file's module with, so fail
+            * closed: a grant nobody can confirm must not be handed out. */
+            return CHIMERA_CLAIM_DENIED;
+        }
     }
 
     grant = chimera_vfs_claim_grant_coalesce(file, &template_claim->owner,

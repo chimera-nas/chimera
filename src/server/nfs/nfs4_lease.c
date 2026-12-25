@@ -32,8 +32,11 @@ nfs_deleg_deadline_passed(uint64_t deadline)
  * unanswered past its deadline, the client's callback path is unusable: mark
  * it DOWN so a subsequent RENEW returns NFS4ERR_CB_PATH_DOWN (RFC 7530
  * §16.30.4).  Blocked acquirers separately revoke the lease lazily on retry. */
-static void
-nfs_deleg_recall_timeout_check(struct nfs_client *uc)
+void
+nfs_deleg_recall_timeout_check(
+    struct nfs_client        *uc,
+    struct chimera_vfs_state *vfs_state,
+    struct nfs_deleg_expired *out)
 {
     struct nfs_delegation *deleg;
     bool                   timed_out = false;
@@ -45,7 +48,25 @@ nfs_deleg_recall_timeout_check(struct nfs_client *uc)
             deleg->claim.break_state == CHIMERA_CLAIM_BREAK_BREAKING &&
             nfs_deleg_deadline_passed(deleg->claim.break_deadline)) {
             timed_out = true;
-            break;
+        }
+
+        /* A recall the backend asked for and the client left unanswered: the
+         * delegation is revoked by the second half.  A delegation on this list
+         * still has its lifetime reference (it is unlinked before that
+         * reference is dropped), so taking a reference here cannot fail; the
+         * try-get keeps the rule in one place. */
+        if (deleg->lease_held &&
+            chimera_vfs_claim_recall_expired(vfs_state, &deleg->claim) &&
+            nfs_delegation_try_get(deleg)) {
+            if (out->n == out->cap) {
+                size_t                  cap = out->cap ? out->cap * 2 : 4;
+                struct nfs_delegation **v   = realloc(out->v, cap * sizeof(*v));
+
+                chimera_nfs_abort_if(v == NULL, "Failed to allocate delegation list");
+                out->v   = v;
+                out->cap = cap;
+            }
+            out->v[out->n++] = deleg;
         }
     }
     evpl_mutex_unlock(&uc->lock);
@@ -55,6 +76,34 @@ nfs_deleg_recall_timeout_check(struct nfs_client *uc)
                               memory_order_release);
     }
 } /* nfs_deleg_recall_timeout_check */
+
+uint32_t
+nfs_deleg_recall_deadline_ms(const struct chimera_server_nfs_shared *shared)
+{
+    return shared->nfs_lease_time_s * 1000u;
+} /* nfs_deleg_recall_deadline_ms */
+
+void
+nfs_deleg_revoke_expired(
+    struct nfs_deleg_expired  *list,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread)
+{
+    for (size_t i = 0; i < list->n; i++) {
+        struct nfs_delegation *deleg = list->v[i];
+
+        if (vfs_thread) {
+            /* Re-tests under the file's lock: the client may have returned
+             * it, or the claim been released, since the collect. */
+            chimera_vfs_claim_revoke_if_expired(vfs_thread->vfs->vfs_state,
+                                                &deleg->claim);
+        }
+        nfs_state_table_release(table, deleg, NFS4_SLOT_TYPE_DELEG, vfs_thread);
+    }
+    free(list->v);
+    list->v = NULL;
+    list->n = list->cap = 0;
+} /* nfs_deleg_revoke_expired */
 
 /* What the sweep does to a client once the table lock is dropped. */
 enum nfs_lease_action {
@@ -103,6 +152,7 @@ nfs_lease_sweep_once(struct chimera_server_nfs_thread *thread)
     struct nfs4_client_table         *table  = &shared->nfs4_shared_clients;
     struct nfs4_client               *cur, *tmp;
     struct nfs_lease_victim          *victims         = NULL;
+    struct nfs_deleg_expired          expired         = { 0 };
     size_t                            victim_count    = 0;
     size_t                            victim_capacity = 0;
     struct nfs4_session              *reclaim;
@@ -231,7 +281,9 @@ nfs_lease_sweep_once(struct chimera_server_nfs_thread *thread)
         }
 
         /* Detect delegation recalls the client never answered. */
-        nfs_deleg_recall_timeout_check(uc);
+        nfs_deleg_recall_timeout_check(uc, thread->vfs_thread ?
+                                       thread->vfs_thread->vfs->vfs_state : NULL,
+                                       &expired);
     }
 
     /* A session RETIRING for more than two leases is held up by a request that
@@ -258,6 +310,11 @@ nfs_lease_sweep_once(struct chimera_server_nfs_thread *thread)
     if (shared->clientid_metrics_update) {
         shared->clientid_metrics_update(shared);
     }
+
+    /* Delegations whose recall the client never answered lose their claim,
+     * outside every lock. */
+    nfs_deleg_revoke_expired(&expired, &shared->nfs4_state_table,
+                             thread->vfs_thread);
 
     for (size_t i = 0; i < victim_count; i++) {
         struct nfs_client *uc = victims[i].uc;

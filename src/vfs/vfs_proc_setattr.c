@@ -299,6 +299,8 @@ chimera_vfs_setattr_complete(struct chimera_vfs_request *request)
     struct chimera_vfs_thread     *thread   = request->thread;
     chimera_vfs_setattr_callback_t callback = request->proto_callback;
 
+    chimera_vfs_io_cover_release(request);
+
     if (request->status == CHIMERA_VFS_OK) {
         chimera_vfs_attr_cache_insert(thread, thread->vfs->vfs_attr_cache,
                                       request->fh_hash,
@@ -387,6 +389,20 @@ chimera_vfs_setattr_pnfs_dispatch(struct chimera_vfs_request *request)
 } /* chimera_vfs_setattr_pnfs_dispatch */
 
 static void
+chimera_vfs_setattr_take_w(struct chimera_vfs_request *request)
+{
+    if (!chimera_vfs_backend_has_token(request->thread, request->fh,
+                                       request->fh_len)) {
+        chimera_vfs_setattr_pnfs_dispatch(request);
+        return;
+    }
+    chimera_vfs_io_cover_acquire(request, request->fh, request->fh_len,
+                                 request->fh_hash, CHIMERA_CLAIM_W, true,
+                                 CHIMERA_VFS_COVER_UNBOUNDED,
+                                 chimera_vfs_setattr_pnfs_dispatch);
+} /* chimera_vfs_setattr_take_w */
+
+static void
 chimera_vfs_setattr_dispatch(
     struct chimera_vfs_thread        *thread,
     const struct chimera_vfs_cred    *cred,
@@ -450,7 +466,7 @@ chimera_vfs_setattr_dispatch(
 
     chimera_vfs_io_recall(request, request->fh, request->fh_len,
                           request->fh_hash, flush_only,
-                          chimera_vfs_setattr_pnfs_dispatch);
+                          chimera_vfs_setattr_take_w);
 } /* chimera_vfs_setattr_dispatch */
 
 /*
