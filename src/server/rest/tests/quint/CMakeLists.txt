@@ -54,8 +54,8 @@ set_tests_properties(chimera/server/rest/ctl/smoke_probe PROPERTIES
     LABELS "quint;ctl_mbt;memfs"
     TIMEOUT 120)
 
-# The principal map routes: upsert, replace, delete, list, the limits and every
-# refusal.
+# The principal map and GSS revoke routes: upsert, replace, delete, list, the
+# limits and every refusal.
 add_executable(ctl_principal_map_probe ctl_principal_map_probe.c)
 target_include_directories(ctl_principal_map_probe PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${JANSSON_INCLUDE_DIRS})

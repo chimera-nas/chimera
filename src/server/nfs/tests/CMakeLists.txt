@@ -790,7 +790,7 @@ if(CHIMERA_GSSAPI)
         ${NFS_COMMON_INCLUDE_DIR})
     add_dependencies(test_principal_map chimera_nfs_common)
     target_link_libraries(test_principal_map chimera_server_config chimera_vfs
-        chimera_common evpl ${CHIMERA_GSS_LIB} ${CHIMERA_RCU_LIBS})
+        chimera_common evpl evpl_rpc2 ${CHIMERA_GSS_LIB} ${CHIMERA_RCU_LIBS})
     set(CHIMERA_TEST_TIER quick)
     add_test(NAME chimera/server/nfs/principal_map COMMAND test_principal_map)
 endif()

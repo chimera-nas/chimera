@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pwd.h>
@@ -588,3 +589,12 @@ chimera_nfs_gss_map_principal(
     chimera_vfs_cred_init_anonymous(cred, CHIMERA_VFS_ANON_UID,
                                     CHIMERA_VFS_ANON_GID);
 } /* chimera_nfs_gss_map_principal */
+
+SYMBOL_EXPORT int
+chimera_nfs_gss_revoke(const char *acceptor)
+{
+    if (!acceptor || !acceptor[0]) {
+        return -EINVAL;
+    }
+    return evpl_rpc2_gss_revoke_acceptor(acceptor);
+} /* chimera_nfs_gss_revoke */

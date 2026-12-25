@@ -338,6 +338,28 @@ POST /api/v1/principal_map/delete
 
 Body `{ "acceptor": "...", "principal": "..." }`. Returns `204`, or `404` when there is no such entry.
 
+## NFS Kerberos contexts
+
+### End the contexts of one acceptor
+
+```http
+POST /api/v1/gss/revoke
+```
+
+Ends every RPCSEC_GSS security context that was accepted under one server principal, the acceptor (see the export `acceptor`). A client's next call on such a context is answered with `RPCSEC_GSS_CTXPROBLEM`, and the client sets up a new context with its ticket. That works only while the keytab holds a key for the ticket, so calling this after removing keys from the keytab ends the access those keys granted. Connections, open files and locks are kept, and contexts of other acceptors are not touched.
+
+| Field      | Type   | Required | Description |
+|------------|--------|----------|-------------|
+| `acceptor` | string | yes      | Server principal whose contexts end, realm included. Must not be empty. |
+
+Returns `200` with `{ "revoked": n }`, the number of contexts ended, or `400` when `acceptor` is missing or empty.
+
+```bash
+curl -X POST http://localhost:8080/api/v1/gss/revoke \
+  -H "Content-Type: application/json" \
+  -d '{"acceptor": "nfs/server.example.com@EXAMPLE.COM"}'
+```
+
 ## SMB Shares
 
 SMB shares map a share name to a VFS path served over SMB2/SMB3.

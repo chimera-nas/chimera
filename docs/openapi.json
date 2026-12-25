@@ -699,6 +699,51 @@
         }
       }
     },
+    "/gss/revoke": {
+      "post": {
+        "summary": "End the security contexts of one acceptor",
+        "description": "Ends every RPCSEC_GSS security context accepted under the given server principal. A client's next call on such a context gets RPCSEC_GSS_CTXPROBLEM and sets up a new context, which succeeds only if the keytab still holds a key for its ticket. Connections, open files and locks are kept; contexts of other acceptors are not touched. Typically called after keys were removed from the keytab.",
+        "operationId": "revokeGssAcceptor",
+        "tags": [
+          "NFS Kerberos"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GssRevokeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Contexts ended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GssRevokeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request (malformed JSON, or acceptor missing or empty)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized - missing or invalid Bearer token"
+          }
+        }
+      }
+    },
     "/shares": {
       "get": {
         "summary": "List SMB shares",
@@ -1503,6 +1548,29 @@
           "principal": {
             "type": "string",
             "description": "Full Kerberos principal, realm included"
+          }
+        }
+      },
+      "GssRevokeRequest": {
+        "type": "object",
+        "required": [
+          "acceptor"
+        ],
+        "properties": {
+          "acceptor": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Server principal whose security contexts end, as the export acceptor names it"
+          }
+        }
+      },
+      "GssRevokeResponse": {
+        "type": "object",
+        "properties": {
+          "revoked": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of security contexts ended"
           }
         }
       },

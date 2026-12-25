@@ -64,6 +64,12 @@ void chimera_rest_handle_principal_map_upsert(
     struct chimera_rest_thread *,
     const char *,
     int);
+void chimera_rest_handle_gss_revoke(
+    struct evpl                *evpl,
+    struct evpl_http_request   *request,
+    struct chimera_rest_thread *thread,
+    const char                 *body,
+    int                         body_len);
 void chimera_rest_handle_principal_map_delete(
     struct evpl *,
     struct evpl_http_request *,
@@ -199,6 +205,7 @@ enum chimera_rest_post_handler {
     REST_POST_EXPORTS_CREATE,
     REST_POST_PRINCIPAL_MAP_UPSERT,
     REST_POST_PRINCIPAL_MAP_DELETE,
+    REST_POST_GSS_REVOKE,
     REST_POST_SHARES_CREATE,
     REST_POST_BUCKETS_CREATE,
     REST_POST_MOUNTS_CREATE,
@@ -304,6 +311,10 @@ chimera_rest_notify(
         case REST_POST_PRINCIPAL_MAP_DELETE:
             chimera_rest_handle_principal_map_delete(evpl, request, thread,
                                                      body, body_len);
+            break;
+        case REST_POST_GSS_REVOKE:
+            chimera_rest_handle_gss_revoke(evpl, request, thread,
+                                           body, body_len);
             break;
         case REST_POST_SHARES_CREATE:
             chimera_rest_handle_shares_create(evpl, request, thread,
@@ -743,6 +754,19 @@ chimera_rest_dispatch(
             struct chimera_rest_post_ctx *ctx;
             ctx          = calloc(1, sizeof(*ctx));
             ctx->handler = REST_POST_PRINCIPAL_MAP_DELETE;
+            *notify_data = ctx;
+        } else {
+            chimera_rest_reply_method_not_allowed(notify_data);
+        }
+        return;
+    }
+
+    /* End the security contexts of one acceptor: /api/v1/gss/revoke */
+    if (url_len == 18 && strncmp(url, "/api/v1/gss/revoke", 18) == 0) {
+        if (req_type == EVPL_HTTP_REQUEST_TYPE_POST) {
+            struct chimera_rest_post_ctx *ctx;
+            ctx          = calloc(1, sizeof(*ctx));
+            ctx->handler = REST_POST_GSS_REVOKE;
             *notify_data = ctx;
         } else {
             chimera_rest_reply_method_not_allowed(notify_data);

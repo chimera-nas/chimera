@@ -464,3 +464,12 @@ SYMBOL_EXPORT int chimera_nfs_principal_map_get_only(
 /* Drop every entry (tests). */
 SYMBOL_EXPORT void chimera_nfs_principal_map_clear(
     void);
+
+/* End every RPCSEC_GSS context accepted under `acceptor`.  Call it after that
+ * principal's keys are gone from the keytab: clients holding such a context
+ * get RPCSEC_GSS_CTXPROBLEM and must set up a new one, which needs a key that
+ * is still there.  Connections and NFSv4 client state stay.  Returns the
+ * number of contexts ended, always 0 in a build without Kerberos, or -EINVAL
+ * for an empty name. */
+SYMBOL_EXPORT int chimera_nfs_gss_revoke(
+    const char *acceptor);
