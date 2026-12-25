@@ -67,6 +67,7 @@ unprivileged_checks(int have_private)
     DIR           *dirp;
     struct dirent *de;
     int            count;
+    int            settle;
 
     int            rfd = open("retain", O_CREAT | O_RDWR, 0644);
 
@@ -134,6 +135,22 @@ unprivileged_checks(int have_private)
           close(open("nosearch/f", O_CREAT | O_WRONLY, 0644)) == 0,
           "read without search: create");
     CHECK(chmod("nosearch", 0644) == 0, "read without search: chmod 0644");
+    /* The kernel still holds the dentry the create above gave it, and the
+     * chmod does not touch it: the directory watch invalidates names for
+     * adds, removes and renames only, so a stat can be served from that
+     * entry, never reaching the search check, until the invalidation the
+     * create queued lands or the entry times out.  How soon that is depends
+     * on how busy the host is.  Let a real lookup refuse the entry first, so
+     * that the stat after the readdir below can only be served from what
+     * READDIRPLUS itself handed the kernel. */
+    for (settle = 0; settle < 400; settle++) {
+        if (stat("nosearch/f", &st) < 0) {
+            break;
+        }
+        usleep(10000);
+    }
+    CHECK(settle < 400 && errno == EACCES,
+          "read without search: the entry cached by the create is refused");
     dirp = opendir("nosearch");
     CHECK(dirp != NULL, "read without search: opendir");
     if (dirp) {
