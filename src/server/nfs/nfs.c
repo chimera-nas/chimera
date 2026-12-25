@@ -543,6 +543,14 @@ nfs_server_init(
     chimera_nfs_debug("NSM/statd port: %d", nfs_nsm_port);
     chimera_nfs_debug("External Portmap: %s", external_portmap ? "enabled" : "disabled");
 
+    /* external_portmap registers the default listeners' ports with the host's
+     * rpcbind; without those listeners it would advertise ports nothing
+     * listens on. */
+    chimera_nfs_abort_if(external_portmap &&
+                         !chimera_server_config_get_nfs_default_listeners(config),
+                         "external_portmap needs the default listeners "
+                         "(server.protocols.nfs.default_listeners is off)");
+
     clock_gettime(CLOCK_REALTIME, &now);
 
     shared = calloc(1, sizeof(*shared));
@@ -1147,41 +1155,15 @@ nfs_callback_tcp_flavor(void)
     return NfsCallbackTcpFlavor;
 } /* nfs_callback_tcp_flavor */
 
-void
-nfs_server_start(void *arg)
+/* Open the listeners an NFS server opens by default: NFS, RDMA or TCP-RDMA
+ * when configured, MOUNT, NLM, NSM and the built-in portmapper, or register
+ * with the host's rpcbind instead of the last. */
+static void
+nfs_server_open_default_listeners(struct chimera_server_nfs_shared *shared)
 {
-    struct chimera_server_nfs_shared *shared = arg;
-    enum evpl_protocol_id             rdma_protocol;
-    enum evpl_protocol_id             stream_protocol;
-    int                               rc;
-
-    /* Reload the persisted client records and open the grace window before a
-     * single connection can be accepted: the first EXCHANGE_ID after a restart
-     * must find the load finished, not race it. */
-    nfs_recovery_cold_start(&shared->nfs4_recovery);
-
-    /* The boot epoch is final now: fold it into every setclientid_confirm
-     * verifier (client IDs come from the allocator), still before any client
-     * can register. */
-    nfs4_client_table_set_boot(&shared->nfs4_shared_clients,
-                               shared->nfs4_recovery.current_boot_id);
-
-    /* The client ID allocator, likewise before any listener. */
-    if (shared->nfs4_offered) {
-        struct clientid_allocator_config acfg;
-
-        acfg.json                 = shared->clientid_config;
-        acfg.epoch_source         = shared->clientid_epoch_source;
-        acfg.epoch_source_private = shared->clientid_epoch_source_private;
-        rc                        = clientid_allocator_create(&acfg, &shared->clientid_alloc);
-        chimera_nfs_abort_if(rc, "failed to create the NFSv4 client ID allocator: %d", rc);
-    }
-
-    /* Likewise no handle may be minted or verified before the fleet FH keyring
-     * is loaded (or the fleet's first key minted). */
-    if (shared->fh_sign) {
-        nfs_fh_keyring_load(&shared->nfs_fh_keyring, shared->vfs, shared->fh_key);
-    }
+    enum evpl_protocol_id rdma_protocol;
+    enum evpl_protocol_id stream_protocol;
+    int                   rc;
 
     /* One transport for every service this server offers.  The auxiliary ones
      * used to name EVPL_STREAM_SOCKET_TCP outright, which meant they ignored
@@ -1237,6 +1219,52 @@ nfs_server_start(void *arg)
         }
     }
 
+} /* nfs_server_open_default_listeners */
+
+void
+nfs_server_start(void *arg)
+{
+    struct chimera_server_nfs_shared *shared = arg;
+    int                               rc;
+
+    /* Reload the persisted client records and open the grace window before a
+     * single connection can be accepted: the first EXCHANGE_ID after a restart
+     * must find the load finished, not race it. */
+    nfs_recovery_cold_start(&shared->nfs4_recovery);
+
+    /* The boot epoch is final now: fold it into every setclientid_confirm
+     * verifier (client IDs come from the allocator), still before any client
+     * can register. */
+    nfs4_client_table_set_boot(&shared->nfs4_shared_clients,
+                               shared->nfs4_recovery.current_boot_id);
+
+    /* The client ID allocator, likewise before any listener. */
+    if (shared->nfs4_offered) {
+        struct clientid_allocator_config acfg;
+
+        acfg.json                 = shared->clientid_config;
+        acfg.epoch_source         = shared->clientid_epoch_source;
+        acfg.epoch_source_private = shared->clientid_epoch_source_private;
+        rc                        = clientid_allocator_create(&acfg, &shared->clientid_alloc);
+        chimera_nfs_abort_if(rc, "failed to create the NFSv4 client ID allocator: %d", rc);
+    }
+
+    /* Likewise no handle may be minted or verified before the fleet FH keyring
+     * is loaded (or the fleet's first key minted). */
+    if (shared->fh_sign) {
+        nfs_fh_keyring_load(&shared->nfs_fh_keyring, shared->vfs, shared->fh_key);
+    }
+
+    /* Opening the default listeners is the last step of the start, so with
+     * them off the server is started all the same and listens nowhere until
+     * a listener is added while it runs. */
+    if (!chimera_server_config_get_nfs_default_listeners(shared->config)) {
+        chimera_nfs_info("NFS default listeners are off: no NFS, MOUNT, NLM, "
+                         "NSM or portmap listener is opened at start");
+        return;
+    }
+
+    nfs_server_open_default_listeners(shared);
 } /* nfs_server_start */
 
 void

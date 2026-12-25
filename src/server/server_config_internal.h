@@ -91,6 +91,7 @@ struct chimera_server_config {
     uint32_t                              nfs_owner_major_len;
     uint8_t                               nfs_owner_major[CHIMERA_NFS_IDENTITY_MAX];
     int                                   external_portmap;
+    int                                   nfs_default_listeners;
     char                                  portmap_hostname[256];
     int                                   soft_fail_bad_req;
     uint64_t                              max_open_files;

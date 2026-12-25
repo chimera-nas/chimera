@@ -80,6 +80,7 @@ chimera_server_config_init(void)
     config->async_delegation_threads = 8;
     config->nfs_rdma                 = 0;
     config->external_portmap         = 0;
+    config->nfs_default_listeners    = 1;
     config->portmap_hostname[0]      = '\0';
     config->soft_fail_bad_req        = 0;
     config->rest_debug_fsops         = 0;
@@ -717,6 +718,20 @@ chimera_server_config_set_external_portmap(
 {
     config->external_portmap = enable;
 } /* chimera_server_config_set_external_portmap */
+
+SYMBOL_EXPORT void
+chimera_server_config_set_nfs_default_listeners(
+    struct chimera_server_config *config,
+    int                           on)
+{
+    config->nfs_default_listeners = on ? 1 : 0;
+} /* chimera_server_config_set_nfs_default_listeners */
+
+SYMBOL_EXPORT int
+chimera_server_config_get_nfs_default_listeners(const struct chimera_server_config *config)
+{
+    return config->nfs_default_listeners;
+} /* chimera_server_config_get_nfs_default_listeners */
 
 SYMBOL_EXPORT void
 chimera_server_config_set_portmap_hostname(
