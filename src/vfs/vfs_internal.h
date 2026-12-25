@@ -38,6 +38,20 @@
  * var (units: milliseconds; clamped to [10, 60000]). */
 #define CHIMERA_CLOSE_SWEEP_INTERVAL_US_DEFAULT 1000000UL
 
+/* Default number of close requests the close thread keeps outstanding to one
+ * module while it closes idle open handles (see max_inflight_closes in
+ * vfs_module.h).  Large enough that modules whose closes complete quickly or
+ * inline never notice it.  Overridable for the modules that do not set their
+ * own value with the CHIMERA_CLOSE_SWEEP_MAX_INFLIGHT environment variable
+ * (a number from 1 to 1000000; any other value is logged and ignored). */
+#define CHIMERA_VFS_CLOSE_WINDOW_DEFAULT        1000U
+
+/* The close window that applies to a module: its max_inflight_closes when set,
+ * else the default above (or its environment override). */
+SYMBOL_EXPORT uint32_t
+chimera_vfs_close_window(
+    const struct chimera_vfs_module *module);
+
 #ifndef container_of
 #define container_of(ptr, type, member) ({            \
         typeof(((type *) 0)->member) * __mptr = (ptr); \

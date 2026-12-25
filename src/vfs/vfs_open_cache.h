@@ -44,6 +44,10 @@ struct vfs_open_cache {
     struct prometheus_counter_series *open_cache_acquire;
     struct prometheus_counter_series *open_cache_insert;
     struct chimera_vfs_unlinked_ctl   unlinked;
+    /* First shard the next defer_close pass looks at: where the last pass left
+     * handles behind, so that the shards after it are not starved by the ones
+     * before it.  Only the close thread touches it. */
+    unsigned int                      defer_resume;
 };
 
 #define CHIMERA_VFS_OPEN_CACHE_NO_BACKEND_OPEN (UINT64_MAX - 1)
@@ -812,9 +816,12 @@ chimera_vfs_open_cache_close_callback(
     struct chimera_vfs_open_handle *handle  = private_data;
     struct chimera_vfs_request     *request = handle->request;
 
-    chimera_vfs_abort_if(error_code, "open cache failed to close existing handle");
+    /* The close was of the handle evicted to make room, not of the one being
+     * opened, so its failure is not a reason to fail this open, let alone to
+     * stop the server.  chimera_vfs_close_complete has already reported it. */
+    (void) error_code;
 
-    request->status = error_code;
+    request->status = CHIMERA_VFS_OK;
 
     handle->callback(request, handle);
 } /* chimera_vfs_open_cache_close_callback */
@@ -1158,32 +1165,96 @@ chimera_vfs_open_cache_insert(
 
 /* --- Deferred close (close thread) --- */
 
+/*
+ * What admit tells defer_close to do with the handle it was offered.
+ */
+#define CHIMERA_VFS_CLOSE_ADMIT_SKIP 0   /* leave it in the cache, go on to the next */
+#define CHIMERA_VFS_CLOSE_ADMIT_TAKE 1   /* take it: the caller issues its close */
+#define CHIMERA_VFS_CLOSE_ADMIT_STOP -1  /* leave it and end the pass here */
+
+/*
+ * Decides whether the close thread may issue the close of a handle of this
+ * module now.  Called under the shard lock, once per handle that would need a
+ * backend close, in the order they went idle.  TAKE means the caller has
+ * counted the close as outstanding and will issue it.  SKIP and STOP leave the
+ * handle in the cache, where it stays until a later pass and where an open can
+ * still find it.
+ */
+typedef int (*chimera_vfs_close_admit_fn)(
+    void                      *ctx,
+    struct chimera_vfs_module *module);
+
+/*
+ * Take the handles that have been idle for min_age out of the cache and return
+ * them as a list for the caller to close.  With admit set, a handle it does not
+ * take is left in the cache and the pass goes on to the handles behind it, so a
+ * module that has no room does not hold up the others; the caller is never
+ * given more closes than a module can take.  When admit answers STOP the pass
+ * ends, and the next one starts at the shard it ended in.  Handles of unlinked
+ * files go to the unlinked-file inbox and are not offered to admit.  *r_count is
+ * the number of handles still in the cache, which includes the ones left
+ * behind.
+ */
 static inline struct chimera_vfs_open_handle *
 chimera_vfs_open_cache_defer_close(
-    struct vfs_open_cache *cache,
-    uint64_t               now_ticks,
-    uint64_t               min_age,
-    uint64_t              *r_count,
-    uint64_t              *r_issued)
+    struct vfs_open_cache     *cache,
+    uint64_t                   now_ticks,
+    uint64_t                   min_age,
+    chimera_vfs_close_admit_fn admit,
+    void                      *admit_ctx,
+    uint64_t                  *r_count,
+    uint64_t                  *r_issued)
 {
     struct vfs_open_cache_shard    *shard;
-    struct chimera_vfs_open_handle *handle, *closed = NULL;
+    struct chimera_vfs_open_handle *handle, *next, *closed = NULL;
     uint64_t                        elapsed, count = 0;
+    int                             verdict;
+    unsigned int                    start      = cache->defer_resume;
+    unsigned int                    stopped_at = 0;
+    unsigned int                    left_at    = 0;
+    int                             stopped    = 0;
+    int                             left       = 0;
 
-    for (unsigned int i = 0; i < cache->num_shards; i++) {
+    for (unsigned int n = 0; n < cache->num_shards; n++) {
+        unsigned int i = (start + n) & cache->shard_mask;
+
         shard = &cache->shards[i];
 
         evpl_mutex_lock(&shard->lock);
 
-        while (shard->pending_close) {
+        for (handle = shard->pending_close; handle; handle = next) {
 
-            handle = shard->pending_close;
+            /* Taking a handle moves it to another list, which reuses next. */
+            next = handle->next;
 
             elapsed = now_ticks > handle->timestamp ?
                 chimera_vfs_ticks_to_ns(now_ticks - handle->timestamp) : 0;
 
+            /* The list is in the order the handles went idle, so none of the
+             * ones behind this is old enough either. */
             if (elapsed < min_age) {
                 break;
+            }
+
+            if (admit &&
+                likely(!(handle->flags & CHIMERA_VFS_OPEN_HANDLE_UNLINKED)) &&
+                chimera_vfs_open_handle_needs_backend_close(handle)) {
+                verdict = admit(admit_ctx, handle->vfs_module);
+
+                if (verdict != CHIMERA_VFS_CLOSE_ADMIT_TAKE) {
+                    if (!left) {
+                        left    = 1;
+                        left_at = i;
+                    }
+
+                    if (verdict == CHIMERA_VFS_CLOSE_ADMIT_STOP) {
+                        stopped    = 1;
+                        stopped_at = i;
+                        break;
+                    }
+
+                    continue;
+                }
             }
 
             DL_DELETE(shard->pending_close, handle);
@@ -1212,7 +1283,20 @@ chimera_vfs_open_cache_defer_close(
         count += shard->open_handles;
 
         evpl_mutex_unlock(&shard->lock);
+
+        if (stopped) {
+            break;
+        }
     }
+
+    /* A pass that stopped leaves handles in the shards it did not reach, so
+     * count is only the part of the cache it saw; it is not zero, because the
+     * shard that stopped it still holds the handle it stopped at.  The next
+     * pass starts where this one left handles behind -- where it stopped, or
+     * else at the first shard that held a handle it skipped -- so the shards
+     * after that are not always served last.  Nothing left behind: start over. */
+    cache->defer_resume = stopped ? stopped_at : (left ? left_at : 0);
+
     *r_count = count;
     return closed;
 } /* vfs_open_cache_defer_close */
@@ -1364,6 +1448,9 @@ chimera_vfs_open_cache_expedite_close(
     }
 
     if (found && cache->unlinked.doorbell) {
+        /* The handle is in this shard, which a pass woken for a module that is
+         * full might not reach: ask for a pass that looks at every shard. */
+        chimera_atomic_store_n(&cache->unlinked.full_pass, 1, CHIMERA_MEMORY_SEQ_CST);
         evpl_ring_doorbell(cache->unlinked.doorbell);
     }
 
