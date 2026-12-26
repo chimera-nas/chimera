@@ -70,7 +70,7 @@ env:
 jobs:
   ci-complete:
     name: CI complete
-    needs: [analyze-dev, quint-coverage, analyze-macos, windows]
+    needs: [submodule-pins, analyze-dev, quint-coverage, analyze-macos, windows]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
@@ -87,6 +87,29 @@ jobs:
               exit 1
             fi
           done
+
+  # A submodule pin is one hash on one line, so two branches that advance it
+  # conflict, and resolving that in favour of the older hash drops the newer
+  # pin's fixes without showing up as anything but a one-line change.  Fail a
+  # change that moves a pin backwards; see scripts/check_submodule_pins.sh for
+  # how an intended rollback says so.
+  submodule-pins:
+    name: Submodule pins move forward
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Check every changed submodule pin
+        run: >
+          scripts/check_submodule_pins.sh
+          "${{ github.event.pull_request.base.sha }}"
+          "${{ github.event.pull_request.head.sha }}"
 
   docker-build-complete:
     name: Docker build complete
