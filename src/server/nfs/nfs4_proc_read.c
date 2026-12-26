@@ -163,8 +163,9 @@ chimera_nfs4_read(
 
     /* RFC 7530 §9.6.2: READ is refused with NFS4ERR_GRACE while the
      * server-reboot grace window is open, because a byte-range lock that
-     * would conflict with it may not have been reclaimed yet. */
-    status = nfs_recovery_io_check(&thread->shared->nfs4_recovery);
+     * would conflict with it may not have been reclaimed yet.  A session
+     * backend's locks are advisory, so there READ is served. */
+    status = chimera_nfs4_grace_check(req, NULL, NFS_RECOVERY_OP_IO, false);
     if (status != NFS4_OK) {
         res->status = status;
         chimera_nfs4_compound_complete(req, status);

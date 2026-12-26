@@ -287,6 +287,26 @@ chimera_nfs4_lock_complete_run(
         return;
     }
 
+    /* Asked while the lock state, and so its handle, is still held.  During
+     * grace the holder of a non-reclaim LOCK's range may be one nobody
+     * reclaims, gone once grace ends: that LOCK is told to ask again, not
+     * that it lost.  The reclaim's client is the lock-owner's: NFSv4.0 has
+     * no session, and on 4.1 it is the session's client (checked at
+     * dispatch). */
+    if (args->reclaim) {
+        res->status = chimera_nfs4_reclaim_denied_status(
+            &req->thread->shared->nfs4_recovery,
+            lock_state->lock_owner->client,
+            lock_state->handle->vfs_module->reclaim_retry_window_s,
+            result, conflict);
+    } else {
+        res->status = chimera_nfs4_claim_denied_status(conflict);
+        if (res->status == NFS4ERR_DENIED &&
+            chimera_nfs4_conflict_is_grace(req, lock_state->handle->vfs_module)) {
+            res->status = NFS4ERR_GRACE;
+        }
+    }
+
     /* DENIED, DELAY (retry) or wait=false BREAKING: discard the half-built
      * range claim. */
     chimera_vfs_state_put(vfs_state, rl->file_state);
@@ -306,9 +326,7 @@ chimera_nfs4_lock_complete_run(
                                 table, req->thread->vfs_thread);
     req->nfs_state_ref = NULL;
 
-    res->status = chimera_nfs4_claim_denied_status(conflict);
-
-    /* DELAY carries no holder: nobody holds the range. */
+    /* DELAY, GRACE and RECLAIM_CONFLICT carry no holder. */
     if (res->status == NFS4ERR_DENIED) {
         res->denied.offset = conflict ? conflict->offset : 0;
         /* conflict->length already uses UINT64_MAX for a to-EOF holder. */
@@ -416,11 +434,14 @@ chimera_nfs4_lock(
      * pre-restart record is NFS4ERR_RECLAIM_BAD.  Without this the byte-range
      * half of recovery was unsound: stale reclaims were granted as fresh locks
      * and ordinary locks taken during grace could conflict with a lock another
-     * client had not reclaimed yet. */
+     * client had not reclaimed yet.  A session backend arbitrates byte ranges
+     * across nodes, so there a non-reclaim LOCK goes on to the backend and
+     * only a conflict is NFS4ERR_GRACE (chimera_nfs4_lock_complete_run). */
     {
-        nfsstat4 g_status = nfs_recovery_open_check(
-            &thread->shared->nfs4_recovery,
+        nfsstat4 g_status = chimera_nfs4_grace_check(
+            req,
             req->session ? req->session->client_unified : NULL,
+            NFS_RECOVERY_OP_LOCK,
             args->reclaim != 0);
 
         if (g_status != NFS4_OK) {

@@ -77,7 +77,7 @@ test_key_encoding(void)
     uint8_t        skey[CHIMERA_KV_SESSION_KEY_LEN];
     uint8_t        ekey[CHIMERA_KV_PREFIX_LEN];
     uint8_t        ckey[CHIMERA_KV_NFS_KEY_MAX];
-    uint8_t        pfx[CHIMERA_KV_PREFIX_LEN];
+    uint8_t        pfx[CHIMERA_KV_NFS_KEY_MAX];
     uint32_t       klen;
 
     memset(sid, 0xAB, sizeof(sid));
@@ -123,6 +123,20 @@ test_key_encoding(void)
     CHECK(klen == CHIMERA_KV_HDR_LEN + 5);
     CHECK(ckey[2] == CHIMERA_KV_TYPE_NFS4_CLIENT);
     CHECK(memcmp(ckey + CHIMERA_KV_HDR_LEN, "owner", 5) == 0);
+
+    /* The per-client-and-node key: owner length, owner, then node.  The owner
+     * prefix is its head, so a prefix scan finds every node's record of one
+     * client, and the length keeps "owner" from matching "owner2". */
+    klen = nfs_kv_client_node_key(ckey, "owner", 5, node);
+    CHECK(klen == CHIMERA_KV_HDR_LEN + 2 + 5 + CHIMERA_KV_NODE_LEN);
+    CHECK(ckey[2] == CHIMERA_KV_TYPE_NFS4_CLIENT_NODE);
+    CHECK(ckey[3] == 0 && ckey[4] == 5);
+    CHECK(memcmp(ckey + CHIMERA_KV_HDR_LEN + 2, "owner", 5) == 0);
+    CHECK(ckey[klen - 2] == (uint8_t) (node >> 8) && ckey[klen - 1] == (uint8_t) node);
+    nfs_kv_client_owner_prefix(pfx, "owner", 5);
+    CHECK(memcmp(pfx, ckey, CHIMERA_KV_HDR_LEN + 2 + 5) == 0);
+    nfs_kv_client_owner_prefix(pfx, "owner2", 6);
+    CHECK(memcmp(pfx, ckey, CHIMERA_KV_HDR_LEN + 2) != 0);
 
     /* Type bytes are ordered recovery < epoch < session < reply. */
     CHECK(CHIMERA_KV_TYPE_NFS4_RECOVERY < CHIMERA_KV_TYPE_NFS4_EPOCH);
@@ -1750,7 +1764,7 @@ test_grace_survives_sweep_during_load(void)
 
     /* The guard is scoped to the zero-count exit: the deadline still ends the
      * window while the load is in flight.  (That bounds rec->in_grace only;
-     * nfs_recovery_open_check answers NFS4ERR_GRACE until the load is READY
+     * nfs_recovery_op_check answers NFS4ERR_GRACE until the load is READY
      * regardless, so a load that never settles is an outage either way.) */
     CHECK(nfs_recovery_load(&rec,NULL,1,90,180,true) == 0);
     atomic_store(&rec.load_state,NFS_REC_LOAD_RUNNING);
@@ -1803,7 +1817,7 @@ recovery_client(
  * client whose record has already streamed in can send its global
  * RECLAIM_COMPLETE while another client's record is still in flight.
  *
- * Asserted through nfs_recovery_open_check, i.e. as the second client's
+ * Asserted through nfs_recovery_op_check, i.e. as the second client's
  * CLAIM_PREVIOUS sees it, not through the in_grace flag alone; the populated
  * to_reclaim set also covers the positive sweep case (records loaded, READY,
  * one reclaim outstanding: the tick must not close) and the last-reclaim
@@ -1831,14 +1845,14 @@ test_grace_survives_reclaim_complete_during_load(void)
     evpl_mutex_unlock(&rec.lock);
 
     /* A reclaim that races its own record load is admitted, not refused. */
-    CHECK(nfs_recovery_open_check(&rec,&b,true) == NFS4_OK);
+    CHECK(nfs_recovery_op_check(&rec,&b,NFS_RECOVERY_OP_OPEN,true,false) == NFS4_OK);
 
     /* A's record streams in; A re-establishes and, holding nothing worth
      * reclaiming, sends its global RECLAIM_COMPLETE at once.  B's record is
      * still in flight. */
     recovery_add_record(&rec,"co_owner_a");
     CHECK(rec.pending_reclaim == 1);
-    nfs_recovery_reclaim_complete(&rec,&a);
+    nfs_recovery_reclaim_complete(&rec,NULL,&a);
     CHECK(rec.pending_reclaim == 0);
     CHECK(rec.in_grace);                 /* the window must survive that... */
     nfs_recovery_sweep_once(&rec,NULL);
@@ -1852,20 +1866,20 @@ test_grace_survives_reclaim_complete_during_load(void)
     CHECK(rec.in_grace);
 
     /* What each client's OPEN sees while B is outstanding. */
-    CHECK(nfs_recovery_open_check(&rec,&b,true) == NFS4_OK);
-    CHECK(nfs_recovery_open_check(&rec,&b,false) == NFS4ERR_GRACE);
-    CHECK(nfs_recovery_open_check(&rec,&a,true) == NFS4ERR_NO_GRACE);
-    CHECK(nfs_recovery_open_check(&rec,&stranger,true) == NFS4ERR_RECLAIM_BAD);
-    CHECK(nfs_recovery_io_check(&rec) == NFS4ERR_GRACE);
+    CHECK(nfs_recovery_op_check(&rec,&b,NFS_RECOVERY_OP_OPEN,true,false) == NFS4_OK);
+    CHECK(nfs_recovery_op_check(&rec,&b,NFS_RECOVERY_OP_OPEN,false,false) == NFS4ERR_GRACE);
+    CHECK(nfs_recovery_op_check(&rec,&a,NFS_RECOVERY_OP_OPEN,true,false) == NFS4ERR_NO_GRACE);
+    CHECK(nfs_recovery_op_check(&rec,&stranger,NFS_RECOVERY_OP_OPEN,true,false) == NFS4ERR_RECLAIM_BAD);
+    CHECK(nfs_recovery_op_check(&rec,NULL,NFS_RECOVERY_OP_IO,false,false) == NFS4ERR_GRACE);
 
     /* B finishes: the last outstanding reclaim closes the window at once. */
-    nfs_recovery_reclaim_complete(&rec,&b);
+    nfs_recovery_reclaim_complete(&rec,NULL,&b);
     CHECK(rec.pending_reclaim == 0);
     CHECK(!rec.in_grace);
     CHECK(rec.unreclaimed_purged == 0);   /* everyone reclaimed: nothing to purge */
-    CHECK(nfs_recovery_open_check(&rec,&b,false) == NFS4_OK);
-    CHECK(nfs_recovery_open_check(&rec,&b,true) == NFS4ERR_NO_GRACE);
-    CHECK(nfs_recovery_io_check(&rec) == NFS4_OK);
+    CHECK(nfs_recovery_op_check(&rec,&b,NFS_RECOVERY_OP_OPEN,false,false) == NFS4_OK);
+    CHECK(nfs_recovery_op_check(&rec,&b,NFS_RECOVERY_OP_OPEN,true,false) == NFS4ERR_NO_GRACE);
+    CHECK(nfs_recovery_op_check(&rec,NULL,NFS_RECOVERY_OP_IO,false,false) == NFS4_OK);
 
     nfs_recovery_free(&rec);
     printf("ok: grace_survives_reclaim_complete_during_load\n");
@@ -1894,9 +1908,9 @@ test_cold_start_without_store_is_ready(void)
     CHECK(!nfs_recovery_loading(&rec));
     CHECK(!rec.in_grace);
     CHECK(nfs_recovery_prev_alive_s(&rec) == 0);   /* no epoch read: unknown */
-    CHECK(nfs_recovery_open_check(&rec,&c,false) == NFS4_OK);
-    CHECK(nfs_recovery_open_check(&rec,&c,true) == NFS4ERR_NO_GRACE);
-    CHECK(nfs_recovery_io_check(&rec) == NFS4_OK);
+    CHECK(nfs_recovery_op_check(&rec,&c,NFS_RECOVERY_OP_OPEN,false,false) == NFS4_OK);
+    CHECK(nfs_recovery_op_check(&rec,&c,NFS_RECOVERY_OP_OPEN,true,false) == NFS4ERR_NO_GRACE);
+    CHECK(nfs_recovery_op_check(&rec,NULL,NFS_RECOVERY_OP_IO,false,false) == NFS4_OK);
 
     nfs_recovery_cold_start(&rec);              /* run-once */
     CHECK(!nfs_recovery_loading(&rec));
@@ -2074,7 +2088,7 @@ test_grace_deadline_purges_unreclaimed_records(void)
     CHECK(rec.in_grace);
     CHECK(rec.pending_reclaim == 3);
 
-    nfs_recovery_reclaim_complete(&rec,&a);    /* a: reclaimed */
+    nfs_recovery_reclaim_complete(&rec,NULL,&a);      /* a: reclaimed */
     nfs_recovery_note_returned(&rec,&b);       /* b: back, RECLAIM_COMPLETE pending */
     /* c never returns. */
     CHECK(rec.in_grace);
@@ -2090,9 +2104,9 @@ test_grace_deadline_purges_unreclaimed_records(void)
     CHECK(rec.unreclaimed_purged == 1);        /* only c */
     CHECK(HASH_COUNT(rec.to_reclaim) == 0);
     CHECK(rec.pending_reclaim == 0);
-    CHECK(nfs_recovery_open_check(&rec,&c,true) == NFS4ERR_NO_GRACE);
-    CHECK(nfs_recovery_open_check(&rec,&c,false) == NFS4_OK);
-    CHECK(nfs_recovery_io_check(&rec) == NFS4_OK);
+    CHECK(nfs_recovery_op_check(&rec,&c,NFS_RECOVERY_OP_OPEN,true,false) == NFS4ERR_NO_GRACE);
+    CHECK(nfs_recovery_op_check(&rec,&c,NFS_RECOVERY_OP_OPEN,false,false) == NFS4_OK);
+    CHECK(nfs_recovery_op_check(&rec,NULL,NFS_RECOVERY_OP_IO,false,false) == NFS4_OK);
 
     /* A second tick on a closed window is a no-op. */
     nfs_recovery_sweep_once(&rec,NULL);
@@ -2120,7 +2134,7 @@ test_grace_held_during_peer_import(void)
 
     rec.imports_in_flight = 1;
 
-    nfs_recovery_reclaim_complete(&rec,&a);
+    nfs_recovery_reclaim_complete(&rec,NULL,&a);
     CHECK(rec.pending_reclaim == 0);
     CHECK(rec.in_grace);
 

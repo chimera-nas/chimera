@@ -732,6 +732,15 @@ chimera_nfs4_open_grant_delegation(
         return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
     }
 
+    /* No new delegation during grace: a client that has not reclaimed yet may
+     * still hold opens or locks on this file that a delegation would
+     * contradict.  The OPEN gate refuses every non-reclaim OPEN in grace, so
+     * this catches the one that passed it just before an import opened the
+     * window. */
+    if (nfs_recovery_in_grace(&thread->shared->nfs4_recovery)) {
+        return chimera_nfs4_open_deleg_none(req, res, WND4_RESOURCE);
+    }
+
     /* A write open earns a write delegation; otherwise a pure-read open earns
      * a read delegation. */
     if (args->share_access & OPEN4_SHARE_ACCESS_WRITE) {
@@ -3311,9 +3320,12 @@ chimera_nfs4_open(
 
     /* Gate OPEN during recovery.  Two distinct rules apply:
      *
-     *   1. Server-reboot grace window (nfs_recovery_open_check): non-reclaim
+     *   1. Server-reboot grace window (nfs_recovery_op_check): non-reclaim
      *      OPENs are refused while in_grace, and CLAIM_PREVIOUS reclaims are
-     *      refused outside it.  Recovery records are persisted to the KV store
+     *      refused outside it, whatever the backend: share reservations
+     *      conflict both ways, so any open served during grace could
+     *      conflict with a reclaim not made yet.  Recovery records are
+     *      persisted to the KV store
      *      (nfs4_recovery.c), so in_grace reflects a real post-restart grace
      *      period.
      *
@@ -3328,9 +3340,10 @@ chimera_nfs4_open(
      *      so it is enforced whether or not in_grace is set. */
     {
         bool     is_reclaim = (args->claim.claim == CLAIM_PREVIOUS);
-        nfsstat4 g_status   = nfs_recovery_open_check(
-            &thread->shared->nfs4_recovery,
+        nfsstat4 g_status   = chimera_nfs4_grace_check(
+            req,
             req->session ? req->session->client_unified : NULL,
+            NFS_RECOVERY_OP_OPEN,
             is_reclaim);
 
         if (g_status != NFS4_OK) {

@@ -266,6 +266,7 @@ target_link_libraries(nfs4_clientid_restart_probe
     chimera_server chimera_nfs_common chimera_metrics jansson)
 mbt_add_krb5(nfs4_clientid_restart_probe)
 
+
 add_executable(nfs4_excl_create_probe nfs4_excl_create_probe.c)
 target_include_directories(nfs4_excl_create_probe PRIVATE
     ${CMAKE_BINARY_DIR}/src/nfs_common)
@@ -286,6 +287,21 @@ target_include_directories(nfs4_lock_relock_probe PRIVATE
 target_link_libraries(nfs4_lock_relock_probe
     chimera_server chimera_nfs_common chimera_metrics jansson)
 mbt_add_krb5(nfs4_lock_relock_probe)
+
+# Embeds memfs (declared a session backend) and a restart-surviving KV module
+# that wraps the memkv module, so the binary exports them for chimera_vfs_init
+# to find by dlsym, and opens memkv from its build location.
+add_executable(nfs4_grace_lock_probe nfs4_grace_lock_probe.c)
+target_include_directories(nfs4_grace_lock_probe PRIVATE
+    ${CMAKE_BINARY_DIR}/src/nfs_common)
+target_link_libraries(nfs4_grace_lock_probe
+    chimera_server chimera_nfs_common chimera_metrics jansson
+    chimera_vfs_memfs_objs ${CMAKE_DL_LIBS})
+target_compile_definitions(nfs4_grace_lock_probe PRIVATE
+    GRACE_PROBE_MEMKV_PATH="$<TARGET_FILE:chimera_vfs_memkv>")
+add_dependencies(nfs4_grace_lock_probe chimera_vfs_memkv)
+set_target_properties(nfs4_grace_lock_probe PROPERTIES ENABLE_EXPORTS ON)
+mbt_add_krb5(nfs4_grace_lock_probe)
 
 add_executable(nfs_aux_probe nfs_aux_probe.c)
 target_include_directories(nfs_aux_probe PRIVATE
@@ -742,6 +758,18 @@ add_test(NAME chimera/server/nfs/mbt4/lock_backend_refused_memfs
     COMMAND $<TARGET_FILE:nfs4_lock_relock_probe> deny)
 set_tests_properties(chimera/server/nfs/mbt4/lock_backend_refused_memfs PROPERTIES
     ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_lock_backend_refused_memfs"
+    LABELS "quint;nfs4_mbt;multiproto;memfs"
+    TIMEOUT 90)
+# Grace on a backend that holds conflicts across nodes
+# (CHIMERA_VFS_CAP_CLAIM_SESSION): a non-reclaim LOCK that conflicts with
+# nothing is granted, a conflicting LOCK or LOCKT is NFS4ERR_GRACE, every
+# non-reclaim OPEN is NFS4ERR_GRACE; after grace the conflict is NFS4ERR_DENIED
+# and OPEN earns a delegation again.  The server restarts once, over a KV store
+# the probe keeps, so grace opens.
+add_test(NAME chimera/server/nfs/mbt4/grace_lock_probe_memfs
+    COMMAND $<TARGET_FILE:nfs4_grace_lock_probe>)
+set_tests_properties(chimera/server/nfs/mbt4/grace_lock_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_grace_lock_probe_memfs"
     LABELS "quint;nfs4_mbt;multiproto;memfs"
     TIMEOUT 90)
 # ---------------------------------------------------------------------------

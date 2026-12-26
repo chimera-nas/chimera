@@ -63,3 +63,20 @@ chimera_vfs_request_invalidate_attrs(
 CHIMERA_VFS_SDK_EXPORT enum chimera_tcp_flavor
 chimera_vfs_request_tcp_flavor(
     const struct chimera_vfs_request *request);
+
+/*
+ * Report that claims the module kept for a claim session
+ * (CHIMERA_VFS_CAP_CLAIM_SESSION) may have been lost, for example dropped by
+ * the module's own arbiter, so a reclaim may no longer find its range held.
+ * The NFSv4 server then answers non-reclaim LOCK and LOCKT on every export,
+ * not only this module's, NFS4ERR_GRACE for one grace period from this call,
+ * whether or not it is in grace, so a lost range is not granted to another
+ * client before its holder reclaims it.  Only NFSv4 LOCK and LOCKT are held
+ * back; NLM locks are not.  Callable from any thread, any number of times; cheap
+ * and non-blocking.  A repeat extends the window, never shortens it.  A report
+ * made before the NFSv4 server has set up its state is kept: when the server
+ * starts it opens what is left of that report's window.
+ */
+CHIMERA_VFS_SDK_EXPORT void
+chimera_vfs_claims_maybe_lost(
+    void);

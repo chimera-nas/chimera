@@ -143,6 +143,11 @@ target_link_libraries(vfs_claim_record_test chimera_vfs chimera_vfs_memfs_objs e
 set_target_properties(vfs_claim_record_test PROPERTIES ENABLE_EXPORTS ON)
 add_test(chimera/vfs/claim_record_test vfs_claim_record_test)
 
+# A backend's "kept claims may be lost" report reaches registered listeners.
+add_executable(vfs_claims_lost_test vfs_claims_lost_test.c)
+target_link_libraries(vfs_claims_lost_test chimera_vfs)
+add_test(chimera/vfs/claims_lost_test vfs_claims_lost_test)
+
 add_executable(vfs_clone_range_test vfs_clone_range_test.c)
 target_link_libraries(vfs_clone_range_test chimera_vfs evpl)
 # Pooled request lifetime is outside the sequential protocol models.

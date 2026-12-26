@@ -528,6 +528,17 @@ struct chimera_vfs_module {
      */
     uint64_t blocking_ops;
 
+    /* Optional, CHIMERA_VFS_CAP_CLAIM_SESSION modules only
+     * How long, in seconds, the module may answer a reclaim range acquire
+     * CHIMERA_VFS_ERETRY for a legitimate reason (a holder of the range that
+     * belongs to a server which is gone but not yet evicted), counted from the
+     * moment the server took the client into its recovery set.  Past it, the
+     * NFSv4 server takes a retry to a reclaim as a conflict with a live holder
+     * and answers NFS4ERR_RECLAIM_CONFLICT instead of NFS4ERR_DELAY.  0: no
+     * bound, a retry is always NFS4ERR_DELAY.
+     */
+    uint32_t reclaim_retry_window_s;
+
     /* Optional
      * The most requests the close thread keeps outstanding to this module at
      * one time.  The close thread closes the open handles that have gone idle,

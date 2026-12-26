@@ -813,13 +813,13 @@ static const struct chimera_cfg_param nfs_params[] = {
     CHIMERA_CFG_STRING("fh_key",        chimera_server_config_set_nfs_fh_key),
     CHIMERA_CFG_INT("node_id",          chimera_server_config_set_nfs4_node_id,                 1,
                     65534),
-    CHIMERA_CFG_CUSTOM("max_exports",   parse_nfs_max_exports),
-    CHIMERA_CFG_BOOL("data_server",     chimera_server_config_set_nfs_data_server),
-    CHIMERA_CFG_BOOL("rdma",            chimera_server_config_set_nfs_rdma),
-    CHIMERA_CFG_STRING("rdma_hostname", chimera_server_config_set_nfs_rdma_hostname),
-    CFG_INT("rdma_port",                chimera_server_config_set_nfs_rdma_port),
-    CHIMERA_CFG_BLOCK("auth",           nfs_auth_params),
-    CHIMERA_CFG_BLOCK("versions",       nfs_versions_params),
+    CHIMERA_CFG_CUSTOM("max_exports",        parse_nfs_max_exports),
+    CHIMERA_CFG_BOOL("data_server",          chimera_server_config_set_nfs_data_server),
+    CHIMERA_CFG_BOOL("rdma",                 chimera_server_config_set_nfs_rdma),
+    CHIMERA_CFG_STRING("rdma_hostname",      chimera_server_config_set_nfs_rdma_hostname),
+    CFG_INT("rdma_port",                     chimera_server_config_set_nfs_rdma_port),
+    CHIMERA_CFG_BLOCK("auth",                nfs_auth_params),
+    CHIMERA_CFG_BLOCK("versions",            nfs_versions_params),
     CHIMERA_CFG_END
 };
 

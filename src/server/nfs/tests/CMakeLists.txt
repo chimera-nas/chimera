@@ -363,8 +363,42 @@ endif()
 # the server's exported data (the NFSv3 cache's test gate) is defined here, and
 # must be declared as the library declares it: dllexport, not dllimport.
 target_compile_definitions(test_nfs_failover PRIVATE CHIMERA_NFS_BUILD)
+# The recovery code's KV GETs and SEARCHes go through the test's counting
+# wrappers (test_nfs_failover.c), which then make the real call.
+target_compile_definitions(test_nfs_failover PRIVATE
+    chimera_vfs_get_key=test_counted_get_key
+    chimera_vfs_search_keys=test_counted_search_keys)
 set(CHIMERA_TEST_TIER quick)
 add_test(NAME chimera/server/nfs/nfs_failover COMMAND test_nfs_failover)
+set(CHIMERA_TEST_TIER extended)
+
+# The grace rule per operation (nfs_recovery_op_check): what a session backend
+# (CHIMERA_VFS_CAP_CLAIM_SESSION) serves during grace, what every backend
+# refuses, and when a conflict is answered NFS4ERR_GRACE.
+add_executable(test_nfs_grace_rule
+    test_nfs_grace_rule.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_session.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_state.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_layout_table.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_lease.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/nsm_renew_stub.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_recovery.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs3_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_v40_drc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_drc_reply.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_callback.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_peer_probe.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_cb.c)
+target_include_directories(test_nfs_grace_rule PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_SOURCE_DIR}/src
+    ${NFS_COMMON_INCLUDE_DIR})
+target_link_libraries(test_nfs_grace_rule chimera_vfs chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
+add_dependencies(test_nfs_grace_rule chimera_nfs_common)
+target_compile_definitions(test_nfs_grace_rule PRIVATE CHIMERA_NFS_BUILD)
+set(CHIMERA_TEST_TIER quick)
+add_test(NAME chimera/server/nfs/nfs_grace_rule COMMAND test_nfs_grace_rule)
 set(CHIMERA_TEST_TIER extended)
 
 # Rebuilding a 4.1+ client's delegation callback channel on

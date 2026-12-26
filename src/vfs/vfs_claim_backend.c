@@ -5,11 +5,14 @@
 #include "common/thread.h"
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include "common/platform.h"
 #else  /* ifdef _WIN32 */
 #include <unistd.h>
 #endif /* ifdef _WIN32 */
+
+#include <utlist.h>
 
 #include "vfs_claim.h"
 #include "vfs_claim_internal.h"
@@ -2727,6 +2730,63 @@ chimera_vfs_claim_backend_record_recall(
     chimera_vfs_state_put(state, file);
 } /* chimera_vfs_claim_backend_record_recall */
 
+/* ------------------------------------------------------------------ */
+/* Claims-lost upcall (any thread)                                    */
+/* ------------------------------------------------------------------ */
+
+static evpl_mutex_t                       chimera_vfs_claims_lost_lock =
+    EVPL_MUTEX_INITIALIZER;
+static struct chimera_vfs_claims_lost_cb *chimera_vfs_claims_lost_listeners;
+/* CLOCK_MONOTONIC_COARSE ns of the last report (0 = none): replayed to each
+ * listener as it registers, so a report made before the server set up its
+ * state is not lost. */
+static uint64_t                           chimera_vfs_claims_lost_reported_ns;
+
+SYMBOL_EXPORT void
+chimera_vfs_claims_lost_listen(
+    struct chimera_vfs_claims_lost_cb *listener,
+    void (                            *fn )(
+        void    *arg,
+        uint64_t reported_ns),
+    void                              *arg)
+{
+    listener->fn  = fn;
+    listener->arg = arg;
+    evpl_mutex_lock(&chimera_vfs_claims_lost_lock);
+    DL_APPEND(chimera_vfs_claims_lost_listeners, listener);
+    if (chimera_vfs_claims_lost_reported_ns) {
+        fn(arg, chimera_vfs_claims_lost_reported_ns);
+    }
+    evpl_mutex_unlock(&chimera_vfs_claims_lost_lock);
+} /* chimera_vfs_claims_lost_listen */
+
+SYMBOL_EXPORT void
+chimera_vfs_claims_lost_unlisten(struct chimera_vfs_claims_lost_cb *listener)
+{
+    evpl_mutex_lock(&chimera_vfs_claims_lost_lock);
+    DL_DELETE(chimera_vfs_claims_lost_listeners, listener);
+    evpl_mutex_unlock(&chimera_vfs_claims_lost_lock);
+} /* chimera_vfs_claims_lost_unlisten */
+
+SYMBOL_EXPORT void
+chimera_vfs_claims_maybe_lost(void)
+{
+    struct chimera_vfs_claims_lost_cb *listener;
+    struct timespec                    ts;
+    uint64_t                           now;
+
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    now = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+
+    evpl_mutex_lock(&chimera_vfs_claims_lost_lock);
+    chimera_vfs_claims_lost_reported_ns = now;
+    DL_FOREACH(chimera_vfs_claims_lost_listeners, listener)
+    {
+        listener->fn(listener->arg, now);
+    }
+    evpl_mutex_unlock(&chimera_vfs_claims_lost_lock);
+} /* chimera_vfs_claims_maybe_lost */
+
 /* Drive the local drain for a RECALLING file (service thread). */
 static void
 chimera_vfs_bl_recall_drive(
@@ -3497,6 +3557,7 @@ chimera_vfs_bl_range_complete(
                               (unsigned long long) file->fh_hash,
                               (unsigned long long) claim->offset,
                               (unsigned long long) claim->length);
+            conflict.error  = 1;
             conflict.offset = req_offset;
             conflict.length = req_length;
         } else if (bconflict && bconflict->type != CHIMERA_VFS_LOCK_UNLOCK) {

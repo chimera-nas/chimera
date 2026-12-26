@@ -17,14 +17,22 @@
 #include "vfs/vfs_release.h"
 #include "vfs/vfs_claim.h"
 
-/* Fill the LOCKT DENIED reply from a conflict, whether this node found it or
- * the backend did. */
+/* Fill the LOCKT DENIED reply from a conflict on a file of `module`, whether
+ * this node found it or the backend did.  During grace on a session backend
+ * the holder may be a range nobody reclaims, gone once grace ends, so the
+ * answer is NFS4ERR_GRACE: ask again, rather than DENIED. */
 static void
 chimera_nfs4_lockt_fill_denied(
     struct nfs_request                      *req,
+    const struct chimera_vfs_module         *module,
     const struct chimera_vfs_claim_conflict *conflict)
 {
     struct LOCKT4res *res = &req->res_compound.resarray[req->index].oplockt;
+
+    if (chimera_nfs4_conflict_is_grace(req, module)) {
+        res->status = NFS4ERR_GRACE;
+        return;
+    }
 
     res->status        = NFS4ERR_DENIED;
     res->denied.offset = conflict->offset;
@@ -53,8 +61,9 @@ chimera_nfs4_lockt_backend_complete(
     const struct chimera_claim_range_conflict *bconflict,
     void                                      *private_data)
 {
-    struct nfs_request               *req = private_data;
-    struct LOCKT4res                 *res = &req->res_compound.resarray[req->index].oplockt;
+    struct nfs_request               *req    = private_data;
+    struct LOCKT4res                 *res    = &req->res_compound.resarray[req->index].oplockt;
+    const struct chimera_vfs_module  *module = req->handle->vfs_module;
     struct chimera_vfs_claim_conflict conflict;
 
     (void) granted;
@@ -79,7 +88,7 @@ chimera_nfs4_lockt_backend_complete(
         conflict.length = bconflict->length;
         conflict.used   = (bconflict->type == CHIMERA_VFS_LOCK_WRITE)
             ? (CHIMERA_CLAIM_LR | CHIMERA_CLAIM_LW) : CHIMERA_CLAIM_LR;
-        chimera_nfs4_lockt_fill_denied(req, &conflict);
+        chimera_nfs4_lockt_fill_denied(req, module, &conflict);
     }
 
     /* LOCKT NFS4ERR_DENIED is a successful query result. */
@@ -173,7 +182,7 @@ chimera_nfs4_lockt_run_probe(struct nfs_request *req)
         result = chimera_vfs_claim_test(file_state, &probe, &conflict);
 
         if (result != CHIMERA_CLAIM_GRANTED) {
-            chimera_nfs4_lockt_fill_denied(req, &conflict);
+            chimera_nfs4_lockt_fill_denied(req, handle->vfs_module, &conflict);
             chimera_vfs_state_put(vfs_state, file_state);
             chimera_vfs_release(req->thread->vfs_thread, handle);
             chimera_nfs4_compound_complete(req, res->status);
@@ -316,10 +325,12 @@ chimera_nfs4_lockt(
      * locks held before the restart have not all been reclaimed, so LOCKT
      * would report a range as available that another client is about to
      * reclaim.  Refuse it with NFS4ERR_GRACE rather than answer from
-     * half-rebuilt state. */
+     * half-rebuilt state.  A session backend holds every node's ranges, so
+     * there the probe runs and only a conflict is NFS4ERR_GRACE
+     * (chimera_nfs4_lockt_fill_denied). */
     {
-        nfsstat4 g_status = nfs_recovery_io_check(
-            &thread->shared->nfs4_recovery);
+        nfsstat4 g_status = chimera_nfs4_grace_check(
+            req, NULL, NFS_RECOVERY_OP_LOCKT, false);
 
         if (g_status != NFS4_OK) {
             res->status = g_status;

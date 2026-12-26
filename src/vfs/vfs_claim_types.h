@@ -306,6 +306,8 @@ struct chimera_vfs_claim_conflict {
     uint8_t                    revocable;    /* holder could be recalled    */
     uint8_t                    retry;        /* backend gave no answer yet; try later */
     uint8_t                    refused;      /* backend refused the bits; a retry will not help */
+
+    uint8_t                    error;        /* backend could not decide (I/O or transport error) */
     uint64_t                   offset;
     uint64_t                   length;
     uint64_t                   policy_tag;   /* node-local consumer stamp   */
