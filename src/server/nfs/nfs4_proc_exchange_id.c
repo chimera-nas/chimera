@@ -277,10 +277,18 @@ chimera_nfs4_exchange_id_reply(
             }
         }
         evpl_mutex_unlock(&thread->shared->nfs4_shared_clients.nfs4_ct_lock);
-        /* Persist once per registration, not once per coalesced duplicate. */
+        /* Persist once per registration, not once per coalesced duplicate.
+         * A client new to this node may have failed over from another one:
+         * that is decided in the background, and only its reclaims wait for
+         * the answer (nfs_recovery_check_owner). */
         if (uc && primary) {
             nfs_recovery_persist(thread->vfs_thread,
                                  &thread->shared->nfs4_recovery, uc);
+            if (!eid->confirmed) {
+                nfs_recovery_check_owner(thread->vfs_thread,
+                                         &thread->shared->nfs4_recovery,
+                                         uc->owner_string, uc->owner_len);
+            }
         }
     }
 

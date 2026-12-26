@@ -482,11 +482,12 @@ chimera_nfs4_setattr(
      * is refused with NFS4ERR_GRACE while the server-reboot grace window is
      * open -- the byte-range lock it would truncate through may not have been
      * reclaimed yet.  Attribute-only SETATTRs conflict with no reclaim and
-     * are left alone. */
+     * are left alone, as is any SETATTR on a session backend, whose locks
+     * are advisory. */
     if (args->obj_attributes.num_attrmask >= 1 &&
         (args->obj_attributes.attrmask[0] & (1 << FATTR4_SIZE))) {
-        nfsstat4 g_status = nfs_recovery_io_check(
-            &thread->shared->nfs4_recovery);
+        nfsstat4 g_status = chimera_nfs4_grace_check(
+            req, NULL, NFS_RECOVERY_OP_IO, false);
 
         if (g_status != NFS4_OK) {
             res->status = g_status;

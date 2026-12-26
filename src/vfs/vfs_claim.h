@@ -1503,6 +1503,42 @@ chimera_vfs_claim_backend_record_recall(
     uint64_t       token,
     uint8_t        retain);
 
+/* A listener for a backend's report that claims it kept may have been lost
+ * (chimera_vfs_claims_maybe_lost, vfs_utils.h).  The caller owns the
+ * storage.  fn gets the time of the report (CLOCK_MONOTONIC_COARSE ns, the
+ * clock of nfs_lease_now_ns).  It runs once per report on the thread that
+ * calls chimera_vfs_claims_maybe_lost, which may be any thread, and once more
+ * at registration on the thread that calls chimera_vfs_claims_lost_listen
+ * (see there).  It runs under the registry mutex, which is not recursive: fn
+ * must be quick, must not block, and must not call
+ * chimera_vfs_claims_lost_listen, chimera_vfs_claims_lost_unlisten or
+ * chimera_vfs_claims_maybe_lost.  Process-wide: a module holds no handle to
+ * the VFS it serves. */
+struct chimera_vfs_claims_lost_cb {
+    void                               (*fn)(
+        void    *arg,
+        uint64_t reported_ns);
+    void                              *arg;
+    struct chimera_vfs_claims_lost_cb *prev, *next;
+};
+
+/* If a report has been made in this process, fn also runs once at
+ * registration, before this returns, with the time of the last report: a
+ * report made before the listener existed is not lost, and the listener
+ * judges from its time whether it still matters. */
+SYMBOL_EXPORT void
+chimera_vfs_claims_lost_listen(
+    struct chimera_vfs_claims_lost_cb *listener,
+    void (                            *fn )(
+        void    *arg,
+        uint64_t reported_ns),
+    void                              *arg);
+
+/* Once it returns, fn is not running and is not called again. */
+SYMBOL_EXPORT void
+chimera_vfs_claims_lost_unlisten(
+    struct chimera_vfs_claims_lost_cb *listener);
+
 /* -------------------------------------------------------------------- */
 /* Queries and SMB annex                                                */
 /* -------------------------------------------------------------------- */

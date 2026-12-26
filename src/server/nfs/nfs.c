@@ -494,6 +494,16 @@ nfs_identity_hex(
     }
 } /* nfs_identity_hex */
 
+/* A backend's "kept claims may be lost" report (chimera_vfs_claims_maybe_lost),
+ * on whatever thread made it. */
+static void
+nfs_server_claims_lost(
+    void    *arg,
+    uint64_t reported_ns)
+{
+    nfs_recovery_claims_lost(arg, reported_ns);
+} /* nfs_server_claims_lost */
+
 static void *
 nfs_server_init(
     const struct chimera_server_config *config,
@@ -945,6 +955,8 @@ nfs_server_init(
                       shared->nfs_lease_time_s,
                       shared->nfs_grace_time_s,
                       chimera_server_config_get_nfs4_drc(config));
+    chimera_vfs_claims_lost_listen(&shared->claims_lost_cb,
+                                   nfs_server_claims_lost, &shared->nfs4_recovery);
 
     /* A backend that keeps range claims for a client across a server restart
      * keeps them for the grace period, no longer, and keeps none when the
@@ -1349,6 +1361,7 @@ nfs_server_destroy(void *data)
     evpl_mutex_destroy(&shared->nfs4_pnfs_devcache.lock);
     evpl_mutex_destroy(&shared->cb_threads_lock);
 
+    chimera_vfs_claims_lost_unlisten(&shared->claims_lost_cb);
     nfs_recovery_free(&shared->nfs4_recovery);
     nfs_fh_keyring_free(&shared->nfs_fh_keyring);
 

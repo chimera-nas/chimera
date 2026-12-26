@@ -240,26 +240,30 @@ nfs_recovery_load(
     const char *kvname;
 
     evpl_mutex_init(&rec->lock, NULL);
-    rec->to_reclaim         = NULL;
-    rec->pending_reclaim    = 0;
-    rec->current_boot_id    = nfs_recovery_fresh_boot_id();
-    rec->grace_end_ns       = 0;
-    rec->in_grace           = false;
-    rec->vfs                = vfs;
-    rec->node_id            = node_id;
-    rec->grace_time_s       = grace_time_s;
-    rec->lease_time_s       = lease_time_s;
-    rec->stale_purged       = 0;
-    rec->unreclaimed_purged = 0;
-    rec->store_errors       = 0;
-    rec->prev_alive_ns      = 0;
-    rec->failover_imported  = 0;
-    rec->imports_in_flight  = 0;
-    rec->imported_peers     = NULL;
-    rec->peer_watch         = NULL;
+    rec->to_reclaim           = NULL;
+    rec->pending_reclaim      = 0;
+    rec->current_boot_id      = nfs_recovery_fresh_boot_id();
+    rec->grace_end_ns         = 0;
+    rec->in_grace             = false;
+    rec->claims_lost_until_ns = 0;
+    rec->vfs                  = vfs;
+    rec->node_id              = node_id;
+    rec->grace_time_s         = grace_time_s;
+    rec->lease_time_s         = lease_time_s;
+    rec->stale_purged         = 0;
+    rec->unreclaimed_purged   = 0;
+    rec->store_errors         = 0;
+    rec->prev_alive_ns        = 0;
+    rec->failover_imported    = 0;
+    rec->imports_in_flight    = 0;
+    rec->imported_peers       = NULL;
+    rec->peer_watch           = NULL;
+    rec->pending              = NULL;
+    atomic_store(&rec->next_peer_poll_ns, 0);
     atomic_store(&rec->next_owner_check_ns, 0);
     atomic_store(&rec->write_errors, 0);
     atomic_store(&rec->next_write_error_log_ns, 0);
+    atomic_store(&rec->next_reclaim_conflict_log_ns, 0);
     atomic_store(&rec->next_heartbeat_ns, 0);
     rec->nfs4_drc = nfs4_drc;
     atomic_store(&rec->load_state, NFS_REC_LOAD_IDLE);
@@ -284,6 +288,7 @@ nfs_recovery_free(struct nfs_recovery *rec)
     struct nfs_recovery_record        *r, *tmp;
     struct nfs_recovery_imported_peer *p, *ptmp;
     struct nfs_recovery_peer_watch    *w, *wtmp;
+    struct nfs_recovery_pending       *d, *dtmp;
 
     evpl_mutex_lock(&rec->lock);
     HASH_ITER(hh, rec->to_reclaim, r, tmp)
@@ -300,6 +305,11 @@ nfs_recovery_free(struct nfs_recovery *rec)
     {
         HASH_DEL(rec->peer_watch, w);
         free(w);
+    }
+    HASH_ITER(hh, rec->pending, d, dtmp)
+    {
+        HASH_DEL(rec->pending, d);
+        free(d);
     }
     rec->pending_reclaim = 0;
     evpl_mutex_unlock(&rec->lock);
@@ -325,7 +335,7 @@ nfs_recovery_refresh_interval_ns(
     const struct nfs_recovery *rec);
 
 /* Logged at most once per refresh interval.  Peers take this node's clients
- * over once its heartbeat has not changed for 1.5 leases, even while it keeps
+ * over once its heartbeat has not changed for one lease, even while it keeps
  * serving them, so a failing store must be visible. */
 static void
 nfs_recovery_note_write_error(
@@ -343,10 +353,35 @@ nfs_recovery_note_write_error(
             now + nfs_recovery_refresh_interval_ns(rec))) {
         chimera_nfs_error("NFSv4 recovery: %s write failed (error %d), %u "
                           "failed write(s) so far; peers take this node's "
-                          "clients over once its heartbeat stops for 1.5 "
-                          "leases", what, error, n);
+                          "clients over once its heartbeat stops for one "
+                          "lease", what, error, n);
     }
 } /* nfs_recovery_note_write_error */
+
+/* A backend's retry to a reclaim turned into NFS4ERR_RECLAIM_CONFLICT.  Logged
+ * at most once per refresh interval, like a write error. */
+static void
+nfs_recovery_note_reclaim_conflict(
+    struct nfs_recovery     *rec,
+    const struct nfs_client *client,
+    uint64_t                 age_ns,
+    uint32_t                 window_s)
+{
+    uint64_t now  = nfs_lease_now_ns();
+    uint64_t next = atomic_load(&rec->next_reclaim_conflict_log_ns);
+
+    if (now >= next &&
+        atomic_compare_exchange_strong(
+            &rec->next_reclaim_conflict_log_ns, &next,
+            now + nfs_recovery_refresh_interval_ns(rec))) {
+        chimera_nfs_info("NFSv4 recovery: reclaim by client %llx still told "
+                         "to retry %llu s after it entered the recovery set "
+                         "(window %u s): answered NFS4ERR_RECLAIM_CONFLICT",
+                         (unsigned long long) client->client_id,
+                         (unsigned long long) (age_ns / 1000000000ULL),
+                         window_s);
+    }
+} /* nfs_recovery_note_reclaim_conflict */
 
 static void
 nfs_recovery_kv_done(
@@ -361,13 +396,27 @@ nfs_recovery_kv_done(
     free(ctx);
 } /* nfs_recovery_kv_done */
 
-/* Delete the fleet-wide record for an owner only while `expected` still owns
- * it (and, given `boot_id`, still from that boot), so a node never removes the
- * record of a client a peer has taken over, nor one the owner wrote again
- * after a restart.
- * Read-then-delete is not atomic: should a peer take the client over between
- * the two, its write is lost -- until it re-persists the client, which it does
- * every half lease while the client is live (nfs_recovery_persist_due). */
+/* The key of node `node`'s record of `owner`: its 0x0B key, or for a record
+ * read from the legacy fleet-wide band, the 0x0A key. */
+static uint32_t
+nfs_recovery_record_key(
+    uint8_t    *buf,
+    const void *owner,
+    uint16_t    owner_len,
+    uint16_t    node,
+    bool        legacy)
+{
+    return legacy ? nfs_kv_client_key(buf, owner, owner_len) :
+           nfs_kv_client_node_key(buf, owner, owner_len, node);
+} /* nfs_recovery_record_key */
+
+/* Delete `expected`'s record of an owner only while it still names that node
+ * (and, given `boot_id`, still that boot), so a node never removes a record
+ * the node wrote again after a restart, nor -- on the legacy band -- one a
+ * peer has taken over.
+ * Read-then-delete is not atomic: should the node rewrite the record between
+ * the two, its write is lost -- until it re-persists the client, which it
+ * does every half lease while the client is live (nfs_recovery_persist_due). */
 struct nfs_recovery_cond_delete {
     struct chimera_vfs_thread *vfs_thread;
     uint16_t                   expected;
@@ -421,6 +470,7 @@ nfs_recovery_delete_if_owner(
     const void                *owner,
     uint16_t                   owner_len,
     uint16_t                   expected,
+    bool                       legacy,
     const uint64_t            *boot_id,
     void (                    *done )(
         void *arg),
@@ -438,9 +488,10 @@ nfs_recovery_delete_if_owner(
     c->expected   = expected;
     c->check_boot = boot_id != NULL;
     c->boot_id    = boot_id ? *boot_id : 0;
-    c->key_len    = nfs_kv_client_key(c->key, owner, owner_len);
-    c->done       = done;
-    c->arg        = arg;
+    c->key_len    = nfs_recovery_record_key(c->key, owner, owner_len, expected,
+                                            legacy);
+    c->done = done;
+    c->arg  = arg;
     chimera_vfs_get_key(vfs_thread, c->key, c->key_len,
                         nfs_recovery_cond_delete_get_cb, c);
 } /* nfs_recovery_delete_if_owner */
@@ -468,6 +519,8 @@ nfs_recovery_close_grace_locked(
 
     HASH_ITER(hh, rec->to_reclaim, r, tmp)
     {
+        bool unclaimed = !r->reclaimed && !r->returned;
+
         if (r->returned && !r->done_sent && rec->vfs && rec->vfs->vfs_state) {
             /* The client came back to this node but did not finish reclaiming
              * through RECLAIM_COMPLETE (a 4.0 client has none).  Whatever the
@@ -481,16 +534,18 @@ nfs_recovery_close_grace_locked(
                 nfs_claim_session_id(r->owner_string, r->owner_len, r->verifier));
             r->done_sent = true;
         }
-        if (!r->reclaimed && !r->returned) {
-            if (vfs_thread) {
-                /* An imported record is still owned by the dead peer; the
-                 * owner and boot checks keep this from deleting a record some
-                 * other node has since taken over, or the peer has written
-                 * again since restarting. */
-                nfs_recovery_delete_if_owner(vfs_thread, r->owner_string,
-                                             r->owner_len, r->owner_node,
-                                             &r->boot_id, NULL, NULL);
-            }
+
+        /* A client that neither reclaimed nor came back loses its record.  An
+         * imported record is the dead peer's: it goes either way, as a client
+         * that came back is this node's now and has a record of its own here.
+         * The owner and boot checks keep this from deleting a record the peer
+         * has written again since restarting. */
+        if (vfs_thread && (unclaimed || r->owner_node != rec->node_id)) {
+            nfs_recovery_delete_if_owner(vfs_thread, r->owner_string,
+                                         r->owner_len, r->owner_node,
+                                         r->legacy, &r->boot_id, NULL, NULL);
+        }
+        if (unclaimed) {
             purged++;
         }
         HASH_DEL(rec->to_reclaim, r);
@@ -537,18 +592,6 @@ nfs_recovery_end_grace(struct nfs_recovery *rec)
     evpl_mutex_unlock(&rec->lock);
 } /* nfs_recovery_end_grace */
 
-bool
-nfs_recovery_in_grace(struct nfs_recovery *rec)
-{
-    bool in_grace;
-
-    evpl_mutex_lock(&rec->lock);
-    in_grace = rec->in_grace;
-    evpl_mutex_unlock(&rec->lock);
-
-    return in_grace;
-} /* nfs_recovery_in_grace */
-
 uint32_t
 nfs_recovery_session_keep_ms(
     const struct nfs_recovery *rec,
@@ -581,11 +624,11 @@ nfs_recovery_persist(
     ctx          = malloc(sizeof(*ctx));
     ctx->rec     = rec;
     ctx->what    = "client record";
-    ctx->key_len = nfs_kv_client_key(ctx->key, client->owner_string,
-                                     client->owner_len);
-    /* Writing the record names this node, and this boot of it, as the
-     * client's owner: a client that failed over here moves to this node's
-     * set, and a peer can tell when this node has restarted since. */
+    ctx->key_len = nfs_kv_client_node_key(ctx->key, client->owner_string,
+                                          client->owner_len, rec->node_id);
+    /* This node's own record of the client, from this boot of it: other nodes'
+     * records of the same client are left alone, and a peer can tell when
+     * this node has restarted since. */
     ctx->value_len = nfs_recovery_serialize(ctx->value, sizeof(ctx->value),
                                             client, rec->node_id,
                                             rec->current_boot_id);
@@ -609,6 +652,8 @@ nfs_recovery_forget(
     uint16_t                   owner_len)
 {
     struct nfs_recovery_record *r;
+    struct nfs_recovery_record  imported     = { 0 };
+    bool                        has_imported = false;
 
     /* Drop any matching in-memory reclaim record so a destroyed client stops
      * being reclaim-eligible (and the grace window can end). */
@@ -619,6 +664,12 @@ nfs_recovery_forget(
         if (!r->reclaimed && rec->pending_reclaim) {
             rec->pending_reclaim--;
         }
+        if (r->owner_node != rec->node_id) {
+            imported.owner_node = r->owner_node;
+            imported.legacy     = r->legacy;
+            imported.boot_id    = r->boot_id;
+            has_imported        = true;
+        }
         free(r);
     }
     evpl_mutex_unlock(&rec->lock);
@@ -628,7 +679,14 @@ nfs_recovery_forget(
     }
 
     nfs_recovery_delete_if_owner(vfs_thread, owner, owner_len, rec->node_id,
-                                 NULL, NULL, NULL);
+                                 false, NULL, NULL, NULL);
+    /* A client imported from a failed peer is this node's: the peer's record
+     * of it goes too. */
+    if (has_imported) {
+        nfs_recovery_delete_if_owner(vfs_thread, owner, owner_len,
+                                     imported.owner_node, imported.legacy,
+                                     &imported.boot_id, NULL, NULL);
+    }
 } /* nfs_recovery_forget */
 
 /* ------------------------------------------------------------------ *
@@ -717,27 +775,40 @@ struct nfs_recovery_load_item {
 };
 
 enum {
-    NFS_REC_ITEM_DROP_FLEET  = 0, /* stale fleet record: delete if still ours  */
-    NFS_REC_ITEM_DROP_LEGACY = 1, /* legacy record not to be carried: delete   */
-    NFS_REC_ITEM_MIGRATE     = 2, /* legacy record: rewrite fleet-wide, delete */
+    NFS_REC_ITEM_DROP_FLEET    = 0, /* stale record (0x0B, or 0x0A when legacy):
+                                     * delete if still ours */
+    NFS_REC_ITEM_DROP_LEGACY   = 1, /* 0x01 record not to be carried: delete */
+    NFS_REC_ITEM_MIGRATE       = 2, /* 0x01 record: rewrite as 0x0B, delete */
+    NFS_REC_ITEM_MIGRATE_FLEET = 3, /* own 0x0A record: rewrite as 0x0B, delete */
+};
+
+/* An owner a peer holds on the 0x0A band, as the cold start saw it. */
+struct nfs_recovery_owner_seen {
+    char           owner[NFS4_OPAQUE_LIMIT];
+    uint16_t       owner_len;
+    UT_hash_handle hh;
 };
 
 struct nfs_recovery_load_ctx {
-    struct nfs_recovery           *rec;
-    struct chimera_vfs_thread     *vfs_thread;
+    struct nfs_recovery            *rec;
+    struct chimera_vfs_thread      *vfs_thread;
     /* The async KV layer does NOT copy keys, so every key handed to it must
      * outlive the call -- these live in this heap ctx, not on the stack. */
-    uint8_t                        ekey[CHIMERA_KV_PREFIX_LEN];
-    uint8_t                        fstart[CHIMERA_KV_HDR_LEN];
-    uint8_t                        start[CHIMERA_KV_PREFIX_LEN];
-    int                            outstanding;   /* KV writes not yet completed */
-    bool                           scan_done;
-    uint64_t                       last_alive_ns; /* previous instance's last epoch write */
-    struct nfs_recovery_load_item *items;
-    uint32_t                       nitems;
-    uint32_t                       items_cap;
-    uint32_t                       nstale;
-    uint32_t                       nmigrated;
+    uint8_t                         ekey[CHIMERA_KV_PREFIX_LEN];
+    uint8_t                         fstart[CHIMERA_KV_HDR_LEN]; /* 0x0B */
+    uint8_t                         lstart[CHIMERA_KV_HDR_LEN]; /* 0x0A */
+    uint8_t                         start[CHIMERA_KV_PREFIX_LEN];
+    /* Owners a peer had taken over on the 0x0A band: this node's 0x01 record
+     * of one of them is not carried. */
+    struct nfs_recovery_owner_seen *peer_owned;
+    int                             outstanding;  /* KV writes not yet completed */
+    bool                            scan_done;
+    uint64_t                        last_alive_ns; /* previous instance's last epoch write */
+    struct nfs_recovery_load_item  *items;
+    uint32_t                        nitems;
+    uint32_t                        items_cap;
+    uint32_t                        nstale;
+    uint32_t                        nmigrated;
 };
 
 void
@@ -799,12 +870,14 @@ nfs_recovery_load_cond_done(void *arg)
     ctx->outstanding--;
 } /* nfs_recovery_load_cond_done */
 
-/* A legacy record moving to the fleet band.  Its legacy key is deleted only
- * once the fleet record is known to exist, so a failed write or a crash in
- * between leaves it for the next boot to migrate again. */
+/* A record moving to this node's 0x0B band, from the 0x01 band or the 0x0A
+ * band.  Its old key is deleted only once the new record is known to exist,
+ * so a failed write or a crash in between leaves it for the next boot to
+ * migrate again. */
 struct nfs_recovery_migrate_op {
     struct nfs_recovery_load_ctx     *load;
     const struct nfs_recovery_record *r;
+    bool                              from_fleet; /* 0x0A, not 0x01 */
     struct nfs_recovery_kv_ctx        kv;
 };
 
@@ -832,25 +905,23 @@ nfs_recovery_migrate_put_cb(
     struct nfs_recovery_migrate_op *op  = private_data;
     struct nfs_recovery_load_ctx   *ctx = op->load;
     struct nfs_recovery            *rec = ctx->rec;
-    struct nfs_recovery_record     *e;
 
-    if (error_code == CHIMERA_VFS_OK) {
-        ctx->nmigrated++;
-        nfs_recovery_delete_legacy(ctx, op->r);
-    } else if (error_code == CHIMERA_VFS_EEXIST) {
-        /* A fleet record this node did not load holds the owner: the client
-         * moved to a peer meanwhile, so it is not owed a reclaim here. */
-        evpl_mutex_lock(&rec->lock);
-        HASH_FIND(hh, rec->to_reclaim, op->r->owner_string, op->r->owner_len, e);
-        if (e) {
-            HASH_DEL(rec->to_reclaim, e);
-            if (!e->reclaimed && rec->pending_reclaim) {
-                rec->pending_reclaim--;
-            }
-            free(e);
+    /* EEXIST: this node already has a 0x0B record of the owner, which the
+     * scan loaded -- a migration cut short.  Either way only the old copy is
+     * left to delete. */
+    if (error_code == CHIMERA_VFS_OK || error_code == CHIMERA_VFS_EEXIST) {
+        if (error_code == CHIMERA_VFS_OK) {
+            ctx->nmigrated++;
         }
-        evpl_mutex_unlock(&rec->lock);
-        nfs_recovery_delete_legacy(ctx, op->r);
+        if (op->from_fleet) {
+            ctx->outstanding++;
+            nfs_recovery_delete_if_owner(ctx->vfs_thread, op->r->owner_string,
+                                         op->r->owner_len, rec->node_id, true,
+                                         &op->r->boot_id,
+                                         nfs_recovery_load_cond_done, ctx);
+        } else {
+            nfs_recovery_delete_legacy(ctx, op->r);
+        }
     } else {
         nfs_recovery_note_store_error(rec, "legacy record migration",
                                       error_code);
@@ -879,21 +950,24 @@ nfs_recovery_load_defer(
 
 /* Add a loaded record to to_reclaim unless the owner is already there.  Takes
  * ownership of r; returns false (and frees r) on a duplicate.  With
- * `newer_wins`, a newer generation of the owner's record (its node restarted
- * and wrote it again) replaces the entry and is owed a reclaim afresh. */
+ * `import` (a failover import), a newer generation of the owner's record (its
+ * node restarted and wrote it again) replaces the entry and is owed a reclaim
+ * afresh, and an entry already there takes the import's time as its latest
+ * entry either way. */
 static bool
 nfs_recovery_add_loaded(
     struct nfs_recovery        *rec,
     struct nfs_recovery_record *r,
-    bool                        newer_wins)
+    bool                        import)
 {
     struct nfs_recovery_record *existing;
     bool                        replaced = false;
+    uint64_t                    now;
 
     evpl_mutex_lock(&rec->lock);
     HASH_FIND(hh, rec->to_reclaim, r->owner_string, r->owner_len, existing);
     if (existing) {
-        if (newer_wins &&
+        if (import &&
             (existing->owner_node != r->owner_node ||
              existing->boot_id != r->boot_id) &&
             r->last_renew_ns > existing->last_renew_ns) {
@@ -905,15 +979,25 @@ nfs_recovery_add_loaded(
             existing->verifier       = r->verifier;
             existing->client_id_hint = r->client_id_hint;
             existing->last_renew_ns  = r->last_renew_ns;
+            existing->legacy         = r->legacy;
             existing->reclaimed      = false;
             existing->returned       = false;
             existing->done_sent      = false;
             replaced                 = true;
         }
+        /* An import is a new entry, newer record or not: the client is now
+         * also waiting on a node that stopped after its first entry. */
+        if (import) {
+            now = nfs_lease_now_ns();
+            if (now > existing->entered_ns) {
+                existing->entered_ns = now;
+            }
+        }
         evpl_mutex_unlock(&rec->lock);
         free(r);
         return replaced;
     }
+    r->entered_ns = nfs_lease_now_ns();
     HASH_ADD_KEYPTR(hh, rec->to_reclaim, r->owner_string, r->owner_len, r);
     rec->pending_reclaim++;
     evpl_mutex_unlock(&rec->lock);
@@ -969,7 +1053,7 @@ nfs_recovery_scan_cb(
     struct nfs_recovery          *rec = ctx->rec;
     struct nfs_recovery_record   *r;
 
-    /* Keys are returned in order; stop once we leave the fleet-wide client
+    /* Keys are returned in order; stop once we leave the per-client-and-node
      * band (the 3-byte type header). */
     if (key_len < CHIMERA_KV_HDR_LEN ||
         memcmp(key, ctx->fstart, CHIMERA_KV_HDR_LEN) != 0) {
@@ -979,8 +1063,9 @@ nfs_recovery_scan_cb(
     r = calloc(1, sizeof(*r));
     if (nfs_recovery_deserialize(value, value_len, r, rec->node_id) != 0 ||
         r->owner_node != rec->node_id) {
-        /* Corrupt, or a peer's client: a live peer serves it, and a dead
-         * peer's is imported when it fails over (nfs_recovery_import_peer). */
+        /* Corrupt, or a peer's record: a live peer serves the client, and a
+         * dead peer's is imported when it fails over
+         * (nfs_recovery_import_peer). */
         free(r);
         return 0;
     }
@@ -999,9 +1084,66 @@ nfs_recovery_scan_cb(
     return 0;
 } /* nfs_recovery_scan_cb */
 
+/* The fleet-wide 0x0A band written by older builds: load this node's records
+ * as before and move them to its 0x0B band.  A peer's are left for the peer
+ * to move at its next start, or for a failover import to read; the owners a
+ * peer holds there are noted for the 0x01 scan. */
+static int
+nfs_recovery_fleet_scan_cb(
+    const void *key,
+    uint32_t    key_len,
+    const void *value,
+    uint32_t    value_len,
+    void       *private_data)
+{
+    struct nfs_recovery_load_ctx   *ctx = private_data;
+    struct nfs_recovery            *rec = ctx->rec;
+    struct nfs_recovery_record     *r;
+    struct nfs_recovery_owner_seen *seen;
+
+    if (key_len < CHIMERA_KV_HDR_LEN ||
+        memcmp(key, ctx->lstart, CHIMERA_KV_HDR_LEN) != 0) {
+        return 1;
+    }
+
+    r = calloc(1, sizeof(*r));
+    if (nfs_recovery_deserialize(value, value_len, r, rec->node_id) != 0) {
+        free(r);
+        return 0;
+    }
+    r->legacy = true;
+
+    if (r->owner_node != rec->node_id) {
+        seen = calloc(1, sizeof(*seen));
+        if (seen) {
+            seen->owner_len = r->owner_len;
+            memcpy(seen->owner, r->owner_string, r->owner_len);
+            HASH_ADD(hh, ctx->peer_owned, owner, seen->owner_len, seen);
+        }
+        free(r);
+        return 0;
+    }
+
+    if (nfs_recovery_record_stale(rec, r, ctx->last_alive_ns)) {
+        nfs_recovery_load_defer(ctx, r, NFS_REC_ITEM_DROP_FLEET);
+        ctx->nstale++;
+        free(r);
+        return 0;
+    }
+
+    /* Defer before handing r to the set (which may free it).  An owner that
+     * already has a 0x0B record -- a migration cut short -- only needs its old
+     * copy deleted. */
+    nfs_recovery_load_defer(ctx, r, NFS_REC_ITEM_MIGRATE_FLEET);
+    if (!nfs_recovery_add_loaded(rec, r, false)) {
+        ctx->items[ctx->nitems - 1].action = NFS_REC_ITEM_DROP_FLEET;
+    }
+    return 0;
+} /* nfs_recovery_fleet_scan_cb */
+
 /* The legacy per-node band (CHIMERA_KV_TYPE_NFS4_RECOVERY) written by older
- * builds: load this node's records as before and move them to the fleet-wide
- * band, so a later failover can find them. */
+ * builds: load this node's records as before and move them to its 0x0B band,
+ * so a later failover can find them. */
 static int
 nfs_recovery_legacy_scan_cb(
     const void *key,
@@ -1010,14 +1152,16 @@ nfs_recovery_legacy_scan_cb(
     uint32_t    value_len,
     void       *private_data)
 {
-    struct nfs_recovery_load_ctx *ctx = private_data;
-    struct nfs_recovery          *rec = ctx->rec;
-    struct nfs_recovery_record   *r;
+    struct nfs_recovery_load_ctx   *ctx = private_data;
+    struct nfs_recovery            *rec = ctx->rec;
+    struct nfs_recovery_record     *r;
 
     if (key_len < CHIMERA_KV_PREFIX_LEN ||
         memcmp(key, ctx->start, CHIMERA_KV_PREFIX_LEN) != 0) {
         return 1;
     }
+
+    struct nfs_recovery_owner_seen *seen;
 
     r = calloc(1, sizeof(*r));
     if (nfs_recovery_deserialize(value, value_len, r, rec->node_id) != 0) {
@@ -1029,6 +1173,15 @@ nfs_recovery_legacy_scan_cb(
     if (nfs_recovery_record_stale(rec, r, ctx->last_alive_ns)) {
         nfs_recovery_load_defer(ctx, r, NFS_REC_ITEM_DROP_LEGACY);
         ctx->nstale++;
+        free(r);
+        return 0;
+    }
+
+    /* A peer took the client over on the 0x0A band while this node was down
+     * or still on an older build: it is not owed a reclaim here. */
+    HASH_FIND(hh, ctx->peer_owned, r->owner_string, r->owner_len, seen);
+    if (seen) {
+        nfs_recovery_load_defer(ctx, r, NFS_REC_ITEM_DROP_LEGACY);
         free(r);
         return 0;
     }
@@ -1063,21 +1216,22 @@ nfs_recovery_legacy_scan_complete(
         if (ctx->items[i].action == NFS_REC_ITEM_DROP_FLEET) {
             ctx->outstanding++;
             nfs_recovery_delete_if_owner(ctx->vfs_thread, r->owner_string,
-                                         r->owner_len, rec->node_id,
+                                         r->owner_len, rec->node_id, r->legacy,
                                          &r->boot_id,
                                          nfs_recovery_load_cond_done, ctx);
             continue;
         }
 
-        if (ctx->items[i].action == NFS_REC_ITEM_MIGRATE) {
-            /* Never over a fleet record: the fleet scan skips one owned by a
-             * peer, which may have taken the client over while this node
-             * was down or still on an older build. */
+        if (ctx->items[i].action == NFS_REC_ITEM_MIGRATE ||
+            ctx->items[i].action == NFS_REC_ITEM_MIGRATE_FLEET) {
+            /* Never over this node's own 0x0B record, which the scan has
+             * loaded and which is the newer of the two. */
             op             = malloc(sizeof(*op));
             op->load       = ctx;
             op->r          = r;
-            op->kv.key_len = nfs_kv_client_key(op->kv.key, r->owner_string,
-                                               r->owner_len);
+            op->from_fleet = ctx->items[i].action == NFS_REC_ITEM_MIGRATE_FLEET;
+            op->kv.key_len = nfs_kv_client_node_key(op->kv.key, r->owner_string,
+                                                    r->owner_len, rec->node_id);
             op->kv.value_len = nfs_recovery_encode(
                 op->kv.value, sizeof(op->kv.value), r->boot_id, r->verifier,
                 r->client_id_hint, r->last_renew_ns, rec->node_id,
@@ -1104,6 +1258,27 @@ nfs_recovery_legacy_scan_complete(
 } /* nfs_recovery_legacy_scan_complete */
 
 static void
+nfs_recovery_fleet_scan_complete(
+    enum chimera_vfs_error error_code,
+    void                  *private_data)
+{
+    struct nfs_recovery_load_ctx *ctx = private_data;
+    struct nfs_recovery          *rec = ctx->rec;
+
+    if (error_code != CHIMERA_VFS_OK) {
+        nfs_recovery_note_store_error(rec, "fleet record scan", error_code);
+    }
+
+    nfs_kv_node_prefix(ctx->start, CHIMERA_KV_TYPE_NFS4_RECOVERY, rec->node_id);
+    chimera_vfs_search_keys(ctx->vfs_thread,
+                            ctx->start, CHIMERA_KV_PREFIX_LEN,
+                            NULL, 0, 0,
+                            nfs_recovery_legacy_scan_cb,
+                            nfs_recovery_legacy_scan_complete,
+                            ctx);
+} /* nfs_recovery_fleet_scan_complete */
+
+static void
 nfs_recovery_scan_complete(
     enum chimera_vfs_error error_code,
     void                  *private_data)
@@ -1117,12 +1292,14 @@ nfs_recovery_scan_complete(
         nfs_recovery_note_store_error(rec, "record scan", error_code);
     }
 
-    nfs_kv_node_prefix(ctx->start, CHIMERA_KV_TYPE_NFS4_RECOVERY, rec->node_id);
+    /* The 0x0A band older builds wrote, before the 0x01 band: a peer that
+     * holds an owner there has taken it over from this node's 0x01 record. */
+    nfs_kv_type_prefix(ctx->lstart, CHIMERA_KV_TYPE_NFS4_CLIENT);
     chimera_vfs_search_keys(ctx->vfs_thread,
-                            ctx->start, CHIMERA_KV_PREFIX_LEN,
+                            ctx->lstart, CHIMERA_KV_HDR_LEN,
                             NULL, 0, 0,
-                            nfs_recovery_legacy_scan_cb,
-                            nfs_recovery_legacy_scan_complete,
+                            nfs_recovery_fleet_scan_cb,
+                            nfs_recovery_fleet_scan_complete,
                             ctx);
 } /* nfs_recovery_scan_complete */
 
@@ -1168,12 +1345,12 @@ nfs_recovery_epoch_cb(
                         op->kv.value, op->kv.value_len,
                         nfs_recovery_load_op_done, op);
 
-    /* Scan the fleet-wide client band with no end key (flags 0): the KV search
-     * returns key-ordered results on every backend, so nfs_recovery_scan_cb
-     * stops when the type header changes.  The owning node in each value is
-     * what keeps a node from reloading a live peer's clients.  The legacy
-     * per-node band is scanned next (nfs_recovery_scan_complete). */
-    nfs_kv_type_prefix(ctx->fstart, CHIMERA_KV_TYPE_NFS4_CLIENT);
+    /* Scan the per-client-and-node band with no end key (flags 0): the KV
+     * search returns key-ordered results on every backend, so
+     * nfs_recovery_scan_cb stops when the type header changes.  The owning
+     * node in each value keeps a node from reloading a peer's records.  The
+     * older 0x0A and 0x01 bands are scanned next (nfs_recovery_scan_complete). */
+    nfs_kv_type_prefix(ctx->fstart, CHIMERA_KV_TYPE_NFS4_CLIENT_NODE);
     chimera_vfs_search_keys(ctx->vfs_thread,
                             ctx->fstart, CHIMERA_KV_HDR_LEN,
                             NULL, 0, 0,
@@ -1233,6 +1410,17 @@ nfs_recovery_cold_start(struct nfs_recovery *rec)
 
     chimera_vfs_thread_destroy(ctx->vfs_thread);
     evpl_destroy(evpl);
+#ifndef __clang_analyzer__
+    {
+        struct nfs_recovery_owner_seen *seen, *stmp;
+
+        HASH_ITER(hh, ctx->peer_owned, seen, stmp)
+        {
+            HASH_DEL(ctx->peer_owned, seen);
+            free(seen);
+        }
+    }
+#endif /* ifndef __clang_analyzer__ */
     free(ctx->items);
     free(ctx);
 } /* nfs_recovery_cold_start */
@@ -1257,14 +1445,16 @@ nfs_recovery_prev_alive_s(const struct nfs_recovery *rec)
     return rec->prev_alive_ns / 1000000000ULL;
 } /* nfs_recovery_prev_alive_s */
 
-nfsstat4
-nfs_recovery_open_check(
-    struct nfs_recovery     *rec,
-    const struct nfs_client *client,
-    bool                     is_reclaim)
+/* The grace window as a request sees it: open, or the cold-start load still
+ * in flight (acts as open, so a reclaim that races its record load is not
+ * refused).  *load_ready, if given, says whether the load has settled. */
+static bool
+nfs_recovery_window_open(
+    struct nfs_recovery *rec,
+    bool                *load_ready)
 {
     bool in_grace;
-    bool load_ready;
+    bool ready;
     int  ls;
 
     ls = atomic_load_explicit(&rec->load_state, memory_order_acquire);
@@ -1273,14 +1463,92 @@ nfs_recovery_open_check(
     in_grace = rec->in_grace;
     evpl_mutex_unlock(&rec->lock);
 
-    /* While the cold-start load is still in flight, behave as in-grace so a
-     * reclaim that races its record load is not refused. */
-    load_ready = rec->persistence_disabled || ls == NFS_REC_LOAD_READY;
-    if (!load_ready) {
-        in_grace = true;
+    ready = rec->persistence_disabled || ls == NFS_REC_LOAD_READY;
+    if (load_ready) {
+        *load_ready = ready;
+    }
+    return in_grace || !ready;
+} /* nfs_recovery_window_open */
+
+void
+nfs_recovery_claims_lost(
+    struct nfs_recovery *rec,
+    uint64_t             reported_ns)
+{
+    uint64_t now = nfs_lease_now_ns();
+    uint64_t end = reported_ns + (uint64_t) rec->grace_time_s * 1000000000ULL;
+    bool     was_open;
+    bool     moved;
+
+    evpl_mutex_lock(&rec->lock);
+    was_open = rec->claims_lost_until_ns > now;
+    moved    = end > now && rec->claims_lost_until_ns < end;
+    if (moved) {
+        rec->claims_lost_until_ns = end;
+    }
+    evpl_mutex_unlock(&rec->lock);
+
+    if (moved) {
+        chimera_nfs_info("NFSv4 recovery: backend claims may be lost; "
+                         "non-reclaim LOCK and LOCKT get NFS4ERR_GRACE for %llus (%s)",
+                         (unsigned long long) ((end - now) / 1000000000ULL),
+                         was_open ? "extended" : "opened");
+    }
+} /* nfs_recovery_claims_lost */
+
+/* Whether the claims-lost window (nfs_recovery_claims_lost) is open. */
+static bool
+nfs_recovery_claims_lost_open(struct nfs_recovery *rec)
+{
+    uint64_t now = nfs_lease_now_ns();
+    bool     open;
+
+    evpl_mutex_lock(&rec->lock);
+    open = now < rec->claims_lost_until_ns;
+    evpl_mutex_unlock(&rec->lock);
+    return open;
+} /* nfs_recovery_claims_lost_open */
+
+nfsstat4
+nfs_recovery_op_check(
+    struct nfs_recovery     *rec,
+    const struct nfs_client *client,
+    enum nfs_recovery_op     op,
+    bool                     is_reclaim,
+    bool                     session_backend)
+{
+    bool load_ready;
+    bool in_grace = nfs_recovery_window_open(rec, &load_ready);
+
+    /* Whether this client failed over from another node is not decided yet
+     * (nfs_recovery_check_owner): a reclaim refused now could have been owed,
+     * so the client retries it. */
+    if (is_reclaim && client &&
+        nfs_recovery_owner_pending(rec, client->owner_string, client->owner_len)) {
+        return NFS4ERR_DELAY;
     }
 
+    /* A backend may have dropped ranges it kept for clients that have not
+     * reclaimed yet, wherever they reclaim: a lock served now could take one
+     * of them, in grace or not, whatever the file's backend. */
+    if (!is_reclaim &&
+        (op == NFS_RECOVERY_OP_LOCK || op == NFS_RECOVERY_OP_LOCKT) &&
+        nfs_recovery_claims_lost_open(rec)) {
+        return NFS4ERR_GRACE;
+    }
+
+    /* RFC 7530 §9.6.2: during grace a non-reclaim request is served only if
+     * it cannot conflict with an impending reclaim.  A session backend holds
+     * byte-range conflicts across nodes, so it answers LOCK and LOCKT itself
+     * (a conflict there is NFS4ERR_GRACE, nfs_recovery_conflict_is_grace),
+     * and its locks are advisory, so I/O conflicts with no reclaim.  Every
+     * OPEN is refused: share reservations conflict both ways, so an open
+     * served now, with or without deny bits, could conflict with a reclaim
+     * OPEN not made yet. */
     if (in_grace && !is_reclaim) {
+        if (session_backend && op != NFS_RECOVERY_OP_OPEN) {
+            return NFS4_OK;
+        }
         return NFS4ERR_GRACE;
     }
     if (!in_grace && is_reclaim) {
@@ -1295,10 +1563,10 @@ nfs_recovery_open_check(
      *
      * Only enforced once the cold-start load is READY (to_reclaim fully
      * populated) -- while the load is still in flight a reclaim that races its
-     * record load must not be refused (handled by the load_ready=in_grace path
-     * above, which short-circuits here only when the load has completed).  When
-     * persistence is disabled to_reclaim is empty and in_grace is never set, so
-     * this leg is unreachable on the default memkv backend. */
+     * record load must not be refused (nfs_recovery_window_open treats the
+     * load as in grace, and this leg is skipped until it has completed).
+     * When persistence is disabled to_reclaim is empty and in_grace is never
+     * set, so this leg is unreachable on the default memkv backend. */
     if (in_grace && is_reclaim && load_ready && client) {
         struct nfs_recovery_record *r;
         bool                        reclaimed;
@@ -1324,32 +1592,89 @@ nfs_recovery_open_check(
     }
 
     return NFS4_OK;
-} /* nfs_recovery_open_check */
+} /* nfs_recovery_op_check */
 
-nfsstat4
-nfs_recovery_io_check(struct nfs_recovery *rec)
+bool
+nfs_recovery_in_grace(struct nfs_recovery *rec)
 {
-    /* RFC 7530 §9.6.2: during the grace period the server must reject READ
-     * and WRITE operations and non-reclaim locking requests with
-     * NFS4ERR_GRACE, and may only service them if it can guarantee that no
-     * conflict with an impending reclaim could arise.  The locks that would
-     * conflict are precisely the ones the window exists to rebuild, so no
-     * such guarantee is available here.  Same window (and same
-     * load-still-in-flight treatment) as the OPEN gate; these operations
-     * carry no reclaim flag, so is_reclaim is always false and the client is
-     * irrelevant. */
-    return nfs_recovery_open_check(rec, NULL, false);
-} /* nfs_recovery_io_check */
+    return nfs_recovery_window_open(rec, NULL);
+} /* nfs_recovery_in_grace */
+
+bool
+nfs_recovery_conflict_is_grace(
+    struct nfs_recovery *rec,
+    bool                 session_backend)
+{
+    return (session_backend && nfs_recovery_in_grace(rec)) ||
+           nfs_recovery_claims_lost_open(rec);
+} /* nfs_recovery_conflict_is_grace */
+
+bool
+nfs_recovery_reclaim_window_passed(
+    struct nfs_recovery     *rec,
+    const struct nfs_client *client,
+    uint32_t                 window_s)
+{
+    struct nfs_recovery_record *r;
+    uint64_t                    age_ns = 0;
+    bool                        passed = false;
+
+    if (!window_s || !client) {
+        return false;
+    }
+
+    evpl_mutex_lock(&rec->lock);
+    HASH_FIND(hh, rec->to_reclaim, client->owner_string, client->owner_len, r);
+    if (r) {
+        age_ns = nfs_lease_now_ns() - r->entered_ns;
+        passed = age_ns >= (uint64_t) window_s * 1000000000ULL;
+    }
+    evpl_mutex_unlock(&rec->lock);
+
+    if (passed) {
+        nfs_recovery_note_reclaim_conflict(rec, client, age_ns, window_s);
+    }
+    return passed;
+} /* nfs_recovery_reclaim_window_passed */
+
+/* Caller holds rec->lock.  Marks r reclaimed; for a record imported from a
+ * failed peer, fills *peer with what identifies the peer's record of the
+ * client, which the caller deletes once the lock is dropped. */
+static bool
+nfs_recovery_mark_reclaimed_locked(
+    struct nfs_recovery        *rec,
+    struct nfs_recovery_record *r,
+    struct nfs_recovery_record *peer)
+{
+    bool imported = r->owner_node != rec->node_id;
+
+    r->reclaimed = true;
+    if (rec->pending_reclaim) {
+        rec->pending_reclaim--;
+    }
+    if (imported) {
+        peer->owner_node = r->owner_node;
+        peer->legacy     = r->legacy;
+        peer->boot_id    = r->boot_id;
+        peer->owner_len  = r->owner_len;
+        memcpy(peer->owner_string, r->owner_string, r->owner_len);
+    }
+    return imported;
+} /* nfs_recovery_mark_reclaimed_locked */
 
 void
 nfs_recovery_reclaim_complete(
-    struct nfs_recovery     *rec,
-    const struct nfs_client *client)
+    struct nfs_recovery       *rec,
+    struct chimera_vfs_thread *vfs_thread,
+    const struct nfs_client   *client)
 {
-    struct nfs_recovery_record *r;
-    bool                        loading;
-    uint64_t                    old_id  = 0;
-    uint64_t                    done_id = 0;
+    struct nfs_recovery_record  *r;
+    struct nfs_recovery_record   peer;
+    struct nfs_recovery_pending *d;
+    bool                         loading;
+    bool                         imported = false;
+    uint64_t                     old_id   = 0;
+    uint64_t                     done_id  = 0;
 
     if (!client) {
         return;
@@ -1365,9 +1690,16 @@ nfs_recovery_reclaim_complete(
     loading = nfs_recovery_loading(rec);
 
     evpl_mutex_lock(&rec->lock);
+    /* Its failover is still being decided: should its record be imported
+     * afterwards, it has already finished reclaiming (nfs_recovery_check_owner
+     * marks it then). */
+    HASH_FIND(hh, rec->pending, client->owner_string, client->owner_len, d);
+    if (d) {
+        d->rc_seen = true;
+    }
     HASH_FIND(hh, rec->to_reclaim, client->owner_string, client->owner_len, r);
     if (r && !r->reclaimed) {
-        r->reclaimed = true;
+        imported = nfs_recovery_mark_reclaimed_locked(rec, r, &peer);
         /* A client that came back with a new verifier has a new claim session;
          * the one the record names is over once the client is done reclaiming. */
         if (r->verifier != client->verifier) {
@@ -1377,9 +1709,6 @@ nfs_recovery_reclaim_complete(
         r->done_sent = true;
         if (r->verifier == client->verifier) {
             done_id = client->claim_session_id;
-        }
-        if (rec->pending_reclaim) {
-            rec->pending_reclaim--;
         }
         if (rec->pending_reclaim == 0 && !loading && !rec->imports_in_flight) {
             nfs_recovery_close_grace_locked(rec, NULL, "all clients reclaimed");
@@ -1394,6 +1723,13 @@ nfs_recovery_reclaim_complete(
     if (done_id && rec->vfs && rec->vfs->vfs_state) {
         chimera_vfs_claim_backend_reclaim_done(rec->vfs->vfs_state, done_id);
     }
+    /* The client is this node's now: the failed peer's record of it goes,
+     * while it still names the boot that was imported. */
+    if (imported && vfs_thread && !rec->persistence_disabled) {
+        nfs_recovery_delete_if_owner(vfs_thread, peer.owner_string,
+                                     peer.owner_len, peer.owner_node,
+                                     peer.legacy, &peer.boot_id, NULL, NULL);
+    }
 } /* nfs_recovery_reclaim_complete */
 
 /* An imported client still owed a reclaim, whose record is re-read to see
@@ -1402,6 +1738,8 @@ struct nfs_recovery_owner_check {
     struct nfs_recovery             *rec;
     struct nfs_recovery_owner_check *next;
     uint16_t                         expected; /* the peer it was imported from */
+    bool                             legacy;   /* the peer's record is on 0x0A */
+    uint64_t                         boot_id;  /* the boot that wrote it */
     uint16_t                         owner_len;
     uint8_t                          owner[NFS4_OPAQUE_LIMIT];
     uint8_t                          key[CHIMERA_KV_NFS_KEY_MAX];
@@ -1443,19 +1781,25 @@ nfs_recovery_owner_checks_locked(struct nfs_recovery *rec)
         }
         c->rec       = rec;
         c->expected  = r->owner_node;
+        c->legacy    = r->legacy;
+        c->boot_id   = r->boot_id;
         c->owner_len = r->owner_len;
         memcpy(c->owner, r->owner_string, r->owner_len);
-        c->key_len = nfs_kv_client_key(c->key, c->owner, c->owner_len);
-        c->next    = list;
-        list       = c;
+        c->key_len = nfs_recovery_record_key(c->key, c->owner, c->owner_len,
+                                             c->expected, c->legacy);
+        c->next = list;
+        list    = c;
     }
 #endif /* ifndef __clang_analyzer__ */
     return list;
 } /* nfs_recovery_owner_checks_locked */
 
-/* A record now owned by a third node means the client reclaims there, so it
- * is owed nothing here.  Without this, with several survivors, the window
- * would only ever close at its deadline. */
+/* The failed peer's record of the client gone, or rewritten, means it was
+ * settled elsewhere: another survivor it reclaimed on deleted it, or the peer
+ * restarted and the client went back to it.  On the legacy band, a record
+ * owned by a third node means the same.  The client is owed nothing here, and
+ * without this, with several survivors, the window would only ever close at
+ * its deadline.  A read that fails proves nothing. */
 static void
 nfs_recovery_owner_check_cb(
     enum chimera_vfs_error error_code,
@@ -1466,10 +1810,19 @@ nfs_recovery_owner_check_cb(
     struct nfs_recovery_owner_check *c   = private_data;
     struct nfs_recovery             *rec = c->rec;
     struct nfs_recovery_record       stored, *r;
+    bool                             settled = false;
 
-    if (error_code == CHIMERA_VFS_OK && value &&
-        nfs_recovery_deserialize(value, value_len, &stored, 0) == 0 &&
-        stored.owner_node != c->expected && stored.owner_node != rec->node_id) {
+    if (error_code == CHIMERA_VFS_ENOENT ||
+        (error_code == CHIMERA_VFS_OK && !value)) {
+        settled = true;
+    } else if (error_code == CHIMERA_VFS_OK &&
+               nfs_recovery_deserialize(value, value_len, &stored, 0) == 0) {
+        settled = c->legacy ?
+            (stored.owner_node != c->expected && stored.owner_node != rec->node_id) :
+            stored.boot_id != c->boot_id;
+    }
+
+    if (settled) {
         evpl_mutex_lock(&rec->lock);
         HASH_FIND(hh, rec->to_reclaim, c->owner, c->owner_len, r);
         if (r && !r->reclaimed && r->owner_node == c->expected) {
@@ -1505,10 +1858,15 @@ nfs_recovery_sweep_once(
      * listener exists, so today no tick can land mid-load; the guard defends
      * against a future caller that serves before the load.  While loading,
      * only the grace_end_ns deadline may end the window.  load_state is read
-     * outside rec->lock exactly as nfs_recovery_open_check reads it: it is
+     * outside rec->lock exactly as nfs_recovery_op_check reads it: it is
      * atomic, and the helper answers false when persistence is disabled
      * (memkv), where in_grace is never set anyway. */
     loading = nfs_recovery_loading(rec);
+
+    /* The peers that returning clients wait on. */
+    if (vfs_thread && !loading) {
+        nfs_recovery_peer_poll(rec, vfs_thread);
+    }
 
     evpl_mutex_lock(&rec->lock);
     if (!rec->in_grace || rec->imports_in_flight) {
@@ -1554,41 +1912,175 @@ nfs_recovery_note_returned(
 *  failover: owner lookup + import of a dead peer's records           *
 * ------------------------------------------------------------------ */
 
-struct nfs_recovery_lookup_ctx {
-    uint8_t key[CHIMERA_KV_NFS_KEY_MAX];
-    void    (*done)(
-        enum nfs_recovery_owner result,
-        uint16_t                node,
-        uint64_t                boot_id,
-        void                   *arg);
-    void   *arg;
+/* Every node's record of one owner: its 0x0B records, found by the owner
+ * prefix, then its 0x0A record.  Past NFS_RECOVERY_OWNER_RECS_MAX the rest are
+ * not returned. */
+
+struct nfs_recovery_owner_rec {
+    uint16_t node;
+    uint64_t boot_id;
+    uint64_t last_renew_ns;
+};
+
+struct nfs_recovery_owner_scan {
+    struct chimera_vfs_thread    *vfs_thread;
+    uint8_t                       prefix[CHIMERA_KV_NFS_KEY_MAX];
+    uint32_t                      prefix_len;
+    uint8_t                       lkey[CHIMERA_KV_NFS_KEY_MAX];
+    struct nfs_recovery_owner_rec recs[NFS_RECOVERY_OWNER_RECS_MAX];
+    uint32_t                      nrecs;
+    bool                          corrupt; /* a record that does not decode */
+    int                           error;   /* a read that failed; 0 if none */
+    void                          (*done)(
+        struct nfs_recovery_owner_scan *scan,
+        void                           *arg);
+    void                         *arg;
 };
 
 static void
-nfs_recovery_lookup_cb(
+nfs_recovery_owner_scan_add(
+    struct nfs_recovery_owner_scan *scan,
+    const void                     *value,
+    uint32_t                        value_len)
+{
+    struct nfs_recovery_record r;
+
+    if (nfs_recovery_deserialize(value, value_len, &r, 0) != 0) {
+        scan->corrupt = true;
+        return;
+    }
+    if (scan->nrecs == NFS_RECOVERY_OWNER_RECS_MAX) {
+        return;
+    }
+    scan->recs[scan->nrecs].node          = r.owner_node;
+    scan->recs[scan->nrecs].boot_id       = r.boot_id;
+    scan->recs[scan->nrecs].last_renew_ns = r.last_renew_ns;
+    scan->nrecs++;
+} /* nfs_recovery_owner_scan_add */
+
+static int
+nfs_recovery_owner_scan_cb(
+    const void *key,
+    uint32_t    key_len,
+    const void *value,
+    uint32_t    value_len,
+    void       *private_data)
+{
+    struct nfs_recovery_owner_scan *scan = private_data;
+
+    /* The owner prefix carries the owner's length, so only this owner's keys
+     * (prefix + a 2-byte node) match it. */
+    if (key_len != scan->prefix_len + CHIMERA_KV_NODE_LEN ||
+        memcmp(key, scan->prefix, scan->prefix_len) != 0) {
+        return 1;
+    }
+    nfs_recovery_owner_scan_add(scan, value, value_len);
+    return 0;
+} /* nfs_recovery_owner_scan_cb */
+
+static void
+nfs_recovery_owner_scan_legacy_cb(
     enum chimera_vfs_error error_code,
     const void            *value,
     uint32_t               value_len,
     void                  *private_data)
 {
-    struct nfs_recovery_lookup_ctx *ctx = private_data;
-    struct nfs_recovery_record      r;
+    struct nfs_recovery_owner_scan *scan = private_data;
 
-    /* A legacy value cannot be on the fleet band; 0 is never matched below
-     * as a real owner for one. */
-    if (error_code == CHIMERA_VFS_ENOENT ||
-        (error_code == CHIMERA_VFS_OK && !value)) {
-        ctx->done(NFS_RECOVERY_OWNER_ABSENT, 0, 0, ctx->arg);
-    } else if (error_code == CHIMERA_VFS_OK &&
-               nfs_recovery_deserialize(value, value_len, &r, 0) == 0) {
-        ctx->done(NFS_RECOVERY_OWNER_FOUND, r.owner_node, r.boot_id, ctx->arg);
-    } else {
-        chimera_nfs_error("NFSv4 recovery: cannot read a client's recovery "
-                          "record (error %d)", error_code);
-        ctx->done(NFS_RECOVERY_OWNER_ERROR, 0, 0, ctx->arg);
+    if (error_code == CHIMERA_VFS_OK && value) {
+        nfs_recovery_owner_scan_add(scan, value, value_len);
+    } else if (error_code != CHIMERA_VFS_OK && error_code != CHIMERA_VFS_ENOENT) {
+        scan->error = error_code;
     }
+    scan->done(scan, scan->arg);
+} /* nfs_recovery_owner_scan_legacy_cb */
+
+static void
+nfs_recovery_owner_scan_complete(
+    enum chimera_vfs_error error_code,
+    void                  *private_data)
+{
+    struct nfs_recovery_owner_scan *scan = private_data;
+    uint32_t                        lkey_len;
+
+    if (error_code != CHIMERA_VFS_OK) {
+        scan->error = error_code;
+        scan->done(scan, scan->arg);
+        return;
+    }
+    lkey_len = nfs_kv_client_key(scan->lkey,
+                                 scan->prefix + CHIMERA_KV_HDR_LEN + 2,
+                                 scan->prefix_len - CHIMERA_KV_HDR_LEN - 2);
+    chimera_vfs_get_key(scan->vfs_thread, scan->lkey, lkey_len,
+                        nfs_recovery_owner_scan_legacy_cb, scan);
+} /* nfs_recovery_owner_scan_complete */
+
+/* Reads every node's record of `owner`; done owns the scan and frees it.
+ * Returns false, having called nothing, when out of memory. */
+static bool
+nfs_recovery_owner_scan(
+    struct chimera_vfs_thread *vfs_thread,
+    const void                *owner,
+    uint16_t                   owner_len,
+    void (                    *done )(
+        struct nfs_recovery_owner_scan *scan,
+        void                           *arg),
+    void                      *arg)
+{
+    struct nfs_recovery_owner_scan *scan = calloc(1, sizeof(*scan));
+
+    if (!scan) {
+        return false;
+    }
+    scan->vfs_thread = vfs_thread;
+    scan->done       = done;
+    scan->arg        = arg;
+    scan->prefix_len = nfs_kv_client_owner_prefix(scan->prefix, owner, owner_len);
+    chimera_vfs_search_keys(vfs_thread, scan->prefix, scan->prefix_len,
+                            NULL, 0, 0,
+                            nfs_recovery_owner_scan_cb,
+                            nfs_recovery_owner_scan_complete, scan);
+    return true;
+} /* nfs_recovery_owner_scan */
+
+struct nfs_recovery_lookup_ctx {
+    void  (*done)(
+        enum nfs_recovery_owner result,
+        uint16_t                node,
+        uint64_t                boot_id,
+        void                   *arg);
+    void *arg;
+};
+
+static void
+nfs_recovery_lookup_scanned(
+    struct nfs_recovery_owner_scan *scan,
+    void                           *arg)
+{
+    struct nfs_recovery_lookup_ctx *ctx  = arg;
+    struct nfs_recovery_owner_rec  *best = NULL;
+    uint32_t                        i;
+
+    if (scan->error || scan->corrupt) {
+        chimera_nfs_error("NFSv4 recovery: cannot read a client's recovery "
+                          "record (error %d)", scan->error);
+        ctx->done(NFS_RECOVERY_OWNER_ERROR, 0, 0, ctx->arg);
+    } else {
+        for (i = 0; i < scan->nrecs; i++) {
+            if (!best || scan->recs[i].last_renew_ns > best->last_renew_ns) {
+                best = &scan->recs[i];
+            }
+        }
+        if (best) {
+            ctx->done(NFS_RECOVERY_OWNER_FOUND, best->node, best->boot_id,
+                      ctx->arg);
+        } else {
+            ctx->done(NFS_RECOVERY_OWNER_ABSENT, 0, 0, ctx->arg);
+        }
+    }
+    free(scan);
     free(ctx);
-} /* nfs_recovery_lookup_cb */
+} /* nfs_recovery_lookup_scanned */
 
 void
 nfs_recovery_lookup_owner(
@@ -1604,7 +2096,6 @@ nfs_recovery_lookup_owner(
     void                      *arg)
 {
     struct nfs_recovery_lookup_ctx *ctx;
-    uint32_t                        key_len;
 
     if (rec->persistence_disabled) {
         done(NFS_RECOVERY_OWNER_ABSENT, 0, 0, arg);
@@ -1618,9 +2109,11 @@ nfs_recovery_lookup_owner(
     }
     ctx->done = done;
     ctx->arg  = arg;
-    key_len   = nfs_kv_client_key(ctx->key, owner, owner_len);
-    chimera_vfs_get_key(vfs_thread, ctx->key, key_len,
-                        nfs_recovery_lookup_cb, ctx);
+    if (!nfs_recovery_owner_scan(vfs_thread, owner, owner_len,
+                                 nfs_recovery_lookup_scanned, ctx)) {
+        free(ctx);
+        done(NFS_RECOVERY_OWNER_ERROR, 0, 0, arg);
+    }
 } /* nfs_recovery_lookup_owner */
 
 struct nfs_recovery_import_ctx {
@@ -1631,6 +2124,7 @@ struct nfs_recovery_import_ctx {
     uint16_t                   owner_len;
     uint8_t                    ekey[CHIMERA_KV_PREFIX_LEN];
     uint8_t                    fstart[CHIMERA_KV_HDR_LEN];
+    bool                       legacy_pass; /* scanning 0x0A, after 0x0B */
     uint64_t                   peer_alive_ns;
     uint64_t                   peer_boot_id;
     uint64_t                   record_boot_id;
@@ -1724,7 +2218,8 @@ nfs_recovery_import_scan_cb(
      * boot's own cold start has already purged its stale records.  Judged
      * against the latest heartbeat, every one of them would look stale after
      * a restart that took over 1.5 leases. */
-    r = calloc(1, sizeof(*r));
+    r         = calloc(1, sizeof(*r));
+    r->legacy = ctx->legacy_pass;
     if (nfs_recovery_deserialize(value, value_len, r, 0) != 0 ||
         r->owner_node != ctx->peer ||
         (ctx->prior_only && r->boot_id == ctx->peer_boot_id) ||
@@ -1750,6 +2245,19 @@ nfs_recovery_import_scan_complete(
     struct nfs_recovery_import_ctx *ctx = private_data;
     struct nfs_recovery            *rec = ctx->rec;
     uint64_t                        end;
+
+    /* The peer's 0x0B records are in; its 0x0A records, written by an older
+     * build it has not restarted on since, come next. */
+    if (error_code == CHIMERA_VFS_OK && !ctx->legacy_pass) {
+        ctx->legacy_pass = true;
+        nfs_kv_type_prefix(ctx->fstart, CHIMERA_KV_TYPE_NFS4_CLIENT);
+        chimera_vfs_search_keys(ctx->vfs_thread,
+                                ctx->fstart, CHIMERA_KV_HDR_LEN,
+                                NULL, 0, 0,
+                                nfs_recovery_import_scan_cb,
+                                nfs_recovery_import_scan_complete, ctx);
+        return;
+    }
 
     evpl_mutex_lock(&rec->lock);
     rec->imports_in_flight--;
@@ -1795,31 +2303,33 @@ nfs_recovery_import_scan_complete(
 
 enum nfs_recovery_beat {
     NFS_RECOVERY_BEAT_PENDING, /* first read, or not unchanged for long enough */
-    NFS_RECOVERY_BEAT_MOVED,   /* changed since a read within 1.5 leases     */
-    NFS_RECOVERY_BEAT_STOPPED, /* unchanged for 1.5 leases                   */
+    NFS_RECOVERY_BEAT_MOVED,   /* changed since the previous read              */
+    NFS_RECOVERY_BEAT_STOPPED, /* unchanged for one lease                      */
 };
 
 /* Caller holds rec->lock.  Records this read of `peer`'s heartbeat.  Time is
  * this node's monotonic clock alone; the peer's written_at is only compared
  * with its own earlier values, so clock skew between nodes cannot make a live
- * peer look dead.  The peer rewrites it every half lease, so three missed
- * beats mean it has stopped.  The read a change is measured from is shared by
- * every decision, so it proves the peer alive only for a decision that began
- * before it: an earlier baseline could precede the peer's final beat. */
+ * peer look dead.  The peer rewrites it every half lease, so a lease without a
+ * change means at least one missed beat.  On MOVED, *baseline_ns is the read
+ * the change is measured from, however long ago it was: the peer wrote after
+ * it.  That read is shared by every decision, so it proves the peer alive only
+ * for a decision that began before it (nfs_recovery_beat_alive): an earlier
+ * baseline could precede the peer's final beat. */
 static enum nfs_recovery_beat
 nfs_recovery_watch_peer(
     struct nfs_recovery *rec,
     uint16_t             peer,
     uint64_t             boot_id,
     uint64_t             written_at,
-    uint64_t             decision_since_ns)
+    uint64_t            *baseline_ns)
 {
     struct nfs_recovery_peer_watch *w;
     enum nfs_recovery_beat          beat = NFS_RECOVERY_BEAT_PENDING;
     uint64_t now, bound;
 
     now   = nfs_lease_now_ns();
-    bound = 3 * nfs_recovery_refresh_interval_ns(rec);
+    bound = 2 * nfs_recovery_refresh_interval_ns(rec);
 
     HASH_FIND(hh, rec->peer_watch, &peer, sizeof(peer), w);
     if (!w) {
@@ -1829,17 +2339,18 @@ nfs_recovery_watch_peer(
         }
         w->node = peer;
         HASH_ADD(hh, rec->peer_watch, node, sizeof(w->node), w);
+    }
+    if (w->checked_ns == 0) {
+        /* The first read: a node that has just died looks the same. */
     } else if (w->boot_id == boot_id && w->written_at == written_at) {
         w->checked_ns = now;
         return now - w->since_ns >= bound ? NFS_RECOVERY_BEAT_STOPPED :
                NFS_RECOVERY_BEAT_PENDING;
     } else if (w->boot_id == boot_id && written_at < w->written_at) {
         return NFS_RECOVERY_BEAT_PENDING; /* a read that completed out of order */
-    } else if (now - w->checked_ns < bound &&
-               w->checked_ns > decision_since_ns) {
-        /* It wrote since a read this decision could have made: alive now.
-         * Strictly after: the clock is coarse enough for a tie. */
-        beat = NFS_RECOVERY_BEAT_MOVED;
+    } else {
+        *baseline_ns = w->checked_ns;
+        beat         = NFS_RECOVERY_BEAT_MOVED;
     }
     w->boot_id    = boot_id;
     w->written_at = written_at;
@@ -1848,6 +2359,53 @@ nfs_recovery_watch_peer(
     return beat;
 } /* nfs_recovery_watch_peer */
 
+/* The peer wrote since a read made after a decision began at since_ns: it is
+ * alive now.  Strictly after: the clock is coarse enough for a tie. */
+static bool
+nfs_recovery_beat_alive(
+    enum nfs_recovery_beat beat,
+    uint64_t               baseline_ns,
+    uint64_t               since_ns)
+{
+    return beat == NFS_RECOVERY_BEAT_MOVED && baseline_ns > since_ns;
+} /* nfs_recovery_beat_alive */
+
+/* The peer is dead, or restarted (prior_only): open the window and load its
+ * records into to_reclaim, unless that boot of it is already imported.  The
+ * window is held open from before the first record loads, so nothing is
+ * granted that a reclaim would conflict with; the scan's completion settles
+ * it and calls ctx->done. */
+static void
+nfs_recovery_import_start(struct nfs_recovery_import_ctx *ctx)
+{
+    struct nfs_recovery *rec = ctx->rec;
+    uint64_t             end;
+
+    evpl_mutex_lock(&rec->lock);
+    if (nfs_recovery_peer_imported(rec, ctx->peer, ctx->peer_boot_id,
+                                   ctx->prior_only)) {
+        /* Proven dead again, and this boot's records are already in the set. */
+        evpl_mutex_unlock(&rec->lock);
+        nfs_recovery_import_finish(ctx);
+        return;
+    }
+    rec->imports_in_flight++;
+    end = nfs_lease_now_ns() + (uint64_t) rec->grace_time_s * 1000000000ULL;
+    if (!rec->in_grace || rec->grace_end_ns < end) {
+        rec->grace_end_ns = end;
+    }
+    rec->in_grace = true;
+    chimera_vfs_claim_set_grace(rec->vfs ? rec->vfs->vfs_state : NULL, true);
+    evpl_mutex_unlock(&rec->lock);
+
+    nfs_kv_type_prefix(ctx->fstart, CHIMERA_KV_TYPE_NFS4_CLIENT_NODE);
+    chimera_vfs_search_keys(ctx->vfs_thread,
+                            ctx->fstart, CHIMERA_KV_HDR_LEN,
+                            NULL, 0, 0,
+                            nfs_recovery_import_scan_cb,
+                            nfs_recovery_import_scan_complete, ctx);
+} /* nfs_recovery_import_start */
+
 static void
 nfs_recovery_import_epoch_cb(
     enum chimera_vfs_error error_code,
@@ -1855,11 +2413,11 @@ nfs_recovery_import_epoch_cb(
     uint32_t               value_len,
     void                  *private_data)
 {
-    struct nfs_recovery_import_ctx *ctx    = private_data;
-    struct nfs_recovery            *rec    = ctx->rec;
-    enum nfs_recovery_failover      result = NFS_RECOVERY_NOT_FAILOVER;
+    struct nfs_recovery_import_ctx *ctx      = private_data;
+    struct nfs_recovery            *rec      = ctx->rec;
+    enum nfs_recovery_failover      result   = NFS_RECOVERY_NOT_FAILOVER;
+    uint64_t                        baseline = 0;
     enum nfs_recovery_beat          beat;
-    uint64_t                        end;
 
     /* A peer with no epoch on record never completed a start with persistence
      * on, so nothing defends its records.  A read that fails, or a record that
@@ -1873,8 +2431,7 @@ nfs_recovery_import_epoch_cb(
         } else {
             evpl_mutex_lock(&rec->lock);
             beat = nfs_recovery_watch_peer(rec, ctx->peer, ctx->peer_boot_id,
-                                           ctx->peer_alive_ns,
-                                           ctx->decision_since_ns);
+                                           ctx->peer_alive_ns, &baseline);
             evpl_mutex_unlock(&rec->lock);
             if (ctx->record_boot_id &&
                 ctx->record_boot_id != ctx->peer_boot_id) {
@@ -1883,7 +2440,8 @@ nfs_recovery_import_epoch_cb(
                  * the peer's unless it has stopped too. */
                 ctx->prior_only = beat != NFS_RECOVERY_BEAT_STOPPED;
             } else if (beat != NFS_RECOVERY_BEAT_STOPPED) {
-                ctx->done(beat == NFS_RECOVERY_BEAT_MOVED ?
+                ctx->done(nfs_recovery_beat_alive(beat, baseline,
+                                                  ctx->decision_since_ns) ?
                           NFS_RECOVERY_NOT_FAILOVER :
                           NFS_RECOVERY_LIVENESS_PENDING, ctx->arg);
                 free(ctx);
@@ -1903,32 +2461,7 @@ nfs_recovery_import_epoch_cb(
         return;
     }
 
-    evpl_mutex_lock(&rec->lock);
-    if (nfs_recovery_peer_imported(rec, ctx->peer, ctx->peer_boot_id,
-                                   ctx->prior_only)) {
-        /* Proven dead again, and this boot's records are already in the set. */
-        evpl_mutex_unlock(&rec->lock);
-        nfs_recovery_import_finish(ctx);
-        return;
-    }
-    /* Hold off every non-reclaim OPEN, lock and I/O before the first of the
-     * peer's records is loaded, so nothing is granted that a reclaim would
-     * conflict with; the scan's completion settles the window. */
-    rec->imports_in_flight++;
-    end = nfs_lease_now_ns() + (uint64_t) rec->grace_time_s * 1000000000ULL;
-    if (!rec->in_grace || rec->grace_end_ns < end) {
-        rec->grace_end_ns = end;
-    }
-    rec->in_grace = true;
-    chimera_vfs_claim_set_grace(rec->vfs ? rec->vfs->vfs_state : NULL, true);
-    evpl_mutex_unlock(&rec->lock);
-
-    nfs_kv_type_prefix(ctx->fstart, CHIMERA_KV_TYPE_NFS4_CLIENT);
-    chimera_vfs_search_keys(ctx->vfs_thread,
-                            ctx->fstart, CHIMERA_KV_HDR_LEN,
-                            NULL, 0, 0,
-                            nfs_recovery_import_scan_cb,
-                            nfs_recovery_import_scan_complete, ctx);
+    nfs_recovery_import_start(ctx);
 } /* nfs_recovery_import_epoch_cb */
 
 void
@@ -1973,3 +2506,528 @@ nfs_recovery_import_peer(
     chimera_vfs_get_key(vfs_thread, ctx->ekey, ekey_len,
                         nfs_recovery_import_epoch_cb, ctx);
 } /* nfs_recovery_import_peer */
+
+/* ------------------------------------------------------------------ *
+*  check at registration: did a new client fail over from a peer?     *
+* ------------------------------------------------------------------ */
+
+/* An owner scan for a pending client, at its registration or, after a failed
+ * one, at a poll. */
+struct nfs_recovery_check_ctx {
+    struct nfs_recovery           *rec;
+    struct chimera_vfs_thread     *vfs_thread;
+    struct nfs_recovery_check_ctx *next;
+    uint8_t                        owner[NFS4_OPAQUE_LIMIT];
+    uint16_t                       owner_len;
+};
+
+bool
+nfs_recovery_owner_pending(
+    struct nfs_recovery *rec,
+    const void          *owner,
+    uint16_t             owner_len)
+{
+    struct nfs_recovery_pending *d;
+
+    evpl_mutex_lock(&rec->lock);
+    HASH_FIND(hh, rec->pending, owner, owner_len, d);
+    evpl_mutex_unlock(&rec->lock);
+    return d != NULL;
+} /* nfs_recovery_owner_pending */
+
+/* Caller holds rec->lock.  Adds a client waiting on `peer`'s watch; a watch
+ * that gains its first waiter is polled at the next sweep, not an interval
+ * later.  False when out of memory. */
+static bool
+nfs_recovery_wait_on_locked(
+    struct nfs_recovery *rec,
+    uint16_t             peer)
+{
+    struct nfs_recovery_peer_watch *w;
+
+    HASH_FIND(hh, rec->peer_watch, &peer, sizeof(peer), w);
+    if (!w) {
+        w = calloc(1, sizeof(*w));
+        if (!w) {
+            return false;
+        }
+        w->node = peer;
+        HASH_ADD(hh, rec->peer_watch, node, sizeof(w->node), w);
+    }
+    if (w->waiters++ == 0) {
+        atomic_store(&rec->next_peer_poll_ns, 0);
+    }
+    return true;
+} /* nfs_recovery_wait_on_locked */
+
+/* Caller holds rec->lock. */
+static void
+nfs_recovery_unwait_locked(
+    struct nfs_recovery *rec,
+    uint16_t             peer)
+{
+    struct nfs_recovery_peer_watch *w;
+
+    HASH_FIND(hh, rec->peer_watch, &peer, sizeof(peer), w);
+    if (w && w->waiters) {
+        w->waiters--;
+    }
+} /* nfs_recovery_unwait_locked */
+
+/* Caller holds rec->lock.  Stops d waiting on any of its peers. */
+static void
+nfs_recovery_unwait_all_locked(
+    struct nfs_recovery         *rec,
+    struct nfs_recovery_pending *d)
+{
+    uint32_t i;
+
+    for (i = 0; i < d->npeers; i++) {
+        if (!d->peers[i].settled) {
+            nfs_recovery_unwait_locked(rec, d->peers[i].node);
+        }
+    }
+    d->npeers = 0;
+} /* nfs_recovery_unwait_all_locked */
+
+/* Caller holds rec->lock.  Settles d's wait on peers[i]; once every one of
+* its peers is settled, d leaves the pending set for *decided, which the
+* caller passes to nfs_recovery_pending_finish once the lock is dropped. */
+static void
+nfs_recovery_settle_locked(
+    struct nfs_recovery          *rec,
+    struct nfs_recovery_pending  *d,
+    uint32_t                      i,
+    struct nfs_recovery_pending **decided)
+{
+    uint32_t j;
+
+    d->peers[i].settled = true;
+    nfs_recovery_unwait_locked(rec, d->peers[i].node);
+    for (j = 0; j < d->npeers; j++) {
+        if (!d->peers[j].settled) {
+            return;
+        }
+    }
+    HASH_DEL(rec->pending, d);
+    d->next  = *decided;
+    *decided = d;
+} /* nfs_recovery_settle_locked */
+
+/* Ends the decision of every entry on `decided`, which have left the pending
+ * set.  A client that sent RECLAIM_COMPLETE meanwhile reclaimed nothing it is
+ * owed here, so an imported record of it is settled. */
+static void
+nfs_recovery_pending_finish(
+    struct nfs_recovery         *rec,
+    struct chimera_vfs_thread   *vfs_thread,
+    struct nfs_recovery_pending *decided,
+    bool                         give_up)
+{
+    struct nfs_recovery_pending *d;
+    struct nfs_recovery_record  *r;
+    struct nfs_recovery_record   peer;
+    bool                         imported;
+
+    while (decided) {
+        d        = decided;
+        decided  = d->next;
+        imported = false;
+
+        evpl_mutex_lock(&rec->lock);
+        HASH_FIND(hh, rec->to_reclaim, d->owner, d->owner_len, r);
+        if (d->rc_seen && r && !r->reclaimed) {
+            imported = nfs_recovery_mark_reclaimed_locked(rec, r, &peer);
+            if (rec->in_grace && rec->pending_reclaim == 0 &&
+                !rec->imports_in_flight) {
+                nfs_recovery_close_grace_locked(rec, NULL,
+                                                "all clients reclaimed");
+            }
+        }
+        evpl_mutex_unlock(&rec->lock);
+
+        if (imported) {
+            nfs_recovery_delete_if_owner(vfs_thread, peer.owner_string,
+                                         peer.owner_len, peer.owner_node,
+                                         peer.legacy, &peer.boot_id, NULL, NULL);
+        }
+        if (give_up) {
+            chimera_nfs_error("NFSv4 recovery: could not decide within two "
+                              "leases whether a returning client's previous "
+                              "node is down; treating it as not failed over");
+        }
+        free(d);
+    }
+} /* nfs_recovery_pending_finish */
+
+/* The owner scan is in: the client waits on the watch of each other node
+ * holding a record of it, or, if there is none, is decided at once.  A scan
+ * that failed is retried at the next poll. */
+static void
+nfs_recovery_check_scanned(
+    struct nfs_recovery_owner_scan *scan,
+    void                           *arg)
+{
+    struct nfs_recovery_check_ctx *ctx = arg;
+    struct nfs_recovery           *rec = ctx->rec;
+    struct nfs_recovery_pending   *decided = NULL, *d;
+    uint32_t                       i;
+
+    evpl_mutex_lock(&rec->lock);
+    HASH_FIND(hh, rec->pending, ctx->owner, ctx->owner_len, d);
+    if (d && d->scanning) {
+        d->scanning    = false;
+        d->scan_failed = scan->error || scan->corrupt;
+        for (i = 0; !d->scan_failed && i < scan->nrecs; i++) {
+            if (scan->recs[i].node == rec->node_id) {
+                continue;
+            }
+            if (!nfs_recovery_wait_on_locked(rec, scan->recs[i].node)) {
+                nfs_recovery_unwait_all_locked(rec, d);
+                d->scan_failed = true;
+                break;
+            }
+            d->peers[d->npeers].node    = scan->recs[i].node;
+            d->peers[d->npeers].boot_id = scan->recs[i].boot_id;
+            d->peers[d->npeers].settled = false;
+            d->npeers++;
+        }
+        if (!d->scan_failed && d->npeers == 0) {
+            HASH_DEL(rec->pending, d);
+            d->next = NULL;
+            decided = d;
+        }
+    }
+    evpl_mutex_unlock(&rec->lock);
+
+    nfs_recovery_pending_finish(rec, ctx->vfs_thread, decided, false);
+    free(scan);
+    free(ctx);
+} /* nfs_recovery_check_scanned */
+
+/* Runs the owner scan of a pending client, which the caller has marked
+ * scanning; ctx is consumed. */
+static void
+nfs_recovery_check_scan(struct nfs_recovery_check_ctx *ctx)
+{
+    struct nfs_recovery         *rec = ctx->rec;
+    struct nfs_recovery_pending *d;
+
+    if (nfs_recovery_owner_scan(ctx->vfs_thread, ctx->owner, ctx->owner_len,
+                                nfs_recovery_check_scanned, ctx)) {
+        return;
+    }
+
+    /* Out of memory: the next poll retries. */
+    evpl_mutex_lock(&rec->lock);
+    HASH_FIND(hh, rec->pending, ctx->owner, ctx->owner_len, d);
+    if (d && d->scanning) {
+        d->scanning    = false;
+        d->scan_failed = true;
+    }
+    evpl_mutex_unlock(&rec->lock);
+    free(ctx);
+} /* nfs_recovery_check_scan */
+
+static struct nfs_recovery_check_ctx *
+nfs_recovery_check_ctx_alloc(
+    struct nfs_recovery       *rec,
+    struct chimera_vfs_thread *vfs_thread,
+    const void                *owner,
+    uint16_t                   owner_len)
+{
+    struct nfs_recovery_check_ctx *ctx = calloc(1, sizeof(*ctx));
+
+    if (ctx) {
+        ctx->rec        = rec;
+        ctx->vfs_thread = vfs_thread;
+        ctx->owner_len  = owner_len;
+        memcpy(ctx->owner, owner, owner_len);
+    }
+    return ctx;
+} /* nfs_recovery_check_ctx_alloc */
+
+void
+nfs_recovery_check_owner(
+    struct chimera_vfs_thread *vfs_thread,
+    struct nfs_recovery       *rec,
+    const void                *owner,
+    uint16_t                   owner_len)
+{
+    struct nfs_recovery_check_ctx *ctx;
+    struct nfs_recovery_pending   *d;
+    struct nfs_recovery_record    *r;
+
+    if (rec->persistence_disabled || owner_len == 0 ||
+        owner_len > NFS4_OPAQUE_LIMIT || nfs_recovery_loading(rec)) {
+        return;
+    }
+
+    ctx = nfs_recovery_check_ctx_alloc(rec, vfs_thread, owner, owner_len);
+    if (!ctx) {
+        return;
+    }
+
+    evpl_mutex_lock(&rec->lock);
+    HASH_FIND(hh, rec->to_reclaim, owner, owner_len, r);
+    HASH_FIND(hh, rec->pending, owner, owner_len, d);
+    if (r || d) {
+        /* Already owed a reclaim here, or already being decided. */
+        evpl_mutex_unlock(&rec->lock);
+        free(ctx);
+        return;
+    }
+    d = calloc(1, sizeof(*d));
+    if (!d) {
+        evpl_mutex_unlock(&rec->lock);
+        free(ctx);
+        return;
+    }
+    d->owner_len = owner_len;
+    memcpy(d->owner, owner, owner_len);
+    d->since_ns = nfs_lease_now_ns();
+    d->scanning = true;
+    HASH_ADD(hh, rec->pending, owner, d->owner_len, d);
+    evpl_mutex_unlock(&rec->lock);
+
+    nfs_recovery_check_scan(ctx);
+} /* nfs_recovery_check_owner */
+
+/* ------------------------------------------------------------------ *
+*  the peer poll                                                      *
+* ------------------------------------------------------------------ */
+
+/* One poll's read of a watched peer's epoch, and the import it may start. */
+struct nfs_recovery_poll {
+    struct nfs_recovery       *rec;
+    struct chimera_vfs_thread *vfs_thread;
+    struct nfs_recovery_poll  *next;
+    uint16_t                   node;
+    uint64_t                   boot_id;    /* the boot the epoch names */
+    bool                       prior_only; /* the import is of earlier boots */
+    uint8_t                    key[CHIMERA_KV_PREFIX_LEN];
+    uint32_t                   key_len;
+};
+
+/* Claims the current poll slot; true for one caller per interval. */
+static bool
+nfs_recovery_peer_poll_due(
+    struct nfs_recovery *rec,
+    uint64_t             now_ns)
+{
+    uint64_t next = atomic_load_explicit(&rec->next_peer_poll_ns,
+                                         memory_order_relaxed);
+
+    if (rec->persistence_disabled || now_ns < next) {
+        return false;
+    }
+    return atomic_compare_exchange_strong(
+        &rec->next_peer_poll_ns, &next,
+        now_ns + NFS_RECOVERY_PEER_POLL_S * 1000000000ULL);
+} /* nfs_recovery_peer_poll_due */
+
+/* The import a poll started is done: the clients it covers are settled.  A
+ * failed scan leaves them waiting, and the next poll imports again. */
+static void
+nfs_recovery_poll_import_done(
+    enum nfs_recovery_failover result,
+    void                      *arg)
+{
+    struct nfs_recovery_poll       *p       = arg;
+    struct nfs_recovery            *rec     = p->rec;
+    struct nfs_recovery_pending    *decided = NULL;
+    struct nfs_recovery_peer_watch *w;
+
+    evpl_mutex_lock(&rec->lock);
+    HASH_FIND(hh, rec->peer_watch, &p->node, sizeof(p->node), w);
+    if (w) {
+        w->importing = false;
+    }
+#ifndef __clang_analyzer__
+    struct nfs_recovery_pending    *d, *tmp;
+    uint32_t                        i;
+
+    HASH_ITER(hh, rec->pending, d, tmp)
+    {
+        for (i = 0; result != NFS_RECOVERY_STORE_ERROR && i < d->npeers; i++) {
+            if (!d->peers[i].settled && d->peers[i].node == p->node &&
+                (!p->prior_only ||
+                 (d->peers[i].boot_id && d->peers[i].boot_id != p->boot_id))) {
+                nfs_recovery_settle_locked(rec, d, i, &decided);
+            }
+        }
+    }
+#endif /* ifndef __clang_analyzer__ */
+    evpl_mutex_unlock(&rec->lock);
+
+    nfs_recovery_pending_finish(rec, p->vfs_thread, decided, false);
+    free(p);
+} /* nfs_recovery_poll_import_done */
+
+/* One read of a watched peer's epoch decides every client waiting on it:
+ *   - a later boot than the one that wrote a client's record: the peer
+ *     restarted, and its records of earlier boots are imported;
+ *   - unchanged for one lease, or no epoch at all: the peer is dead, and all
+ *     its records are imported;
+ *   - changed since a read made after a client began waiting: the peer is
+ *     alive, and that client is settled as not failed over;
+ *   - otherwise the client waits for the next poll.
+ * An import covers every client of the peer, so at most one runs per peer. */
+static void
+nfs_recovery_poll_cb(
+    enum chimera_vfs_error error_code,
+    const void            *value,
+    uint32_t               value_len,
+    void                  *private_data)
+{
+    struct nfs_recovery_poll       *p       = private_data;
+    struct nfs_recovery            *rec     = p->rec;
+    struct nfs_recovery_pending    *decided = NULL;
+    struct nfs_recovery_peer_watch *w;
+    struct nfs_recovery_import_ctx *ictx = NULL;
+    enum nfs_recovery_beat          beat = NFS_RECOVERY_BEAT_STOPPED;
+    uint64_t                        written = 0, baseline = 0;
+    bool                            have_epoch, readable;
+    bool                            import_all = false, import_prior = false;
+
+    /* A peer with no epoch on record never completed a start with persistence
+     * on, so nothing defends its records.  A read that fails, or a record that
+     * does not decode, proves neither: its clients go on waiting. */
+    p->boot_id = 0;
+    have_epoch = error_code == CHIMERA_VFS_OK && value;
+    readable   = have_epoch ?
+        nfs_recovery_epoch_deserialize(value, value_len, &p->boot_id,
+                                       &written) == 0 :
+        error_code == CHIMERA_VFS_ENOENT;
+    if (!readable) {
+        chimera_nfs_error("NFSv4 recovery: cannot read node %u's epoch record "
+                          "(error %d); not treating it as down",
+                          p->node, error_code);
+        free(p);
+        return;
+    }
+
+    evpl_mutex_lock(&rec->lock);
+    if (have_epoch) {
+        beat = nfs_recovery_watch_peer(rec, p->node, p->boot_id, written,
+                                       &baseline);
+    }
+#ifndef __clang_analyzer__
+    struct nfs_recovery_pending *d, *tmp;
+    uint32_t                     i;
+
+    HASH_ITER(hh, rec->pending, d, tmp)
+    {
+        for (i = 0; i < d->npeers; i++) {
+            if (d->peers[i].settled || d->peers[i].node != p->node) {
+                continue;
+            }
+            if (beat == NFS_RECOVERY_BEAT_STOPPED) {
+                import_all = true;
+            } else if (d->peers[i].boot_id && d->peers[i].boot_id != p->boot_id) {
+                import_prior = true;
+            } else if (nfs_recovery_beat_alive(beat, baseline, d->since_ns)) {
+                nfs_recovery_settle_locked(rec, d, i, &decided);
+            }
+        }
+    }
+#endif /* ifndef __clang_analyzer__ */
+    HASH_FIND(hh, rec->peer_watch, &p->node, sizeof(p->node), w);
+    if ((import_all || import_prior) && w && !w->importing) {
+        ictx = calloc(1, sizeof(*ictx));
+        if (ictx) {
+            w->importing = true;
+        }
+    }
+    evpl_mutex_unlock(&rec->lock);
+
+    nfs_recovery_pending_finish(rec, p->vfs_thread, decided, false);
+
+    if (!ictx) {
+        free(p);
+        return;
+    }
+    p->prior_only       = !import_all;
+    ictx->rec           = rec;
+    ictx->vfs_thread    = p->vfs_thread;
+    ictx->peer          = p->node;
+    ictx->peer_boot_id  = p->boot_id;
+    ictx->peer_alive_ns = written;
+    ictx->prior_only    = p->prior_only;
+    ictx->done          = nfs_recovery_poll_import_done;
+    ictx->arg           = p;
+    nfs_recovery_import_start(ictx);
+} /* nfs_recovery_poll_cb */
+
+void
+nfs_recovery_peer_poll(
+    struct nfs_recovery       *rec,
+    struct chimera_vfs_thread *vfs_thread)
+{
+    struct nfs_recovery_pending   *gone = NULL;
+    struct nfs_recovery_check_ctx *rescan = NULL, *c;
+    struct nfs_recovery_poll      *reads  = NULL, *p;
+    uint64_t                       now  = nfs_lease_now_ns();
+    uint64_t                       wait =
+        2ULL * rec->lease_time_s * 1000000000ULL;
+
+    if (!nfs_recovery_peer_poll_due(rec, now)) {
+        return;
+    }
+
+    evpl_mutex_lock(&rec->lock);
+#ifndef __clang_analyzer__
+    struct nfs_recovery_pending    *d, *dtmp;
+    struct nfs_recovery_peer_watch *w, *wtmp;
+
+    HASH_ITER(hh, rec->pending, d, dtmp)
+    {
+        if (now - d->since_ns >= wait) {
+            /* Undecided for two leases: served as not failed over. */
+            nfs_recovery_unwait_all_locked(rec, d);
+            HASH_DEL(rec->pending, d);
+            d->next = gone;
+            gone    = d;
+        } else if (d->scan_failed) {
+            c = nfs_recovery_check_ctx_alloc(rec, vfs_thread, d->owner,
+                                             d->owner_len);
+            if (c) {
+                d->scan_failed = false;
+                d->scanning    = true;
+                c->next        = rescan;
+                rescan         = c;
+            }
+        }
+    }
+    HASH_ITER(hh, rec->peer_watch, w, wtmp)
+    {
+        if (!w->waiters || w->importing) {
+            continue;
+        }
+        p = calloc(1, sizeof(*p));
+        if (!p) {
+            break;
+        }
+        p->rec        = rec;
+        p->vfs_thread = vfs_thread;
+        p->node       = w->node;
+        p->key_len    = nfs_kv_epoch_key(p->key, w->node);
+        p->next       = reads;
+        reads         = p;
+    }
+#endif /* ifndef __clang_analyzer__ */
+    evpl_mutex_unlock(&rec->lock);
+
+    nfs_recovery_pending_finish(rec, vfs_thread, gone, true);
+    while (rescan) {
+        c      = rescan;
+        rescan = c->next;
+        nfs_recovery_check_scan(c);
+    }
+    while (reads) {
+        p     = reads;
+        reads = p->next;
+        chimera_vfs_get_key(vfs_thread, p->key, p->key_len,
+                            nfs_recovery_poll_cb, p);
+    }
+} /* nfs_recovery_peer_poll */

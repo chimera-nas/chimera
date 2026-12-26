@@ -47,7 +47,7 @@ xxhash comes from the system (`libxxhash-dev` / `xxhash`).
 | `vfs_error.h` | `enum chimera_vfs_error` |
 | `vfs_claim_types.h` | Module-facing slice of the claim vocabulary: claim capability masks, owner/actor identity, the CAP_LEASE backend wire shapes, and the pending-acquire ticket the request embeds.  The claim machinery itself (`struct chimera_vfs_claim`, triggers, breaks) stays core-private and opaque. |
 | `vfs_pnfs_layout.h` | Protocol-neutral pNFS layout descriptors for `CAP_LAYOUT_SOURCE` backends |
-| `vfs_utils.h` | Exported helpers: `chimera_vfs_hash` (readdir-cookie contract), `chimera_vfs_realtime`, `chimera_vfs_request_tcp_flavor` |
+| `vfs_utils.h` | Exported helpers: `chimera_vfs_hash` (readdir-cookie contract), `chimera_vfs_realtime`, `chimera_vfs_request_tcp_flavor`, `chimera_vfs_claims_maybe_lost` |
 | `vfs_log.h` | `chimera_vfs_debug/info/error/fatal/abort` macros, self-contained |
 | `vfs_fh.h` | **The file-handle routing contract** (see below) and the encoders that satisfy it |
 | `vfs_varint.h` | Varint primitives the inum-style file-handle encoders are built on |
@@ -271,6 +271,24 @@ counted, and are sent to the module regardless.  A module should therefore set
 the limit below the size of its queue, leaving room for those, and still handle
 a request that finds the queue full.  The module struct layout
 changes, so modules built against earlier SDK versions must be rebuilt.
+
+Version 11 adds the optional `chimera_vfs_module.reclaim_retry_window_s`, for
+modules with `CHIMERA_VFS_CAP_CLAIM_SESSION`: how long, in seconds, the module
+may answer a reclaim range acquire `CHIMERA_VFS_ERETRY` for a legitimate
+reason, a holder that belongs to a server which is gone but not yet evicted.
+The window counts from the moment the NFSv4 server took the client into its
+recovery set.  Past it, the server answers a retry to the client's reclaim
+LOCK `NFS4ERR_RECLAIM_CONFLICT` rather than `NFS4ERR_DELAY`.  0, the default,
+sets no bound.  Independently of the window, a reclaim LOCK the module refuses
+is answered `NFS4ERR_RECLAIM_CONFLICT`.  It also exports
+`chimera_vfs_claims_maybe_lost()` (`vfs_utils.h`), which such a module calls,
+from any thread, when claims it kept for claim sessions may have been dropped
+before their clients reclaimed them.  The NFSv4 server then answers every
+non-reclaim NFSv4 LOCK and LOCKT `NFS4ERR_GRACE`, on every export whatever its
+module, for one grace period from the call, in grace or not; a later call
+extends the period and never shortens it.  NLM (NFSv3) lock requests are not
+held back.  The module struct layout changes, so modules built against
+earlier SDK versions must be rebuilt.
 
 ## Windows-identity ACLs (`CHIMERA_VFS_CAP_ACL_WINDOWS`)
 

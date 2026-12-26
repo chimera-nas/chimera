@@ -183,8 +183,9 @@ chimera_nfs4_write(
      * server-reboot grace window is open, because a byte-range lock that
      * would conflict with it may not have been reclaimed yet.  Checked
      * before the read chunk is taken below, so the RPC layer still owns the
-     * payload iovecs on this path. */
-    status = nfs_recovery_io_check(&thread->shared->nfs4_recovery);
+     * payload iovecs on this path.  A session backend's locks are advisory,
+     * so there WRITE is served. */
+    status = chimera_nfs4_grace_check(req, NULL, NFS_RECOVERY_OP_IO, false);
     if (status != NFS4_OK) {
         res->status = status;
         chimera_nfs4_compound_complete(req, status);

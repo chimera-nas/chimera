@@ -418,6 +418,12 @@ struct mbt_env_opts {
         struct chimera_server_config *config,
         void                         *arg);
     void           *config_hook_arg;
+
+    /* The VFS KV module the server keeps its state in.  NULL keeps the default
+     * (memkv, which the NFSv4 recovery code treats as non-persistent, so it
+     * never opens a grace window).  A probe that needs grace names a KV module
+     * it embeds and keeps alive across restarts. */
+    const char     *kv_module;
 };
 
 struct mbt_env {
@@ -1259,6 +1265,9 @@ mbt_env_open_opts(
         }
         if (opts->nfs3_drc) {
             chimera_server_config_set_nfs3_drc(config, 1);
+        }
+        if (opts->kv_module) {
+            chimera_server_config_set_kv_module(config, opts->kv_module);
         }
     }
 

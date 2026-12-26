@@ -285,7 +285,7 @@ that come with it.
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `lease_time` | int (s) | `90` | NFSv4 lease duration (1..2147483647). |
-| `grace_time` | int (s) | `180` | NFSv4 grace period after restart (state reclaim window), 1..2147483647. |
+| `grace_time` | int (s) | `180` | NFSv4 grace period (state reclaim window) after a restart, or after this node imports the clients of a failed peer, 1..2147483647. Also how long non-reclaim LOCK and LOCKT are refused after a backend reports that claims it kept may be lost. |
 | `courtesy_time` | int (s) | `86400` | How long expired-but-courteous client state is retained (1..2147483647). |
 | `delegations` | bool | `false` | Hand out NFSv4 read/write delegations. |
 | `session_slots` | int | `256` | Max in-flight compounds per NFSv4.1 session. The slot table is static: SEQUENCE reports the highest and target slot ids as the slot count minus one and never changes them, and the server never sends `CB_RECALL_SLOT`, so the count a client negotiates at `CREATE_SESSION` is the count it keeps. At `CREATE_SESSION` the fore channel's `ca_maxrequestsize` and `ca_maxresponsesize` are clamped to 1 MiB plus 64 KiB (the largest message the server accepts) and `ca_maxoperations` to 64, and the clamped values are returned. |

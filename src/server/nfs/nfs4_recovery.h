@@ -49,9 +49,16 @@ struct nfs_recovery_record {
      * (it is carried in the value, the key being fleet-wide).  Decides who
      * reloads the record at boot and who may delete it. */
     uint16_t       owner_node;
+    /* Read from the fleet-wide 0x0A band, keyed by owner alone, rather than
+     * the per-client-and-node 0x0B band. */
+    bool           legacy;
     bool           reclaimed;
     bool           returned;  /* re-established this boot (its record was re-persisted) */
     bool           done_sent; /* the backend was told the client finished reclaiming */
+    /* nfs_lease_now_ns() when the client last entered the recovery set: the
+     * cold start load, or the latest import that found it (replacing the
+     * record or not). */
+    uint64_t       entered_ns;
     UT_hash_handle hh;
 };
 
@@ -63,22 +70,59 @@ struct nfs_recovery_peer_watch {
     uint64_t       boot_id;
     uint64_t       written_at;
     uint64_t       since_ns;   /* when this boot_id/written_at was first read */
-    uint64_t       checked_ns; /* the last read */
+    uint64_t       checked_ns; /* the last read; 0 = never read */
+    /* Clients waiting on this peer (nfs_recovery_check_owner); the poll reads
+     * the peer only while there are some. */
+    uint32_t       waiters;
+    bool           importing;  /* the poll's import of the peer is in flight */
     UT_hash_handle hh;
 };
+
+/* How often nfs_recovery_peer_poll reads the epoch of each peer that clients
+ * wait on. */
+#define NFS_RECOVERY_PEER_POLL_S    5
+
+/* The most records of one client the owner scan returns: a client has one on
+ * each node it registered with, so a handful at most. */
+#define NFS_RECOVERY_OWNER_RECS_MAX 16
 
 /*
  * Cold-start load progresses IDLE -> RUNNING -> READY.  nfs_recovery_cold_start
  * drives the whole transition synchronously from nfs_server_start, before the
  * RPC listeners exist, so RUNNING is never observable by a request.  The gates
  * that consult it (EXCHANGE_ID / CREATE_SESSION DELAY, the in-grace treatment
- * in nfs_recovery_open_check) remain as a defence against a future caller that
+ * in nfs_recovery_op_check) remain as a defence against a future caller that
  * starts serving before the load.
  */
 enum nfs_recovery_load_state {
     NFS_REC_LOAD_IDLE    = 0,
     NFS_REC_LOAD_RUNNING = 1,
     NFS_REC_LOAD_READY   = 2,
+};
+
+/* Another node's record of a pending client, and the boot that wrote it
+ * (0 = unknown).  Settled once a poll of that node decides it. */
+struct nfs_recovery_pending_peer {
+    uint16_t node;
+    bool     settled;
+    uint64_t boot_id;
+};
+
+/* A client that registered here while another node holds a record of it:
+ * whether it failed over from that node is being decided
+ * (nfs_recovery_check_owner).  Its reclaims get NFS4ERR_DELAY meanwhile.  It
+ * waits on the watch of each node in peers[] until every one is settled. */
+struct nfs_recovery_pending {
+    char                             owner[NFS4_OPAQUE_LIMIT];
+    uint16_t                         owner_len;
+    uint64_t                         since_ns;    /* monotonic: when the decision began */
+    bool                             scanning;    /* its owner scan is in flight */
+    bool                             scan_failed; /* rescanned at the next poll */
+    bool                             rc_seen;     /* the client sent RECLAIM_COMPLETE meanwhile */
+    uint32_t                         npeers;
+    struct nfs_recovery_pending_peer peers[NFS_RECOVERY_OWNER_RECS_MAX];
+    struct nfs_recovery_pending     *next;        /* on a list of decided entries */
+    UT_hash_handle                   hh;
 };
 
 struct chimera_vfs;
@@ -92,6 +136,9 @@ struct nfs_recovery {
     uint64_t                           current_boot_id;
     uint64_t                           grace_end_ns;
     bool                               in_grace;
+    /* nfs_lease_now_ns() until which a backend's kept claims may be lost
+     * (nfs_recovery_claims_lost); 0 = never reported.  Under lock. */
+    uint64_t                           claims_lost_until_ns;
     /* Persistence wiring (see nfs4_recovery.c). */
     struct chimera_vfs                *vfs;          /* for the cold-start load */
     uint16_t                           node_id;      /* scopes our records in a shared store */
@@ -113,6 +160,11 @@ struct nfs_recovery {
     struct nfs_recovery_imported_peer *imported_peers;
     /* Peers' heartbeats as last read here, by node; under lock. */
     struct nfs_recovery_peer_watch    *peer_watch;
+    /* Clients whose failover is being decided, by owner; under lock. */
+    struct nfs_recovery_pending       *pending;
+    /* Monotonic ns at which the next peer poll is due; claimed by CAS so one
+     * sweeper thread polls per interval (nfs_recovery_peer_poll). */
+    _Atomic uint64_t                   next_peer_poll_ns;
     /* Monotonic ns at which the owners of pending imported records are next
      * re-read (nfs_recovery_sweep_once). */
     _Atomic uint64_t                   next_owner_check_ns;
@@ -120,6 +172,9 @@ struct nfs_recovery {
      * the next failure may be logged. */
     _Atomic uint32_t                   write_errors;
     _Atomic uint64_t                   next_write_error_log_ns;
+    /* When the next retry turned into NFS4ERR_RECLAIM_CONFLICT may be logged
+     * (nfs_recovery_reclaim_window_passed). */
+    _Atomic uint64_t                   next_reclaim_conflict_log_ns;
     /* CLOCK_REALTIME ns of the previous instance's last epoch heartbeat, read
      * by the cold start (0 = none on record).  Written before load_state turns
      * READY, so a reader that saw READY sees it.  The NSM cold start ages its
@@ -213,6 +268,26 @@ void
 nfs_recovery_end_grace(
     struct nfs_recovery *rec);
 
+/*
+ * A backend reported, at reported_ns (nfs_lease_now_ns() clock), that claims
+ * it kept may have been lost (chimera_vfs_claims_maybe_lost): open the
+ * claims-lost window until reported_ns + grace_time_s, or extend an open one
+ * (it never shortens).  A report a grace time old or more opens nothing.  While it
+ * is open every non-reclaim LOCK and LOCKT is refused, whatever the file's
+ * backend and in grace or not, and so is a conflict one meets
+ * (nfs_recovery_op_check, nfs_recovery_conflict_is_grace).
+ * Grace itself is not touched.  Any thread.
+ */
+void
+nfs_recovery_claims_lost(
+    struct nfs_recovery *rec,
+    uint64_t             reported_ns);
+
+/*
+ * True while the grace window is open, or while the cold-start load is still
+ * in flight (which every grace decision treats as open): the window that
+ * nfs_recovery_op_check and nfs_recovery_conflict_is_grace apply.
+ */
 bool
 nfs_recovery_in_grace(
     struct nfs_recovery *rec);
@@ -285,10 +360,9 @@ nfs_recovery_forget(
  * Failover import.  `owner`'s 4.1 session is being rebuilt here (see
  * nfs4_drc_session_hydrate) and its stored record names `peer` as its owner.
  * Liveness is judged by this node's own clock (struct nfs_recovery_peer_watch):
- * the peer's epoch heartbeat is alive once it changes between two reads made
- * within 1.5 leases, the first of them after `decision_since_ns`
- * (monotonic: when the caller's decision began), and dead once it has stayed
- * the same for 1.5 leases.
+ * the peer's epoch heartbeat is alive once it changes between two reads, the
+ * first of them after `decision_since_ns` (monotonic: when the caller's
+ * decision began), and dead once it has stayed the same for one lease.
  * The result:
  *   NOT_FAILOVER      `peer` is this node, or its heartbeat has moved.
  *   LIVENESS_PENDING  not yet seen to move or to stop: a node that has just
@@ -330,8 +404,9 @@ nfs_recovery_import_peer(
     void                      *arg);
 
 /*
- * Look up which node owns `owner`'s stored recovery record, and which boot of
- * it wrote the record.  A record that
+ * Look up which node last wrote a recovery record of `owner` (the most
+ * recently renewed of the nodes' records), and which boot of it wrote the
+ * record.  A record that
  * cannot be read or decoded is OWNER_ERROR, not OWNER_ABSENT: the caller must
  * not treat it as a client with no previous node.  Persistence off is
  * OWNER_ABSENT.  Asynchronous on vfs_thread.
@@ -355,38 +430,128 @@ nfs_recovery_lookup_owner(
         void                   *arg),
     void                      *arg);
 
-/*
- * Gate for OPEN during recovery:
- *   in_grace && !is_reclaim  -> NFS4ERR_GRACE
- *   !in_grace && is_reclaim  -> NFS4ERR_NO_GRACE
- *   otherwise                -> NFS4_OK
- */
-nfsstat4
-nfs_recovery_open_check(
-    struct nfs_recovery     *rec,
-    const struct nfs_client *client,
-    bool                     is_reclaim);
+/* What a request asks of the grace window (nfs_recovery_op_check). */
+enum nfs_recovery_op {
+    NFS_RECOVERY_OP_OPEN,
+    NFS_RECOVERY_OP_LOCK,
+    NFS_RECOVERY_OP_LOCKT,
+    NFS_RECOVERY_OP_IO, /* READ, WRITE, size-changing SETATTR */
+};
 
 /*
- * Gate for the operations the grace window protects that carry no reclaim
- * flag of their own: READ, WRITE, a size-changing SETATTR and LOCKT.
- * NFS4ERR_GRACE while the window is open (or the cold-start load is still in
- * flight), NFS4_OK otherwise.
+ * Grace gate for a request (RFC 7530 §9.6, RFC 8881 §8.4.2).  While the
+ * cold-start load is still in flight the node acts as in grace, so a reclaim
+ * that races its record load is not refused.
+ *   is_reclaim, and nfs_recovery_check_owner is still deciding about the
+ *   client                               -> NFS4ERR_DELAY
+ *   claims-lost window open (nfs_recovery_claims_lost), a non-reclaim LOCK
+ *     or LOCKT, in grace or not, any backend
+ *                                        -> NFS4ERR_GRACE
+ *   in grace, not a reclaim              -> NFS4ERR_GRACE, except that a
+ *     session backend (session_backend: the file's module declares
+ *     CHIMERA_VFS_CAP_CLAIM_SESSION) holds byte-range conflicts across nodes
+ *     and serves LOCK, LOCKT and IO: NFS4_OK.  OPEN is refused for both.
+ *   not in grace, a reclaim              -> NFS4ERR_NO_GRACE
+ *   in grace, a reclaim from a client this node owes none to
+ *                                        -> NFS4ERR_RECLAIM_BAD
+ *   in grace, a reclaim after the client's RECLAIM_COMPLETE
+ *                                        -> NFS4ERR_NO_GRACE
+ *   otherwise                            -> NFS4_OK
+ * client may be NULL for an op that carries no reclaim flag.
  */
 nfsstat4
-nfs_recovery_io_check(
-    struct nfs_recovery *rec);
+nfs_recovery_op_check(
+    struct nfs_recovery     *rec,
+    const struct nfs_client *client,
+    enum nfs_recovery_op     op,
+    bool                     is_reclaim,
+    bool                     session_backend);
+
+/*
+ * Whether a conflict a non-reclaim LOCK or LOCKT runs into is answered
+ * NFS4ERR_GRACE rather than NFS4ERR_DENIED: true for a session backend while
+ * the node is in grace (or its cold-start load is in flight), and for any
+ * backend while the claims-lost window is open.  The holder may be a range
+ * nobody reclaims that is gone once grace ends, so the client is told to ask
+ * again rather than to give up.
+ */
+bool
+nfs_recovery_conflict_is_grace(
+    struct nfs_recovery *rec,
+    bool                 session_backend);
+
+/*
+ * Whether `window_s` seconds have passed since `client` entered the recovery
+ * set: a backend's retry to the client's reclaim is then answered
+ * NFS4ERR_RECLAIM_CONFLICT.  Every client enters the set after its server
+ * stopped, so a retry past the backend's window comes from a live holder.
+ * False with no window (0), and for a client not in the set (NULL included).
+ */
+bool
+nfs_recovery_reclaim_window_passed(
+    struct nfs_recovery     *rec,
+    const struct nfs_client *client,
+    uint32_t                 window_s);
 
 /*
  * Mark `client` as having completed reclaim.  When the pending_reclaim
  * count drops to zero the grace window ends early.  A client that came back
- * with a new verifier also has its old claim session ended here.  Exported so
- * a test that links the server library can drive it.
+ * with a new verifier also has its old claim session ended here.  A client
+ * imported from a failed peer is now this node's: the peer's record of it is
+ * deleted, while it still names the boot that was imported (vfs_thread may be
+ * NULL in tests: bookkeeping only).  Exported so a test that links the server
+ * library can drive it.
  */
 SYMBOL_EXPORT void
 nfs_recovery_reclaim_complete(
-    struct nfs_recovery     *rec,
-    const struct nfs_client *client);
+    struct nfs_recovery       *rec,
+    struct chimera_vfs_thread *vfs_thread,
+    const struct nfs_client   *client);
+
+/*
+ * A client has registered here (EXCHANGE_ID, SETCLIENTID_CONFIRM).  If this
+ * node does not already owe it a reclaim, search once for other nodes' records
+ * of it and decide, in the background, whether it failed over from one of
+ * them.  The client waits on a watch of each such node, which
+ * nfs_recovery_peer_poll reads:
+ *   - no other node's record: nothing to do;
+ *   - the node is alive: nothing to do, and its record is left alone;
+ *   - the node is dead, or has restarted since it wrote the record: its
+ *     clients are imported and the grace window opens;
+ *   - not decided yet: the client's reclaims get NFS4ERR_DELAY
+ *     (nfs_recovery_op_check), its other operations are served, and it
+ *     waits for the next poll.  After two leases without a decision, the
+ *     client is treated as not failed over.
+ * The caller has already written this node's own record of the client.  No-op
+ * when persistence is disabled.
+ */
+void
+nfs_recovery_check_owner(
+    struct chimera_vfs_thread *vfs_thread,
+    struct nfs_recovery       *rec,
+    const void                *owner,
+    uint16_t                   owner_len);
+
+/* True while nfs_recovery_check_owner is deciding about `owner`. */
+bool
+nfs_recovery_owner_pending(
+    struct nfs_recovery *rec,
+    const void          *owner,
+    uint16_t             owner_len);
+
+/*
+ * Called from nfs_recovery_sweep_once.  One caller per NFS_RECOVERY_PEER_POLL_S
+ * (a watch that gains its first waiter makes the next one due at once) reads
+ * the epoch of each peer that clients wait on, once for all of them, and
+ * settles the clients that read decides; a dead or restarted peer's records
+ * are imported (once per boot of it).  It also gives up on clients undecided
+ * for two leases and retries owner scans that failed.  Asynchronous on
+ * vfs_thread.
+ */
+void
+nfs_recovery_peer_poll(
+    struct nfs_recovery       *rec,
+    struct chimera_vfs_thread *vfs_thread);
 
 /*
  * Called from the lease sweeper at 1Hz with the sweeping thread's vfs_thread.
@@ -395,7 +560,8 @@ nfs_recovery_reclaim_complete(
  * neither reclaimed nor returned (vfs_thread may be NULL in tests: bookkeeping
  * only).  Every refresh interval it also re-reads the records of imported
  * clients still owed a reclaim, and retires those another node has taken over
- * since: with several survivors, a client reclaims on only one of them.
+ * since: with several survivors, a client reclaims on only one of them.  With
+ * a vfs_thread, it also runs nfs_recovery_peer_poll.
  */
 SYMBOL_EXPORT void
 nfs_recovery_sweep_once(

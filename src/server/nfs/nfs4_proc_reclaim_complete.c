@@ -20,6 +20,7 @@ chimera_nfs4_reclaim_complete_mark(
         return NFS4ERR_COMPLETE_ALREADY;
     }
     nfs_recovery_reclaim_complete(&thread->shared->nfs4_recovery,
+                                  thread->vfs_thread,
                                   req->session->client_unified);
     return NFS4_OK;
 } /* chimera_nfs4_reclaim_complete_mark */

@@ -803,6 +803,75 @@ chimera_nfs4_resolve_current_stateid(
     }
 } /* chimera_nfs4_resolve_current_stateid */
 
+/* Grace gate (nfs_recovery_op_check) for an op on the current filehandle.  The
+ * answer depends on the backend only in grace, where a session backend
+ * (CHIMERA_VFS_CAP_CLAIM_SESSION) turns NFS4ERR_GRACE for LOCK, LOCKT and I/O
+ * into NFS4_OK; every other refusal, the claims-lost window's included, is
+ * the same for any backend.  So the file's backend is looked up only when the
+ * gate refuses without it -- in grace, or for LOCK and LOCKT while the
+ * claims-lost window is open -- and any other request pays nothing for it. */
+static inline nfsstat4
+chimera_nfs4_grace_check(
+    struct nfs_request      *req,
+    const struct nfs_client *client,
+    enum nfs_recovery_op     op,
+    bool                     is_reclaim)
+{
+    struct nfs_recovery *rec    = &req->thread->shared->nfs4_recovery;
+    nfsstat4             status = nfs_recovery_op_check(rec, client, op,
+                                                        is_reclaim, false);
+
+    if (status == NFS4ERR_GRACE &&
+        (chimera_vfs_module_capabilities(req->thread->vfs_thread,
+                                         req->fh, req->fhlen) &
+         CHIMERA_VFS_CAP_CLAIM_SESSION)) {
+        status = nfs_recovery_op_check(rec, client, op, is_reclaim, true);
+    }
+    return status;
+} /* chimera_nfs4_grace_check */
+
+/* Whether a conflict found for a non-reclaim LOCK or LOCKT on a file of
+ * `module` is answered NFS4ERR_GRACE instead of NFS4ERR_DENIED. */
+static inline bool
+chimera_nfs4_conflict_is_grace(
+    struct nfs_request              *req,
+    const struct chimera_vfs_module *module)
+{
+    return nfs_recovery_conflict_is_grace(
+        &req->thread->shared->nfs4_recovery,
+        module->capabilities & CHIMERA_VFS_CAP_CLAIM_SESSION);
+} /* chimera_nfs4_conflict_is_grace */
+
+/* The answer to `client`'s reclaim LOCK that was not granted (`result`,
+ * `conflict`), on a file whose backend declares a reclaim retry window of
+ * `window_s` seconds.
+ *   - A holder being recalled, or a backend that could not decide (an I/O or
+ *     transport error): NFS4ERR_DELAY.  Both are transient; the recall has its
+ *     own revoke deadline and grace bounds the rest.
+ *   - The backend's retry: NFS4ERR_DELAY until the window has passed since
+ *     the client entered the recovery set, NFS4ERR_RECLAIM_CONFLICT after: by
+ *     then only a live holder can be answered "retry".
+ *   - A refusal, by the backend or the claim core: NFS4ERR_RECLAIM_CONFLICT.
+ *     The range is not the client's to take back. */
+static inline nfsstat4
+chimera_nfs4_reclaim_denied_status(
+    struct nfs_recovery                     *rec,
+    const struct nfs_client                 *client,
+    uint32_t                                 window_s,
+    enum chimera_vfs_claim_result            result,
+    const struct chimera_vfs_claim_conflict *conflict)
+{
+    if (result == CHIMERA_CLAIM_BREAKING ||
+        (conflict && (conflict->breaking || conflict->error))) {
+        return NFS4ERR_DELAY;
+    }
+    if (conflict && conflict->retry) {
+        return nfs_recovery_reclaim_window_passed(rec, client, window_s)
+            ? NFS4ERR_RECLAIM_CONFLICT : NFS4ERR_DELAY;
+    }
+    return NFS4ERR_RECLAIM_CONFLICT;
+} /* chimera_nfs4_reclaim_denied_status */
+
 static inline bool
 chimera_nfs4_utf8_valid(
     const char *data,

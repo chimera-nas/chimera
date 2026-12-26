@@ -646,6 +646,9 @@ struct chimera_server_nfs_shared {
     evpl_mutex_t                        cb_threads_lock;
     struct chimera_server_nfs_thread   *cb_threads;
     struct nfs_recovery                 nfs4_recovery;
+    /* Feeds a backend's "kept claims may be lost" report into nfs4_recovery
+     * (nfs_recovery_claims_lost). */
+    struct chimera_vfs_claims_lost_cb   claims_lost_cb;
 
     struct prometheus_histogram        *op_histogram;
     struct prometheus_metrics          *metrics;

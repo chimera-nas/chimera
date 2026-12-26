@@ -97,6 +97,11 @@ chimera_nfs4_setclientid_confirm(
             uc->confirmed = 1;
             nfs_recovery_persist(thread->vfs_thread,
                                  &thread->shared->nfs4_recovery, uc);
+            /* Whether the client failed over from another node is decided in
+             * the background (nfs_recovery_check_owner). */
+            nfs_recovery_check_owner(thread->vfs_thread,
+                                     &thread->shared->nfs4_recovery,
+                                     uc->owner_string, uc->owner_len);
 
             /* If the client re-registered a new callback address while holding
              * delegations (RFC 7530 §16.33), its stale channel was torn down
