@@ -3323,6 +3323,32 @@ nfs4_assoc_dir_from_bcts(uint32_t bcts_dir)
     } /* switch */
 } /* nfs4_assoc_dir_from_bcts */
 
+enum nfs4_assoc_dir
+nfs4_assoc_dir_for_bind(
+    enum nfs4_assoc_dir cur,
+    uint32_t            bcts_dir)
+{
+    if (cur == NFS4_ASSOC_DIR_INVALID) {
+        return nfs4_assoc_dir_from_bcts(bcts_dir);
+    }
+
+    switch (bcts_dir) {
+        case CDFC4_FORE:
+            return cur == NFS4_ASSOC_FORE ? NFS4_ASSOC_FORE
+                                          : NFS4_ASSOC_DIR_INVALID;
+        case CDFC4_BACK:
+            return cur == NFS4_ASSOC_BACK ? NFS4_ASSOC_BACK
+                                          : NFS4_ASSOC_DIR_INVALID;
+        case CDFC4_FORE_OR_BOTH:
+            return (cur & NFS4_ASSOC_FORE) ? NFS4_ASSOC_BOTH
+                                           : NFS4_ASSOC_DIR_INVALID;
+        case CDFC4_BACK_OR_BOTH:
+            return (cur & NFS4_ASSOC_BACK) ? cur : NFS4_ASSOC_DIR_INVALID;
+        default:
+            return NFS4_ASSOC_DIR_INVALID;
+    } /* switch */
+} /* nfs4_assoc_dir_for_bind */
+
 void
 nfs4_conn_assocs_init(struct nfs4_conn_assocs *ca)
 {
@@ -3414,6 +3440,18 @@ nfs4_conn_bind(
 
     return rc;
 } /* nfs4_conn_bind */
+
+enum nfs4_assoc_dir
+nfs4_conn_assoc_dir(
+    const struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn                  *conn,
+    const struct nfs4_session              *session)
+{
+    struct nfs4_conn_assocs *ca = nfs4_conn_assocs_get(thread, conn);
+    struct nfs4_assoc       *a  = ca ? nfs4_assoc_find(ca, session) : NULL;
+
+    return a ? (enum nfs4_assoc_dir) a->dir : NFS4_ASSOC_DIR_INVALID;
+} /* nfs4_conn_assoc_dir */
 
 struct nfs4_session *
 nfs4_conn_current_session(

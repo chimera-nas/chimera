@@ -38,7 +38,11 @@
  *            connection it succeeds.  A client that never
  *            asked for a back channel is told of no callback path down.
  *   p4       BIND_CONN_TO_SESSION in each direction is answered FORE, BACK,
- *            BOTH and BOTH, and the dump records it.
+ *            BOTH and BOTH, and the dump records it.  Again on the same
+ *            connections, a request that changes no channel is answered with
+ *            the channels in effect and one that demands a change is
+ *            NFS4ERR_INVAL and changes nothing; FORE_OR_BOTH on a fore-only
+ *            connection adds the back channel.
  *   p5       SP4_MACH_CRED: SEQUENCE on a connection that is not associated
  *            with the session is refused, also when the connection is
  *            associated with another session of the same client; so is
@@ -99,10 +103,13 @@
  *   p12      two backchannel connections for one session; the newer one
  *            stops answering callbacks while it stays open, with a recall
  *            outstanding on it.  BIND_CONN_TO_SESSION(BACK) on the older one,
- *            already a back channel, moves callbacks there: the outstanding
- *            recall is sent again over it, and so is the next recall.  A
- *            FORE bind or a SEQUENCE on the newer one does not move them back;
- *            FORE_OR_BOTH and BACK_OR_BOTH do.  The late answer to the recall
+ *            already BOTH, is NFS4ERR_INVAL and changes nothing: no recall is
+ *            sent again.  BACK_OR_BOTH there moves callbacks to it: the
+ *            outstanding recall is sent again over it, and so is the next
+ *            recall.  Refused FORE and BACK binds on the newer one, refused
+ *            BACK and BACK_OR_BOTH binds on a fore-only third connection,
+ *            and a SEQUENCE on the newer one do not move them;
+ *            FORE_OR_BOTH and BACK_OR_BOTH on a BOTH connection do.  The late answer to the recall
  *            on the newer one does not mark the path down.
  *
  * The registry's counts are read from the state dump (assoc_dump_counts).
@@ -1070,12 +1077,20 @@ check_p2(struct mbt_env *env)
     a_reclaim_complete(env, c, &sa);
     a_create_session(env, c, cid, &csa_seq, 0, &sb);
 
+    /* C is associated with both sessions for the fore channel only (their
+     * CREATE_SESSIONs).  BACK_OR_BOTH there demands the back channel, a
+     * change to the connection's channels: refused (RFC 8881 Section
+     * 18.34.3).  FORE_OR_BOTH adds it. */
     st = a_bind(env, c, &sa, CDFC4_BACK_OR_BOTH, &bd);
+    expect("p2", st == NFS4ERR_INVAL,
+           "BIND(A, BACK_OR_BOTH) on C, fore only: %u (want %u)", st,
+           NFS4ERR_INVAL);
+    st = a_bind(env, c, &sa, CDFC4_FORE_OR_BOTH, &bd);
     expect("p2", st == NFS4_OK && bd == CDFS4_BOTH,
-           "BIND(A, BACK_OR_BOTH) on C: %u dir %u", st, bd);
-    st = a_bind(env, c, &sb, CDFC4_BACK_OR_BOTH, &bd);
+           "BIND(A, FORE_OR_BOTH) on C: %u dir %u", st, bd);
+    st = a_bind(env, c, &sb, CDFC4_FORE_OR_BOTH, &bd);
     expect("p2", st == NFS4_OK && bd == CDFS4_BOTH,
-           "BIND(B, BACK_OR_BOTH) on C: %u dir %u", st, bd);
+           "BIND(B, FORE_OR_BOTH) on C: %u dir %u", st, bd);
 
     st = a_sequence(env, c, &sa, &flags);
     expect("p2", st == NFS4_OK && !(flags & A_DOWN_BITS),
@@ -1168,8 +1183,10 @@ check_p2b(struct mbt_env *env)
     expect("p2b", (flags & SEQ4_STATUS_CB_PATH_DOWN_SESSION) != 0,
            "A reports CB_PATH_DOWN_SESSION once both back channels are gone: "
            "flags 0x%x", flags);
-    st = a_bind(env, c3, &sa, CDFC4_BACK_OR_BOTH, NULL);
-    expect("p2b", st == NFS4_OK, "BIND(A, BACK_OR_BOTH) on the third: %u", st);
+    /* c3 is fore only for A: FORE_OR_BOTH adds the back channel (BACK_OR_BOTH
+     * would demand a change and be refused). */
+    st = a_bind(env, c3, &sa, CDFC4_FORE_OR_BOTH, NULL);
+    expect("p2b", st == NFS4_OK, "BIND(A, FORE_OR_BOTH) on the third: %u", st);
     st = a_sequence(env, c3, &sa, &flags);
     expect("p2b", st == NFS4_OK && !(flags & SEQ4_STATUS_CB_PATH_DOWN_SESSION),
            "CB_PATH_DOWN_SESSION clears once A has a back channel again: %u "
@@ -1256,36 +1273,139 @@ static const char *const              p4_name[] = {
     "FORE", "BACK", "FORE_OR_BOTH", "BACK_OR_BOTH"
 };
 
+static const char *
+p4_dir_name(channel_dir_from_client4 d)
+{
+    switch (d) {
+        case CDFC4_FORE:
+            return "FORE";
+        case CDFC4_BACK:
+            return "BACK";
+        case CDFC4_FORE_OR_BOTH:
+            return "FORE_OR_BOTH";
+        case CDFC4_BACK_OR_BOTH:
+            return "BACK_OR_BOTH";
+        default:
+            return "?";
+    } /* switch */
+} /* p4_dir_name */
+
+/* A bind on n[conn], already associated with the session: the status wanted,
+ * and the reply direction wanted when that is NFS4_OK. */
+static void
+p4_rebind(
+    struct mbt_env          *env,
+    struct aconn           **n,
+    const struct asess      *sa,
+    int                      conn,
+    channel_dir_from_client4 ask,
+    uint32_t                 want_st,
+    uint32_t                 want_dir)
+{
+    uint32_t st, bd = 0;
+
+    st = a_bind(env, n[conn], sa, ask, &bd);
+    expect("p4", st == want_st && (st != NFS4_OK || bd == want_dir),
+           "BIND_CONN_TO_SESSION(%s) again on the %s connection: status %u, "
+           "reply direction %u (want %u, %u)", p4_dir_name(ask),
+           p4_name[conn], st, bd, want_st, want_dir);
+} /* p4_rebind */
+
+static void
+p4_expect_counts(
+    struct mbt_env     *env,
+    const struct asess *sa,
+    int                 wfore,
+    int                 wback,
+    int                 wboth,
+    const char         *when)
+{
+    int      rc, fore = 0, back = 0, both = 0;
+    uint32_t conns[A_MAX_ASSOC], nconn = 0;
+
+    rc = assoc_dump_counts(env, sa, &fore, &back, &both, conns, &nconn);
+    expect("p4", rc == 0, "the dump has the session (%s)", when);
+    expect("p4", fore == wfore && back == wback && both == wboth,
+           "%s: the dump records FORE %d, BACK %d, BOTH %d (want %d, %d, %d)",
+           when, fore, back, both, wfore, wback, wboth);
+    expect("p4", nconn == 5 && conns[0] == 1 && conns[4] == 1,
+           "%s: the dump has %u associations, each connection serving one "
+           "session (%u..%u)", when, nconn, conns[0],
+           conns[nconn ? nconn - 1 : 0]);
+} /* p4_expect_counts */
+
 static void
 check_p4(struct mbt_env *env)
 {
     struct aconn *c = a_connect(env);
+    struct aconn *n[4];
     struct asess  sa;
     uint64_t      cid;
     uint32_t      csa_seq, st, bd;
-    int           i, rc, fore = 0, back = 0, both = 0;
-    uint32_t      conns[A_MAX_ASSOC], nconn = 0;
+    size_t        i;
 
     cid = a_exchange_id(env, c, "assoc-p4", SP4_NONE, &csa_seq);
     a_create_session(env, c, cid, &csa_seq, 0, &sa);
 
+    /* Fresh connections: the direction asked, the _OR_BOTH pair as both. */
     for (i = 0; i < 4; i++) {
-        struct aconn *n = a_connect(env);
-
-        st = a_bind(env, n, &sa, p4_ask[i], &bd);
+        n[i] = a_connect(env);
+        st   = a_bind(env, n[i], &sa, p4_ask[i], &bd);
         expect("p4", st == NFS4_OK && bd == p4_want[i],
                "BIND_CONN_TO_SESSION(%s): status %u, reply direction %u "
                "(want %u)", p4_name[i], st, bd, p4_want[i]);
     }
-    rc = assoc_dump_counts(env, &sa, &fore, &back, &both, conns, &nconn);
-    expect("p4", rc == 0, "the dump has the session");
-    expect("p4", fore == 2 && back == 1 && both == 2,
-           "the dump records FORE %d, BACK %d, BOTH %d (want 2, 1, 2: the "
-           "creating connection and the FORE bind, the BACK bind, and the "
-           "FORE_OR_BOTH and BACK_OR_BOTH binds as BOTH)", fore, back, both);
-    expect("p4", nconn == 5 && conns[0] == 1 && conns[4] == 1,
-           "the dump has %u associations, each connection serving one "
-           "session (%u..%u)", nconn, conns[0], conns[nconn ? nconn - 1 : 0]);
+    /* The creating connection and the FORE bind, the BACK bind, and the
+     * FORE_OR_BOTH and BACK_OR_BOTH binds as BOTH. */
+    p4_expect_counts(env, &sa, 2, 1, 2, "after the fresh binds");
+
+    /* The same connections again (RFC 8881 Section 18.34.3): FORE, BACK,
+     * BOTH and BOTH.  None of these changes the channels: each is a
+     * no-change request answered with what is in effect, or a change that is
+     * refused. */
+    p4_rebind(env, n, &sa, 0, CDFC4_FORE, NFS4_OK, CDFS4_FORE);
+    p4_rebind(env, n, &sa, 0, CDFC4_BACK, NFS4ERR_INVAL, 0);
+    p4_rebind(env, n, &sa, 0, CDFC4_BACK_OR_BOTH, NFS4ERR_INVAL, 0);
+    p4_rebind(env, n, &sa, 1, CDFC4_BACK, NFS4_OK, CDFS4_BACK);
+    p4_rebind(env, n, &sa, 1, CDFC4_FORE, NFS4ERR_INVAL, 0);
+    p4_rebind(env, n, &sa, 1, CDFC4_FORE_OR_BOTH, NFS4ERR_INVAL, 0);
+    p4_rebind(env, n, &sa, 1, CDFC4_BACK_OR_BOTH, NFS4_OK, CDFS4_BACK);
+    p4_rebind(env, n, &sa, 2, CDFC4_FORE, NFS4ERR_INVAL, 0);
+    p4_rebind(env, n, &sa, 2, CDFC4_BACK, NFS4ERR_INVAL, 0);
+    p4_rebind(env, n, &sa, 2, CDFC4_FORE_OR_BOTH, NFS4_OK, CDFS4_BOTH);
+    p4_rebind(env, n, &sa, 2, CDFC4_BACK_OR_BOTH, NFS4_OK, CDFS4_BOTH);
+    p4_rebind(env, n, &sa, 3, CDFC4_FORE, NFS4ERR_INVAL, 0);
+    p4_rebind(env, n, &sa, 3, CDFC4_BACK, NFS4ERR_INVAL, 0);
+    p4_expect_counts(env, &sa, 2, 1, 2, "after binding them again");
+
+    /* FORE_OR_BOTH on a fore-only connection adds the back channel; then it
+     * is BOTH and plain FORE is a change. */
+    st = a_bind(env, n[0], &sa, CDFC4_FORE_OR_BOTH, &bd);
+    expect("p4", st == NFS4_OK && bd == CDFS4_BOTH,
+           "BIND_CONN_TO_SESSION(FORE_OR_BOTH) on the FORE connection: status "
+           "%u, reply direction %u (want %u)", st, bd, CDFS4_BOTH);
+    st = a_bind(env, n[0], &sa, CDFC4_FORE, &bd);
+    expect("p4", st == NFS4ERR_INVAL,
+           "BIND_CONN_TO_SESSION(FORE) on it now: status %u (want %u)", st,
+           NFS4ERR_INVAL);
+    p4_expect_counts(env, &sa, 1, 1, 3, "after FORE_OR_BOTH widened FORE");
+
+    /* The creating connection, fore only: BACK and BACK_OR_BOTH are refused,
+     * FORE is no change. */
+    st = a_bind(env, c, &sa, CDFC4_BACK, &bd);
+    expect("p4", st == NFS4ERR_INVAL, "BIND_CONN_TO_SESSION(BACK) on the "
+           "creating connection: status %u (want %u)", st, NFS4ERR_INVAL);
+    st = a_bind(env, c, &sa, CDFC4_BACK_OR_BOTH, &bd);
+    expect("p4", st == NFS4ERR_INVAL, "BIND_CONN_TO_SESSION(BACK_OR_BOTH) on "
+           "the creating connection: status %u (want %u)", st, NFS4ERR_INVAL);
+    st = a_bind(env, c, &sa, CDFC4_FORE, &bd);
+    expect("p4", st == NFS4_OK && bd == CDFS4_FORE, "BIND_CONN_TO_SESSION(FORE) "
+           "on the creating connection: status %u, reply direction %u", st, bd);
+    p4_expect_counts(env, &sa, 1, 1, 3, "after the creating connection");
+
+    for (i = 0; i < 4; i++) {
+        a_close(env, n[i]);
+    }
     a_close(env, c);
 } /* check_p4 */
 
@@ -1556,8 +1676,8 @@ check_p7b(struct mbt_env *env)
     p7b_mark("connections closed");
     /* The client's callback channel still rides the last session destroyed
      * (a reference of its own, not an association's): move it. */
-    st = a_bind(env, d, &sb, CDFC4_BACK_OR_BOTH, NULL);
-    expect("p7b", st == NFS4_OK, "BIND(B, BACK_OR_BOTH) moves the callback "
+    st = a_bind(env, d, &sb, CDFC4_FORE_OR_BOTH, NULL);
+    expect("p7b", st == NFS4_OK, "BIND(B, FORE_OR_BOTH) moves the callback "
            "channel off the destroyed sessions: %u", st);
     p7b_mark("pumping before the count");
     a_pump(env, 2500, -1);
@@ -1997,8 +2117,8 @@ check_p11(struct mbt_env *env)
     /* The client's callback channel still rides the last session destroyed
      * with a back channel (a reference of its own, not an association's):
      * move it to the surviving session. */
-    st = a_bind(env, l, &sb, CDFC4_BACK_OR_BOTH, NULL);
-    expect("p11", st == NFS4_OK, "BIND(B, BACK_OR_BOTH): %u", st);
+    st = a_bind(env, l, &sb, CDFC4_FORE_OR_BOTH, NULL);
+    expect("p11", st == NFS4_OK, "BIND(B, FORE_OR_BOTH): %u", st);
 
     /* The connection is still open: if it still held the destroyed sessions
      * (their associations left on its list), they would stay referenced. */
@@ -2029,11 +2149,29 @@ a_wait_recalled(
 } /* a_wait_recalled */
 
 static void
+p12_expect_counts(
+    struct mbt_env     *env,
+    const struct asess *sa,
+    int                 wfore,
+    int                 wback,
+    int                 wboth,
+    const char         *when)
+{
+    int      rc, fore = 0, back = 0, both = 0;
+    uint32_t conns[A_MAX_ASSOC], nconn = 0;
+
+    rc = assoc_dump_counts(env, sa, &fore, &back, &both, conns, &nconn);
+    expect("p12", rc == 0 && fore == wfore && back == wback && both == wboth,
+           "%s: the dump records FORE %d, BACK %d, BOTH %d (want %d, %d, %d)",
+           when, fore, back, both, wfore, wback, wboth);
+} /* p12_expect_counts */
+
+static void
 check_p12(struct mbt_env *env)
 {
     struct actx     x;
-    struct aconn   *c1, *c2;
-    struct aconn   *both[2];
+    struct aconn   *c1, *c2, *c3;
+    struct aconn   *both[2], *three[3];
     struct asess    sa;
     struct stateid4 sid1, sid2, sid3, sid4, sid5;
     uint64_t        cid;
@@ -2070,27 +2208,71 @@ check_p12(struct mbt_env *env)
            "the recall is outstanding on the newer connection: %d, held %d",
            a_recalled_on(c2, &sid2), c2->held_enc != NULL);
 
-    /* The client moves its callbacks to the older one, already BOTH. */
+    /* Plain BACK on the older one, already BOTH, demands a change to its
+     * channels: refused, and it neither moves the callbacks nor sends the
+     * outstanding recall again (RFC 8881 Section 18.34.3). */
     st = a_bind(env, c1, &sa, CDFC4_BACK, &bd);
-    expect("p12", st == NFS4_OK && bd == CDFS4_BACK,
-           "BIND(A, BACK) on the older connection: %u dir %u", st, bd);
+    expect("p12", st == NFS4ERR_INVAL,
+           "BIND(A, BACK) on the older connection, BOTH: %u (want %u)", st,
+           NFS4ERR_INVAL);
+    a_pump(env, 300, -1);
+    expect("p12", !a_recalled_on(c1, &sid2),
+           "the refused bind sent no recall over the older connection");
+    p12_expect_counts(env, &sa, 0, 0, 2, "after the refused BACK");
+
+    /* The client moves its callbacks to the older one with BACK_OR_BOTH, which
+     * asks for no change there. */
+    st = a_bind(env, c1, &sa, CDFC4_BACK_OR_BOTH, &bd);
+    expect("p12", st == NFS4_OK && bd == CDFS4_BOTH,
+           "BIND(A, BACK_OR_BOTH) on the older connection: %u dir %u", st, bd);
     expect("p12", a_wait_recalled(env, c1, &sid2),
            "the outstanding recall is sent again over the older connection");
 
-    /* FORE binds on the newer one do not move callbacks back to it. */
-    st = a_bind(env, c2, &sa, CDFC4_FORE, &bd);
+    /* A third connection, fore only for A: BACK and BACK_OR_BOTH there demand
+     * the back channel and are refused. */
+    c3 = a_connect(env);
+    st = a_bind(env, c3, &sa, CDFC4_FORE, &bd);
     expect("p12", st == NFS4_OK && bd == CDFS4_FORE,
-           "BIND(A, FORE) on the newer connection: %u dir %u", st, bd);
+           "BIND(A, FORE) on a third connection: %u dir %u", st, bd);
+    st = a_bind(env, c3, &sa, CDFC4_BACK, &bd);
+    expect("p12", st == NFS4ERR_INVAL,
+           "BIND(A, BACK) on the fore-only third connection: %u (want %u)",
+           st, NFS4ERR_INVAL);
+    st = a_bind(env, c3, &sa, CDFC4_BACK_OR_BOTH, &bd);
+    expect("p12", st == NFS4ERR_INVAL,
+           "BIND(A, BACK_OR_BOTH) on the fore-only third connection: %u "
+           "(want %u)", st, NFS4ERR_INVAL);
+    p12_expect_counts(env, &sa, 1, 0, 2, "after the refused binds on the "
+                      "third connection");
+
+    /* Neither FORE nor BACK on the newer one, BOTH, is a request it can take:
+     * refused, and the callbacks stay on the older one.  Nor does a SEQUENCE
+     * there move them. */
+    st = a_bind(env, c2, &sa, CDFC4_FORE, &bd);
+    expect("p12", st == NFS4ERR_INVAL,
+           "BIND(A, FORE) on the newer connection, BOTH: %u (want %u)", st,
+           NFS4ERR_INVAL);
+    st = a_bind(env, c2, &sa, CDFC4_BACK, &bd);
+    expect("p12", st == NFS4ERR_INVAL,
+           "BIND(A, BACK) on the newer connection, BOTH: %u (want %u)", st,
+           NFS4ERR_INVAL);
+    p12_expect_counts(env, &sa, 1, 0, 2, "after the refused binds on the "
+                      "newer connection");
     st = a_sequence(env, c2, &sa, &flags);
     expect("p12", st == NFS4_OK && !(flags & A_DOWN_BITS),
            "SEQUENCE(A) on the newer connection: %u flags 0x%x", st, flags);
     dt = a_deleg(&x, c1, &sa, cid, "p12-oo", "p12-3", &sid3);
     expect("p12", dt == OPEN_DELEGATE_WRITE, "a third delegation: %s",
            a_dt_name(dt));
-    (void) a_conflict(&x, "p12-3", &sid3, both, 2);
-    expect("p12", a_recalled_on(c1, &sid3) && !a_recalled_on(c2, &sid3),
-           "the next recall uses the older connection: older %d, newer %d",
-           a_recalled_on(c1, &sid3), a_recalled_on(c2, &sid3));
+    three[0] = c1;
+    three[1] = c2;
+    three[2] = c3;
+    (void) a_conflict(&x, "p12-3", &sid3, three, 3);
+    expect("p12", a_recalled_on(c1, &sid3) && !a_recalled_on(c2, &sid3) &&
+           !a_recalled_on(c3, &sid3),
+           "the next recall uses the older connection: older %d, newer %d, "
+           "third %d", a_recalled_on(c1, &sid3), a_recalled_on(c2, &sid3),
+           a_recalled_on(c3, &sid3));
 
     /* The newer one answers its outstanding recall, late and with an error:
      * the path stays up. */
@@ -2129,6 +2311,7 @@ check_p12(struct mbt_env *env)
     expect("p12", st == NFS4_OK && !(flags & A_DOWN_BITS),
            "the session still answers with its path up: %u flags 0x%x", st,
            flags);
+    a_close(env, c3);
     a_close(env, c2);
     a_close(env, c1);
     a_close(env, x.oc);
