@@ -3731,6 +3731,8 @@ test_grace_hooks_tolerate_no_vfs(void)
     memset(&rec,0,sizeof(rec));
     evpl_mutex_init(&rec.lock,NULL);
     rec.vfs = NULL;
+    /* A load that has not settled counts as an open window. */
+    atomic_store(&rec.load_state,NFS_REC_LOAD_READY);
 
     r = calloc(1,sizeof(*r));
     CHECK(r != NULL);

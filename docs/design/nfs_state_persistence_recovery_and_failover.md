@@ -276,7 +276,7 @@ decision about its previous node:
   to this node, or SETCLIENTID_CONFIRM for NFSv4.0. The decision runs in the
   background; only the client's reclaims wait for it. A deployment can make
   clients treat a failover or a restart as a server restart, and so reclaim,
-  with `server_owner_major` (see [Grace and timing](#grace-and-timing)).
+  with `owner_major` (see [Grace and timing](#grace-and-timing)).
 - **Session rebuild.** A 4.1 client presents a session this node does not
   hold. The session is rebuilt lazily from the KV store, on the first request
   that names it, and the client is held with `NFS4ERR_DELAY` until the
@@ -495,13 +495,13 @@ thread. The NFS server then opens a node-local window:
 
 ### Server owner and scope
 
-EXCHANGE_ID returns `server_scope` as the server scope and, by default, the
-same 8-byte value as the server owner's major id.
-`server.protocols.nfs.server_owner_major` sets the major id on its own, as a
-string of 1 to 1024 bytes. Servers that share a scope and a KV store, and
-present a major id that changes on every start, make a client that reaches
-one of them after a restart or a failover reclaim its state (RFC 8881
-section 2.10.5); clients never trunk across them.
+EXCHANGE_ID returns `server_scope` as the server scope and `owner_major` as
+the server owner's major id; both default from the machine ID and are set
+with `server.protocols.nfs.server_scope` and `server.protocols.nfs.owner_major`
+(an integer or a UUID string).  The owner minor id is `node_id`.  Servers that
+share a scope and a KV store, and present a major id that differs per node,
+make a client that reaches one of them after a restart or a failover reclaim
+its state (RFC 8881 section 2.10.5); clients never trunk across them.
 
 ## Compatibility and migration
 
@@ -527,9 +527,8 @@ section 2.10.5); clients never trunk across them.
   the old grace rule. On any backend, a reclaim LOCK that meets a holder is
   now `NFS4ERR_RECLAIM_CONFLICT` rather than `NFS4ERR_DENIED`, and no
   delegation is granted while the grace window is open.
-- **Configuration:** `server.protocols.nfs.server_owner_major` is new and
-  unset by default, which keeps the major id equal to `server_scope`. An
-  older build refuses to start with it in its configuration.
+- **Configuration:** no new identity option; the grace reclaim relies on
+  `server.protocols.nfs.server_scope`, `owner_major` and `node_id`.
 - **Volatile stores:** with memkv, recovery is off and the keyring derives
   `kid=1` from the node key, so a node's own handles survive its restart. The
   keyring does the same with `kv_module=diskfs`.

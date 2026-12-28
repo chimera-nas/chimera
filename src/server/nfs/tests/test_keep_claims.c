@@ -756,16 +756,16 @@ test_old_session_ended_at_reclaim_complete(void)
     old_id = nfs_claim_session_id("o1", 2, 10);
     CHECK(old_id != c_new.claim_session_id, "ids differ");
 
-    nfs_recovery_reclaim_complete(&rec, &c_same);
-    nfs_recovery_reclaim_complete(&rec, &c_none);
+    nfs_recovery_reclaim_complete(&rec, NULL, &c_same);
+    nfs_recovery_reclaim_complete(&rec, NULL, &c_none);
     shim_wait_ends(&env, 0);
 
-    nfs_recovery_reclaim_complete(&rec, &c_new);
+    nfs_recovery_reclaim_complete(&rec, NULL, &c_new);
     shim_wait_ends(&env, 1);
     CHECK(atomic_load_explicit(&shim.end_id[0], memory_order_relaxed) == old_id,
           "the old session id was ended");
 
-    nfs_recovery_reclaim_complete(&rec, &c_new);
+    nfs_recovery_reclaim_complete(&rec, NULL, &c_new);
     shim_wait_ends(&env, 1);
 
     HASH_ITER(hh, rec.to_reclaim, r, tmp)
@@ -804,20 +804,20 @@ test_done_at_reclaim_complete(void)
     client_init(&c_none, "o3", 30);  /* no record */
     rec.pending_reclaim = 99;
 
-    nfs_recovery_reclaim_complete(&rec, &c_none);
-    nfs_recovery_reclaim_complete(&rec, &c_new);
+    nfs_recovery_reclaim_complete(&rec, NULL, &c_none);
+    nfs_recovery_reclaim_complete(&rec, NULL, &c_new);
     shim_wait_ends(&env, 1);
     CHECK(atomic_load(&shim.n_dones) == 0,
           "no record, or a new verifier: no done notice");
 
-    nfs_recovery_reclaim_complete(&rec, &c_same);
+    nfs_recovery_reclaim_complete(&rec, NULL, &c_same);
     shim_wait_ends(&env, 1);
     CHECK(atomic_load(&shim.n_dones) == 1 &&
           atomic_load_explicit(&shim.done_id[0], memory_order_relaxed) ==
           c_same.claim_session_id,
           "the same verifier sends the done notice for the current session");
 
-    nfs_recovery_reclaim_complete(&rec, &c_same);
+    nfs_recovery_reclaim_complete(&rec, NULL, &c_same);
     shim_wait_ends(&env, 1);
     CHECK(atomic_load(&shim.n_dones) == 1, "a second call sends nothing more");
 
@@ -864,7 +864,7 @@ test_done_at_the_end_of_grace(void)
     rec.in_grace        = true;
     rec.grace_end_ns    = 1; /* already over: the next sweep closes the window */
 
-    nfs_recovery_reclaim_complete(&rec, &c_done);
+    nfs_recovery_reclaim_complete(&rec, NULL, &c_done);
     shim_wait_ends(&env, 0);
     CHECK(atomic_load(&shim.n_dones) == 1, "a was notified at reclaim complete");
 
@@ -882,7 +882,7 @@ test_done_at_the_end_of_grace(void)
     /* The window is closed and the records are gone: a second sweep, and a
      * RECLAIM_COMPLETE that arrives late, send nothing. */
     nfs_recovery_sweep_once(&rec, NULL);
-    nfs_recovery_reclaim_complete(&rec, &c_done);
+    nfs_recovery_reclaim_complete(&rec, NULL, &c_done);
     shim_wait_ends(&env, 0);
     CHECK(atomic_load(&shim.n_dones) == 3, "a second close sends nothing more");
 
