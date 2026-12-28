@@ -169,6 +169,47 @@ test_dir_mapping(void)
     CHECK(nfs4_assoc_dir_from_bcts(CDFC4_BACK_OR_BOTH) == NFS4_ASSOC_BOTH);
 } /* test_dir_mapping */
 
+/* BIND_CONN_TO_SESSION on an existing association (RFC 8881 Section
+ * 18.34.3, as Linux nfsd): no change to its channels, or NFS4ERR_INVAL
+ * (NFS4_ASSOC_DIR_INVALID).  With no association it is the fresh mapping. */
+static void
+test_dir_for_bind(void)
+{
+    const enum nfs4_assoc_dir I  = NFS4_ASSOC_DIR_INVALID;
+    const enum nfs4_assoc_dir F  = NFS4_ASSOC_FORE;
+    const enum nfs4_assoc_dir B  = NFS4_ASSOC_BACK;
+    const enum nfs4_assoc_dir FB = NFS4_ASSOC_BOTH;
+
+    /* No association: the mapping of a fresh connection. */
+    CHECK(nfs4_assoc_dir_for_bind(I, CDFC4_FORE) == F);
+    CHECK(nfs4_assoc_dir_for_bind(I, CDFC4_BACK) == B);
+    CHECK(nfs4_assoc_dir_for_bind(I, CDFC4_FORE_OR_BOTH) == FB);
+    CHECK(nfs4_assoc_dir_for_bind(I, CDFC4_BACK_OR_BOTH) == FB);
+    CHECK(nfs4_assoc_dir_for_bind(I, 0) == I);
+    CHECK(nfs4_assoc_dir_for_bind(I, 5) == I);
+
+    /* Fore only. */
+    CHECK(nfs4_assoc_dir_for_bind(F, CDFC4_FORE) == F);
+    CHECK(nfs4_assoc_dir_for_bind(F, CDFC4_BACK) == I);
+    CHECK(nfs4_assoc_dir_for_bind(F, CDFC4_FORE_OR_BOTH) == FB);
+    CHECK(nfs4_assoc_dir_for_bind(F, CDFC4_BACK_OR_BOTH) == I);
+    CHECK(nfs4_assoc_dir_for_bind(F, 5) == I);
+
+    /* Back only. */
+    CHECK(nfs4_assoc_dir_for_bind(B, CDFC4_FORE) == I);
+    CHECK(nfs4_assoc_dir_for_bind(B, CDFC4_BACK) == B);
+    CHECK(nfs4_assoc_dir_for_bind(B, CDFC4_FORE_OR_BOTH) == I);
+    CHECK(nfs4_assoc_dir_for_bind(B, CDFC4_BACK_OR_BOTH) == B);
+    CHECK(nfs4_assoc_dir_for_bind(B, 5) == I);
+
+    /* Both. */
+    CHECK(nfs4_assoc_dir_for_bind(FB, CDFC4_FORE) == I);
+    CHECK(nfs4_assoc_dir_for_bind(FB, CDFC4_BACK) == I);
+    CHECK(nfs4_assoc_dir_for_bind(FB, CDFC4_FORE_OR_BOTH) == FB);
+    CHECK(nfs4_assoc_dir_for_bind(FB, CDFC4_BACK_OR_BOTH) == FB);
+    CHECK(nfs4_assoc_dir_for_bind(FB, 5) == I);
+} /* test_dir_for_bind */
+
 /* bind: add, no-op, widen; find; refs exact; remove. */
 static void
 test_bind_noop_widen_add(void)
@@ -980,6 +1021,7 @@ main(void)
     CHECK(sess_a && sess_b);
 
     test_dir_mapping();
+    test_dir_for_bind();
     test_bind_noop_widen_add();
     test_bind_refused_session_retired();
     test_bind_refused_conn_closing();

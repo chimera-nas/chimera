@@ -20,9 +20,10 @@
  *       reporting it down, delegations are granted again, and a recall
  *       reaches the client over the new connection.
  *   N1  a session created without CONN_BACK_CHAN, whose client then binds a
- *       backchannel with BIND_CONN_TO_SESSION: a 4.1 path, so delegations are
- *       granted, and recalls are delivered with the AUTH_SYS credentials the
- *       session's CREATE_SESSION asked for.
+ *       backchannel with BIND_CONN_TO_SESSION(FORE_OR_BOTH) on the same
+ *       connection (BACK_OR_BOTH there is NFS4ERR_INVAL): a 4.1 path, so
+ *       delegations are granted, and recalls are delivered with the AUTH_SYS
+ *       credentials the session's CREATE_SESSION asked for.
  *   B1  BACKCHANNEL_CTL on the backchannel connection, with a new program and
  *       credentials: the next recall goes to the new program with the new
  *       credentials, and so does one after the client binds its backchannel
@@ -745,8 +746,15 @@ main(
     /* ---- N1 --------------------------------------------------------------- */
     printf("a session created without a backchannel, bound to one later\n");
     pc_setup(&c, env, "cbp-c", 0, &sec_c);
+    /* The connection is fore only for the session (its CREATE_SESSION):
+     * BACK_OR_BOTH demands the back channel, a change to its channels, and is
+     * refused (RFC 8881 Section 18.34.3); FORE_OR_BOTH adds it. */
     st = pc_bind(&c, CDFC4_BACK_OR_BOTH);
-    expect("N1", st == NFS4_OK, "BIND_CONN_TO_SESSION(BACK_OR_BOTH): %u", st);
+    expect("N1", st == NFS4ERR_INVAL,
+           "BIND_CONN_TO_SESSION(BACK_OR_BOTH) on the fore-only connection: "
+           "%u (want %u)", st, NFS4ERR_INVAL);
+    st = pc_bind(&c, CDFC4_FORE_OR_BOTH);
+    expect("N1", st == NFS4_OK, "BIND_CONN_TO_SESSION(FORE_OR_BOTH): %u", st);
     flags = pc_seq_flags(&c);
     expect("N1", (flags & SEQ4_STATUS_CB_PATH_DOWN) == 0,
            "SEQUENCE does not report CB_PATH_DOWN: flags 0x%x", flags);

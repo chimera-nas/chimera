@@ -53,8 +53,10 @@ Two phases, run against two boots of one daemon over one persistent store:
               Two persistent sessions, one created with CONN_BACK_CHAN and
               one without, then a SIGKILL.  After the restart, on a new
               connection, SEQUENCE must report CB_PATH_DOWN_SESSION for the
-              first and not for the second, and after BIND_CONN_TO_SESSION
-              (BACK) on that connection the bit is gone.
+              first and not for the second.  That connection is now fore only
+              for the first: BIND_CONN_TO_SESSION(BACK) there demands a change
+              to its channels and is NFS4ERR_INVAL, and after
+              BIND_CONN_TO_SESSION(FORE_OR_BOTH) the bit is gone.
 
 Needs pynfs (nfs4.1 tree) and root.  Driven by
 scripts/nfs4_reply_persist_restart_test_wrapper.sh.
@@ -75,12 +77,12 @@ import nfs4lib  # noqa: E402
 import nfs_ops  # noqa: E402
 import rpc  # noqa: E402
 from xdrdef.nfs4_const import (  # noqa: E402
-    CDFC4_BACK,
+    CDFC4_BACK, CDFC4_FORE_OR_BOTH, CDFS4_BOTH,
     CLAIM_NULL, CREATE_SESSION4_FLAG_CONN_BACK_CHAN,
     CREATE_SESSION4_FLAG_PERSIST, FATTR4_CHANGE, FATTR4_MODE, FATTR4_SIZE,
     FILE_SYNC4, GUARDED4, NF4DIR, OPEN4_CREATE, OPEN4_SHARE_ACCESS_BOTH,
     OPEN4_SHARE_ACCESS_WANT_NO_DELEG, OPEN4_SHARE_DENY_NONE, NFS4_OK, NFS4ERR_DELAY, NFS4ERR_SEQ_MISORDERED,
-    NFS4ERR_RETRY_UNCACHED_REP)
+    NFS4ERR_RETRY_UNCACHED_REP, NFS4ERR_INVAL)
 from xdrdef.nfs4_type import (  # noqa: E402
     COMPOUND4args, createhow4, createtype4, open_claim4, open_owner4,
     openflag4)
@@ -452,8 +454,9 @@ def do_backchan_send(args):
 
 def do_backchan_check(args):
     """Boot 2: a new connection.  The restored session that had a back
-    channel is told it is down, the one that never had one is not, and a
-    BACK bind on the connection clears the bit."""
+    channel is told it is down, the one that never had one is not, a BACK
+    bind on the connection SEQUENCE bound to the fore channel is refused, and
+    a FORE_OR_BOTH bind there clears the bit."""
     with open(args.state) as f:
         state = json.load(f)
     back = bytes.fromhex(state["back"])
@@ -475,14 +478,27 @@ def do_backchan_check(args):
               "it is down (sr_status_flags 0x%x)" % flags)
         return 1
 
-    # The reply direction is not checked: on a connection that SEQUENCE has
-    # already bound to the fore channel, BACK widens the association to both.
+    # SEQUENCE has bound this connection to the fore channel: BACK asks for
+    # a change to its channels, which RFC 8881 Section 18.34.3 refuses, and
+    # the refused bind leaves the back channel down.  FORE_OR_BOTH adds it.
     st, _bd = bind(c, back, CDFC4_BACK, "back")
-    if st != NFS4_OK:
-        print("FAIL: BIND_CONN_TO_SESSION(BACK) got %s"
-              % nfs4lib.nfsstat4.get(st, st))
+    if st != NFS4ERR_INVAL:
+        print("FAIL: BIND_CONN_TO_SESSION(BACK) on the fore connection got %s"
+              " (want NFS4ERR_INVAL)" % nfs4lib.nfsstat4.get(st, st))
         return 1
-    flags = seq_flags(c, back, 2, 2, "back after the BACK bind")
+    flags = seq_flags(c, back, 2, 2, "back after the refused BACK bind")
+    if flags is None:
+        return 1
+    if not flags & SEQ4_STATUS_CB_PATH_DOWN_SESSION:
+        print("FAIL: a refused bind cleared CB_PATH_DOWN_SESSION "
+              "(sr_status_flags 0x%x)" % flags)
+        return 1
+    st, bd = bind(c, back, CDFC4_FORE_OR_BOTH, "back")
+    if st != NFS4_OK or bd != CDFS4_BOTH:
+        print("FAIL: BIND_CONN_TO_SESSION(FORE_OR_BOTH) got %s, bctsr_dir %r"
+              % (nfs4lib.nfsstat4.get(st, st), bd))
+        return 1
+    flags = seq_flags(c, back, 2, 3, "back after the FORE_OR_BOTH bind")
     if flags is None:
         return 1
     if flags & SEQ4_STATUS_CB_PATH_DOWN_SESSION:

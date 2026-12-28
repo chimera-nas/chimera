@@ -34,7 +34,12 @@
  *
  * Chimera multiplexes both channels over a single TCP connection, so binding
  * either direction makes both available at no extra cost; the _OR_BOTH
- * variants are therefore honored as "both" (matching Linux nfsd).
+ * variants are therefore honored as "both" on a connection not yet associated
+ * with the session (matching Linux nfsd).
+ *
+ * On a connection already associated with the session the op changes nothing
+ * unless the request demands a different set of channels, which is
+ * NFS4ERR_INVAL (RFC 8881 Section 18.34.3); see nfs4_assoc_dir_for_bind.
  */
 void
 chimera_nfs4_bind_conn_to_session(
@@ -46,7 +51,7 @@ chimera_nfs4_bind_conn_to_session(
     struct BIND_CONN_TO_SESSION4args *args = &argop->opbind_conn_to_session;
     struct BIND_CONN_TO_SESSION4res  *res  = &resop->opbind_conn_to_session;
     struct nfs4_session              *session;
-    enum nfs4_assoc_dir               dir;
+    enum nfs4_assoc_dir               cur, dir;
     enum nfs4_assoc_bind_result       bind_rc;
     bool                              bind_back;
     channel_dir_from_server4          reply_dir;
@@ -115,36 +120,33 @@ chimera_nfs4_bind_conn_to_session(
         }
     }
 
-    /* The association is exactly the direction asked: FORE and BACK as they
-     * are, the _OR_BOTH variants as both (chimera honors them as both,
-     * matching Linux nfsd).  The reply reports the direction bound.  An
-     * association already wider than asked keeps its extra direction and the
-     * reply still reports the direction of this request's mapping.
-     *
-     * A bind on a connection that is already associated with the session is
-     * accepted, and its reply gives the direction of the request.  RFC 8881
-     * Section 18.34.3 requires NFS4ERR_INVAL when the request demands a change
-     * to the connection's set of channels, as Linux nfsd does; this handler
-     * does not yet refuse those.  The protocol model in the specs repository
-     * predicts NFS4_OK for them, so the model has to change before the check
-     * can be added. */
-    dir = nfs4_assoc_dir_from_bcts(args->bctsa_dir);
+    /* The direction to bind: on a fresh connection the one asked (the _OR_BOTH
+     * variants as both), on one already associated with the session the
+     * association as it is, or both for FORE_OR_BOTH.  A request that demands
+     * a change to the connection's channels, or an unknown direction, is
+     * refused here, before anything is bound, the back channel is moved or a
+     * recall is sent again.  The reply gives the channels the connection is
+     * associated with once bound. */
+    cur = nfs4_conn_assoc_dir(thread, req->conn, session);
+    dir = nfs4_assoc_dir_for_bind(cur, args->bctsa_dir);
 
-    switch (dir) {
+    if (dir == NFS4_ASSOC_DIR_INVALID) {
+        nfs4_session_put_for(session, NFS4_REF_CALLER);
+        res->bctsr_status = NFS4ERR_INVAL;
+        chimera_nfs4_compound_complete(req, NFS4ERR_INVAL);
+        return;
+    }
+
+    switch ((enum nfs4_assoc_dir) (cur | dir)) {
         case NFS4_ASSOC_FORE:
             reply_dir = CDFS4_FORE;
             break;
         case NFS4_ASSOC_BACK:
             reply_dir = CDFS4_BACK;
             break;
-        case NFS4_ASSOC_BOTH:
+        default:
             reply_dir = CDFS4_BOTH;
             break;
-        default:
-            nfs4_session_put_for(session, NFS4_REF_CALLER);
-            res->bctsr_status = NFS4ERR_INVAL;
-            chimera_nfs4_compound_complete(req, NFS4ERR_INVAL);
-            return;
     } /* switch */
     bind_back = (dir & NFS4_ASSOC_BACK) != 0;
 

@@ -1379,6 +1379,18 @@ enum nfs4_assoc_bind_result {
 enum nfs4_assoc_dir nfs4_assoc_dir_from_bcts(
     uint32_t bcts_dir);
 
+/* BIND_CONN_TO_SESSION on a connection whose association with the session is
+ * `cur` (NFS4_ASSOC_DIR_INVALID: none).  Returns the direction to bind, or
+ * NFS4_ASSOC_DIR_INVALID when the request is refused with NFS4ERR_INVAL.  With
+ * no association this is nfs4_assoc_dir_from_bcts.  On an existing one the
+ * request may not change the set of channels (RFC 8881 Section 18.34.3), as in
+ * Linux nfsd: FORE and BACK only when equal to the association, FORE_OR_BOTH
+ * when it has the fore channel (binds both, adding the back channel),
+ * BACK_OR_BOTH when it has the back channel (binds it as it is). */
+enum nfs4_assoc_dir nfs4_assoc_dir_for_bind(
+    enum nfs4_assoc_dir cur,
+    uint32_t            bcts_dir);
+
 void nfs4_conn_assocs_init(
     struct nfs4_conn_assocs *ca);
 
@@ -1411,6 +1423,13 @@ enum nfs4_assoc_bind_result nfs4_conn_bind(
     struct evpl_rpc2_conn            *conn,
     struct nfs4_session              *session,
     enum nfs4_assoc_dir               dir);
+
+/* Owner thread only.  The direction of the connection's association with
+ * session, or NFS4_ASSOC_DIR_INVALID when it has none. */
+enum nfs4_assoc_dir nfs4_conn_assoc_dir(
+    const struct chimera_server_nfs_thread *thread,
+    struct evpl_rpc2_conn                  *conn,
+    const struct nfs4_session              *session);
 
 /* Owner thread only.  The live session the connection last bound, or NULL. */
 struct nfs4_session * nfs4_conn_current_session(

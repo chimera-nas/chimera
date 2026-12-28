@@ -992,7 +992,11 @@ compound_client(
 
     if (json_array_size(ops) > 0) {
         op = json_array_get(ops, 0);
-        if (strcmp(jf_tag(op), "RSequence") == 0) {
+        /* BIND_CONN_TO_SESSION goes over the connection of the session's
+         * client, the one its CREATE_SESSION associated: the model predicts
+         * the bind against that association (RFC 8881 Section 18.34.3). */
+        if (strcmp(jf_tag(op), "RSequence") == 0 ||
+            strcmp(jf_tag(op), "RBindConnToSession") == 0) {
             int64_t sess = jf_i64(jf_val(op), "sess");
 
             if (sess >= 0 && sess < V4_MAX_SESS && o->sess_known[sess]) {
