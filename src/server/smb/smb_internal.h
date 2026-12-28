@@ -1269,6 +1269,12 @@ struct chimera_smb_request {
              * really changes the attributes, which is known once the stored
              * ones are read. */
             uint8_t                            ctime_follows_attrs;
+            /* FileDispositionInformation: the open's disposition_clears when the
+             * checks that precede the mark began. */
+            uint32_t                           disposition_clears;
+            /* FileDispositionInformation: the reference held on the open's VFS
+             * handle while the checks that precede the mark run. */
+            struct chimera_vfs_open_handle    *disposition_handle;
             /* Rename information */
             struct chimera_smb_rename_info     rename_info;
             /* Destination-parent share check (MS-FSA 2.1.5.15.12
@@ -2281,6 +2287,16 @@ bool
 chimera_smb_open_file_release_doc(
     struct chimera_server_smb_thread *thread,
     struct chimera_smb_open_file     *open_file,
+    struct chimera_vfs_doc_info      *doc_info);
+
+/* The same for a reference on the open's VFS handle that a request took for
+ * itself (chimera_vfs_dup_handle): it is the last one if the open closed
+ * meanwhile, and its release then owes what the CLOSE's would have. */
+bool
+chimera_smb_open_file_release_handle_doc(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_open_file     *open_file,
+    struct chimera_vfs_open_handle   *handle,
     struct chimera_vfs_doc_info      *doc_info);
 
 /* Tear down an open that leaves without a CLOSE -- a dropped connection, a

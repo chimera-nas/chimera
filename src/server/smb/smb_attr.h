@@ -110,6 +110,7 @@ struct chimera_smb_attrs {
 
     uint8_t  smb_disposition; /* Disposition */
     uint8_t  smb_disposition_posix; /* ...with FILE_DISPOSITION_POSIX_SEMANTICS */
+    uint8_t  smb_disposition_ignore_readonly; /* ...with FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE */
 
     /* FilePositionInformation fields */
     uint64_t smb_position;     /* Current byte offset */
@@ -675,8 +676,9 @@ chimera_smb_parse_disposition_info(
     if (evpl_iovec_cursor_try_get_uint8(cursor, &attrs->smb_disposition)) {
         return -1;
     }
-    attrs->smb_disposition_posix = 0;
-    attrs->smb_attr_mask        |= SMB_ATTR_DISPOSITION;
+    attrs->smb_disposition_posix           = 0;
+    attrs->smb_disposition_ignore_readonly = 0;
+    attrs->smb_attr_mask                  |= SMB_ATTR_DISPOSITION;
     return 0;
 } /* chimera_smb_parse_disposition_info */
 
@@ -690,11 +692,12 @@ chimera_smb_parse_disposition_info_ex(
     if (evpl_iovec_cursor_try_get_uint32(cursor, &flags)) {
         return -1;
     }
-    /* FILE_DISPOSITION_DELETE and FILE_DISPOSITION_POSIX_SEMANTICS
-     * (MS-FSCC 2.4.12). */
-    attrs->smb_disposition       = (flags & 0x01) ? 1 : 0;
-    attrs->smb_disposition_posix = (flags & 0x02) ? 1 : 0;
-    attrs->smb_attr_mask        |= SMB_ATTR_DISPOSITION;
+    /* FILE_DISPOSITION_DELETE, FILE_DISPOSITION_POSIX_SEMANTICS and
+     * FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE (MS-FSCC 2.4.12). */
+    attrs->smb_disposition                 = (flags & 0x01) ? 1 : 0;
+    attrs->smb_disposition_posix           = (flags & 0x02) ? 1 : 0;
+    attrs->smb_disposition_ignore_readonly = (flags & 0x10) ? 1 : 0;
+    attrs->smb_attr_mask                  |= SMB_ATTR_DISPOSITION;
     return 0;
 } /* chimera_smb_parse_disposition_info_ex */
 

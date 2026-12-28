@@ -11,7 +11,7 @@
  * Both ways of arming are covered: the CREATE option FILE_DELETE_ON_CLOSE
  * and SET_INFO FileDispositionInformation.
  *
- *   smb2_delete_pending_probe [-b memfs|linux]
+ *   smb2_delete_pending_probe [-b memfs|linux|cairn]
  */
 
 #include <errno.h>
@@ -435,21 +435,31 @@ dp_case_dir_not_empty(struct smb2_conn *c)
  * the status an open by name gets until it is `want`, for at most 5 s.
  * Returns the last status seen. */
 static uint32_t
-dp_wait_status(
+dp_wait_status_of(
     struct smb2_conn *c,
     const char       *path,
+    int               is_dir,
     uint32_t          want)
 {
     uint64_t deadline = smb2c_now_ms() + 5000;
     uint32_t st;
 
     for (;;) {
-        st = dp_name_status(c, path, 0);
+        st = dp_name_status(c, path, is_dir);
         if (st == want || smb2c_now_ms() >= deadline) {
             return st;
         }
         smb2_pump(c->env);
     }
+} /* dp_wait_status_of */
+
+static uint32_t
+dp_wait_status(
+    struct smb2_conn *c,
+    const char       *path,
+    uint32_t          want)
+{
+    return dp_wait_status_of(c, path, 0, want);
 } /* dp_wait_status */
 
 /* The last open of a delete-pending file goes away with its connection, not
@@ -940,14 +950,345 @@ dp_case_posix_delete(struct smb2_conn *c)
     dp_remove(c, DP_DIR "\\f", 0);
 } /* dp_case_posix_delete */
 
+/* How often a case that depends on which request wins is repeated. */
+static int dp_rounds = 60;
+
+/* The request sent right behind a SET_INFO that marks the open, before that is
+ * answered. */
+enum dp_behind {
+    DP_BEHIND_CLOSE,
+    DP_BEHIND_CLEAR,            /* a SET_INFO that takes the mark off, CLOSE */
+    DP_BEHIND_TREE_DISCONNECT,
+    DP_BEHIND_LOGOFF,
+};
+
+static const char *
+dp_behind_str(enum dp_behind behind)
+{
+    switch (behind) {
+        case DP_BEHIND_CLOSE:           return "CLOSE";
+        case DP_BEHIND_CLEAR:           return "a clear and CLOSE";
+        case DP_BEHIND_TREE_DISCONNECT: return "TREE_DISCONNECT";
+        default:                        return "LOGOFF";
+    } /* switch */
+} /* dp_behind_str */
+
+/* The status of the first SET_INFO reply, and whether another reply came
+ * ahead of it. */
+struct dp_overtake {
+    uint64_t mid;
+    uint32_t status;
+    int      answered;
+    int      overtaken;
+};
+
+static void
+dp_overtake_reply(struct smb2_conn *c)
+{
+    struct dp_overtake *o = c->on_reply_arg;
+
+    if (g64(c->rbuf + 4, 24) == o->mid) {
+        o->status   = g32(c->rbuf + 4, 8);
+        o->answered = 1;
+    } else if (!o->answered) {
+        o->overtaken = 1;
+    }
+} /* dp_overtake_reply */
+
+static void
+dp_send_disposition(
+    struct smb2_conn *c,
+    const uint8_t     fid[16],
+    int               mark)
+{
+    int      b    = smb2c_begin(c, SMB2_SET_INFO, 0);
+    uint8_t *body = c->sbuf + b;
+
+    p16(body, 0, 33);                    /* StructureSize */
+    body[2] = SMB2_INFO_FILE_T;
+    body[3] = SMB2_FILE_DISPOSITION_T;
+    p32(body, 4, 1);                     /* BufferLength */
+    p16(body, 8, SMB2_HDR_SIZE + 32);    /* BufferOffset */
+    memcpy(body + 16, fid, 16);
+    body[32] = mark ? 1 : 0;             /* DeletePending */
+    smb2c_send(c, 33);
+} /* dp_send_disposition */
+
+/* Mark the open `fid` and send `behind` without waiting for the answer.
+ * Returns once everything is answered, with the session and tree connect
+ * there again. */
+static struct dp_overtake
+dp_overtake(
+    struct smb2_conn *c,
+    const uint8_t     fid[16],
+    enum dp_behind    behind)
+{
+    struct dp_overtake o = { 0 };
+    int                mark, nbehind = 1, b;
+    uint8_t           *body;
+
+    mark            = c->nreply_app;
+    c->on_reply_arg = &o;
+    c->on_reply     = dp_overtake_reply;
+
+    dp_send_disposition(c, fid, 1);
+    o.mid = c->last_msg_id;
+
+    switch (behind) {
+        case DP_BEHIND_CLEAR:
+            dp_send_disposition(c, fid, 0);
+            nbehind++;
+        /* fallthrough */
+        case DP_BEHIND_CLOSE:
+            b    = smb2c_begin(c, SMB2_CLOSE, 0);
+            body = c->sbuf + b;
+            p16(body, 0, 24);            /* StructureSize */
+            memcpy(body + 8, fid, 16);
+            smb2c_send(c, 24);
+            break;
+        default:
+            b = smb2c_begin(c, behind == DP_BEHIND_LOGOFF ? SMB2_LOGOFF :
+                            SMB2_TREE_DISCONNECT, 0);
+            p16(c->sbuf + b, 0, 4);      /* StructureSize */
+            p16(c->sbuf + b, 2, 0);
+            smb2c_send(c, 4);
+            break;
+    } /* switch */
+
+    if (!smb2c_pump_for_nreply(c, mark + nbehind, "SET_INFO and what is "
+                               "behind it")) {
+        smb2c_exit(4);
+    }
+    c->on_reply     = NULL;
+    c->on_reply_arg = NULL;
+
+    if (behind == DP_BEHIND_LOGOFF) {
+        c->session_id = 0;
+        c->tree_id    = 0;
+        if (smb2_session_setup(c) != ST_SUCCESS) {
+            fprintf(stderr, "SESSION_SETUP after LOGOFF failed\n");
+            smb2c_exit(1);
+        }
+    }
+    if (behind == DP_BEHIND_LOGOFF || behind == DP_BEHIND_TREE_DISCONNECT) {
+        if (smb2_tree_connect(c, "\\\\server\\share") != ST_SUCCESS) {
+            fprintf(stderr, "TREE_CONNECT failed\n");
+            smb2c_exit(1);
+        }
+    }
+    return o;
+} /* dp_overtake */
+
+/* A request sent right behind the SET_INFO that marks an open can overtake the
+ * checks the mark waits for.  Whichever comes first, the answer to the SET_INFO
+ * holds: the file goes if that is SUCCESS and stays if it is not, and it is
+ * never left delete-pending with no open to remove it.  With `held`, a peer
+ * has the file open meanwhile.  A mark that a later request takes off again
+ * never deletes. */
+static void
+dp_case_overtaken(
+    struct smb2_conn *c,
+    struct smb2_conn *peer,
+    enum dp_behind    behind,
+    int               is_dir,
+    int               held)
+{
+    struct smb2_create_out a, h;
+    struct dp_overtake     o;
+    uint32_t               st, want, type;
+    int                    i, overtaken = 0, bad = 0;
+
+    type = is_dir ? MBT_FILE_DIRECTORY_FILE : MBT_FILE_NON_DIRECTORY_FILE;
+
+    printf("# overtaken by %s: %s%s\n", dp_behind_str(behind),
+           is_dir ? "directory" : "file", held ? ", held by a peer" : "");
+    for (i = 0; i < dp_rounds && !bad; i++) {
+        dp_make(c, DP_DIR "\\f", is_dir);
+        st = dp_open(c, DP_DIR "\\f", MBT_FILE_OPEN,
+                     MBT_DELETE | MBT_FILE_READ_ATTRIBUTES, type, &a);
+        if (st == ST_SUCCESS && held) {
+            st = dp_open(peer, DP_DIR "\\f", MBT_FILE_OPEN,
+                         MBT_FILE_READ_ATTRIBUTES, type, &h);
+        }
+        if (st != ST_SUCCESS) {
+            CHECK(0, "  open %d -> 0x%08x", i, st);
+            return;
+        }
+
+        o          = dp_overtake(c, a.file_id, behind);
+        overtaken += o.overtaken;
+
+        want = o.status == ST_SUCCESS && behind != DP_BEHIND_CLEAR ?
+            ST_OBJECT_NAME_NOT_FOUND : ST_SUCCESS;
+        if (held) {
+            uint32_t want_held = want == ST_SUCCESS ? want : ST_DELETE_PENDING;
+
+            st = dp_wait_status_of(peer, DP_DIR "\\f", is_dir, want_held);
+            if (st != want_held) {
+                printf("# round %d: SET_INFO -> 0x%08x, open by name with the "
+                       "peer's open there -> 0x%08x\n", i, o.status, st);
+                bad++;
+            }
+            smb2_close(peer, h.file_id);
+        }
+        /* A teardown answers without waiting for the removal. */
+        st = dp_wait_status_of(c, DP_DIR "\\f", is_dir, want);
+        if (st != want) {
+            printf("# round %d: SET_INFO -> 0x%08x, then open by name -> "
+                   "0x%08x, want 0x%08x\n", i, o.status, st, want);
+            bad++;
+        }
+        if (st != ST_OBJECT_NAME_NOT_FOUND) {
+            dp_remove(c, DP_DIR "\\f", is_dir);
+        }
+    }
+    printf("# %d of %d SET_INFOs overtaken\n", overtaken, i);
+    CHECK(bad == 0, "  the file goes or stays as the SET_INFO was answered");
+} /* dp_case_overtaken */
+
+/* An open that is marked already gets a second mark, and goes while that is
+ * being checked: the first mark still counts, by the usual rules.  A peer that
+ * holds the file keeps it, delete-pending, until it closes. */
+static void
+dp_case_marked_overtaken(
+    struct smb2_conn *c,
+    struct smb2_conn *peer,
+    enum dp_behind    behind)
+{
+    struct smb2_create_out a, h;
+    struct dp_overtake     o;
+    uint32_t               st;
+    int                    i, overtaken = 0, bad = 0;
+
+    printf("# marked already, second mark overtaken by %s\n",
+           dp_behind_str(behind));
+    for (i = 0; i < dp_rounds && !bad; i++) {
+        dp_make(c, DP_DIR "\\f", 0);
+        st = dp_open(peer, DP_DIR "\\f", MBT_FILE_OPEN, MBT_GENERIC_READ,
+                     MBT_FILE_NON_DIRECTORY_FILE, &h);
+        if (st == ST_SUCCESS) {
+            st = dp_arm(c, DP_DIR "\\f", DP_ARM_SETINFO, &a);
+        }
+        if (st != ST_SUCCESS) {
+            CHECK(0, "  open and mark %d -> 0x%08x", i, st);
+            return;
+        }
+
+        o          = dp_overtake(c, a.file_id, behind);
+        overtaken += o.overtaken;
+
+        /* Long enough for a removal that must not happen to show. */
+        smb2_echo_barrier(c);
+        st = dp_name_status(peer, DP_DIR "\\f", 0);
+        if (st != ST_DELETE_PENDING) {
+            printf("# round %d: open by name with the peer's open there -> "
+                   "0x%08x, want DELETE_PENDING\n", i, st);
+            bad++;
+        }
+        smb2_close(peer, h.file_id);
+        st = dp_wait_status(peer, DP_DIR "\\f", ST_OBJECT_NAME_NOT_FOUND);
+        if (st != ST_OBJECT_NAME_NOT_FOUND) {
+            printf("# round %d: open by name once the peer closed -> 0x%08x, "
+                   "want OBJECT_NAME_NOT_FOUND\n", i, st);
+            bad++;
+            dp_remove(c, DP_DIR "\\f", 0);
+        }
+    }
+    printf("# %d of %d SET_INFOs overtaken\n", overtaken, i);
+    CHECK(bad == 0, "  the file stays while the peer holds it, then goes");
+} /* dp_case_marked_overtaken */
+
+/* A READONLY file is refused whatever overtakes the read of its attributes,
+ * and stays an ordinary file.  What ended the open or the session is the answer
+ * then, not the attribute; behind a clear, the CLOSE may still come too late. */
+static void
+dp_case_readonly_overtaken(struct smb2_conn *c)
+{
+    struct smb2_create_out a;
+    struct dp_overtake     o;
+    uint8_t                basic[40];
+    uint32_t               st, gone;
+    int                    i, behind, overtaken, bad;
+
+    for (behind = DP_BEHIND_CLOSE; behind <= DP_BEHIND_LOGOFF; behind++) {
+        gone = behind == DP_BEHIND_LOGOFF ? 0xC0000203 /* USER_SESSION_DELETED */
+            : ST_FILE_CLOSED;
+        printf("# READONLY file, overtaken by %s\n",
+               dp_behind_str((enum dp_behind) behind));
+        overtaken = 0;
+        bad       = 0;
+        for (i = 0; i < dp_rounds && !bad; i++) {
+            st = smb2_create_attrs(c, DP_DIR "\\r", MBT_FILE_CREATE,
+                                   MBT_DELETE | MBT_FILE_READ_ATTRIBUTES,
+                                   MBT_FILE_SHARE_RWD,
+                                   0x00000001 /* READONLY */, &a);
+            if (st != ST_SUCCESS) {
+                CHECK(0, "  create %d -> 0x%08x", i, st);
+                return;
+            }
+            o          = dp_overtake(c, a.file_id, (enum dp_behind) behind);
+            overtaken += o.overtaken;
+            st         = dp_name_status(c, DP_DIR "\\r", 0);
+            if ((o.status != gone &&
+                 (o.status != 0xC0000121 /* CANNOT_DELETE */ ||
+                  (o.overtaken && behind != DP_BEHIND_CLEAR))) ||
+                st != ST_SUCCESS) {
+                printf("# round %d: SET_INFO -> 0x%08x, then open by name -> "
+                       "0x%08x\n", i, o.status, st);
+                bad++;
+            }
+
+            /* Make it an ordinary file again to remove it. */
+            st = dp_open(c, DP_DIR "\\r", MBT_FILE_OPEN,
+                         MBT_FILE_WRITE_ATTRIBUTES,
+                         MBT_FILE_NON_DIRECTORY_FILE, &a);
+            if (st == ST_SUCCESS) {
+                memset(basic, 0, sizeof(basic));
+                p32(basic, 32, 0x00000080);      /* NORMAL */
+                smb2_set_info(c, SMB2_INFO_FILE_T, 4 /* Basic */, a.file_id,
+                              basic, sizeof(basic));
+                smb2_close(c, a.file_id);
+            }
+            dp_remove(c, DP_DIR "\\r", 0);
+        }
+        printf("# %d of %d SET_INFOs overtaken\n", overtaken, i);
+        CHECK(bad == 0, "  the mark is refused and the file stays");
+    }
+} /* dp_case_readonly_overtaken */
+
+/* The server reads the file's attributes before it marks the file, and lists a
+ * directory; what is sent behind the SET_INFO overtakes that only where the
+ * backend does it on another thread (the linux and cairn legs). */
+static void
+dp_case_close_behind_disposition(
+    struct smb2_conn *c,
+    struct smb2_conn *peer,
+    int               keeps_dos_attrs)
+{
+    int i;
+
+    for (i = DP_BEHIND_CLOSE; i <= DP_BEHIND_LOGOFF; i++) {
+        dp_case_overtaken(c, peer, (enum dp_behind) i, 0, 0);
+        dp_case_overtaken(c, peer, (enum dp_behind) i, 0, 1);
+        dp_case_overtaken(c, peer, (enum dp_behind) i, 1, 0);
+        if (i != DP_BEHIND_CLEAR) {
+            dp_case_marked_overtaken(c, peer, (enum dp_behind) i);
+        }
+    }
+    if (keeps_dos_attrs) {
+        dp_case_readonly_overtaken(c);
+    }
+} /* dp_case_close_behind_disposition */
+
 static void
 dp_run(
     struct smb2_env  *env,
     struct smb2_conn *c,
     struct smb2_conn *peer,
-    int               link_replaces)
+    const char       *module)
 {
     static const enum dp_how hows[] = { DP_ARM_CREATE, DP_ARM_SETINFO };
+    int                      memfs  = strcmp(module, "memfs") == 0;
     unsigned int             i;
 
     dp_make(c, DP_DIR, 1);
@@ -970,7 +1311,7 @@ dp_run(
     dp_case_rearm(c);
     dp_case_rename(c);
     dp_case_rename_onto_pending(c);
-    if (link_replaces) {
+    if (memfs) {
         /* Where a hard link cannot replace an existing name, nothing that
          * goes through the server can take a delete-pending name over. */
         dp_case_name_taken_over(c);
@@ -981,6 +1322,7 @@ dp_run(
     dp_case_hardlink_rename(c, 1);
     dp_case_dir_not_empty(c);
     dp_case_posix_delete(c);
+    dp_case_close_behind_disposition(c, peer, strcmp(module, "linux") != 0);
     dp_case_notify_dir(env, c, peer);
 
     dp_remove(c, DP_DIR, 1);
@@ -1049,7 +1391,7 @@ main(
                 module = optarg;
                 break;
             default:
-                fprintf(stderr, "usage: %s [-b memfs|linux]\n", argv[0]);
+                fprintf(stderr, "usage: %s [-b memfs|linux|cairn]\n", argv[0]);
                 return 2;
         } /* switch */
     }
@@ -1059,6 +1401,24 @@ main(
     } else if (strcmp(module, "linux") == 0) {
         smb2_env_open_opts(&env, &opts);
         dp_passthrough_setup(&env, module, pt_dir, sizeof(pt_dir));
+    } else if (strcmp(module, "cairn") == 0) {
+#ifdef HAVE_CAIRN
+        opts.cairn = 1;
+        /* Its writes are slow, and nearly every round is overtaken. */
+        dp_rounds = 15;
+        smb2_env_open_opts(&env, &opts);
+        if (chimera_server_mkfs(env.server, "cairn", "cairnfs", NULL) != 0 ||
+            chimera_server_mount(env.server, "share", "cairn", "cairnfs",
+                                 NULL) != 0) {
+            fprintf(stderr, "cannot make and mount a cairn filesystem\n");
+            smb2c_exit(1);
+        }
+        chimera_server_create_share(env.server, "share", "share", 0);
+        chimera_server_share_set_anonymous_access(env.server, "share");
+#else  /* ifdef HAVE_CAIRN */
+        printf("# skipped: cairn is not built\n");
+        return 77;
+#endif /* ifdef HAVE_CAIRN */
     } else {
         fprintf(stderr, "unknown backend %s\n", module);
         return 2;
@@ -1071,7 +1431,7 @@ main(
     peer = smb2_conn_open(&env);
     smb2_handshake(peer);
 
-    dp_run(&env, c, peer, strcmp(module, "memfs") == 0);
+    dp_run(&env, c, peer, module);
 
     smb2_env_stop(&env);
 

@@ -481,9 +481,10 @@ chimera_smb_owed_delete_unlink(
 } /* chimera_smb_owed_delete_unlink */
 
 bool
-chimera_smb_open_file_release_doc(
+chimera_smb_open_file_release_handle_doc(
     struct chimera_server_smb_thread *thread,
     struct chimera_smb_open_file     *open_file,
+    struct chimera_vfs_open_handle   *handle,
     struct chimera_vfs_doc_info      *doc_info)
 {
     struct chimera_vfs_thread      *vfs_thread = thread->vfs_thread;
@@ -497,15 +498,13 @@ chimera_smb_open_file_release_doc(
     uint64_t                        fh_hash;
 
     /* release_doc consumes the handle; keep what finds the file's state. */
-    fh_len  = open_file->handle->fh_len;
-    fh_hash = open_file->handle->fh_hash;
-    memcpy(fh, open_file->handle->fh, fh_len);
+    fh_len  = handle->fh_len;
+    fh_hash = handle->fh_hash;
+    memcpy(fh, handle->fh, fh_len);
 
-    if (!chimera_vfs_release_doc(vfs_thread, open_file->handle, doc_info)) {
-        open_file->handle = NULL;
+    if (!chimera_vfs_release_doc(vfs_thread, handle, doc_info)) {
         return false;
     }
-    open_file->handle = NULL;
 
     /* The name to remove is the one this open knows the file by.  A rename
      * through another open keeps every open's path current but re-arms only
@@ -579,6 +578,19 @@ chimera_smb_open_file_release_doc(
     }
 
     return true;
+} /* chimera_smb_open_file_release_handle_doc */
+
+bool
+chimera_smb_open_file_release_doc(
+    struct chimera_server_smb_thread *thread,
+    struct chimera_smb_open_file     *open_file,
+    struct chimera_vfs_doc_info      *doc_info)
+{
+    struct chimera_vfs_open_handle *handle = open_file->handle;
+
+    open_file->handle = NULL;
+    return chimera_smb_open_file_release_handle_doc(thread, open_file, handle,
+                                                    doc_info);
 } /* chimera_smb_open_file_release_doc */
 
 bool

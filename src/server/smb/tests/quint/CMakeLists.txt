@@ -471,6 +471,14 @@ set_tests_properties(chimera/server/smb/mbt/delete_pending_probe_memfs PROPERTIE
     LABELS "functional;probe;smb_mbt;memfs"
     TIMEOUT 120)
 
+add_test(NAME chimera/server/smb/mbt/delete_pending_probe_cairn
+    COMMAND $<TARGET_FILE:smb2_delete_pending_probe> -b cairn)
+set_tests_properties(chimera/server/smb/mbt/delete_pending_probe_cairn PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_delete_pending_probe_cairn"
+    LABELS "functional;probe;smb_mbt;cairn"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 120)
+
 if(CHIMERA_LINUX)
     add_test(NAME chimera/server/smb/mbt/delete_pending_probe_linux
         COMMAND $<TARGET_FILE:smb2_delete_pending_probe> -b linux)

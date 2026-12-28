@@ -519,6 +519,280 @@ chimera_smb_set_info_doc_recall_callback(
     chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
 } /* chimera_smb_set_info_doc_recall_callback */
 
+/* Mark the open's file, or its named stream, for deletion and answer. */
+static void
+chimera_smb_set_info_disposition_set(struct chimera_smb_request *request)
+{
+    struct chimera_smb_open_file *open_file = request->set_info.open_file;
+
+    open_file->flags |= CHIMERA_SMB_OPEN_FILE_FLAG_DELETE_ON_CLOSE;
+
+    /* A POSIX-semantics delete takes the name away when this open closes, not
+     * when the file's last open does (chimera_smb_open_file_release_doc). */
+    if (request->set_info.attrs.smb_disposition_posix) {
+        open_file->flags |= CHIMERA_SMB_OPEN_FILE_FLAG_POSIX_DELETE;
+    } else {
+        open_file->flags &= ~CHIMERA_SMB_OPEN_FILE_FLAG_POSIX_DELETE;
+    }
+
+    /* A named-stream delete-on-close removes only the stream (via
+     * chimera_vfs_remove_stream in the close handler), never the base file --
+     * so do NOT arm the VFS doc mechanism (which would remove_at the whole
+     * file). */
+    if (open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_STREAM) {
+        chimera_smb_open_file_release(request, open_file);
+        chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+        return;
+    }
+
+    /* The file is now delete-pending: a subsequent name open is answered
+     * STATUS_DELETE_PENDING while this handle keeps it open (MS-FSA;
+     * smb2.oplock.doc). */
+    chimera_vfs_state_set_delete_pending(open_file->share_file_state);
+
+    /* Propagate to VFS handle for final-close deletion */
+    chimera_vfs_set_delete_on_close(
+        request->compound->thread->vfs_thread,
+        open_file->handle,
+        open_file->parent_fh,
+        open_file->parent_fh_len,
+        open_file->name,
+        open_file->name_len,
+        &request->session_handle->session->cred);
+
+    /* A directory marked for deletion completes the CHANGE_NOTIFYs watching it
+     * with DELETE_PENDING now, as Windows does, rather than when the last
+     * handle closes (IFSTest NotificationDeleteTest watches and deletes through
+     * one handle). */
+    if (open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_DIRECTORY) {
+        chimera_vfs_notify_emit_delete(
+            request->compound->thread->shared->vfs->vfs_notify,
+            open_file->handle->fh,
+            open_file->handle->fh_len);
+    }
+
+    /* Setting delete-on-close on an open file is a pending namespace mutation:
+     * recall every OTHER holder's HANDLE cache so a peer that cached the open
+     * handle re-validates against the impending removal (MS-SMB2;
+     * smb2.lease.unlink).  The operating client's own lease is spared.  This
+     * PARKS until the recall drains (the peer's break is acked), then replies
+     * -- so the break deterministically precedes the SetInfo reply. */
+    chimera_vfs_recall_handle_lease(
+        request->compound->thread->vfs_thread,
+        &request->session_handle->session->cred,
+        open_file->handle,
+        chimera_smb_set_info_doc_recall_callback,
+        request);
+} /* chimera_smb_set_info_disposition_set */
+
+/* Take a deletion mark off again and answer. */
+static void
+chimera_smb_set_info_disposition_clear(struct chimera_smb_request *request)
+{
+    struct chimera_smb_open_file *open_file = request->set_info.open_file;
+
+    /* A mark still waiting for its checks was asked for before this. */
+    open_file->disposition_clears++;
+
+    open_file->flags &= ~(CHIMERA_SMB_OPEN_FILE_FLAG_DELETE_ON_CLOSE |
+                          CHIMERA_SMB_OPEN_FILE_FLAG_POSIX_DELETE);
+
+    if (!(open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_STREAM)) {
+        chimera_vfs_clear_delete_on_close(
+            request->compound->thread->vfs_thread,
+            open_file->handle);
+        /* Disposition turned back off: no longer delete-pending, so new opens
+         * succeed again. */
+        chimera_vfs_state_clear_delete_pending(open_file->share_file_state);
+    }
+
+    chimera_smb_open_file_release(request, open_file);
+    chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+} /* chimera_smb_set_info_disposition_clear */
+
+/* Has the request's session ended since the request began?  Its handle is then
+ * marked closing, or back in the thread's pool, where another logon may have
+ * taken it (chimera_smb_compound_advance). */
+static bool
+chimera_smb_set_info_disposition_session_ended(const struct chimera_smb_request *request)
+{
+    const struct chimera_smb_session_handle *session_handle = request->session_handle;
+
+    return !session_handle || session_handle->closing || !session_handle->session ||
+           session_handle->session_id !=
+           ((request->smb2_hdr.flags & SMB2_FLAGS_RELATED_OPERATIONS) ?
+            request->compound->saved_session_id : request->smb2_hdr.session_id);
+} /* chimera_smb_set_info_disposition_session_ended */
+
+/* The checks that precede a deletion mark wait on the backend, and a request
+ * pipelined behind the SET_INFO does not wait for them.  Returns SUCCESS if the
+ * open can still be marked, else why not: a CLOSE or TREE_DISCONNECT ended the
+ * open, or a LOGOFF or lost connection the session.  A durable open outlives its
+ * session, but no request of that session may act on it any more. */
+static uint32_t
+chimera_smb_set_info_disposition_overtaken(struct chimera_smb_request *request)
+{
+    struct chimera_smb_open_file *open_file = request->set_info.open_file;
+    struct chimera_smb_tree      *tree      = open_file->tree;
+    int                           bucket;
+    bool                          gone;
+
+    if (chimera_smb_set_info_disposition_session_ended(request)) {
+        return SMB2_STATUS_USER_SESSION_DELETED;
+    }
+
+    bucket = open_file->file_id.vid & CHIMERA_SMB_OPEN_FILE_BUCKET_MASK;
+
+    evpl_mutex_lock(&tree->open_files_lock[bucket]);
+    gone = (open_file->flags & (CHIMERA_SMB_OPEN_FILE_CLOSED |
+                                CHIMERA_SMB_OPEN_FILE_PARKED)) ||
+        !open_file->handle;
+    evpl_mutex_unlock(&tree->open_files_lock[bucket]);
+
+    return gone ? SMB2_STATUS_FILE_CLOSED : SMB2_STATUS_SUCCESS;
+} /* chimera_smb_set_info_disposition_overtaken */
+
+/* Answer a SET_INFO that marked nothing, and drop its hold on the open. */
+static void
+chimera_smb_set_info_disposition_done(
+    struct chimera_smb_request *request,
+    uint32_t                    status)
+{
+    struct chimera_server_smb_thread *thread    = request->compound->thread;
+    struct chimera_smb_open_file     *open_file = request->set_info.open_file;
+    struct chimera_smb_tree          *tree      = open_file->tree;
+    struct chimera_vfs_doc_info       doc_info;
+    int                               bucket;
+    bool                              last;
+
+    /* A teardown leaves the VFS handle to whoever holds the open last.  If that
+     * is this request, a mark the open already had is still to be acted on.
+     * Nothing can take another reference on a closed open. */
+    bucket = open_file->file_id.vid & CHIMERA_SMB_OPEN_FILE_BUCKET_MASK;
+    evpl_mutex_lock(&tree->open_files_lock[bucket]);
+    last = (open_file->flags & CHIMERA_SMB_OPEN_FILE_CLOSED) &&
+        open_file->refcnt == 1 && open_file->handle;
+    evpl_mutex_unlock(&tree->open_files_lock[bucket]);
+
+    if (last && chimera_smb_open_file_release_doc(thread, open_file, &doc_info)) {
+        chimera_smb_teardown_doc_unlink(thread, &doc_info);
+    }
+    chimera_smb_open_file_release(request, open_file);
+
+    if (chimera_smb_set_info_disposition_session_ended(request)) {
+        /* Answered without the session, so not signed, as a request that names
+         * a session the connection no longer has. */
+        request->session_handle  = NULL;
+        request->flags          &= ~CHIMERA_SMB_REQUEST_FLAG_SIGN;
+        request->smb2_hdr.flags &= ~SMB2_FLAGS_SIGNED;
+    }
+    chimera_smb_complete_request(request, status);
+} /* chimera_smb_set_info_disposition_done */
+
+/* The checks that precede a deletion mark are over: `status` is SUCCESS if the
+ * file may be marked, else the refusal. */
+static void
+chimera_smb_set_info_disposition_checked(
+    struct chimera_smb_request *request,
+    uint32_t                    status)
+{
+    struct chimera_server_smb_thread *thread    = request->compound->thread;
+    struct chimera_smb_open_file     *open_file = request->set_info.open_file;
+    struct chimera_vfs_open_handle   *handle    = request->set_info.disposition_handle;
+    struct chimera_vfs_doc_info       doc_info;
+    uint32_t                          overtaken;
+
+    /* Opens of one file share its VFS handle, so this can be the last
+     * reference to a handle that another open marked, if the opens closed
+     * while the checks ran.  Their CLOSEs then left the removal to it. */
+    request->set_info.disposition_handle = NULL;
+    if (handle && chimera_smb_open_file_release_handle_doc(thread, open_file,
+                                                           handle, &doc_info)) {
+        chimera_smb_teardown_doc_unlink(thread, &doc_info);
+    }
+
+    /* A mark set on an open that has gone would have nothing left to act on it.
+     * That the open or session has gone is the answer even where the file's
+     * state refuses the mark: there is no open left to say it of. */
+    overtaken = chimera_smb_set_info_disposition_overtaken(request);
+    if (overtaken != SMB2_STATUS_SUCCESS) {
+        status = overtaken;
+    }
+
+    /* A mark that a later SET_INFO took off again is not set after it. */
+    if (status != SMB2_STATUS_SUCCESS ||
+        open_file->disposition_clears != request->set_info.disposition_clears) {
+        chimera_smb_set_info_disposition_done(request, status);
+        return;
+    }
+
+    chimera_smb_set_info_disposition_set(request);
+} /* chimera_smb_set_info_disposition_checked */
+
+static void
+chimera_smb_set_info_disposition_getattr_callback(
+    enum chimera_vfs_error    error_code,
+    struct chimera_vfs_attrs *attr,
+    void                     *private_data)
+{
+    struct chimera_smb_request *request = private_data;
+
+    if (error_code != CHIMERA_VFS_OK) {
+        chimera_smb_set_info_disposition_checked(
+            request, chimera_smb_set_info_error_status(error_code));
+        return;
+    }
+
+    if ((attr->va_set_mask & CHIMERA_VFS_ATTR_DOS_ATTRIBUTES) &&
+        (attr->va_dos_attributes & SMB2_FILE_ATTRIBUTE_READONLY)) {
+        chimera_smb_set_info_disposition_checked(request, SMB2_STATUS_CANNOT_DELETE);
+        return;
+    }
+
+    chimera_smb_set_info_disposition_checked(request, SMB2_STATUS_SUCCESS);
+} /* chimera_smb_set_info_disposition_getattr_callback */
+
+/* MS-FSA 2.1.5.15.3 FileDispositionInformation and 2.1.5.15.4
+ * FileDispositionInformationEx.  A READONLY file cannot be marked for deletion:
+ * STATUS_CANNOT_DELETE, before anything changes.  The attribute is the file's,
+ * so it covers a directory and an open of a named stream too.  The Ex class's
+ * FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE overrides it, if the handle was
+ * granted FILE_WRITE_ATTRIBUTES: that caller could clear the attribute. */
+static void
+chimera_smb_set_info_disposition(struct chimera_smb_request *request)
+{
+    struct chimera_smb_open_file *open_file = request->set_info.open_file;
+
+    if (!request->set_info.attrs.smb_disposition) {
+        chimera_smb_set_info_disposition_clear(request);
+        return;
+    }
+
+    request->set_info.disposition_handle = NULL;
+    request->set_info.disposition_clears = open_file->disposition_clears;
+
+    if (request->set_info.attrs.smb_disposition_ignore_readonly &&
+        (open_file->granted_access & SMB2_FILE_WRITE_ATTRIBUTES)) {
+        chimera_smb_set_info_disposition_checked(request, SMB2_STATUS_SUCCESS);
+        return;
+    }
+
+    /* A CLOSE pipelined behind this request does not wait for it, and would
+     * close the handle under the checks. */
+    if (open_file->handle->cache_id != CHIMERA_VFS_OPEN_ID_SYNTHETIC) {
+        chimera_vfs_dup_handle(request->compound->thread->vfs_thread, open_file->handle);
+        request->set_info.disposition_handle = open_file->handle;
+    }
+
+    chimera_vfs_getattr(
+        request->compound->thread->vfs_thread,
+        &request->session_handle->session->cred,
+        open_file->handle,
+        CHIMERA_VFS_ATTR_DOS_ATTRIBUTES,
+        chimera_smb_set_info_disposition_getattr_callback,
+        request);
+} /* chimera_smb_set_info_disposition */
+
 /* ---- FILE_FULL_EA_INFORMATION apply engine (shared by SetInfo and CREATE
  * ExtA): applies a client EA list to the VFS xattr store one entry at a time
  * (zero-length value deletes; names canonicalized case-insensitively against the
@@ -1031,84 +1305,7 @@ chimera_smb_set_info(struct chimera_smb_request *request)
                     break;
                 case SMB2_FILE_DISPOSITION_INFO:
                 case SMB2_FILE_DISPOSITION_INFO_EX:
-                    request->set_info.open_file->flags &=
-                        ~CHIMERA_SMB_OPEN_FILE_FLAG_POSIX_DELETE;
-                    if (request->set_info.attrs.smb_disposition) {
-                        request->set_info.open_file->flags |=
-                            CHIMERA_SMB_OPEN_FILE_FLAG_DELETE_ON_CLOSE;
-                        /* A POSIX-semantics delete takes the name away when
-                         * this open closes, not when the file's last open
-                         * does (chimera_smb_open_file_release_doc). */
-                        if (request->set_info.attrs.smb_disposition_posix) {
-                            request->set_info.open_file->flags |=
-                                CHIMERA_SMB_OPEN_FILE_FLAG_POSIX_DELETE;
-                        }
-                        /* A named-stream delete-on-close removes only the stream
-                         * (via chimera_vfs_remove_stream in the close handler),
-                         * never the base file -- so do NOT arm the VFS doc
-                         * mechanism (which would remove_at the whole file). */
-                        if (!(request->set_info.open_file->flags &
-                              CHIMERA_SMB_OPEN_FILE_FLAG_STREAM)) {
-                            /* The file is now delete-pending: a subsequent name
-                            * open is answered STATUS_DELETE_PENDING while this
-                            * handle keeps it open (MS-FSA; smb2.oplock.doc). */
-                            chimera_vfs_state_set_delete_pending(
-                                request->set_info.open_file->share_file_state);
-                            /* Propagate to VFS handle for final-close deletion */
-                            chimera_vfs_set_delete_on_close(
-                                request->compound->thread->vfs_thread,
-                                request->set_info.open_file->handle,
-                                request->set_info.open_file->parent_fh,
-                                request->set_info.open_file->parent_fh_len,
-                                request->set_info.open_file->name,
-                                request->set_info.open_file->name_len,
-                                &request->session_handle->session->cred);
-
-                            /* A directory marked for deletion completes the
-                             * CHANGE_NOTIFYs watching it with DELETE_PENDING
-                             * now, as Windows does, rather than when the last
-                             * handle closes (IFSTest NotificationDeleteTest
-                             * watches and deletes through one handle). */
-                            if (request->set_info.open_file->flags &
-                                CHIMERA_SMB_OPEN_FILE_FLAG_DIRECTORY) {
-                                chimera_vfs_notify_emit_delete(
-                                    request->compound->thread->shared->vfs->vfs_notify,
-                                    request->set_info.open_file->handle->fh,
-                                    request->set_info.open_file->handle->fh_len);
-                            }
-
-                            /* Setting delete-on-close on an open file is a pending
-                             * namespace mutation: recall every OTHER holder's HANDLE
-                             * cache so a peer that cached the open handle re-
-                             * validates against the impending removal (MS-SMB2;
-                             * smb2.lease.unlink).  The operating client's own lease
-                             * is spared.  This PARKS until the recall drains (the
-                             * peer's break is acked), then replies -- so the break
-                             * deterministically precedes the SetInfo reply. */
-                            chimera_vfs_recall_handle_lease(
-                                request->compound->thread->vfs_thread,
-                                &request->session_handle->session->cred,
-                                request->set_info.open_file->handle,
-                                chimera_smb_set_info_doc_recall_callback,
-                                request);
-                            break;
-                        }
-                    } else {
-                        request->set_info.open_file->flags &=
-                            ~CHIMERA_SMB_OPEN_FILE_FLAG_DELETE_ON_CLOSE;
-                        if (!(request->set_info.open_file->flags &
-                              CHIMERA_SMB_OPEN_FILE_FLAG_STREAM)) {
-                            chimera_vfs_clear_delete_on_close(
-                                request->compound->thread->vfs_thread,
-                                request->set_info.open_file->handle);
-                            /* Disposition turned back off: no longer delete-
-                             * pending, so new opens succeed again. */
-                            chimera_vfs_state_clear_delete_pending(
-                                request->set_info.open_file->share_file_state);
-                        }
-                    }
-                    chimera_smb_open_file_release(request, request->set_info.open_file);
-                    chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+                    chimera_smb_set_info_disposition(request);
                     break;
                 case SMB2_FILE_RENAME_INFO:
                     chimera_smb_set_info_rename_process(request);
