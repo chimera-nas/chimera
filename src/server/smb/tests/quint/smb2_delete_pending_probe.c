@@ -15,12 +15,16 @@
  */
 
 #include <errno.h>
+#include <stdatomic.h>
 
 #include "smb2_mbt_common.h"
 #include "common/getopt.h"
 #include "vfs/sdk/vfs_error.h"
+#include "vfs/vfs.h"
 
-static int failures;
+extern struct chimera_vfs_module vfs_memfs;
+
+static int                       failures;
 
 #define CHECK(cond, ...)                             \
         do {                                         \
@@ -1280,6 +1284,164 @@ dp_case_close_behind_disposition(
     }
 } /* dp_case_close_behind_disposition */
 
+/* SET_INFO FileDispositionInformation, or its Ex form with FILE_DISPOSITION_
+ * DELETE, on the directory open `fid`. */
+static uint32_t
+dp_mark(
+    struct smb2_conn *c,
+    const uint8_t     fid[16],
+    int               ex)
+{
+    uint8_t flags[4];
+
+    if (!ex) {
+        return smb2_set_disposition(c, fid, 1);
+    }
+    p32(flags, 0, 0x00000001u);
+    return smb2_set_info(c, SMB2_INFO_FILE_T, 0x40 /* DispositionInformationEx */,
+                         fid, flags, sizeof(flags));
+} /* dp_mark */
+
+/* A directory that has entries cannot be marked for deletion: the SET_INFO
+ * itself fails with DIRECTORY_NOT_EMPTY (MS-FSA 2.1.5.15.3
+ * FileDispositionInformation, 2.1.5.15.4 FileDispositionInformationEx), and
+ * leaves nothing pending.  A client that is told SUCCESS takes the directory
+ * for gone and never deletes what is in it.  Emptied, it can be marked through
+ * the same open, which was granted DELETE but not FILE_LIST_DIRECTORY. */
+static void
+dp_case_mark_dir_not_empty(
+    struct smb2_conn *c,
+    int               ex)
+{
+    struct smb2_create_out d;
+    uint32_t               st;
+
+    printf("# mark_dir_not_empty: FileDispositionInformation%s\n",
+           ex ? "Ex" : "");
+    dp_make(c, DP_DIR "\\d", 1);
+    dp_make(c, DP_DIR "\\d\\x", 0);
+
+    st = dp_open(c, DP_DIR "\\d", MBT_FILE_OPEN,
+                 MBT_DELETE | MBT_FILE_READ_ATTRIBUTES,
+                 MBT_FILE_DIRECTORY_FILE, &d);
+    CHECK(st == ST_SUCCESS, "  open the directory -> 0x%08x", st);
+
+    st = dp_mark(c, d.file_id, ex);
+    CHECK(st == ST_DIRECTORY_NOT_EMPTY, "  mark it with a file in it -> "
+          "0x%08x, want DIRECTORY_NOT_EMPTY", st);
+    st = dp_name_status(c, DP_DIR "\\d", 1);
+    CHECK(st == ST_SUCCESS, "  it is not delete-pending: open by name -> "
+          "0x%08x", st);
+    /* Taking a mark off is not subject to the check. */
+    st = smb2_set_disposition(c, d.file_id, 0);
+    CHECK(st == ST_SUCCESS, "  clear the disposition -> 0x%08x", st);
+
+    dp_remove(c, DP_DIR "\\d\\x", 0);
+    dp_make(c, DP_DIR "\\d\\sub", 1);
+    st = dp_mark(c, d.file_id, ex);
+    CHECK(st == ST_DIRECTORY_NOT_EMPTY, "  mark it with a directory in it -> "
+          "0x%08x, want DIRECTORY_NOT_EMPTY", st);
+
+    dp_remove(c, DP_DIR "\\d\\sub", 1);
+    st = dp_mark(c, d.file_id, ex);
+    CHECK(st == ST_SUCCESS, "  mark it once empty -> 0x%08x", st);
+    st = dp_name_status(c, DP_DIR "\\d", 1);
+    CHECK(st == ST_DELETE_PENDING, "  open by name -> 0x%08x, want "
+          "DELETE_PENDING", st);
+    st = smb2_close(c, d.file_id);
+    CHECK(st == ST_SUCCESS, "  CLOSE -> 0x%08x", st);
+    st = dp_name_status(c, DP_DIR "\\d", 1);
+    CHECK(st == ST_OBJECT_NAME_NOT_FOUND, "  the directory is gone -> 0x%08x",
+          st);
+    if (st != ST_OBJECT_NAME_NOT_FOUND) {
+        dp_remove(c, DP_DIR "\\d", 1);
+    }
+} /* dp_case_mark_dir_not_empty */
+
+/* The status the next directory listing in memfs fails with, 0 for none. */
+static atomic_int dp_fail_readdir;
+
+static void       (*dp_memfs_dispatch)(
+    struct chimera_vfs_request *,
+    void *);
+
+static void
+dp_dispatch(
+    struct chimera_vfs_request *request,
+    void                       *private_data)
+{
+    int status;
+
+    if (request->opcode == CHIMERA_VFS_OP_READDIR &&
+        (status = atomic_exchange(&dp_fail_readdir, 0)) != 0) {
+        request->status = (enum chimera_vfs_error) status;
+        request->complete(request);
+        return;
+    }
+    dp_memfs_dispatch(request, private_data);
+} /* dp_dispatch */
+
+/* A backend can refuse to list a directory that it lets the client delete, as
+ * another SMB server does for a handle opened for DELETE alone.  Whether the
+ * directory is empty is then not known when it is marked: the mark is accepted,
+ * and the CLOSE reports a directory that has entries.  Any other failure is the
+ * answer; a directory that is gone already has no name. */
+static void
+dp_case_mark_dir_unlistable(struct smb2_conn *c)
+{
+    static const enum chimera_vfs_error refusals[] = { CHIMERA_VFS_EACCES,
+                                                       CHIMERA_VFS_EPERM };
+    struct smb2_create_out              d;
+    uint32_t                            st;
+    unsigned int                        i;
+
+    printf("# mark_dir_unlistable\n");
+    dp_make(c, DP_DIR "\\d", 1);
+    dp_make(c, DP_DIR "\\d\\x", 0);
+
+    st = dp_open(c, DP_DIR "\\d", MBT_FILE_OPEN,
+                 MBT_DELETE | MBT_FILE_READ_ATTRIBUTES,
+                 MBT_FILE_DIRECTORY_FILE, &d);
+    CHECK(st == ST_SUCCESS, "  open the directory -> 0x%08x", st);
+
+    atomic_store(&dp_fail_readdir, CHIMERA_VFS_ESTALE);
+    st = smb2_set_disposition(c, d.file_id, 1);
+    CHECK(st == ST_OBJECT_NAME_NOT_FOUND, "  mark it, the listing fails with "
+          "ESTALE -> 0x%08x, want OBJECT_NAME_NOT_FOUND", st);
+    st = dp_name_status(c, DP_DIR "\\d", 1);
+    CHECK(st == ST_SUCCESS, "  it is not delete-pending: open by name -> "
+          "0x%08x", st);
+
+    for (i = 0; i < sizeof(refusals) / sizeof(refusals[0]); i++) {
+        atomic_store(&dp_fail_readdir, refusals[i]);
+        st = smb2_set_disposition(c, d.file_id, 1);
+        CHECK(st == ST_SUCCESS, "  mark it with a file in it, the listing "
+              "refused with %d -> 0x%08x", refusals[i], st);
+        CHECK(atomic_load(&dp_fail_readdir) == 0, "  the listing was tried");
+        st = smb2_close(c, d.file_id);
+        CHECK(st == ST_DIRECTORY_NOT_EMPTY, "  CLOSE -> 0x%08x, want "
+              "DIRECTORY_NOT_EMPTY", st);
+        st = dp_open(c, DP_DIR "\\d", MBT_FILE_OPEN,
+                     MBT_DELETE | MBT_FILE_READ_ATTRIBUTES,
+                     MBT_FILE_DIRECTORY_FILE, &d);
+        CHECK(st == ST_SUCCESS, "  open it again -> 0x%08x", st);
+    }
+
+    dp_remove(c, DP_DIR "\\d\\x", 0);
+    atomic_store(&dp_fail_readdir, CHIMERA_VFS_EACCES);
+    st = smb2_set_disposition(c, d.file_id, 1);
+    CHECK(st == ST_SUCCESS, "  mark it once empty, the listing refused -> "
+          "0x%08x", st);
+    st = smb2_close(c, d.file_id);
+    CHECK(st == ST_SUCCESS, "  CLOSE -> 0x%08x", st);
+    st = dp_name_status(c, DP_DIR "\\d", 1);
+    CHECK(st == ST_OBJECT_NAME_NOT_FOUND, "  the directory is gone -> 0x%08x",
+          st);
+    if (st != ST_OBJECT_NAME_NOT_FOUND) {
+        dp_remove(c, DP_DIR "\\d", 1);
+    }
+} /* dp_case_mark_dir_unlistable */
+
 static void
 dp_run(
     struct smb2_env  *env,
@@ -1321,6 +1483,11 @@ dp_run(
     dp_case_hardlink_rename(c, 0);
     dp_case_hardlink_rename(c, 1);
     dp_case_dir_not_empty(c);
+    dp_case_mark_dir_not_empty(c, 0);
+    dp_case_mark_dir_not_empty(c, 1);
+    if (memfs) {
+        dp_case_mark_dir_unlistable(c);
+    }
     dp_case_posix_delete(c);
     dp_case_close_behind_disposition(c, peer, strcmp(module, "linux") != 0);
     dp_case_notify_dir(env, c, peer);
@@ -1395,6 +1562,9 @@ main(
                 return 2;
         } /* switch */
     }
+
+    dp_memfs_dispatch  = vfs_memfs.dispatch;
+    vfs_memfs.dispatch = dp_dispatch;
 
     if (strcmp(module, "memfs") == 0) {
         smb2_env_start_opts(&env, &opts);

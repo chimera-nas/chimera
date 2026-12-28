@@ -460,9 +460,13 @@ set_tests_properties(chimera/server/smb/mbt/reserved_name_probe_memfs PROPERTIES
 # STATUS_DELETE_PENDING to an open by name, until its last open goes away.
 # Both ways of arming (the CREATE option and SET_INFO disposition).  The linux
 # leg removes through a delegated backend call, where memfs removes inline.
+# The probe embeds memfs to fail its directory listings; ENABLE_EXPORTS lets the
+# server's VFS find that hooked vfs_memfs instead of loading the memfs module.
 add_executable(smb2_delete_pending_probe smb2_delete_pending_probe.c)
 target_include_directories(smb2_delete_pending_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(smb2_delete_pending_probe chimera_server chimera_metrics chimera_crypto)
+target_link_libraries(smb2_delete_pending_probe chimera_server chimera_metrics chimera_crypto
+    chimera_vfs_memfs_objs evpl)
+set_target_properties(smb2_delete_pending_probe PROPERTIES ENABLE_EXPORTS ON)
 
 add_test(NAME chimera/server/smb/mbt/delete_pending_probe_memfs
     COMMAND $<TARGET_FILE:smb2_delete_pending_probe>)

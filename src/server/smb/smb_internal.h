@@ -1275,6 +1275,7 @@ struct chimera_smb_request {
             /* FileDispositionInformation: the reference held on the open's VFS
              * handle while the checks that precede the mark run. */
             struct chimera_vfs_open_handle    *disposition_handle;
+            uint8_t                            disposition_dir_nonempty;
             /* Rename information */
             struct chimera_smb_rename_info     rename_info;
             /* Destination-parent share check (MS-FSA 2.1.5.15.12

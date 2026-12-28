@@ -98,7 +98,10 @@ chimera_smb_set_info_error_status(enum chimera_vfs_error error_code)
     switch (error_code) {
         case CHIMERA_VFS_OK:           return SMB2_STATUS_SUCCESS;
         case CHIMERA_VFS_EEXIST:       return SMB2_STATUS_OBJECT_NAME_COLLISION;
-        case CHIMERA_VFS_ENOENT:       return SMB2_STATUS_OBJECT_NAME_NOT_FOUND;
+        case CHIMERA_VFS_ENOENT:
+        /* An object that is gone: SMB has one status for that and for a name
+         * that was never there. */
+        case CHIMERA_VFS_ESTALE:       return SMB2_STATUS_OBJECT_NAME_NOT_FOUND;
         case CHIMERA_VFS_EACCES:
         case CHIMERA_VFS_EPERM:        return SMB2_STATUS_ACCESS_DENIED;
         case CHIMERA_VFS_EISDIR:       return SMB2_STATUS_FILE_IS_A_DIRECTORY;
@@ -729,6 +732,94 @@ chimera_smb_set_info_disposition_checked(
     chimera_smb_set_info_disposition_set(request);
 } /* chimera_smb_set_info_disposition_checked */
 
+/* An entry of a directory to be marked for deletion: one is enough. */
+static int
+chimera_smb_set_info_disposition_dirent_callback(
+    uint64_t                        inum,
+    uint64_t                        cookie,
+    const char                     *name,
+    int                             namelen,
+    const struct chimera_vfs_attrs *attrs,
+    void                           *arg)
+{
+    struct chimera_smb_request *request = arg;
+
+    (void) inum;
+    (void) cookie;
+    (void) attrs;
+
+    if ((namelen == 1 && name[0] == '.') ||
+        (namelen == 2 && name[0] == '.' && name[1] == '.')) {
+        return 0;
+    }
+    request->set_info.disposition_dir_nonempty = 1;
+    return 1;
+} /* chimera_smb_set_info_disposition_dirent_callback */
+
+static void
+chimera_smb_set_info_disposition_readdir_complete(
+    enum chimera_vfs_error          error_code,
+    struct chimera_vfs_open_handle *handle,
+    uint64_t                        cookie,
+    uint64_t                        verifier,
+    uint32_t                        eof,
+    struct chimera_vfs_attrs       *attr,
+    void                           *private_data)
+{
+    struct chimera_smb_request *request = private_data;
+    uint32_t                    status;
+
+    (void) handle;
+    (void) cookie;
+    (void) verifier;
+    (void) eof;
+    (void) attr;
+
+    if (request->set_info.disposition_dir_nonempty) {
+        status = SMB2_STATUS_DIRECTORY_NOT_EMPTY;
+    } else if (error_code == CHIMERA_VFS_EACCES || error_code == CHIMERA_VFS_EPERM) {
+        /* The backend does not let this handle list the directory, as another
+         * SMB server does not where it was opened for DELETE alone.  That is no
+         * reason to refuse the delete: the CLOSE reports a directory that has
+         * entries. */
+        status = SMB2_STATUS_SUCCESS;
+    } else {
+        status = chimera_smb_set_info_error_status(error_code);
+    }
+    chimera_smb_set_info_disposition_checked(request, status);
+} /* chimera_smb_set_info_disposition_readdir_complete */
+
+/* The file is not READONLY, or the caller overrides that.  A directory must
+ * also be empty; a named stream of one is deleted without regard to it. */
+static void
+chimera_smb_set_info_disposition_check_empty(struct chimera_smb_request *request)
+{
+    struct chimera_smb_open_file *open_file = request->set_info.open_file;
+
+    if (!(open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_DIRECTORY) ||
+        (open_file->flags & CHIMERA_SMB_OPEN_FILE_FLAG_STREAM) ||
+        chimera_smb_set_info_disposition_overtaken(request) != SMB2_STATUS_SUCCESS) {
+        chimera_smb_set_info_disposition_checked(request, SMB2_STATUS_SUCCESS);
+        return;
+    }
+
+    request->set_info.disposition_dir_nonempty = 0;
+
+    chimera_vfs_readdir(
+        request->compound->thread->vfs_thread,
+        &request->session_handle->session->cred,
+        open_file->handle,
+        0,       /* attr_mask: the names are enough */
+        0,       /* dir_attr_mask */
+        0,       /* cookie */
+        0,       /* verifier */
+        0,       /* flags: no EMIT_DOT */
+        NULL, 0, /* match everything */
+        chimera_smb_set_info_disposition_dirent_callback,
+        chimera_smb_set_info_disposition_readdir_complete,
+        request);
+} /* chimera_smb_set_info_disposition_check_empty */
+
 static void
 chimera_smb_set_info_disposition_getattr_callback(
     enum chimera_vfs_error    error_code,
@@ -749,7 +840,7 @@ chimera_smb_set_info_disposition_getattr_callback(
         return;
     }
 
-    chimera_smb_set_info_disposition_checked(request, SMB2_STATUS_SUCCESS);
+    chimera_smb_set_info_disposition_check_empty(request);
 } /* chimera_smb_set_info_disposition_getattr_callback */
 
 /* MS-FSA 2.1.5.15.3 FileDispositionInformation and 2.1.5.15.4
@@ -757,7 +848,9 @@ chimera_smb_set_info_disposition_getattr_callback(
  * STATUS_CANNOT_DELETE, before anything changes.  The attribute is the file's,
  * so it covers a directory and an open of a named stream too.  The Ex class's
  * FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE overrides it, if the handle was
- * granted FILE_WRITE_ATTRIBUTES: that caller could clear the attribute. */
+ * granted FILE_WRITE_ATTRIBUTES: that caller could clear the attribute.  Then a
+ * directory that has entries is refused with STATUS_DIRECTORY_NOT_EMPTY; told
+ * at CLOSE instead, a client has already taken the directory for gone. */
 static void
 chimera_smb_set_info_disposition(struct chimera_smb_request *request)
 {
@@ -771,17 +864,17 @@ chimera_smb_set_info_disposition(struct chimera_smb_request *request)
     request->set_info.disposition_handle = NULL;
     request->set_info.disposition_clears = open_file->disposition_clears;
 
-    if (request->set_info.attrs.smb_disposition_ignore_readonly &&
-        (open_file->granted_access & SMB2_FILE_WRITE_ATTRIBUTES)) {
-        chimera_smb_set_info_disposition_checked(request, SMB2_STATUS_SUCCESS);
-        return;
-    }
-
     /* A CLOSE pipelined behind this request does not wait for it, and would
      * close the handle under the checks. */
     if (open_file->handle->cache_id != CHIMERA_VFS_OPEN_ID_SYNTHETIC) {
         chimera_vfs_dup_handle(request->compound->thread->vfs_thread, open_file->handle);
         request->set_info.disposition_handle = open_file->handle;
+    }
+
+    if (request->set_info.attrs.smb_disposition_ignore_readonly &&
+        (open_file->granted_access & SMB2_FILE_WRITE_ATTRIBUTES)) {
+        chimera_smb_set_info_disposition_check_empty(request);
+        return;
     }
 
     chimera_vfs_getattr(
