@@ -2931,6 +2931,11 @@ nfs_recovery_poll_cb(
             }
         }
     }
+#else  /* ifndef __clang_analyzer__ */
+    /* The walk above is elided under the analyzer (uthash macro false
+     * positive); keep its inputs from tripping dead-store diagnostics. */
+    (void) beat;
+    (void) baseline;
 #endif /* ifndef __clang_analyzer__ */
     HASH_FIND(hh, rec->peer_watch, &p->node, sizeof(p->node), w);
     if ((import_all || import_prior) && w && !w->importing) {
@@ -3015,6 +3020,10 @@ nfs_recovery_peer_poll(
         p->next       = reads;
         reads         = p;
     }
+#else  /* ifndef __clang_analyzer__ */
+    /* The walks above are elided under the analyzer (uthash macro false
+     * positive); keep their inputs from tripping dead-store diagnostics. */
+    (void) wait;
 #endif /* ifndef __clang_analyzer__ */
     evpl_mutex_unlock(&rec->lock);
 
