@@ -290,7 +290,9 @@ mbt_add_krb5(nfs4_lock_relock_probe)
 
 # Embeds memfs (declared a session backend) and a restart-surviving KV module
 # that wraps the memkv module, so the binary exports them for chimera_vfs_init
-# to find by dlsym, and opens memkv from its build location.
+# to find by dlsym, and opens memkv from its build location.  It uses dlopen,
+# which MSVC lacks, so it is not built on Windows.
+if (NOT WIN32)
 add_executable(nfs4_grace_lock_probe nfs4_grace_lock_probe.c)
 target_include_directories(nfs4_grace_lock_probe PRIVATE
     ${CMAKE_BINARY_DIR}/src/nfs_common)
@@ -302,6 +304,7 @@ target_compile_definitions(nfs4_grace_lock_probe PRIVATE
 add_dependencies(nfs4_grace_lock_probe chimera_vfs_memkv)
 set_target_properties(nfs4_grace_lock_probe PROPERTIES ENABLE_EXPORTS ON)
 mbt_add_krb5(nfs4_grace_lock_probe)
+endif ()
 
 add_executable(nfs_aux_probe nfs_aux_probe.c)
 target_include_directories(nfs_aux_probe PRIVATE
@@ -766,12 +769,14 @@ set_tests_properties(chimera/server/nfs/mbt4/lock_backend_refused_memfs PROPERTI
 # non-reclaim OPEN is NFS4ERR_GRACE; after grace the conflict is NFS4ERR_DENIED
 # and OPEN earns a delegation again.  The server restarts once, over a KV store
 # the probe keeps, so grace opens.
+if (NOT WIN32)
 add_test(NAME chimera/server/nfs/mbt4/grace_lock_probe_memfs
     COMMAND $<TARGET_FILE:nfs4_grace_lock_probe>)
 set_tests_properties(chimera/server/nfs/mbt4/grace_lock_probe_memfs PROPERTIES
     ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=nfs4_grace_lock_probe_memfs"
     LABELS "quint;nfs4_mbt;multiproto;memfs"
     TIMEOUT 90)
+endif ()
 # ---------------------------------------------------------------------------
 # The same ground truth again, called under Kerberos.
 #
