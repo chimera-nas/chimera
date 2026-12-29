@@ -8,11 +8,11 @@
  * FSCTL_PIPE_TRANSCEIVE, and an SMB2 WRITE of the request PDU followed by an
  * SMB2 READ of the reply -- by the hand-built client in smb2_lsarpc_wire.h.
  *
- *   S0  the client against the server's generated NDR code, before any server
+ *   S0  the client against libdcerpc's NDR coders, before any server
  *       runs: each request stub the client builds decodes through the
- *       generated pull_in to the values it was built from, using every byte,
- *       and each reply the generated push_out encodes parses back to the
- *       values it was encoded from
+ *       request coder to the values it was built from, using every byte,
+ *       and each reply the reply coder encodes parses back to the values it
+ *       was encoded from
  *   S1  LookupSids of a Unix user SID names the server's local account, over
  *       both transports
  *   S2  LookupNames3 resolves the well-known name Everyone
@@ -61,7 +61,7 @@
 #include <stdarg.h>
 
 #include "smb2_lsarpc_wire.h"
-#include "lsarpc_ndr.h"
+#include <dcerpc/lsa.h>
 #ifdef SMB2W_WBSTUB
 #include "wbclient_stub.h"
 #endif /* ifdef SMB2W_WBSTUB */
@@ -499,7 +499,7 @@ lsa_lookup_names3(
     return lst;
 } /* lsa_lookup_names3 */
 
-/* ---- S0: the client against the generated NDR code ---------------------- */
+/* ---- S0: the client against libdcerpc's NDR coders ---------------------- */
 
 /* A distinct byte in every position, and a handle_type whose byte order shows. */
 static const uint8_t s0_handle[20] = {
@@ -507,110 +507,133 @@ static const uint8_t s0_handle[20] = {
     0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf
 };
 
-/* Run the generated pull_in over a client stub.  Returns the bytes it used,
- * or -1 if it failed. */
-static int
-s0_pull(
-    uint16_t         opnum,
-    const uint8_t   *stub,
-    int              len,
-    void            *in,
-    struct ndr_dbuf *d)
-{
-    const struct ndr_op_desc *op = ndr_find_op(lsarpc_op_table, lsarpc_op_count, opnum);
-    struct ndr_cursor         c;
+typedef int (*s0_coder_t)(
+    char                  *name,
+    struct dcerpc_context *dce,
+    struct dcerpc_pdu     *pdu,
+    struct dcerpc_iovec   *iov,
+    void                  *ptr);
 
-    if (!op || len < 0) {
-        return -1;
+/* Decode a client stub with a request coder (NDR32, little-endian: no flag).
+ * Returns the pdu that owns the
+ * decoded *req, for the caller to free, and in *used the bytes it took; or
+ * NULL if it failed. */
+static struct dcerpc_pdu *
+s0_pull(
+    struct dcerpc_context *dce,
+    s0_coder_t             coder,
+    size_t                 size,
+    uint8_t               *stub,
+    int                    len,
+    void                  *req,
+    int                   *used)
+{
+    struct dcerpc_iovec iov = { 0 };
+    struct dcerpc_pdu  *pdu;
+
+    *used = -1;
+    if (len < 0) {
+        return NULL;
     }
-    memset(in, 0, op->in_size);
-    ndr_cursor_init(&c, stub, (size_t) len);
-    if (op->pull_in(&c, in, d) != 0 || c.error) {
-        return -1;
+    pdu = dcerpc_allocate_pdu(dce, DCERPC_DECODE, (int) size);
+    if (!pdu) {
+        lsa_die("S0: out of memory");
     }
-    return (int) c.off;
+    iov.buf        = stub;
+    iov.max_offset = (size_t) len;
+    if (coder("Request", dce, pdu, &iov, dcerpc_get_pdu_payload(pdu)) != 0) {
+        dcerpc_free_pdu(dce, pdu);
+        return NULL;
+    }
+    *(void **) req = dcerpc_get_pdu_payload(pdu);
+    *used = (int) iov.offset;
+    return pdu;
 } /* s0_pull */
 
-/* Run the generated push_out.  Returns the stub length, or -1. */
+/* Encode a reply, as the answer to `req`.  Returns the stub length, or -1. */
 static int
 s0_push(
-    uint16_t    opnum,
-    const void *out,
-    uint8_t    *buf,
-    size_t      cap)
+    struct dcerpc_context *dce,
+    s0_coder_t             coder,
+    void                  *req,
+    void                  *rep,
+    uint8_t               *buf,
+    size_t                 cap)
 {
-    const struct ndr_op_desc *op = ndr_find_op(lsarpc_op_table, lsarpc_op_count, opnum);
-    struct ndr_writer         w;
+    struct dcerpc_iovec iov = { 0 };
+    struct dcerpc_pdu  *pdu;
+    int                 n = -1;
 
-    if (!op) {
-        return -1;
+    pdu = dcerpc_allocate_pdu(dce, DCERPC_ENCODE, 1);
+    if (!pdu) {
+        lsa_die("S0: out of memory");
     }
-    ndr_writer_init(&w, buf, cap);
-    return op->push_out(&w, out);
+    dcerpc_set_request(pdu, req);
+    if (coder("Response", dce, pdu, &iov, rep) == 0 && iov.offset <= cap) {
+        n = (int) iov.offset;
+        memcpy(buf, iov.buf, iov.offset);
+    }
+    dcerpc_free_iovec(&iov);
+    dcerpc_free_pdu(dce, pdu);
+    return n;
 } /* s0_push */
 
 static int
-s0_handle_is(const struct policy_handle *h)
+s0_handle_is(const struct dcerpc_context_handle *h)
 {
-    return h->handle_type == g32(s0_handle, 0) &&
-           memcmp(h->uuid, s0_handle + 4, 16) == 0;
+    dcerpc_uuid_t want;
+
+    want.v1 = g32(s0_handle, 4);
+    want.v2 = (uint16_t) (s0_handle[8] | s0_handle[9] << 8);
+    want.v3 = (uint16_t) (s0_handle[10] | s0_handle[11] << 8);
+    memcpy(want.v4, s0_handle + 12, 8);
+    return h->context_handle_attributes == g32(s0_handle, 0) &&
+           memcmp(&h->context_handle_uuid, &want, 16) == 0;
 } /* s0_handle_is */
 
-/* A generated-code SID as its string, through the MS-DTYP binary form. */
+/* A decoded SID as its string, through the MS-DTYP binary form. */
 static const char *
 s0_sid_str(
-    const struct ndr_sid *sid,
-    char                 *buf,
-    size_t                cap)
+    const RPC_SID *sid,
+    char          *buf,
+    size_t         cap)
 {
-    uint8_t bin[8 + 15 * 4];
+    uint8_t bin[8 + MAXSUBAUTH * 4];
     int     i;
 
-    if (sid->sub_authority_count > 15) {
+    if (sid->SubAuthorityCount > MAXSUBAUTH) {
         return "?";
     }
-    bin[0] = sid->revision;
-    bin[1] = sid->sub_authority_count;
-    memcpy(bin + 2, sid->identifier_authority, 6);
-    for (i = 0; i < sid->sub_authority_count; i++) {
-        p32(bin, 8 + 4 * i, sid->sub_authority[i]);
+    bin[0] = sid->Revision;
+    bin[1] = sid->SubAuthorityCount;
+    memcpy(bin + 2, sid->IdentifierAuthority, 6);
+    for (i = 0; i < sid->SubAuthorityCount; i++) {
+        p32(bin, 8 + 4 * i, sid->SubAuthority[i]);
     }
     return smb2_sid_to_str(bin, sizeof(bin), buf, cap) < 0 ? "?" : buf;
 } /* s0_sid_str */
 
-/* A string SID as a generated-code SID. */
-static struct ndr_sid *
-s0_ndr_sid(
-    struct ndr_sid *sid,
-    const char     *str)
+/* A string SID as an RPC_SID. */
+static RPC_SID *
+s0_rpc_sid(
+    RPC_SID    *sid,
+    const char *str)
 {
-    uint8_t bin[8 + 15 * 4];
+    uint8_t bin[8 + MAXSUBAUTH * 4];
     int     i;
 
     memset(sid, 0, sizeof(*sid));
     if (smb2_sid_str_to_bin(str, bin, (int) sizeof(bin)) < 0) {
         lsa_die("S0: bad test vector %s", str);
     }
-    sid->revision            = bin[0];
-    sid->sub_authority_count = bin[1];
-    memcpy(sid->identifier_authority, bin + 2, 6);
+    sid->Revision          = bin[0];
+    sid->SubAuthorityCount = bin[1];
+    memcpy(sid->IdentifierAuthority, bin + 2, 6);
     for (i = 0; i < bin[1]; i++) {
-        sid->sub_authority[i] = g32(bin, 8 + 4 * i);
+        sid->SubAuthority[i] = g32(bin, 8 + 4 * i);
     }
     return sid;
-} /* s0_ndr_sid */
-
-/* Point an rpc_unicode_string at `s`, `units` UTF-16 code units long. */
-static void
-s0_ustr(
-    struct rpc_unicode_string *u,
-    const char                *s,
-    int                        units)
-{
-    u->length = (uint16_t) (2 * units);
-    u->size   = (uint16_t) (2 * units);
-    u->buffer = (char *) s;
-} /* s0_ustr */
+} /* s0_rpc_sid */
 
 static int
 s0_str_is(
@@ -624,8 +647,7 @@ s0_str_is(
 } /* s0_str_is */
 
 /* The request vectors: a NULL SID, and names that are NULL, empty, two-byte
- * UTF-8 ("caf\xc3\xa9") and a surrogate pair ("x\xf0\x9f\x98\x80"), with
- * each name's length in UTF-16 code units. */
+ * UTF-8 ("caf\xc3\xa9") and a surrogate pair ("x\xf0\x9f\x98\x80"). */
 static const char *const s0_sids[] = {
     "S-1-5-21-1-2-3-1001", NULL, "S-1-22-1-1000", "S-1-1-0", "S-1-5-32"
 };
@@ -638,73 +660,71 @@ static const char *const s0_names[] = {
     "x\xf0\x9f\x98\x80",
     "smbtest"
 };
-static const int         s0_units[] = { 8, 22, 0, 0, 4, 3, 7 };
 
 static void
-s0_requests(struct ndr_dbuf *d)
+s0_requests(struct dcerpc_context *dce)
 {
-    static uint8_t             stub[LSAW_STUB_MAX];
-    struct lsa_OpenPolicy2_in  op2;
-    struct lsa_LookupSids_in   ls;
-    struct lsa_LookupNames3_in ln;
-    struct lsa_Close_in        cl;
-    const char *const         *sids  = s0_sids;
-    const char *const         *names = s0_names;
-    const int                 *units = s0_units;
-    char                       buf[96];
-    int                        n, used, i, ok;
-    const int                  nsids  = (int) (sizeof(s0_sids) / sizeof(s0_sids[0]));
-    const int                  nnames = (int) (sizeof(s0_names) / sizeof(s0_names[0]));
+    static uint8_t               stub[LSAW_STUB_MAX];
+    struct lsa_OpenPolicy2_req  *op2;
+    struct lsa_LookupSids_req   *ls;
+    struct lsa_LookupNames3_req *ln;
+    struct lsa_Close_req        *cl;
+    struct dcerpc_pdu           *pdu;
+    const char *const           *sids  = s0_sids;
+    const char *const           *names = s0_names;
+    char                         buf[96];
+    int                          n, used, i, ok;
+    const int                    nsids  = (int) (sizeof(s0_sids) / sizeof(s0_sids[0]));
+    const int                    nnames = (int) (sizeof(s0_names) / sizeof(s0_names[0]));
 
-    memset(&op2, 0, sizeof(op2));
-    memset(&ls, 0, sizeof(ls));
-    memset(&ln, 0, sizeof(ln));
-    memset(&cl, 0, sizeof(cl));
+    n   = lsaw_stub_open_policy2(stub);
+    pdu = s0_pull(dce, lsa_OpenPolicy2_req_coder, sizeof(*op2), stub, n, &op2, &used);
+    CHECK(pdu && n > 0 && used == n && s0_str_is(op2->SystemName, LSAW_SYSTEM_NAME) &&
+          op2->DesiredAccess == LSAW_ACCESS_MASK,
+          "S0 OpenPolicy2 request decodes to its system name and access mask "
+          "(%d of %d bytes used)", used, n);
+    dcerpc_free_pdu(dce, pdu);
 
-    n    = lsaw_stub_open_policy2(stub);
-    used = s0_pull(LSAW_OP_OPENPOLICY2, stub, n, &op2, d);
-    CHECK(n > 0 && used == n && s0_str_is(op2.system_name, LSAW_SYSTEM_NAME) &&
-          op2.access_mask == LSAW_ACCESS_MASK,
-          "S0 OpenPolicy2 request decodes to system_name %s, access_mask 0x%08x "
-          "(%d of %d bytes used)", op2.system_name ? op2.system_name : "(null)",
-          op2.access_mask, used, n);
-
-    n    = lsaw_stub_lookup_sids(stub, s0_handle, sids, nsids);
-    used = s0_pull(LSAW_OP_LOOKUPSIDS, stub, n, &ls, d);
-    ok   = n > 0 && used == n && s0_handle_is(&ls.handle) &&
-        ls.sids.num_sids == (uint32_t) nsids && ls.sids.sids &&
-        ls.names.count == 0 && !ls.names.names &&
-        ls.level == LSAW_LOOKUP_LEVEL && ls.count == 0;
+    n   = lsaw_stub_lookup_sids(stub, s0_handle, sids, nsids);
+    pdu = s0_pull(dce, lsa_LookupSids_req_coder, sizeof(*ls), stub, n, &ls, &used);
+    ok  = pdu && n > 0 && used == n && s0_handle_is(&ls->PolicyHandle) &&
+        ls->SidEnumBuffer.Entries == (uint32_t) nsids && ls->SidEnumBuffer.SidInfo &&
+        ls->TranslatedNames.Entries == 0 && !ls->TranslatedNames.Names &&
+        ls->LookupLevel == LSAW_LOOKUP_LEVEL && ls->MappedCount == 0;
     for (i = 0; ok && i < nsids; i++) {
+        const RPC_SID *sid = ls->SidEnumBuffer.SidInfo[i];
+
         if (!sids[i]) {
-            ok = !ls.sids.sids[i].sid;
+            ok = !sid;
         } else {
-            ok = ls.sids.sids[i].sid &&
-                strcmp(s0_sid_str(ls.sids.sids[i].sid, buf, sizeof(buf)), sids[i]) == 0;
+            ok = sid && strcmp(s0_sid_str(sid, buf, sizeof(buf)), sids[i]) == 0;
         }
     }
     CHECK(ok, "S0 LookupSids request decodes to the handle and the same %d SIDs, "
           "one of them NULL (%d of %d bytes used)", nsids, used, n);
+    dcerpc_free_pdu(dce, pdu);
 
-    n    = lsaw_stub_lookup_names3(stub, s0_handle, names, nnames);
-    used = s0_pull(LSAW_OP_LOOKUPNAMES3, stub, n, &ln, d);
-    ok   = n > 0 && used == n && s0_handle_is(&ln.handle) &&
-        ln.num_names == (uint32_t) nnames && ln.names &&
-        ln.sids.count == 0 && !ln.sids.sids && ln.level == LSAW_LOOKUP_LEVEL &&
-        ln.count == 0 && ln.lookup_options == LSAW_LOOKUP_OPTIONS &&
-        ln.client_revision == LSAW_CLIENT_REVISION;
+    n   = lsaw_stub_lookup_names3(stub, s0_handle, names, nnames);
+    pdu = s0_pull(dce, lsa_LookupNames3_req_coder, sizeof(*ln), stub, n, &ln, &used);
+    ok  = pdu && n > 0 && used == n && s0_handle_is(&ln->PolicyHandle) &&
+        ln->Count == (uint32_t) nnames && ln->Names &&
+        ln->TranslatedSids.Entries == 0 && !ln->TranslatedSids.Sids &&
+        ln->LookupLevel == LSAW_LOOKUP_LEVEL &&
+        ln->MappedCount == 0 && ln->LookupOptions == LSAW_LOOKUP_OPTIONS &&
+        ln->ClientRevision == LSAW_CLIENT_REVISION;
     for (i = 0; ok && i < nnames; i++) {
-        ok = s0_str_is(ln.names[i].buffer, names[i]) &&
-            ln.names[i].length == 2 * units[i] && ln.names[i].size == 2 * units[i];
+        ok = s0_str_is(ln->Names[i], names[i]);
     }
-    CHECK(ok, "S0 LookupNames3 request decodes to the handle and the same %d names "
-          "and lengths, one NULL, one empty, two not ASCII (%d of %d bytes used)",
+    CHECK(ok, "S0 LookupNames3 request decodes to the handle and the same %d names, "
+          "one NULL, one empty, two not ASCII (%d of %d bytes used)",
           nnames, used, n);
+    dcerpc_free_pdu(dce, pdu);
 
-    n    = lsaw_stub_close(stub, s0_handle);
-    used = s0_pull(LSAW_OP_CLOSE, stub, n, &cl, d);
-    CHECK(n > 0 && used == n && s0_handle_is(&cl.handle),
+    n   = lsaw_stub_close(stub, s0_handle);
+    pdu = s0_pull(dce, lsa_Close_req_coder, sizeof(*cl), stub, n, &cl, &used);
+    CHECK(pdu && n > 0 && used == n && s0_handle_is(&cl->PolicyHandle),
           "S0 Close request decodes to the handle (%d of %d bytes used)", used, n);
+    dcerpc_free_pdu(dce, pdu);
 } /* s0_requests */
 
 static int
@@ -732,52 +752,53 @@ s0_sid_is(
 } /* s0_sid_is */
 
 static void
-s0_replies(void)
+s0_replies(struct dcerpc_context *dce)
 {
-    static uint8_t              buf[LSAW_STUB_MAX];
-    struct ndr_sid              dsid[2], esid[2];
-    struct lsa_DomainInfo       dom[2];
-    struct lsa_RefDomainList    rdl, empty_rdl;
-    struct lsa_TranslatedName   tn[4];
-    struct lsa_TranslatedSidEx2 ts[3];
-    struct lsa_LookupSids_out   lso;
-    struct lsa_LookupNames3_out lno;
-    struct lsaw_name            names[8];
-    struct lsaw_sid             sids[8];
-    uint32_t                    st = 0xdeadbeef;
-    int                         n, got, nd = -1, ok;
+    static uint8_t                      buf[LSAW_STUB_MAX];
+    RPC_SID                             dsid[2], esid[2];
+    struct lsa_LSAPR_TRUST_INFORMATION  dom[2];
+    struct lsa_LSAPR_TRANSLATED_NAME    tn[4];
+    struct lsa_LSAPR_TRANSLATED_SID_EX2 ts[3];
+    struct lsa_LookupSids_req           lsi;
+    struct lsa_LookupSids_rep           lso;
+    struct lsa_LookupNames3_req         lni;
+    struct lsa_LookupNames3_rep         lno;
+    struct lsaw_name                    names[8];
+    struct lsaw_sid                     sids[8];
+    uint32_t                            st = 0xdeadbeef;
+    int                                 n, got, nd = -1, ok;
 
     /* LookupSids: two domains, a mapped user, an alias in the second domain,
      * an unmapped SID, and a name that is not ASCII. */
     memset(dom, 0, sizeof(dom));
-    s0_ustr(&dom[0].name, "Unix User", 9);
-    dom[0].sid = s0_ndr_sid(&dsid[0], "S-1-22-1");
-    s0_ustr(&dom[1].name, "BUILTIN", 7);
-    dom[1].sid   = s0_ndr_sid(&dsid[1], "S-1-5-32");
-    rdl.count    = 2;
-    rdl.domains  = dom;
-    rdl.max_size = 2;
+    dom[0].Name = (char *) "Unix User";
+    dom[0].Sid  = s0_rpc_sid(&dsid[0], "S-1-22-1");
+    dom[1].Name = (char *) "BUILTIN";
+    dom[1].Sid  = s0_rpc_sid(&dsid[1], "S-1-5-32");
     memset(tn, 0, sizeof(tn));
-    tn[0].sid_type = 1;
-    s0_ustr(&tn[0].name, "smbtest", 7);
-    tn[0].sid_index = 0;
-    tn[1].sid_type  = 4;
-    s0_ustr(&tn[1].name, "Administrators", 14);
-    tn[1].sid_index = 1;
-    tn[2].sid_type  = 8;
-    s0_ustr(&tn[2].name, "S-1-5-21-9-9-9-9", 16);
-    tn[2].sid_index = 0xffffffff;
-    tn[3].sid_type  = 2;
-    s0_ustr(&tn[3].name, "caf\xc3\xa9", 4);
-    tn[3].sid_index = 0;
+    tn[0].Use         = 1;
+    tn[0].Name        = (char *) "smbtest";
+    tn[0].DomainIndex = 0;
+    tn[1].Use         = 4;
+    tn[1].Name        = (char *) "Administrators";
+    tn[1].DomainIndex = 1;
+    tn[2].Use         = 8;
+    tn[2].Name        = (char *) "S-1-5-21-9-9-9-9";
+    tn[2].DomainIndex = -1;
+    tn[3].Use         = 2;
+    tn[3].Name        = (char *) "caf\xc3\xa9";
+    tn[3].DomainIndex = 0;
+    memset(&lsi, 0, sizeof(lsi));
     memset(&lso, 0, sizeof(lso));
-    lso.domains     = &rdl;
-    lso.names.count = 4;
-    lso.names.names = tn;
-    lso.count       = 3;
-    lso.status      = 0x00000107;
+    lso.ReferencedDomains.Entries    = 2;
+    lso.ReferencedDomains.Domains    = dom;
+    lso.ReferencedDomains.MaxEntries = 2;
+    lso.TranslatedNames.Entries      = 4;
+    lso.TranslatedNames.Names        = tn;
+    lso.MappedCount                  = 3;
+    lso.status                       = 0x00000107;
 
-    n   = s0_push(LSAW_OP_LOOKUPSIDS, &lso, buf, sizeof(buf));
+    n   = s0_push(dce, lsa_LookupSids_rep_coder, &lsi, &lso, buf, sizeof(buf));
     got = lsaw_parse_lookup_sids(buf, n, names, 8, &st, &nd);
     ok  = n > 0 && got == 4 && st == 0x00000107 && nd == 2 &&
         s0_name_is(&names[0], 1, "smbtest", "Unix User", "S-1-22-1") &&
@@ -793,13 +814,11 @@ s0_replies(void)
           "S0 ... but not a byte short, a byte long, or into 3 entries");
 
     /* The answer to an empty request: a domain list with no array. */
-    memset(&empty_rdl, 0, sizeof(empty_rdl));
     memset(&lso, 0, sizeof(lso));
-    lso.domains = &empty_rdl;
-    st          = 0xdeadbeef;
-    nd          = -1;
-    n           = s0_push(LSAW_OP_LOOKUPSIDS, &lso, buf, sizeof(buf));
-    got         = lsaw_parse_lookup_sids(buf, n, NULL, 0, &st, &nd);
+    st  = 0xdeadbeef;
+    nd  = -1;
+    n   = s0_push(dce, lsa_LookupSids_rep_coder, &lsi, &lso, buf, sizeof(buf));
+    got = lsaw_parse_lookup_sids(buf, n, NULL, 0, &st, &nd);
     CHECK(n > 0 && got == 0 && st == 0 && nd == 0,
           "S0 an empty LookupSids reply parses to no names and no domains "
           "(%d entries, status 0x%08x, %d domains)", got, st, nd);
@@ -807,30 +826,33 @@ s0_replies(void)
     /* LookupNames3: a world-authority domain with an empty name, an alias in
      * BUILTIN, and an unmapped name. */
     memset(dom, 0, sizeof(dom));
-    s0_ustr(&dom[0].name, "", 0);
-    dom[0].sid = s0_ndr_sid(&dsid[0], "S-1-1");
-    s0_ustr(&dom[1].name, "BUILTIN", 7);
-    dom[1].sid = s0_ndr_sid(&dsid[1], "S-1-5-32");
+    dom[0].Name = (char *) "";
+    dom[0].Sid  = s0_rpc_sid(&dsid[0], "S-1-1");
+    dom[1].Name = (char *) "BUILTIN";
+    dom[1].Sid  = s0_rpc_sid(&dsid[1], "S-1-5-32");
     memset(ts, 0, sizeof(ts));
-    ts[0].sid_type  = 5;
-    ts[0].sid       = s0_ndr_sid(&esid[0], "S-1-1-0");
-    ts[0].sid_index = 0;
-    ts[1].sid_type  = 4;
-    ts[1].sid       = s0_ndr_sid(&esid[1], "S-1-5-32-544");
-    ts[1].sid_index = 1;
-    ts[2].sid_type  = 8;
-    ts[2].sid       = NULL;
-    ts[2].sid_index = 0xffffffff;
+    ts[0].Use         = 5;
+    ts[0].Sid         = s0_rpc_sid(&esid[0], "S-1-1-0");
+    ts[0].DomainIndex = 0;
+    ts[1].Use         = 4;
+    ts[1].Sid         = s0_rpc_sid(&esid[1], "S-1-5-32-544");
+    ts[1].DomainIndex = 1;
+    ts[2].Use         = 8;
+    ts[2].Sid         = NULL;
+    ts[2].DomainIndex = -1;
+    memset(&lni, 0, sizeof(lni));
     memset(&lno, 0, sizeof(lno));
-    lno.domains    = &rdl;
-    lno.sids.count = 3;
-    lno.sids.sids  = ts;
-    lno.count      = 2;
-    lno.status     = 0x00000107;
+    lno.ReferencedDomains.Entries    = 2;
+    lno.ReferencedDomains.Domains    = dom;
+    lno.ReferencedDomains.MaxEntries = 2;
+    lno.TranslatedSids.Entries       = 3;
+    lno.TranslatedSids.Sids          = ts;
+    lno.MappedCount                  = 2;
+    lno.status                       = 0x00000107;
 
     st  = 0xdeadbeef;
     nd  = -1;
-    n   = s0_push(LSAW_OP_LOOKUPNAMES3, &lno, buf, sizeof(buf));
+    n   = s0_push(dce, lsa_LookupNames3_rep_coder, &lni, &lno, buf, sizeof(buf));
     got = lsaw_parse_lookup_names3(buf, n, sids, 8, &st, &nd);
     ok  = n > 0 && got == 3 && st == 0x00000107 && nd == 2 &&
         s0_sid_is(&sids[0], 5, "S-1-1-0", "", "S-1-1") &&
@@ -844,13 +866,15 @@ s0_replies(void)
 static void
 run_selftest(void)
 {
-    struct ndr_dbuf d;
+    struct dcerpc_context *dce = dcerpc_create_context(NULL);
 
-    printf("# --- S0 the client against the generated NDR code ---\n");
-    ndr_dbuf_init(&d, 4096);
-    s0_requests(&d);
-    ndr_dbuf_destroy(&d);
-    s0_replies();
+    printf("# --- S0 the client against libdcerpc's NDR coders ---\n");
+    if (!dce) {
+        lsa_die("S0: no libdcerpc context");
+    }
+    s0_requests(dce);
+    s0_replies(dce);
+    dcerpc_destroy_context(dce);
 } /* run_selftest */
 
 /* ---- live cases --------------------------------------------------------- */
