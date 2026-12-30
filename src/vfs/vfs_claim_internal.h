@@ -119,6 +119,22 @@ chimera_vfs_claim_awaited(const struct chimera_vfs_claim *claim)
  * after admission (token_extra); a range adds W when exclusive, else R.  The
  * implicit claim and cache claims are counted by the target itself, and a
  * transient share probe holds nothing.  A revoked claim adds nothing. */
+/* A token held for the write bit also covers reads.  The effective bit set is
+ * what the node's token actually permits. */
+static inline uint8_t
+chimera_vfs_token_effective(uint8_t held)
+{
+    return (held & CHIMERA_CLAIM_W) ? (uint8_t) (held | CHIMERA_CLAIM_R) : held;
+} /* chimera_vfs_token_effective */
+
+static inline bool
+chimera_vfs_token_covers(
+    uint8_t held,
+    uint8_t need)
+{
+    return (need & ~chimera_vfs_token_effective(held)) == 0;
+} /* chimera_vfs_token_covers */
+
 static inline uint8_t
 chimera_vfs_claim_token_bits(const struct chimera_vfs_claim *claim)
 {
@@ -446,3 +462,22 @@ chimera_vfs_bl_refused_locked(struct chimera_vfs_file_state *file)
     }
     return file->bl_refused;
 } /* chimera_vfs_bl_refused_locked */
+
+/* Share-record release queued from the release path under file->lock (the
+ * claim's backend_share is cleared by the caller); post the file after
+ * unlocking to let the service thread run the FIFO. */
+void chimera_vfs_claim_backend_share_release_locked(
+    struct chimera_vfs_state         *state,
+    struct chimera_vfs_file_state    *file,
+    const struct chimera_claim_owner *owner,
+    uint64_t                          token);
+
+void
+chimera_vfs_claim_backend_share_post(
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file);
+
+/* Free the per-file share-operation FIFO during state teardown. */
+void
+chimera_vfs_claim_backend_free_share_queue(
+    struct chimera_vfs_file_state *file);

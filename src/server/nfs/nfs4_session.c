@@ -26,6 +26,9 @@
 #include "nfs_internal.h"
 #include "nfs_nlm_state.h"
 #include "nfs_common.h"
+#include "vfs/vfs.h"
+#include "vfs/vfs_claim.h"
+#include "vfs/sdk/vfs_utils.h"
 
 /* An in-flight SETCLIENTID / EXCHANGE_ID waiting for the client ID allocator
  * (see nfs4_client_reg_begin). */
@@ -1999,6 +2002,74 @@ nfs4_clients_check_io_denied(
     evpl_mutex_unlock(&table->nfs4_ct_lock);
     return status;
 } /* nfs4_clients_check_io_denied */
+
+static void
+nfs4_share_test_done(
+    uint8_t outcome,
+    void   *private_data)
+{
+    struct nfs_request       *req       = private_data;
+    struct chimera_vfs_state *vfs_state = req->thread->vfs->vfs_state;
+    nfsstat4                  status;
+    nfs4_share_test_resume_t  resume;
+
+    if (outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED) {
+        status = NFS4_OK;
+    } else if (outcome == CHIMERA_VFS_CLAIM_OUTCOME_WAITING) {
+        status = NFS4ERR_DELAY;
+    } else {
+        status = NFS4ERR_LOCKED;
+    }
+    if (req->share_test_file) {
+        chimera_vfs_state_put(vfs_state, req->share_test_file);
+        req->share_test_file = NULL;
+    }
+    resume                 = req->share_test_resume;
+    req->share_test_resume = NULL;
+    resume(req, status);
+} /* nfs4_share_test_done */
+
+SYMBOL_EXPORT void
+nfs4_clients_check_io_share_test(
+    struct nfs_request      *req,
+    const uint8_t           *fh,
+    uint16_t                 fh_len,
+    uint32_t                 requested_access,
+    nfs4_share_test_resume_t resume,
+    void                    *resume_private)
+{
+    struct chimera_vfs_state      *vfs_state = req->thread->vfs->vfs_state;
+    struct chimera_vfs_file_state *file_state;
+    uint8_t                        access = 0;
+
+    if (requested_access & OPEN4_SHARE_ACCESS_READ) {
+        access |= CHIMERA_CLAIM_R;
+    }
+    if (requested_access & OPEN4_SHARE_ACCESS_WRITE) {
+        access |= CHIMERA_CLAIM_W;
+    }
+
+    file_state = chimera_vfs_state_get(vfs_state, fh, fh_len,
+                                       chimera_vfs_hash(fh, fh_len),
+                                       chimera_vfs_claim_share_capable(vfs_state));
+    if (!file_state) {
+        if (chimera_vfs_claim_share_capable(vfs_state)) {
+            /* Could not stand up the file state the backend test needs. */
+            resume(req, NFS4ERR_DELAY);
+        } else {
+            /* Nothing is held on this file: no share conflict. */
+            resume(req, NFS4_OK);
+        }
+        return;
+    }
+
+    req->share_test_resume  = resume;
+    req->share_test_private = resume_private;
+    req->share_test_file    = file_state;
+    chimera_vfs_claim_share_test(req->thread->vfs_thread, vfs_state,
+                                 file_state, access, 0,
+                                 nfs4_share_test_done, req);
+} /* nfs4_clients_check_io_share_test */
 
 /* Cross-client analogue of nfs_client_has_open_state_for_fh: true if ANY
  * client holds this file open.  A removed-but-open file keeps its filehandle
@@ -5163,6 +5234,17 @@ nfs4_cb_path_store(
     cb->cb_program      = cb_program;
     cb->cb_ident        = cb_ident;
     cb->cb_minorversion = minorversion;
+
+    /* NFSv4.0's SETCLIENTID carries no callback security parameters.  Linux's
+     * callback authenticator accepts AUTH_NONE only for CB_NULL and rejects
+     * CB_RECALL with AUTH_BADCRED, so a 4.0 callback goes out as root
+     * AUTH_SYS, as nfsd's does.  4.1+ overwrites these from CREATE_SESSION or
+     * BACKCHANNEL_CTL. */
+    if (minorversion == 0) {
+        cb->cb_sec_flavor = AUTH_SYS;
+        cb->cb_sec_uid    = 0;
+        cb->cb_sec_gid    = 0;
+    }
 
     if (netid_len >= (int) sizeof(cb->cb_netid)) {
         netid_len = sizeof(cb->cb_netid) - 1;

@@ -60,12 +60,14 @@ extern struct chimera_vfs_module vfs_memfs;
 
 #define ARB_MAX_NODES  4
 #define ARB_MAX_TOKENS 16
+#define ARB_NKLASSES   (CHIMERA_VFS_CLAIM_KLASS_SHARE + 1)
 
 struct arb_token {
     uint64_t                   token;    /* 0 = free slot */
     int                        node;
     uint8_t                    klass;
-    uint8_t                    used;     /* bits held: R|W for a token, CR|CW for a record */
+    uint8_t                    used; /* bits held: R|W for a token, CR|CW for a record, R|W access for share */
+    uint8_t                    deny; /* SHARE only: the record's deny mask */
     struct chimera_claim_owner owner;
     uint64_t                   session_id;
     uint32_t                   keep_ms;
@@ -86,8 +88,8 @@ struct arb_token {
 
 struct arb_node_stats {
     void            *vfs;
-    int              acquires[4];   /* indexed by klass */
-    int              releases[4];
+    int              acquires[ARB_NKLASSES]; /* indexed by klass */
+    int              releases[ARB_NKLASSES];
     int              session_ends;
     int              reclaim_dones;
     int              recalled;      /* recalls made against this node, kept after its token is gone */
@@ -119,6 +121,7 @@ static struct {
     int                   op_getattrs; /* GETATTR requests that reached the backend */
     int                   op_writes;   /* WRITE requests that reached the backend */
     int                   refuse;     /* bit per klass: answer REFUSED */
+    int                   refuse_share_once; /* refuse the next share acquire, then clear */
     int                   fail;       /* bit per klass: complete with the error fail_status */
     int                   fail_status;
     int                   wait_on;    /* bit per klass: answer WAITING, grant nothing */
@@ -162,6 +165,7 @@ arb_reset(void)
     arb.op_writes          = 0;
     arb.next_token         = 1000;
     arb.refuse             = 0;
+    arb.refuse_share_once  = 0;
     arb.fail               = 0;
     arb.fail_status        = 0;
     arb.wait_on            = 0;
@@ -184,6 +188,25 @@ arb_defer_token_next(void)
     arb_defer_next       = true;
     evpl_mutex_unlock(&arb.lock);
 } /* arb_defer_token_next */
+
+/* Hold back the next share acquire instead of the next record. */
+static void
+arb_defer_share_next(void)
+{
+    evpl_mutex_lock(&arb.lock);
+    arb_defer_klass_mask = 1 << CHIMERA_VFS_CLAIM_KLASS_SHARE;
+    arb_defer_next       = true;
+    evpl_mutex_unlock(&arb.lock);
+} /* arb_defer_share_next */
+
+/* Refuse the next share acquire/reclaim, then answer later ones normally. */
+static void
+arb_refuse_share_once(void)
+{
+    evpl_mutex_lock(&arb.lock);
+    arb.refuse_share_once = 1;
+    evpl_mutex_unlock(&arb.lock);
+} /* arb_refuse_share_once */
 
 /* Answer the acquire the deferral is holding. */
 static void
@@ -259,6 +282,15 @@ arb_conflict(
 } /* arb_conflict */
 
 static int
+arb_owner_eq(
+    const struct chimera_claim_owner *a,
+    const struct chimera_claim_owner *b)
+{
+    return a->proto == b->proto && a->client_key == b->client_key && a->owner_lo == b->owner_lo &&
+           a->owner_hi == b->owner_hi;
+} /* arb_owner_eq */
+
+static int
 arb_tokens_held(
     int     node,
     uint8_t klass)
@@ -293,6 +325,25 @@ arb_used_held(
     evpl_mutex_unlock(&arb.lock);
     return used;
 } /* arb_used_held */
+
+/* The union of the deny masks the backend holds for `node` in `klass`. */
+static uint8_t
+arb_denied_held(
+    int     node,
+    uint8_t klass)
+{
+    uint8_t deny = 0;
+    int     i;
+
+    evpl_mutex_lock(&arb.lock);
+    for (i = 0; i < ARB_MAX_TOKENS; i++) {
+        if (arb.t[i].token && arb.t[i].node == node && arb.t[i].klass == klass) {
+            deny |= arb.t[i].deny;
+        }
+    }
+    evpl_mutex_unlock(&arb.lock);
+    return deny;
+} /* arb_denied_held */
 
 static int
 arb_token_files(int node)
@@ -347,8 +398,9 @@ arb_releases(
 static void
 recordmod_acquire(struct chimera_vfs_request *request)
 {
-    uint8_t  klass = request->claim_acquire.klass;
-    uint8_t  want  = request->claim_acquire.rev_used;
+    uint8_t  klass     = request->claim_acquire.klass;
+    uint8_t  want      = request->claim_acquire.rev_used;
+    uint8_t  want_deny = request->claim_acquire.bind_deny;
     int      self, i, conflicts = 0, slot = -1;
     uint8_t  cfh[ARB_MAX_TOKENS][CHIMERA_VFS_FH_SIZE];
     uint8_t  cfh_len[ARB_MAX_TOKENS];
@@ -431,6 +483,18 @@ recordmod_acquire(struct chimera_vfs_request *request)
         return;
     }
 
+    if (klass == CHIMERA_VFS_CLAIM_KLASS_SHARE && arb.refuse_share_once) {
+        arb.refuse_share_once                  = 0;
+        request->status                        = CHIMERA_VFS_OK;
+        request->claim_acquire.r_granted       = 0;
+        request->claim_acquire.r_token         = 0;
+        request->claim_acquire.r_conflict_type = CHIMERA_VFS_LOCK_UNLOCK;
+        request->claim_acquire.r_outcome       = CHIMERA_VFS_CLAIM_OUTCOME_REFUSED;
+        evpl_mutex_unlock(&arb.lock);
+        request->complete(request);
+        return;
+    }
+
     /* A token escalation replaces the same node's previous token. */
     for (i = 0; i < ARB_MAX_TOKENS; i++) {
         struct arb_token *h = &arb.t[i];
@@ -438,6 +502,22 @@ recordmod_acquire(struct chimera_vfs_request *request)
         if (!h->token) {
             if (slot < 0) {
                 slot = i;
+            }
+            continue;
+        }
+        if (klass == CHIMERA_VFS_CLAIM_KLASS_SHARE) {
+            if (h->klass != klass) {
+                continue;
+            }
+            if (h->fh_hash == request->fh_hash && h->fh_len == request->fh_len &&
+                memcmp(h->fh, request->fh, request->fh_len) == 0 &&
+                arb_owner_eq(&h->owner, &request->claim_acquire.owner)) {
+                /* One share record per (file, owner): an update replaces it. */
+                slot = i;
+            } else if (h->fh_hash == request->fh_hash && h->fh_len == request->fh_len &&
+                       memcmp(h->fh, request->fh, request->fh_len) == 0 &&
+                       ((h->deny & want) || (want_deny & h->used))) {
+                conflicts++;
             }
             continue;
         }
@@ -467,7 +547,15 @@ recordmod_acquire(struct chimera_vfs_request *request)
     request->claim_acquire.r_conflict_type = CHIMERA_VFS_LOCK_UNLOCK;
     request->status                        = CHIMERA_VFS_OK;
 
-    if (conflicts || slot < 0) {
+    if (klass == CHIMERA_VFS_CLAIM_KLASS_SHARE &&
+        (request->claim_acquire.flags & CHIMERA_VFS_CLAIM_TEST)) {
+        /* A share test takes nothing and conflicts against every other
+         * session's record on the file. */
+        request->claim_acquire.r_granted = conflicts ? 0 : want;
+        request->claim_acquire.r_token   = 0;
+        request->claim_acquire.r_outcome = conflicts ? CHIMERA_VFS_CLAIM_OUTCOME_REFUSED
+                                                     : CHIMERA_VFS_CLAIM_OUTCOME_GRANTED;
+    } else if (conflicts || slot < 0) {
         request->claim_acquire.r_granted = 0;
         request->claim_acquire.r_token   = 0;
         request->claim_acquire.r_outcome = CHIMERA_VFS_CLAIM_OUTCOME_WAITING;
@@ -477,13 +565,23 @@ recordmod_acquire(struct chimera_vfs_request *request)
         request->claim_acquire.r_outcome = CHIMERA_VFS_CLAIM_OUTCOME_GRANTED;
     } else {
         struct arb_token *t   = &arb.t[slot];
-        uint64_t          tok = (t->token && t->node == self) ? t->token : arb.next_token++;
+        uint64_t          tok = 0;
+
+        if (t->token && t->node == self &&
+            (klass != CHIMERA_VFS_CLAIM_KLASS_SHARE ||
+             request->claim_acquire.prev_token == t->token)) {
+            tok = t->token;
+        }
+        if (tok == 0) {
+            tok = arb.next_token++;
+        }
 
         memset(t, 0, sizeof(*t));
         t->token      = tok;
         t->node       = self;
         t->klass      = klass;
         t->used       = want;
+        t->deny       = klass == CHIMERA_VFS_CLAIM_KLASS_SHARE ? want_deny : 0;
         t->owner      = request->claim_acquire.owner;
         t->session_id = request->claim_acquire.session_id;
         t->keep_ms    = request->claim_acquire.keep_ms;
@@ -3037,6 +3135,55 @@ test_a_partial_release_keeps_the_retained_token(void)
     chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &dr);
     env_close(&env);
 } /* test_a_partial_release_keeps_the_retained_token */
+
+/* A read delegation asks for a record that needs the node's I/O lock in CR.
+ * If the node still keeps its write token from an earlier write delegation,
+ * it must downgrade that token to R before asking for the record. */
+static void
+test_a_read_delegation_downgrades_a_write_token(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner c1;
+    struct chimera_vfs_claim   dw, dr;
+    struct rec                 r;
+
+    fprintf(stderr, "\ntest_a_read_delegation_downgrades_a_write_token\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+    init_nfs_owner(&c1, 1, 11);
+
+    take_delegation(&env, &dw, &c1, true);
+    settle_acquires(&env, 0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE, 1,
+                    "the write delegation asks for the write token");
+    CHECK((arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) & CHIMERA_CLAIM_W) != 0,
+          "the token holds the write bit");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &dw);
+    WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
+    CHECK(arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) == 1,
+          "the write token is kept while the file is not idle");
+
+    take_delegation(&env, &dr, &c1, false);
+    rec_ask(&env, &dr, &r);
+    wait_rec(&r);
+    CHECK(r.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "the read record is granted");
+    WAIT_FOR(NULL, arb_releases(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) == 1,
+             "the read delegation asks to drop the write bit");
+    WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
+
+    CHECK(arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) == CHIMERA_CLAIM_R,
+          "the token keeps only the read bit");
+    CHECK(arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) == 1,
+          "the downgrade kept one token");
+    CHECK(arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) == 1,
+          "the read delegation did not ask for a new token");
+    CHECK(arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_RECORD) == 1,
+          "the read delegation record is granted");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &dr);
+    env_close(&env);
+} /* test_a_read_delegation_downgrades_a_write_token */
 
 /* After a partial release a write needs the write bit again: one escalation
  * that replaces the kept token, not a second token. */
@@ -7456,6 +7603,7 @@ main(
     test_getattr_waits_when_r_is_being_recalled();
     test_the_record_acquire_carries_the_client_session();
     test_a_partial_release_keeps_the_retained_token();
+    test_a_read_delegation_downgrades_a_write_token();
     test_a_write_after_a_partial_release_escalates_the_kept_token();
     test_a_record_parked_across_a_partial_release_is_woken();
     test_teardown_frees_a_recall_still_queued();

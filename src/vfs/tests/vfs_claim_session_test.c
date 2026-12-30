@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include "common/platform.h"
 #else  /* ifdef _WIN32 */
@@ -78,6 +79,24 @@ struct shim_rec {
     _Atomic int            n_events;
     _Atomic int            ev_kind[EV_MAX];
     _Atomic uint64_t       ev_id[EV_MAX];
+
+    /* Share-record requests recorded by the shim. */
+    _Atomic int            share_acquires;
+    _Atomic int            share_releases;
+    struct {
+        uint8_t  klass;
+        uint8_t  flags;
+        uint8_t  access;
+        uint8_t  deny;
+        uint64_t session_id;
+        uint64_t owner_lo;
+    }                      share_acq[16];
+    uint8_t                share_answer[16];
+    int                    share_answer_n;
+    uint8_t                share_test_answer;
+    enum chimera_vfs_error share_status;
+    uint64_t               share_rel_owner_lo;
+    uint64_t               share_rel_session;
 };
 
 static struct shim_rec shim;
@@ -108,6 +127,41 @@ claimmod_dispatch(
     if (request->opcode == CHIMERA_VFS_OP_CLAIM_RECLAIM_DONE) {
         shim_event(EV_SESSION_END, request->claim_reclaim_done.session_id);
         request->status = CHIMERA_VFS_OK;
+        request->complete(request);
+        return;
+    }
+    if (request->opcode == CHIMERA_VFS_OP_CLAIM_RELEASE &&
+        request->claim_release.klass == CHIMERA_VFS_CLAIM_KLASS_SHARE) {
+        shim.share_rel_owner_lo = request->claim_release.owner.owner_lo;
+        shim.share_rel_session  = request->claim_release.owner.session_id;
+        atomic_fetch_add(&shim.share_releases, 1);
+        request->status = CHIMERA_VFS_OK;
+        request->complete(request);
+        return;
+    }
+    if (request->opcode == CHIMERA_VFS_OP_CLAIM_ACQUIRE &&
+        request->claim_acquire.klass == CHIMERA_VFS_CLAIM_KLASS_SHARE) {
+        int     n = atomic_fetch_add(&shim.share_acquires, 1);
+        uint8_t ans;
+
+        if (n < 16) {
+            shim.share_acq[n].klass      = request->claim_acquire.klass;
+            shim.share_acq[n].flags      = request->claim_acquire.flags;
+            shim.share_acq[n].access     = request->claim_acquire.rev_used;
+            shim.share_acq[n].deny       = request->claim_acquire.bind_deny;
+            shim.share_acq[n].session_id = request->claim_acquire.session_id;
+            shim.share_acq[n].owner_lo   = request->claim_acquire.owner.owner_lo;
+        }
+
+        if (request->claim_acquire.flags & CHIMERA_VFS_CLAIM_TEST) {
+            ans = shim.share_test_answer;
+        } else if (n < shim.share_answer_n) {
+            ans = shim.share_answer[n];
+        } else {
+            ans = CHIMERA_VFS_CLAIM_OUTCOME_GRANTED;
+        }
+        request->claim_acquire.r_outcome = ans;
+        request->status                  = shim.share_status;
         request->complete(request);
         return;
     }
@@ -338,6 +392,7 @@ env_close(struct env *env)
  * ranges only. */
 #define CAPS_PLAIN   (vfs_memfs.capabilities & ~(uint64_t) CHIMERA_VFS_CAP_CLAIM_AGGREGATE)
 #define CAPS_SESSION (CAPS_PLAIN | CHIMERA_VFS_CAP_CLAIM_SESSION)
+#define CAPS_SHARE   (CAPS_SESSION | CHIMERA_VFS_CAP_CLAIM_SHARE)
 
 struct acq {
     int                               fired;
@@ -915,6 +970,543 @@ test_open_hint_reaches_the_backend(void)
     env_close(&env);
 } /* test_open_hint_reaches_the_backend */
 
+struct share_acq {
+    int     fired;
+    uint8_t outcome;
+};
+
+static void
+share_cb(
+    uint8_t outcome,
+    void   *private_data)
+{
+    struct share_acq *sa = private_data;
+
+    sa->outcome = outcome;
+    sa->fired   = 1;
+} /* share_cb */
+
+static void
+wait_share(
+    struct env       *env,
+    struct share_acq *sa)
+{
+    time_t start = time(NULL);
+
+    while (!sa->fired) {
+        evpl_continue(env->evpl);
+        if (time(NULL) - start > 30) {
+            CHECK(0, "timed out waiting for the share answer");
+        }
+    }
+} /* wait_share */
+
+static void
+wait_share_releases(int want)
+{
+    int tries = 0;
+
+    while (atomic_load(&shim.share_releases) < want) {
+        usleep(1000);
+        if (++tries > 5000) {
+            CHECK(0, "timed out waiting for a share release");
+        }
+    }
+} /* wait_share_releases */
+
+static void
+wait_share_acquires(int want)
+{
+    int tries = 0;
+
+    while (atomic_load(&shim.share_acquires) < want) {
+        usleep(1000);
+        if (++tries > 5000) {
+            CHECK(0, "timed out waiting for a share acquire");
+        }
+    }
+} /* wait_share_acquires */
+
+static void
+share_claim_init(
+    struct chimera_vfs_claim   *claim,
+    struct chimera_claim_owner *owner,
+    uint8_t                     access,
+    uint8_t                     deny,
+    uint64_t                    session)
+{
+    memset(claim, 0, sizeof(*claim));
+    memset(owner, 0, sizeof(*owner));
+    init_nfs_owner(owner, 1, 1);
+    owner->session_id = 5;
+    chimera_vfs_claim_init_nfs4_open(claim, access, deny, owner);
+    claim->record_session_id = session;
+} /* share_claim_init */
+
+static void
+test_share_acquire_update_release(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner owner;
+    struct chimera_vfs_claim   claim;
+    struct share_acq           sa;
+
+    fprintf(stderr, "\ntest_share_acquire_update_release\n");
+    env_open(&env, CAPS_SHARE);
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 77);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "share: the claim is linked");
+
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "share: acquire granted");
+    CHECK(claim.backend_share == 1, "share: the claim is marked projected");
+    wait_share_acquires(1);
+    CHECK(shim.share_acq[0].klass == CHIMERA_VFS_CLAIM_KLASS_SHARE, "share: klass is SHARE");
+    CHECK(shim.share_acq[0].access == CHIMERA_CLAIM_R, "share: access mask");
+    CHECK(shim.share_acq[0].deny == 0, "share: deny mask");
+    CHECK(shim.share_acq[0].session_id == 77, "share: the claim session is sent");
+    CHECK(shim.share_acq[0].owner_lo == owner.owner_lo, "share: the owner is sent");
+
+    /* A widening update: the masks change only when the backend grants. */
+    memset(&sa, 0, sizeof(sa));
+    shim.share_answer[1] = CHIMERA_VFS_CLAIM_OUTCOME_GRANTED;
+    shim.share_answer_n  = 2;
+    chimera_vfs_claim_share_update(env.thread, env.vfs->vfs_state, env.file,
+                                   &claim, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W,
+                                   CHIMERA_CLAIM_W, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "share: update granted");
+    wait_share_acquires(2);
+    CHECK(shim.share_acq[1].access == (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W),
+          "share: update sends the widened access");
+    CHECK(shim.share_acq[1].deny == CHIMERA_CLAIM_W, "share: update sends the widened deny");
+    CHECK(claim.used == (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W), "share: the claim takes the access");
+    CHECK(claim.denied == CHIMERA_CLAIM_W, "share: the claim takes the deny");
+
+    /* A shrink queues an update without a callback. */
+    chimera_vfs_claim_shrink(env.file, &claim, CHIMERA_CLAIM_R, 0);
+    wait_share_acquires(3);
+    CHECK(shim.share_acq[2].access == CHIMERA_CLAIM_R, "share: shrink sends the shrunk access");
+    CHECK(shim.share_acq[2].deny == 0, "share: shrink sends the shrunk deny");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    wait_share_releases(1);
+    CHECK(shim.share_rel_owner_lo == owner.owner_lo, "share: release names the owner");
+    CHECK(shim.share_rel_session == 77, "share: release names the claim session");
+    CHECK(claim.backend_share == 0, "share: the release clears the projection mark");
+    env_close(&env);
+} /* test_share_acquire_update_release */
+
+static void
+test_share_refused_and_waiting(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner owner;
+    struct chimera_vfs_claim   claim;
+    struct share_acq           sa;
+
+    fprintf(stderr, "\ntest_share_refused_and_waiting\n");
+    env_open(&env, CAPS_SHARE);
+
+    /* A refused acquire is not projected and queues no release. */
+    shim.share_answer[0] = CHIMERA_VFS_CLAIM_OUTCOME_REFUSED;
+    shim.share_answer_n  = 1;
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 77);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "refused: the claim is linked");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED, "refused: the callback hears refused");
+    CHECK(claim.backend_share == 0, "refused: the claim is not projected");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    usleep(50000);
+    CHECK(atomic_load(&shim.share_releases) == 0, "refused: no release is sent");
+
+    /* A waiting acquire is not projected either. */
+    shim.share_answer[1] = CHIMERA_VFS_CLAIM_OUTCOME_WAITING;
+    shim.share_answer_n  = 2;
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 77);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "waiting: the claim is linked");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_WAITING, "waiting: the callback hears waiting");
+    CHECK(claim.backend_share == 0, "waiting: the claim is not projected");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    env_close(&env);
+} /* test_share_refused_and_waiting */
+
+static void
+test_share_backend_error_waits(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner owner;
+    struct chimera_vfs_claim   claim;
+    struct share_acq           sa;
+
+    fprintf(stderr, "\ntest_share_backend_error_waits\n");
+    env_open(&env, CAPS_SHARE);
+
+    /* A backend file-open failure is not a share conflict: the WAITING outcome
+     * the module reports for it must reach the caller. */
+    shim.share_answer[0] = CHIMERA_VFS_CLAIM_OUTCOME_WAITING;
+    shim.share_answer_n  = 1;
+    shim.share_status    = CHIMERA_VFS_ESTALE;
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 77);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "backend-estale: the claim is linked");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_WAITING,
+          "backend-estale: waiting survives the backend error");
+    CHECK(claim.backend_share == 0, "backend-estale: the claim is not projected");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+
+    /* An I/O error with a waiting outcome is retryable too. */
+    shim.share_answer[1] = CHIMERA_VFS_CLAIM_OUTCOME_WAITING;
+    shim.share_answer_n  = 2;
+    shim.share_status    = CHIMERA_VFS_EIO;
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 77);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "backend-eio: the claim is linked");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_WAITING,
+          "backend-eio: waiting survives the backend error");
+    CHECK(claim.backend_share == 0, "backend-eio: the claim is not projected");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    env_close(&env);
+} /* test_share_backend_error_waits */
+
+static void
+test_share_update_refused_keeps_masks(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner owner;
+    struct chimera_vfs_claim   claim;
+    struct share_acq           sa;
+
+    fprintf(stderr, "\ntest_share_update_refused_keeps_masks\n");
+    env_open(&env, CAPS_SHARE);
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 77);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "update-refused: the claim is linked");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "update-refused: acquire granted");
+    CHECK(claim.backend_share == 1, "update-refused: projected");
+
+    shim.share_answer[1] = CHIMERA_VFS_CLAIM_OUTCOME_REFUSED;
+    shim.share_answer_n  = 2;
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_update(env.thread, env.vfs->vfs_state, env.file,
+                                   &claim, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W,
+                                   0, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED, "update-refused: callback hears refused");
+    CHECK(claim.used == CHIMERA_CLAIM_R, "update-refused: access stays");
+    CHECK(claim.denied == 0, "update-refused: deny stays");
+    CHECK(claim.backend_share == 1, "update-refused: still projected");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    wait_share_releases(1);
+    env_close(&env);
+} /* test_share_update_refused_keeps_masks */
+
+static void
+test_share_update_not_projected_applies_inline(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner owner;
+    struct chimera_vfs_claim   claim;
+    struct share_acq           sa;
+
+    fprintf(stderr, "\ntest_share_update_not_projected_applies_inline\n");
+    env_open(&env, CAPS_SESSION);
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 77);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "update-not-projected: the claim is linked");
+
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_update(env.thread, env.vfs->vfs_state, env.file,
+                                   &claim, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W,
+                                   CHIMERA_CLAIM_W, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED,
+          "update-not-projected: answered granted");
+    CHECK(claim.used == CHIMERA_CLAIM_R,
+          "update-not-projected: raw used stays the first open");
+    CHECK(claim.advertised == (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W),
+          "update-not-projected: advertised updated inline");
+    CHECK(claim.denied == CHIMERA_CLAIM_W,
+          "update-not-projected: deny updated inline");
+    CHECK(claim.token_extra == 0,
+          "update-not-projected: token extra is unchanged");
+    usleep(50000);
+    CHECK(atomic_load(&shim.share_acquires) == 0,
+          "update-not-projected: no backend call");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    env_close(&env);
+} /* test_share_update_not_projected_applies_inline */
+
+static void
+test_share_test_local_and_backend(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner owner;
+    struct chimera_vfs_claim   holder;
+    struct share_acq           sa;
+
+    fprintf(stderr, "\ntest_share_test_local_and_backend\n");
+    env_open(&env, CAPS_SHARE);
+
+    /* A local open that denies read makes the read test refuse without a
+     * backend call. */
+    share_claim_init(&holder, &owner, CHIMERA_CLAIM_R, CHIMERA_CLAIM_R, 77);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &holder, NULL) == CHIMERA_CLAIM_GRANTED,
+          "test-local: holder linked");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_test(env.thread, env.vfs->vfs_state, env.file,
+                                 CHIMERA_CLAIM_R, 0, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED, "test-local: refused locally");
+    CHECK(atomic_load(&shim.share_acquires) == 0, "test-local: no backend call");
+
+    /* A write test does not conflict with deny-read. */
+    shim.share_test_answer = CHIMERA_VFS_CLAIM_OUTCOME_GRANTED;
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_test(env.thread, env.vfs->vfs_state, env.file,
+                                 CHIMERA_CLAIM_W, 0, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "test-backend: granted");
+    wait_share_acquires(1);
+    CHECK(shim.share_acq[0].flags & CHIMERA_VFS_CLAIM_TEST, "test-backend: TEST flag");
+    CHECK(shim.share_acq[0].access == CHIMERA_CLAIM_W, "test-backend: the probed access");
+    CHECK(shim.share_acq[0].deny == 0, "test-backend: no deny bits");
+
+    /* A backend refusal is reported as refused. */
+    shim.share_test_answer = CHIMERA_VFS_CLAIM_OUTCOME_REFUSED;
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_test(env.thread, env.vfs->vfs_state, env.file,
+                                 CHIMERA_CLAIM_W, 0, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED, "test-backend: refused by backend");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &holder);
+    env_close(&env);
+} /* test_share_test_local_and_backend */
+
+/* A backend without the share-record capability still arbitrates the local
+ * share claims: an SMB open's deny counts for a no-stateid NFS share test, and
+ * a local widening update is refused against it.  This is the local-only
+ * behavior the claim core keeps when SMB is not yet projected to a share
+ * record, and the test pins it explicitly. */
+static void
+test_share_local_conflict_includes_smb_without_capability(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner smb_owner, nfs_owner;
+    struct chimera_vfs_claim   smb_holder, nfs_claim;
+    struct share_acq           sa;
+
+    fprintf(stderr, "\ntest_share_local_conflict_includes_smb_without_capability\n");
+    env_open(&env, CAPS_SESSION);
+
+    memset(&smb_owner, 0, sizeof(smb_owner));
+    smb_owner.proto      = CHIMERA_CLAIM_PROTO_SMB2;
+    smb_owner.client_key = 0xB11;
+    smb_owner.owner_lo   = 7;
+    chimera_vfs_claim_init_smb_open(&smb_holder,
+                                    CHIMERA_CLAIM_R, CHIMERA_CLAIM_W,
+                                    &smb_owner);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &smb_holder, NULL) == CHIMERA_CLAIM_GRANTED,
+          "smb-holder: linked");
+
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_test(env.thread, env.vfs->vfs_state, env.file,
+                                 CHIMERA_CLAIM_R | CHIMERA_CLAIM_W, 0,
+                                 share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED,
+          "smb-deny: the local share test refuses");
+    CHECK(atomic_load(&shim.share_acquires) == 0,
+          "smb-deny: no backend share call without the capability");
+
+    /* A local NFS claim can be admitted for R (SMB only denies W), but
+     * widening it to add W is refused against the SMB holder. */
+    memset(&nfs_owner, 0, sizeof(nfs_owner));
+    init_nfs_owner(&nfs_owner, 1, 1);
+    nfs_owner.session_id = 5;
+    share_claim_init(&nfs_claim, &nfs_owner, CHIMERA_CLAIM_R, 0, 77);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &nfs_claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "nfs-claim: R is admitted beside SMB deny-W");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_update(env.thread, env.vfs->vfs_state, env.file,
+                                   &nfs_claim,
+                                   CHIMERA_CLAIM_R | CHIMERA_CLAIM_W, 0,
+                                   share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED,
+          "nfs-widen: refused against the SMB deny-W holder");
+    CHECK(nfs_claim.advertised == CHIMERA_CLAIM_R,
+          "nfs-widen: the refused widening leaves the masks unchanged");
+    CHECK(atomic_load(&shim.share_acquires) == 0,
+          "nfs-widen: still no backend share call");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &nfs_claim);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &smb_holder);
+    env_close(&env);
+} /* test_share_local_conflict_includes_smb_without_capability */
+
+static void
+test_share_reclaim_and_fallback(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner owner;
+    struct chimera_vfs_claim   claim;
+    struct share_acq           sa;
+
+    fprintf(stderr, "\ntest_share_reclaim_and_fallback\n");
+    env_open(&env, CAPS_SHARE);
+
+    /* A refused reclaim falls back to one ordinary acquire. */
+    shim.share_answer[0] = CHIMERA_VFS_CLAIM_OUTCOME_REFUSED;
+    shim.share_answer[1] = CHIMERA_VFS_CLAIM_OUTCOME_GRANTED;
+    shim.share_answer_n  = 2;
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 77);
+    claim.reclaim_first = 1;
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "reclaim: the claim is linked");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_reclaim(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "reclaim: the fallback is granted");
+    wait_share_acquires(2);
+    CHECK(shim.share_acq[0].flags & CHIMERA_VFS_CLAIM_RECLAIM, "reclaim: the first ask reclaims");
+    CHECK(!(shim.share_acq[1].flags & CHIMERA_VFS_CLAIM_RECLAIM), "reclaim: the fallback is ordinary");
+    CHECK(shim.share_acq[1].access == CHIMERA_CLAIM_R, "reclaim: the fallback asks the masks");
+    CHECK(claim.reclaim_first == 0, "reclaim: reclaim_first is cleared");
+    CHECK(claim.backend_share == 1, "reclaim: the fallback is projected");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    wait_share_releases(1);
+
+    /* A waiting reclaim keeps reclaim_first and holds no record. */
+    shim.share_answer[2] = CHIMERA_VFS_CLAIM_OUTCOME_WAITING;
+    shim.share_answer_n  = 3;
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 77);
+    claim.reclaim_first = 1;
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "reclaim-waiting: the claim is linked");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_reclaim(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_WAITING, "reclaim-waiting: waiting");
+    CHECK(claim.reclaim_first == 1, "reclaim-waiting: reclaim_first stays");
+    CHECK(claim.backend_share == 0, "reclaim-waiting: not projected");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    env_close(&env);
+} /* test_share_reclaim_and_fallback */
+
+static void
+test_share_not_projected_without_a_session_or_capability(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner owner;
+    struct chimera_vfs_claim   claim;
+    struct share_acq           sa;
+
+    fprintf(stderr, "\ntest_share_not_projected_without_a_session_or_capability\n");
+
+    /* No claim session: the acquire is local only, with no backend call. */
+    env_open(&env, CAPS_SHARE);
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 0);
+    claim.owner.session_id = 0;
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "no-session: the claim is linked");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "no-session: granted locally");
+    CHECK(claim.backend_share == 0, "no-session: not projected");
+    usleep(50000);
+    CHECK(atomic_load(&shim.share_acquires) == 0, "no-session: no backend call");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    env_close(&env);
+
+    /* A module without the capability: local only too. */
+    env_open(&env, CAPS_SESSION);
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 77);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "no-capability: the claim is linked");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(sa.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "no-capability: granted locally");
+    CHECK(claim.backend_share == 0, "no-capability: not projected");
+    usleep(50000);
+    CHECK(atomic_load(&shim.share_acquires) == 0, "no-capability: no backend call");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    env_close(&env);
+} /* test_share_not_projected_without_a_session_or_capability */
+
+static void
+test_share_release_keep(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner owner;
+    struct chimera_vfs_claim   claim;
+    struct share_acq           sa;
+
+    fprintf(stderr, "\ntest_share_release_keep\n");
+    env_open(&env, CAPS_SHARE);
+    share_claim_init(&claim, &owner, CHIMERA_CLAIM_R, 0, 77);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file,
+                                        &claim, NULL) == CHIMERA_CLAIM_GRANTED,
+          "keep-share: the claim is linked");
+    memset(&sa, 0, sizeof(sa));
+    chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_cb, &sa);
+    wait_share(&env, &sa);
+    CHECK(claim.backend_share == 1, "keep-share: projected");
+    CHECK(chimera_vfs_claim_release_keep(env.thread, env.vfs->vfs_state,
+                                         env.file, &claim),
+          "keep-share: kept");
+    CHECK(claim.backend_share == 0, "keep-share: the projection mark is cleared");
+    usleep(50000);
+    CHECK(atomic_load(&shim.share_releases) == 0, "keep-share: no share release is sent");
+    env_close(&env);
+} /* test_share_release_keep */
+
 int
 main(
     int    argc,
@@ -932,6 +1524,16 @@ main(
     test_session_end_error_does_not_stall();
     test_release_keep();
     test_open_hint_reaches_the_backend();
+    test_share_acquire_update_release();
+    test_share_refused_and_waiting();
+    test_share_backend_error_waits();
+    test_share_update_refused_keeps_masks();
+    test_share_update_not_projected_applies_inline();
+    test_share_test_local_and_backend();
+    test_share_local_conflict_includes_smb_without_capability();
+    test_share_reclaim_and_fallback();
+    test_share_not_projected_without_a_session_or_capability();
+    test_share_release_keep();
 
     fprintf(stderr, "All claim session tests passed!\n");
     return 0;

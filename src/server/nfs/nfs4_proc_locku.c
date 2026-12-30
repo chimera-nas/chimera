@@ -34,6 +34,35 @@ struct chimera_nfs4_locku_finish {
 };
 
 static void
+chimera_nfs4_locku_finish_error(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs_request               *req,
+    struct nfs_state_table           *table,
+    struct nfs_lock_state            *lock_state,
+    nfsstat4                          status)
+{
+    struct LOCKU4args     *args       = &req->args_compound->argarray[req->index].oplocku;
+    struct LOCKU4res      *res        = &req->res_compound.resarray[req->index].oplocku;
+    struct nfs_lock_owner *lock_owner = lock_state->lock_owner;
+
+    /* RFC 7530 §9.1.7: record the reply and advance the lock_owner seqid for
+     * every status outside the no-advance set, including NFS4ERR_DELAY. */
+    if (req->minorversion == 0 && lock_owner &&
+        nfs4_seqid_should_advance(status)) {
+        evpl_mutex_lock(&lock_owner->lock);
+        lock_owner->seqid = args->seqid;
+        nfs4_replay_record(&lock_owner->replay, args->seqid, OP_LOCKU,
+                           status, NULL);
+        evpl_mutex_unlock(&lock_owner->lock);
+    }
+    nfs_state_table_release(table, lock_state, NFS4_SLOT_TYPE_LOCK,
+                            thread->vfs_thread);
+    req->nfs_state_ref = NULL;
+    res->status        = status;
+    chimera_nfs4_compound_complete(req, status);
+} /* chimera_nfs4_locku_finish_error */
+
+static void
 chimera_nfs4_locku_finish_run(void *arg)
 {
     struct chimera_nfs4_locku_finish *fin        = arg;
@@ -186,35 +215,25 @@ chimera_nfs4_locku(
     status = nfs4_stateid_check_seqid(lock_state->seqid,
                                       args->lock_stateid.seqid);
     if (status != NFS4_OK) {
-        nfs_state_table_release(table, lock_state, NFS4_SLOT_TYPE_LOCK,
-                                thread->vfs_thread);
-        req->nfs_state_ref = NULL;
-        res->status        = status;
-        chimera_nfs4_compound_complete(req, res->status);
+        chimera_nfs4_locku_finish_error(thread, req, table, lock_state, status);
         return;
     }
 
     /* RFC 7530 §16.12.4: same length rules as LOCK */
     if (args->length == 0 ||
         (args->length != UINT64_MAX && args->offset > UINT64_MAX - args->length)) {
-        nfs_state_table_release(table, lock_state, NFS4_SLOT_TYPE_LOCK,
-                                thread->vfs_thread);
-        req->nfs_state_ref = NULL;
-        res->status        = NFS4ERR_INVAL;
-        chimera_nfs4_compound_complete(req, res->status);
+        chimera_nfs4_locku_finish_error(thread, req, table, lock_state,
+                                        NFS4ERR_INVAL);
         return;
     }
 
     /* A LOCK still pinned on this state is carving and regranting range_leases
      * under its pin; walking beside it could release a piece that is still
-     * being confirmed.  DELAY leaves the seqid and the ranges untouched, and
-     * the client retries. */
+     * being confirmed.  DELAY leaves the ranges untouched; the seqid advances
+     * as for every DELAY reply and the client retries with the next seqid. */
     if (!nfs_lock_state_locku_begin(lock_state)) {
-        nfs_state_table_release(table, lock_state, NFS4_SLOT_TYPE_LOCK,
-                                thread->vfs_thread);
-        req->nfs_state_ref = NULL;
-        res->status        = NFS4ERR_DELAY;
-        chimera_nfs4_compound_complete(req, res->status);
+        chimera_nfs4_locku_finish_error(thread, req, table, lock_state,
+                                        NFS4ERR_DELAY);
         return;
     }
 

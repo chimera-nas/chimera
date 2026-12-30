@@ -229,6 +229,15 @@ struct chimera_vfs_claim {
      * file->lock; released fire-and-forget on claim release. */
     uint64_t                        backend_token;
 
+    /* This claim has a share record at the backend (CHIMERA_VFS_CAP_CLAIM_SHARE).
+     * Set under file->lock when a share acquire is granted; a later share
+     * update and the release are projected, and a kept record is left at a
+     * planned shutdown.  backend_share_token is the backend's opaque generation
+     * of that record: an update keeps it, and a release names it so a late
+     * release of an old claim cannot remove a newer record of the same owner. */
+    uint8_t                         backend_share;
+    uint64_t                        backend_share_token;
+
     /* The backend asked for this claim's record back.  Set under file->lock
      * when the break starts.  recall_deadline_ms is how long the holder has
      * (0: the default break deadline); recall_started is the stopwatch tick at

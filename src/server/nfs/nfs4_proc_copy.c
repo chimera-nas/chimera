@@ -75,6 +75,9 @@ chimera_nfs4_copy_release_refs(
     if (refs->dst_own) {
         chimera_vfs_release(req->thread->vfs_thread, refs->dst_own);
     }
+    if (req->share_test_private == refs) {
+        req->share_test_private = NULL;
+    }
     free(refs);
 } /* chimera_nfs4_copy_release_refs */
 
@@ -324,6 +327,40 @@ static void
 chimera_nfs4_copy_start(
     struct nfs4_copy_state_refs *refs);
 
+static void
+chimera_nfs4_copy_share_dst(
+    struct nfs_request *req,
+    nfsstat4            status)
+{
+    struct nfs4_copy_state_refs *refs = req->share_test_private;
+
+    if (status != NFS4_OK) {
+        chimera_nfs4_copy_fail(refs, status);
+        return;
+    }
+    chimera_nfs4_copy_start(refs);
+} /* chimera_nfs4_copy_share_dst */
+
+static void
+chimera_nfs4_copy_share_src(
+    struct nfs_request *req,
+    nfsstat4            status)
+{
+    struct nfs4_copy_state_refs *refs = req->share_test_private;
+
+    if (status != NFS4_OK) {
+        chimera_nfs4_copy_fail(refs, status);
+        return;
+    }
+    if (refs->dst_special) {
+        nfs4_clients_check_io_share_test(req, req->fh, req->fhlen,
+                                         OPEN4_SHARE_ACCESS_WRITE,
+                                         chimera_nfs4_copy_share_dst, refs);
+        return;
+    }
+    chimera_nfs4_copy_start(refs);
+} /* chimera_nfs4_copy_share_src */
+
 /* The source range must lie inside the source file: RFC 7862 §15.2.3 makes a
  * COPY whose ca_src_offset + ca_count runs past the end of the source
  * NFS4ERR_INVAL rather than a short copy.  ca_count == 0 means "to EOF", so
@@ -337,7 +374,6 @@ chimera_nfs4_copy_srcattr_complete(
 {
     struct nfs4_copy_state_refs *refs = private_data;
     struct nfs_request          *req  = refs->req;
-    nfsstat4                     status;
     uint64_t                     size;
 
     if (error_code != CHIMERA_VFS_OK) {
@@ -370,24 +406,18 @@ chimera_nfs4_copy_srcattr_complete(
      * any owner of any client still have to be honored explicitly -- exactly
      * as READ, SEEK and DEALLOCATE do -- or the anonymous stateid would be a
      * way around them. */
-    if (refs->src_special) {
-        status = nfs4_clients_check_io_denied(
-            &req->thread->shared->nfs4_shared_clients,
-            req->saved_fh, req->saved_fhlen, OPEN4_SHARE_ACCESS_READ);
-        if (status != NFS4_OK) {
-            chimera_nfs4_copy_fail(refs, status);
-            return;
+    if (refs->src_special || refs->dst_special) {
+        req->share_test_private = refs;
+        if (refs->src_special) {
+            nfs4_clients_check_io_share_test(req, req->saved_fh, req->saved_fhlen,
+                                             OPEN4_SHARE_ACCESS_READ,
+                                             chimera_nfs4_copy_share_src, refs);
+        } else {
+            nfs4_clients_check_io_share_test(req, req->fh, req->fhlen,
+                                             OPEN4_SHARE_ACCESS_WRITE,
+                                             chimera_nfs4_copy_share_dst, refs);
         }
-    }
-
-    if (refs->dst_special) {
-        status = nfs4_clients_check_io_denied(
-            &req->thread->shared->nfs4_shared_clients,
-            req->fh, req->fhlen, OPEN4_SHARE_ACCESS_WRITE);
-        if (status != NFS4_OK) {
-            chimera_nfs4_copy_fail(refs, status);
-            return;
-        }
+        return;
     }
 
     chimera_nfs4_copy_start(refs);

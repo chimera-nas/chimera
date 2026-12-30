@@ -3665,6 +3665,10 @@ test_cb_path_reported_down(void)
                             (int) sizeof(addr) - 1);
     CHECK(atomic_load(&u->cb_path.cb_state) == NFS4_CB_UNINIT);
     CHECK(!nfs4_cb_path_reported_down(u));
+    /* A 4.0 callback defaults to root AUTH_SYS; Linux rejects CB_RECALL under
+     * AUTH_NONE with AUTH_BADCRED. */
+    CHECK(u->cb_path.cb_sec_flavor == AUTH_SYS);
+    CHECK(u->cb_path.cb_sec_uid == 0 && u->cb_path.cb_sec_gid == 0);
 
     /* Re-registered with none: still UNINIT as stored, but down. */
     nfs4_client_set_cb_path(&table,clientid,0,1,0,netid,3,addr,

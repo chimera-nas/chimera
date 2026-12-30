@@ -252,90 +252,31 @@ nfs4_setattr_proceed(void *arg)
                         req);
 } /* nfs4_setattr_proceed */
 
-void
-chimera_nfs4_setattr(
-    struct chimera_server_nfs_thread *thread,
-    struct nfs_request               *req,
-    struct nfs_argop4                *argop,
-    struct nfs_resop4                *resop)
+static void
+chimera_nfs4_setattr_after_share(
+    struct nfs_request *req);
+
+static void
+chimera_nfs4_setattr_share_resume(
+    struct nfs_request *req,
+    nfsstat4            status)
 {
-    struct SETATTR4args *args = &argop->opsetattr;
-    struct SETATTR4res  *res  = &resop->opsetattr;
+    struct SETATTR4res *res = &req->res_compound.resarray[req->index].opsetattr;
 
-    /* The XDR marshaller emits num_attrsset and the attrsset array
-     * unconditionally; resarray slots come from a bump allocator that does
-     * not zero memory, so any early-error return must initialize these or
-     * the marshaller dereferences garbage. */
-    res->num_attrsset = 0;
-    res->attrsset     = NULL;
-
-    /* nfs_request is pooled; nfs4_setattr_proceed keys off req->handle to
-     * decide between the stateid-handle and path-open application paths,
-     * and the owner fields are set only by the branches below. */
-    req->handle             = NULL;
-    req->io_owner_valid     = false;
-    req->io_owner_client_id = 0;
-
-    if (req->fhlen == 0) {
-        res->status = NFS4ERR_NOFILEHANDLE;
+    if (status != NFS4_OK) {
+        res->status = status;
         chimera_nfs4_compound_complete(req, res->status);
         return;
     }
+    chimera_nfs4_setattr_after_share(req);
+} /* chimera_nfs4_setattr_share_resume */
 
-    /* Reject requests for unsupported / non-writable attributes before
-     * touching the VFS. Same validation as CREATE: returns ATTRNOTSUPP for
-     * unknown attrs and INVAL for read-only attrs. */
-    res->status = chimera_nfs4_validate_createattrs(
-        args->obj_attributes.num_attrmask,
-        args->obj_attributes.attrmask);
-    if (res->status != NFS4_OK) {
-        chimera_nfs4_compound_complete(req, res->status);
-        return;
-    }
-
-    /* NFS4.1 current-stateid substitution (RFC 8881 §16.2.3.1.2). */
-    chimera_nfs4_resolve_current_stateid(req, &args->stateid);
-
-    /* RFC 7530 §9.6.2: a size-changing SETATTR is a write (§9.1.4.3), so it
-     * is refused with NFS4ERR_GRACE while the server-reboot grace window is
-     * open -- the byte-range lock it would truncate through may not have been
-     * reclaimed yet.  Attribute-only SETATTRs conflict with no reclaim and
-     * are left alone. */
-    if (args->obj_attributes.num_attrmask >= 1 &&
-        (args->obj_attributes.attrmask[0] & (1 << FATTR4_SIZE))) {
-        nfsstat4 g_status = nfs_recovery_io_check(
-            &thread->shared->nfs4_recovery);
-
-        if (g_status != NFS4_OK) {
-            res->status = g_status;
-            chimera_nfs4_compound_complete(req, res->status);
-            return;
-        }
-    }
-
-    /* RFC 7530 section 16.32.4: when SETATTR carries FATTR4_SIZE the
-     * stateid provides the locking context of a WRITE -- an open with write
-     * access, or a lock stateid anchored to one.  Special stateids
-     * (all-zero / all-ones) are exempt -- treated as anonymous, like the
-     * pre-Phase-2 behavior. */
-    /* RFC 7530 §9.1.4.3 / RFC 8881 §9.7: a size-changing SETATTR is a
-     * write; through a special stateid it must honor deny-WRITE share
-     * reservations held by any owner of any client (NFS4ERR_LOCKED). */
-    if (args->obj_attributes.num_attrmask >= 1 &&
-        (args->obj_attributes.attrmask[0] & (1 << FATTR4_SIZE)) &&
-        nfs4_stateid_is_special(&args->stateid)) {
-        nfsstat4 dstatus = nfs4_clients_check_io_denied(
-            &thread->shared->nfs4_shared_clients,
-            req->fh,
-            req->fhlen,
-            OPEN4_SHARE_ACCESS_WRITE);
-
-        if (dstatus != NFS4_OK) {
-            res->status = dstatus;
-            chimera_nfs4_compound_complete(req, res->status);
-            return;
-        }
-    }
+static void
+chimera_nfs4_setattr_after_share(struct nfs_request *req)
+{
+    struct chimera_server_nfs_thread *thread = req->thread;
+    struct SETATTR4args              *args   = &req->args_compound->argarray[req->index].opsetattr;
+    struct SETATTR4res               *res    = &req->res_compound.resarray[req->index].opsetattr;
 
     if (args->obj_attributes.num_attrmask >= 1 &&
         (args->obj_attributes.attrmask[0] & (1 << FATTR4_SIZE)) &&
@@ -491,4 +432,85 @@ chimera_nfs4_setattr(
     }
 
     nfs4_setattr_proceed(req);
+} /* chimera_nfs4_setattr_after_share */
+
+void
+chimera_nfs4_setattr(
+    struct chimera_server_nfs_thread *thread,
+    struct nfs_request               *req,
+    struct nfs_argop4                *argop,
+    struct nfs_resop4                *resop)
+{
+    struct SETATTR4args *args = &argop->opsetattr;
+    struct SETATTR4res  *res  = &resop->opsetattr;
+
+    /* The XDR marshaller emits num_attrsset and the attrsset array
+     * unconditionally; resarray slots come from a bump allocator that does
+     * not zero memory, so any early-error return must initialize these or
+     * the marshaller dereferences garbage. */
+    res->num_attrsset = 0;
+    res->attrsset     = NULL;
+
+    /* nfs_request is pooled; nfs4_setattr_proceed keys off req->handle to
+     * decide between the stateid-handle and path-open application paths,
+     * and the owner fields are set only by the branches below. */
+    req->handle             = NULL;
+    req->io_owner_valid     = false;
+    req->io_owner_client_id = 0;
+
+    if (req->fhlen == 0) {
+        res->status = NFS4ERR_NOFILEHANDLE;
+        chimera_nfs4_compound_complete(req, res->status);
+        return;
+    }
+
+    /* Reject requests for unsupported / non-writable attributes before
+     * touching the VFS. Same validation as CREATE: returns ATTRNOTSUPP for
+     * unknown attrs and INVAL for read-only attrs. */
+    res->status = chimera_nfs4_validate_createattrs(
+        args->obj_attributes.num_attrmask,
+        args->obj_attributes.attrmask);
+    if (res->status != NFS4_OK) {
+        chimera_nfs4_compound_complete(req, res->status);
+        return;
+    }
+
+    /* NFS4.1 current-stateid substitution (RFC 8881 §16.2.3.1.2). */
+    chimera_nfs4_resolve_current_stateid(req, &args->stateid);
+
+    /* RFC 7530 §9.6.2: a size-changing SETATTR is a write (§9.1.4.3), so it
+     * is refused with NFS4ERR_GRACE while the server-reboot grace window is
+     * open -- the byte-range lock it would truncate through may not have been
+     * reclaimed yet.  Attribute-only SETATTRs conflict with no reclaim and
+     * are left alone. */
+    if (args->obj_attributes.num_attrmask >= 1 &&
+        (args->obj_attributes.attrmask[0] & (1 << FATTR4_SIZE))) {
+        nfsstat4 g_status = nfs_recovery_io_check(
+            &thread->shared->nfs4_recovery);
+
+        if (g_status != NFS4_OK) {
+            res->status = g_status;
+            chimera_nfs4_compound_complete(req, res->status);
+            return;
+        }
+    }
+
+    /* RFC 7530 section 16.32.4: when SETATTR carries FATTR4_SIZE the
+     * stateid provides the locking context of a WRITE -- an open with write
+     * access, or a lock stateid anchored to one.  Special stateids
+     * (all-zero / all-ones) are exempt -- treated as anonymous, like the
+     * pre-Phase-2 behavior. */
+    /* RFC 7530 §9.1.4.3 / RFC 8881 §9.7: a size-changing SETATTR is a
+     * write; through a special stateid it must honor deny-WRITE share
+     * reservations held by any owner of any client (NFS4ERR_LOCKED). */
+    if (args->obj_attributes.num_attrmask >= 1 &&
+        (args->obj_attributes.attrmask[0] & (1 << FATTR4_SIZE)) &&
+        nfs4_stateid_is_special(&args->stateid)) {
+        nfs4_clients_check_io_share_test(req, req->fh, req->fhlen, OPEN4_SHARE_ACCESS_WRITE,
+                                         chimera_nfs4_setattr_share_resume,
+                                         NULL);
+        return;
+    }
+
+    chimera_nfs4_setattr_after_share(req);
 } /* chimera_nfs4_setattr */

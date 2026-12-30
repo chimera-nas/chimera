@@ -95,6 +95,7 @@ chimera_vfs_claim_range_overlap_i(
 #define CHIMERA_VFS_CLAIM_KLASS_AGGREGATE 1
 #define CHIMERA_VFS_CLAIM_KLASS_RANGE     2
 #define CHIMERA_VFS_CLAIM_KLASS_RECORD    3
+#define CHIMERA_VFS_CLAIM_KLASS_SHARE     4
 
 /* What a backend decided about an acquire, in chimera_claim_range_conflict
  * .outcome.  DEFAULT (0) is a backend that does not say: a non-OK status is a

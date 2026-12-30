@@ -81,6 +81,7 @@ chimera_vfs_state_destroy(struct chimera_vfs_state *state)
                 evpl_mutex_destroy(&file->lock);
                 free(file->delete_record);
                 chimera_vfs_claim_backend_free_rec_recalls(file);
+                chimera_vfs_claim_backend_free_share_queue(file);
                 free(file);
                 file = next;
             }
@@ -2037,8 +2038,9 @@ chimera_vfs_claim_release_common(
     struct chimera_vfs_delete_record **r_delete)
 {
     uint64_t token;
-    bool     last   = false;
-    bool     queued = false;
+    bool     last         = false;
+    bool     queued       = false;
+    bool     share_queued = false;
 
     chimera_vfs_abort_if(grant && grant->file != file,
                          "open claim and cache grant belong to different files");
@@ -2075,7 +2077,24 @@ chimera_vfs_claim_release_common(
         queued = chimera_vfs_claim_backend_release_claim_wait(state, file, claim,
                                                               token, wait);
     }
+    if (claim->backend_share) {
+        struct chimera_claim_owner share_owner = claim->owner;
+        uint64_t                   share_token = claim->backend_share_token;
+
+        if (claim->record_session_id) {
+            share_owner.session_id = claim->record_session_id;
+        }
+        claim->backend_share       = 0;
+        claim->backend_share_token = 0;
+        chimera_vfs_claim_backend_share_release_locked(state, file, &share_owner,
+                                                       share_token);
+        share_queued = true;
+    }
     evpl_mutex_unlock(&file->lock);
+
+    if (share_queued && state) {
+        chimera_vfs_claim_backend_share_post(state, file);
+    }
 
     if (last) {
         free(grant);
@@ -2164,8 +2183,11 @@ chimera_vfs_claim_release_keep(
         chimera_vfs_claim_unlink_locked(file, claim);
     }
     /* Keeping means the backend holds the claim for the client to reclaim:
-     * intended for a cache record too, so the token is not released. */
-    claim->backend_token = 0;
+     * intended for a cache record and a share record too, so neither the
+     * token nor the share record is released. */
+    claim->backend_token       = 0;
+    claim->backend_share       = 0;
+    claim->backend_share_token = 0;
     evpl_mutex_unlock(&file->lock);
 
     chimera_vfs_claim_backend_reeval(state, file);
@@ -2179,12 +2201,24 @@ chimera_vfs_claim_shrink(
     uint8_t                        new_used,
     uint8_t                        new_denied)
 {
+    bool share_projected;
+
     evpl_mutex_lock(&file->lock);
     claim->used        = new_used;
     claim->advertised  = new_used;
     claim->denied      = new_denied;
     claim->token_extra = 0; /* the new bits are the whole truth again */
+    share_projected    = claim->backend_share != 0;
     evpl_mutex_unlock(&file->lock);
+
+    if (share_projected && file->state) {
+        /* The shrunk masks go to the backend on the ordered share FIFO; a
+         * shrink cannot be refused, and a failure only over-denies until the
+         * next update or the release. */
+        chimera_vfs_claim_share_update(file->state->service_thread,
+                                       file->state, file, claim,
+                                       new_used, new_denied, NULL, NULL);
+    }
 
     if (file->state) {
         chimera_vfs_claim_pump_pending(file->state, file);

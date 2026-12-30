@@ -230,6 +230,11 @@ test_replay_helpers(void)
     cls = nfs4_owner_seqid_classify(owner_seqid, &replay, 0xDEADBEEF);
     CHECK(cls == NFS4_SEQID_NEW);
 
+    /* RFC 7530 §9.1.7: NFS4ERR_DELAY is not in the no-advance list, so the
+     * client advances to the next seqid after a DELAY reply. */
+    CHECK(nfs4_seqid_should_advance(NFS4ERR_DELAY));
+    CHECK(!nfs4_seqid_should_advance(NFS4ERR_BAD_SEQID));
+
     /* Pretend we executed and recorded the reply. */
     struct stateid4 sid;
     nfs4_stateid_encode(&sid, 1, NFS4_STATEID_TYPE_OPEN,
@@ -250,6 +255,17 @@ test_replay_helpers(void)
     CHECK(cls == NFS4_SEQID_BAD);
 
     cls = nfs4_owner_seqid_classify(owner_seqid, &replay, 0);
+    CHECK(cls == NFS4_SEQID_BAD);
+
+    /* A recorded DELAY does not consume the seqid: a repeat re-executes, and
+     * the next seqid is still NEW. */
+    nfs4_replay_record(&replay, 2, OP_OPEN, NFS4ERR_DELAY, NULL);
+    owner_seqid = 2;
+    cls         = nfs4_owner_seqid_classify(owner_seqid, &replay, 2);
+    CHECK(cls == NFS4_SEQID_NEW);
+    cls = nfs4_owner_seqid_classify(owner_seqid, &replay, 3);
+    CHECK(cls == NFS4_SEQID_NEW);
+    cls = nfs4_owner_seqid_classify(owner_seqid, &replay, 1);
     CHECK(cls == NFS4_SEQID_BAD);
 
     printf("ok: replay_helpers\n");
