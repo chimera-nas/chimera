@@ -2368,7 +2368,6 @@ nfs4_regrant_new(
     struct chimera_vfs_thread *vfs_thread,
     struct chimera_vfs_state  *vfs_state,
     struct nfs_lock_state     *lock_state,
-    struct nfs4_range_lease   *rl,
     int                        n_piece_max)
 {
     struct nfs4_regrant *g = calloc(1, sizeof(*g));
@@ -2385,7 +2384,6 @@ nfs4_regrant_new(
     g->vfs_thread = vfs_thread;
     g->vfs_state  = vfs_state;
     g->lock_state = lock_state;
-    g->rl         = rl;
     return g;
 } /* nfs4_regrant_new */
 
@@ -2464,64 +2462,107 @@ nfs4_regrant_start(struct nfs4_regrant *g)
     nfs4_regrant_settle(g);
 } /* nfs4_regrant_start */
 
+/* Keep an old record of `file_state`'s file for the unbacked leases.  Losing
+ * it would hand their bytes to other nodes, so out of memory stops the
+ * server. */
+static void
+nfs4_lock_state_keep_token(
+    struct chimera_vfs_state      *vfs_state,
+    struct nfs_lock_state         *lock_state,
+    struct chimera_vfs_file_state *file_state,
+    uint64_t                       token)
+{
+    uint64_t *grown = realloc(lock_state->kept,
+                              ((size_t) lock_state->n_kept + 1) * sizeof(*grown));
+
+    chimera_nfs_abort_if(!grown, "out of memory keeping an NFSv4 range token");
+    grown[lock_state->n_kept++] = token;
+    lock_state->kept            = grown;
+
+    if (!lock_state->kept_file) {
+        lock_state->kept_file = chimera_vfs_state_get(vfs_state, file_state->fh,
+                                                      file_state->fh_len,
+                                                      file_state->fh_hash, true);
+        chimera_nfs_abort_if(!lock_state->kept_file,
+                             "out of memory keeping an NFSv4 range token");
+    }
+} /* nfs4_lock_state_keep_token */
+
+/* Forget the kept records, releasing them at the backend if `release`. */
+static void
+nfs4_lock_state_drop_kept(
+    struct chimera_vfs_state        *vfs_state,
+    struct nfs_lock_state           *lock_state,
+    bool                             release,
+    struct chimera_vfs_release_wait *wait)
+{
+    uint32_t i;
+
+    for (i = 0; release && i < lock_state->n_kept; i++) {
+        (void) chimera_vfs_claim_backend_release_token_wait(vfs_state,
+                                                            lock_state->kept_file,
+                                                            lock_state->kept[i],
+                                                            wait);
+    }
+    if (lock_state->kept_file) {
+        chimera_vfs_state_put(vfs_state, lock_state->kept_file);
+        lock_state->kept_file = NULL;
+    }
+    free(lock_state->kept);
+    lock_state->kept   = NULL;
+    lock_state->n_kept = 0;
+} /* nfs4_lock_state_drop_kept */
+
+/* The kept records go once no lease relies on them. */
+static void
+nfs4_lock_state_release_kept(
+    struct chimera_vfs_state        *vfs_state,
+    struct nfs_lock_state           *lock_state,
+    struct chimera_vfs_release_wait *wait)
+{
+    const struct nfs4_range_lease *e;
+
+    if (!lock_state->n_kept) {
+        return;
+    }
+    for (e = lock_state->range_leases; e; e = e->next) {
+        if (e->unbacked) {
+            return;
+        }
+    }
+    nfs4_lock_state_drop_kept(vfs_state, lock_state, true, wait);
+} /* nfs4_lock_state_release_kept */
+
 void
 nfs4_regrant_finish(
     struct nfs4_regrant             *g,
     struct chimera_vfs_release_wait *wait)
 {
     struct nfs_lock_state         *lock_state = g->lock_state;
-    struct nfs4_range_lease       *anchor     = g->rl;
     struct chimera_vfs_state      *vfs_state  = g->vfs_state;
-    struct chimera_vfs_file_state *fs         = anchor ? anchor->file_state : NULL;
+    struct chimera_vfs_file_state *fs         = g->piece[0]->file_state;
     bool                           failed     = false;
     int                            i;
 
-    for (i = 0; i < g->n_piece; i++) {
-        struct nfs4_range_lease  *p = g->piece[i];
-        struct nfs4_range_lease **pp;
-
-        p->regrant = NULL;
-        fs         = p->file_state;
-        if (!p->regrant_failed) {
-            if (!anchor) {
-                anchor = p;
-            }
-            continue;
-        }
-
-        /* A refused remainder is no longer held here; its bytes stay covered
-         * by the old records, which are kept below.  Its claim was unlinked
-         * when the confirmation was refused. */
-        failed = true;
-        for (pp = &lock_state->range_leases; *pp; pp = &(*pp)->next) {
-            if (*pp == p) {
-                *pp = p->next;
-                break;
-            }
-        }
-    }
-
-    for (i = 0; i < g->n_retire; i++) {
-        if (failed && anchor) {
-            nfs4_range_lease_adopt(vfs_state, anchor, g->retire[i]);
-        } else if (wait) {
-            (void) chimera_vfs_claim_backend_release_token_wait(
-                vfs_state, fs, g->retire[i], wait);
-        } else {
-            chimera_vfs_claim_backend_release_token(vfs_state, fs,
-                                                    g->retire[i]);
-        }
-    }
-
-    /* The file references go last: the releases above name the file. */
+    /* A refused remainder stays held: its claim is still linked. */
     for (i = 0; i < g->n_piece; i++) {
         struct nfs4_range_lease *p = g->piece[i];
 
-        if (p->regrant_failed) {
-            chimera_vfs_state_put(vfs_state, p->file_state);
-            free(p);
+        p->regrant  = NULL;
+        p->unbacked = p->regrant_failed;
+        failed     |= p->regrant_failed;
+    }
+
+    for (i = 0; i < g->n_retire; i++) {
+        if (failed) {
+            nfs4_lock_state_keep_token(vfs_state, lock_state, fs, g->retire[i]);
+        } else {
+            (void) chimera_vfs_claim_backend_release_token_wait(
+                vfs_state, fs, g->retire[i], wait);
         }
     }
+
+    nfs4_lock_state_release_kept(vfs_state, lock_state, wait);
 
     nfs4_regrant_free(g);
 } /* nfs4_regrant_finish */
@@ -2581,7 +2622,7 @@ nfs4_range_unlock(
     rem     = n_spare ? calloc((size_t) n_spare, sizeof(*rem)) : NULL;
     spare   = n_spare ? calloc((size_t) n_spare, sizeof(*spare)) : NULL;
     if (n_spare) {
-        g = nfs4_regrant_new(vfs_thread, vfs_state, lock_state, NULL, n_spare);
+        g = nfs4_regrant_new(vfs_thread, vfs_state, lock_state, n_spare);
         chimera_nfs_abort_if(!rem || !spare || !g,
                              "out of memory splitting NFSv4 range leases");
     }
@@ -2671,6 +2712,11 @@ nfs4_range_unlock(
         g = NULL;
     }
 
+    /* Before the leases below drop their file references. */
+    if (!g) {
+        nfs4_lock_state_release_kept(vfs_state, lock_state, wait);
+    }
+
     /* The core has unlinked every carved claim, and their records were taken
      * above, so freeing the leases releases nothing at the backend. */
     while (hits) {
@@ -2681,6 +2727,326 @@ nfs4_range_unlock(
     return g;
 } /* nfs4_range_unlock */
 
+static bool
+nfs4_claim_range_within(
+    const struct chimera_vfs_claim *inner,
+    const struct chimera_vfs_claim *outer)
+{
+    uint64_t inner_end = (inner->offset + inner->length < inner->offset)
+        ? UINT64_MAX : inner->offset + inner->length;
+    uint64_t outer_end = (outer->offset + outer->length < outer->offset)
+        ? UINT64_MAX : outer->offset + outer->length;
+
+    return outer->offset <= inner->offset && inner_end <= outer_end;
+} /* nfs4_claim_range_within */
+
+/*
+ * POSIX replace (RFC 7530 section 9.3, and the fcntl semantics that
+ * OPEN4_RESULT_LOCKTYPE_POSIX promises in section 16.16.5): a LOCK by a
+ * lock-owner over bytes it already holds replaces that owner's coverage of
+ * them.  A WRITE re-locked as READ is an atomic downgrade, a READ re-locked
+ * as WRITE an atomic upgrade, and the parts of an old lock outside the new
+ * range keep standing in their old mode.
+ *
+ * The claim core admits the new range next to the owner's old ones -- a
+ * lock-owner never conflicts with itself -- so without this the old mode
+ * lingers under the new one, and a downgraded range keeps denying every
+ * other owner's READ.  Carve the new range out of the owner's other claims
+ * with chimera_vfs_claim_range_replace, the new claim excepted.  The core
+ * does it in one step under file->lock, so no waiter can slip into the bytes
+ * between the old coverage going and its remainders standing.  The remainders
+ * then get their own backend records in place (nfs4_regrant_start), so
+ * no waiter can take their bytes while those records are confirmed either.
+ *
+ * A (lock-owner, file) pair has one lock stateid in every minor version
+ * (chimera_nfs4_lock), so the owner's claims on this file are the entries on
+ * lock_state->range_leases.  Runs before nfs4_range_merge.  If the remainder
+ * leases cannot be allocated the carve is skipped: the old coverage stays,
+ * holding more than was asked for but never less.
+ *
+ * A lease's backend records, its own and those it carries, cover only its
+ * bytes, in its mode, and the carve keeps that so.  For an older lease the new
+ * range overlaps:
+ *   - covered whole, its records are released: the new record holds its bytes;
+ *   - covered in part, same mode, its records move to `rl`, which the
+ *     remainders abut and merge into;
+ *   - covered in part, other mode, each remainder gets a record of its own
+ *     (nfs4_regrant_start) before the old records are released.
+ * A remainder of an unbacked lease stays unbacked until a record of its own is
+ * confirmed, so such a cut is regranted even with no record to retire.
+ */
+struct nfs4_regrant *
+nfs4_range_replace(
+    struct chimera_vfs_thread       *vfs_thread,
+    struct chimera_vfs_state        *vfs_state,
+    struct nfs_lock_state           *lock_state,
+    struct nfs4_range_lease         *rl,
+    struct chimera_vfs_release_wait *wait)
+{
+    struct chimera_vfs_file_state *fs      = rl->file_state;
+    uint64_t                       n_start = rl->claim.offset;
+    uint64_t                       n_end   =
+        (rl->claim.offset + rl->claim.length < rl->claim.offset)
+        ? UINT64_MAX : rl->claim.offset + rl->claim.length;
+    struct nfs4_range_lease      **pp     = &lock_state->range_leases;
+    struct nfs4_range_lease       *hits   = NULL;
+    int                            n_hits = 0;
+    struct nfs4_range_lease       *e;
+    struct nfs4_range_lease      **rem;
+    struct chimera_vfs_claim     **spare;
+    struct nfs4_regrant           *g = NULL;
+    int                            n_spare;
+    int                            spare_used   = 0;
+    bool                           cut_unbacked = false;
+    int                            i;
+
+    /* Detach every interval of this owner that overlaps the new range.  One
+     * that only abuts it stays for the same-mode merge. */
+    while (*pp) {
+        uint64_t e_start, e_end;
+
+        e       = *pp;
+        e_start = e->claim.offset;
+        e_end   = (e->claim.offset + e->claim.length < e->claim.offset)
+            ? UINT64_MAX : e->claim.offset + e->claim.length;
+
+        if (e_end <= n_start || n_end <= e_start) {
+            pp = &e->next;
+            continue;
+        }
+        *pp = e->next;
+        e->next = hits;
+        hits    = e;
+        n_hits++;
+    }
+
+    if (!hits) {
+        return NULL;
+    }
+
+    /* A straddled interval leaves at most a head and a tail.  Each spare is a
+     * whole range lease with its own file_state reference, so a consumed one
+     * only needs linking. */
+    n_spare = 2 * n_hits;
+    rem     = calloc((size_t) n_spare, sizeof(*rem));
+    spare   = calloc((size_t) n_spare, sizeof(*spare));
+
+    for (i = 0; rem && spare && i < n_spare; i++) {
+        rem[i] = calloc(1, sizeof(*rem[i]));
+        if (rem[i]) {
+            rem[i]->file_state = chimera_vfs_state_get(vfs_state, fs->fh,
+                                                       fs->fh_len, fs->fh_hash,
+                                                       true);
+        }
+        if (!rem[i] || !rem[i]->file_state) {
+            free(rem[i]);
+            break;
+        }
+        spare[i] = &rem[i]->claim;
+    }
+
+    if (!rem || !spare || i < n_spare) {
+        while (rem && i-- > 0) {
+            chimera_vfs_state_put(vfs_state, rem[i]->file_state);
+            free(rem[i]);
+        }
+        free(rem);
+        free(spare);
+        while (hits) {
+            e                        = hits;
+            hits                     = e->next;
+            e->next                  = lock_state->range_leases;
+            lock_state->range_leases = e;
+        }
+        return NULL;
+    }
+
+    /* Every record comes off its claim here, so the carve below releases
+     * none itself. */
+    for (e = hits; e; e = e->next) {
+        uint64_t e_start = e->claim.offset;
+        uint64_t e_end   =
+            (e->claim.offset + e->claim.length < e->claim.offset)
+            ? UINT64_MAX : e->claim.offset + e->claim.length;
+        uint64_t token = chimera_vfs_claim_backend_take_token(e->file_state,
+                                                              &e->claim);
+
+        if (n_start <= e_start && e_end <= n_end) {
+            (void) chimera_vfs_claim_backend_release_token_wait(
+                vfs_state, e->file_state, token, wait);
+            nfs4_range_lease_drop_carried_wait(vfs_state, e, wait);
+            continue;
+        }
+
+        if (e->claim.used == rl->claim.used) {
+            nfs4_range_lease_adopt(vfs_state, rl, token);
+            nfs4_range_lease_carry(vfs_state, rl, e, false);
+            continue;
+        }
+
+        cut_unbacked |= e->unbacked;
+
+        /* Carrying a record of the other mode instead would leave `rl`
+         * holding bytes outside it, so out of memory stops the server. */
+        if (!g) {
+            g = nfs4_regrant_new(vfs_thread, vfs_state, lock_state, n_spare);
+            chimera_nfs_abort_if(!g, "out of memory replacing NFSv4 range leases");
+        }
+        if (token) {
+            chimera_nfs_abort_if(!nfs4_regrant_retire(g, token),
+                                 "out of memory retiring an NFSv4 range token");
+        }
+        for (i = 0; i < (int) e->n_carried; i++) {
+            chimera_nfs_abort_if(!nfs4_regrant_retire(g, e->carried[i]),
+                                 "out of memory retiring an NFSv4 range token");
+        }
+        free(e->carried);
+        e->carried   = NULL;
+        e->n_carried = 0;
+    }
+
+    /* No backend record was retired: the old coverage held none to keep, so
+     * the remainders need none either, and a regrant would only churn them.
+     * An unbacked remainder is different: this is its next try. */
+    if (g && g->n_retire == 0 && !cut_unbacked) {
+        nfs4_regrant_free(g);
+        g = NULL;
+    }
+
+    chimera_vfs_claim_range_replace(vfs_state, fs, &rl->claim.owner,
+                                    /* except   */ &rl->claim,
+                                    rl->claim.offset, rl->claim.length,
+                                    /* new_mask */ 0,
+                                    spare, n_spare, &spare_used,
+                                    /* released_cb */ NULL, NULL);
+
+    if (spare_used > n_spare) {
+        spare_used = n_spare;
+    }
+
+    /* A consumed spare is now a linked claim carrying its parent's owner,
+     * mode and courtesy callbacks, with the remainder's geometry. */
+    for (i = 0; i < n_spare; i++) {
+        if (i < spare_used) {
+            /* It lies inside the lease it was cut from. */
+            for (e = hits; e; e = e->next) {
+                if (e->unbacked &&
+                    nfs4_claim_range_within(&rem[i]->claim, &e->claim)) {
+                    rem[i]->unbacked = true;
+                }
+            }
+            rem[i]->next             = lock_state->range_leases;
+            lock_state->range_leases = rem[i];
+            /* The others abut `rl` and merge into it. */
+            if (g && rem[i]->claim.used != rl->claim.used) {
+                g->piece[g->n_piece++] = rem[i];
+            }
+        } else {
+            chimera_vfs_state_put(vfs_state, rem[i]->file_state);
+            free(rem[i]);
+        }
+    }
+    free(rem);
+    free(spare);
+
+    if (g && g->n_piece == 0) {
+        /* Nothing left to confirm: the retired records have nothing to back. */
+        for (i = 0; i < g->n_retire; i++) {
+            (void) chimera_vfs_claim_backend_release_token_wait(
+                vfs_state, fs, g->retire[i], wait);
+        }
+        nfs4_regrant_free(g);
+        g = NULL;
+    }
+
+    /* Before the leases below drop their file references. */
+    if (!g) {
+        nfs4_lock_state_release_kept(vfs_state, lock_state, wait);
+    }
+
+    /* The core has unlinked every carved claim, and their records were taken
+     * above, so freeing the leases releases nothing at the backend. */
+    while (hits) {
+        e    = hits;
+        hits = e->next;
+        nfs4_range_lease_free(vfs_state, e);
+    }
+    return g;
+} /* nfs4_range_replace */
+
+void
+nfs4_range_merge(
+    struct chimera_vfs_thread *vfs_thread,
+    struct chimera_vfs_state  *vfs_state,
+    struct nfs_lock_state     *lock_state,
+    struct nfs4_range_lease   *rl)
+{
+    uint64_t                  n_start = rl->claim.offset;
+    /* The claim core stores to-EOF as UINT64_MAX; computing the exclusive end
+     * overflow-safe maps a to-EOF (or wrapping) length to UINT64_MAX. */
+    uint64_t                  n_end =
+        (rl->claim.offset + rl->claim.length < rl->claim.offset)
+        ? UINT64_MAX : rl->claim.offset + rl->claim.length;
+    uint8_t                   n_mode     = rl->claim.used;
+    uint64_t                  orig_start = n_start;
+    uint64_t                  orig_end   = n_end;
+    struct nfs4_range_lease **pp         = &lock_state->range_leases;
+
+    /* POSIX consolidation (RFC 7530 section 16.10.4): coalesce this
+     * newly-granted range with any same-mode interval of the same
+     * lock-owner that it abuts (nfs4_range_replace carved out whatever it
+     * overlapped), so a single merged interval is what LOCKT reports and
+     * LOCKU operates on.  All entries on this lock_state share one
+     * lock-owner, so only the lock mode must match. */
+    while (*pp) {
+        struct nfs4_range_lease *e       = *pp;
+        uint64_t                 e_start = e->claim.offset;
+        uint64_t                 e_end   =
+            (e->claim.offset + e->claim.length < e->claim.offset)
+            ? UINT64_MAX : e->claim.offset + e->claim.length;
+
+        if (e->claim.used == n_mode &&
+            e_start <= n_end && n_start <= e_end) {
+            if (e_start < n_start) {
+                n_start = e_start;
+            }
+            if (e_end > n_end) {
+                n_end = e_end;
+            }
+            *pp = e->next;
+            /* The coalesced extent is re-taken node-locally below, so the
+             * absorbed grant's backend record is what keeps holding its
+             * bytes: it moves to the surviving lease. */
+            nfs4_range_lease_carry(vfs_state, rl, e, true);
+            rl->unbacked |= e->unbacked;
+            nfs4_range_lease_free(vfs_state, e);
+        } else {
+            pp = &e->next;
+        }
+    }
+
+    if (n_start != orig_start || n_end != orig_end) {
+        /* Grew via merge: re-take the claim at the coalesced extent.
+         * Release+reacquire surgery, result ignored (a later step moves
+         * this to chimera_vfs_claim_range_replace). */
+        /* Likewise this grant's own record: taken off the claim so the
+         * release below does not drop it at the backend. */
+        nfs4_range_lease_carry(vfs_state, rl, rl, true);
+        chimera_vfs_claim_release_ranged(vfs_thread,
+                                         vfs_state, rl->file_state,
+                                         &rl->claim);
+        rl->claim.offset = n_start;
+        rl->claim.length = (n_end == UINT64_MAX) ? UINT64_MAX : (n_end - n_start);
+        chimera_vfs_claim_try_acquire(vfs_state, rl->file_state, &rl->claim,
+                                      NULL);
+    }
+
+    /* Link the granted range claim onto the lock_state so LOCKU / teardown
+     * can find and release it. */
+    rl->next                 = lock_state->range_leases;
+    lock_state->range_leases = rl;
+} /* nfs4_range_merge */
+
 static void
 lock_state_cleanup(
     struct nfs_lock_state     *state,
@@ -2690,6 +3056,7 @@ lock_state_cleanup(
     struct chimera_vfs_state        *vfs_state = vfs_thread ? vfs_thread->vfs->vfs_state : NULL;
     struct chimera_vfs_release_wait *wait      = state->close_wait;
     struct nfs4_range_lease         *rl, *tmp;
+    bool                             claims_kept = false;
 
     /* Drain any byte-range claims still held (ranges not explicitly
      * released by LOCKU before CLOSE / lock-owner teardown). */
@@ -2704,9 +3071,11 @@ lock_state_cleanup(
                  * included (they belong to the same session).  Any other
                  * claim is released inside release_keep, and then its
                  * carried tokens are released too. */
-                if (!chimera_vfs_claim_release_keep(vfs_thread, vfs_state,
-                                                    rl->file_state,
-                                                    &rl->claim)) {
+                if (chimera_vfs_claim_release_keep(vfs_thread, vfs_state,
+                                                   rl->file_state,
+                                                   &rl->claim)) {
+                    claims_kept = true;
+                } else {
                     nfs4_range_lease_drop_carried(vfs_state, rl);
                 }
             } else {
@@ -2720,6 +3089,13 @@ lock_state_cleanup(
         free(rl->carried);
         free(rl);
         rl = tmp;
+    }
+
+    /* Kept records share the fate of the carried ones. */
+    if (vfs_state) {
+        nfs4_lock_state_drop_kept(vfs_state, state, !claims_kept, wait);
+    } else {
+        free(state->kept);
     }
 
     if (state->handle && vfs_thread) {

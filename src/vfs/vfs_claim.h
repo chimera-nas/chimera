@@ -504,9 +504,10 @@ chimera_vfs_claim_acquire(
 
 /* Confirm a range claim the core already holds with the backend, in place: it
  * is neither released nor admitted again, so no waiter can take its bytes
- * meanwhile.  cb fires once, GRANTED (claim->backend_token set) or DENIED (the
- * claim already unlinked).  The ticket is the caller's and must stay valid
- * until cb fires. */
+ * meanwhile.  cb fires once, GRANTED (claim->backend_token set) or DENIED.  A
+ * refusal leaves the claim linked, without a token: the bytes stay held on
+ * this node, and what covers them at the backend is the caller's business.
+ * The ticket is the caller's and must stay valid until cb fires. */
 SYMBOL_EXPORT void
 chimera_vfs_claim_project_held(
     struct chimera_vfs_thread          *thread,

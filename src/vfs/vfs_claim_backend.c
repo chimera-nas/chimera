@@ -2664,7 +2664,8 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
         switch (w->type) {
             case CHIMERA_VFS_BL_WORK_TICKET:
                 chimera_vfs_claim_backend_project_range(state->service_thread,
-                                                        state, w->ticket, true);
+                                                        state, w->ticket, true,
+                                                        false);
                 break;
             case CHIMERA_VFS_BL_WORK_RELEASE: {
                 struct chimera_vfs_bl_release_report *r =
@@ -2764,6 +2765,8 @@ struct chimera_vfs_bl_range_op {
     chimera_vfs_claim_acquire_cb_t cb;
     void                          *cb_private;
     bool                           serial_lane;
+    /* The claim was held before the confirm: a refusal leaves it linked. */
+    bool                           held;
 };
 
 static void
@@ -2781,6 +2784,7 @@ chimera_vfs_bl_range_complete(
     chimera_vfs_claim_acquire_cb_t  cb          = op->cb;
     void                           *cb_private  = op->cb_private;
     bool                            serial_lane = op->serial_lane;
+    bool                            held        = op->held;
 
     free(op);
 
@@ -2839,9 +2843,12 @@ chimera_vfs_bl_range_complete(
         uint64_t                          req_offset = claim->offset;
         uint64_t                          req_length = claim->length;
 
-        /* Rollback the optimistic local insert; the conflict is remote and
-         * reported empty (whole-file, no local holder to describe). */
-        chimera_vfs_claim_release(state, file, claim);
+        /* Rollback the optimistic local insert, unless the claim was held
+         * before the confirm; the conflict is remote and reported empty
+         * (whole-file, no local holder to describe). */
+        if (!held) {
+            chimera_vfs_claim_release(state, file, claim);
+        }
 
         /* Describe the winner as precisely as the backend could: a
          * passthrough arbiter knows the real holder's range and pid, and a
@@ -2892,15 +2899,16 @@ chimera_vfs_bl_range_complete(
 /* Confirm a locally-granted RANGE claim with the backend before its
  * callback fires.  `thread` must be the calling vfs thread.  Fires the
  * ticket's callback on completion (GRANTED with the token recorded, or
- * DENIED after rollback), unless a concurrent cancel claims the ticket
- * first.  `serial_lane` is true only for the service drain's dispatch, so
+ * DENIED, after rollback unless the claim was `held`), unless a concurrent
+ * cancel claims the ticket first.  `serial_lane` is true only for the service drain's dispatch, so
  * the completion knows whether to release the lane gate. */
 void
 chimera_vfs_claim_backend_project_range(
     struct chimera_vfs_thread          *thread,
     struct chimera_vfs_state           *state,
     struct chimera_vfs_pending_acquire *ticket,
-    bool                                serial_lane)
+    bool                                serial_lane,
+    bool                                held)
 {
     struct chimera_vfs_claim       *claim = ticket->claim;
     struct chimera_vfs_file_state  *file  = ticket->file;
@@ -2913,6 +2921,7 @@ chimera_vfs_claim_backend_project_range(
     op->state       = state;
     op->file        = file;
     op->serial_lane = serial_lane;
+    op->held        = held;
     /* Snapshot the ticket now, while it is unambiguously ours: from the
      * moment a cancel claims this op the ticket is the canceller's to free
      * and the completion must not read it. */
@@ -2937,6 +2946,7 @@ struct chimera_vfs_bl_range_cover {
     struct chimera_vfs_thread          *thread;
     struct chimera_vfs_state           *state;
     struct chimera_vfs_pending_acquire *ticket;
+    bool                                held;
 };
 
 static void
@@ -2948,11 +2958,13 @@ chimera_vfs_bl_range_after_cover(
     struct chimera_vfs_thread          *thread = ctx->thread;
     struct chimera_vfs_state           *state  = ctx->state;
     struct chimera_vfs_pending_acquire *ticket = ctx->ticket;
+    bool                                held   = ctx->held;
 
     free(ctx);
 
     if (result == CHIMERA_VFS_OK) {
-        chimera_vfs_claim_backend_project_range(thread, state, ticket, false);
+        chimera_vfs_claim_backend_project_range(thread, state, ticket, false,
+                                                held);
     } else {
         struct chimera_vfs_file_state    *file  = ticket->file;
         struct chimera_vfs_claim         *claim = ticket->claim;
@@ -2961,15 +2973,18 @@ chimera_vfs_bl_range_after_cover(
         struct chimera_vfs_claim_conflict conflict;
 
         /* The same rollback as a refused confirm: the optimistic local grant
-         * goes, and the answer names only the range that was asked for.  A
-         * bound that passed asks for a retry; a refusal is final. */
+         * goes (a claim held before the confirm stays), and the answer names
+         * only the range that was asked for.  A bound that passed asks for a
+         * retry; a refusal is final. */
         memset(&conflict, 0, sizeof(conflict));
         conflict.retry   = (result == CHIMERA_VFS_ERETRY);
         conflict.refused = (result == CHIMERA_VFS_EACCES);
         conflict.offset  = claim->offset;
         conflict.length  = claim->length;
 
-        chimera_vfs_claim_release(state, file, claim);
+        if (!held) {
+            chimera_vfs_claim_release(state, file, claim);
+        }
         cb(CHIMERA_CLAIM_DENIED, NULL, &conflict, priv);
     }
 } /* chimera_vfs_bl_range_after_cover */
@@ -2981,14 +2996,16 @@ void
 chimera_vfs_claim_backend_project_range_covered(
     struct chimera_vfs_thread          *thread,
     struct chimera_vfs_state           *state,
-    struct chimera_vfs_pending_acquire *ticket)
+    struct chimera_vfs_pending_acquire *ticket,
+    bool                                held)
 {
     struct chimera_vfs_bl_range_cover *ctx;
     struct chimera_vfs_claim          *claim = ticket->claim;
 
     if (ticket->wait ||
         chimera_vfs_claim_cache_mode(thread, ticket->file) != CHIMERA_VFS_CACHE_RECORD) {
-        chimera_vfs_claim_backend_project_range(thread, state, ticket, false);
+        chimera_vfs_claim_backend_project_range(thread, state, ticket, false,
+                                                held);
         return;
     }
 
@@ -2996,6 +3013,7 @@ chimera_vfs_claim_backend_project_range_covered(
     ctx->thread = thread;
     ctx->state  = state;
     ctx->ticket = ticket;
+    ctx->held   = held;
 
     /* The claim is linked already, so the token's target carries its bit. */
     chimera_vfs_cover_wait_for_claim(thread, ticket->file,
@@ -3095,9 +3113,9 @@ chimera_vfs_claim_backend_range_projects(
      *
      * NFSv4 projects, and its LOCKU answers only after the backend has
      * dropped the released records (nfs4_proc_locku.c), so no other node sees
-     * those bytes held once the client has its reply.  A partial unlock is
-     * the exception: its remainder is re-taken node-locally and is not
-     * projected yet, a known limit tracked as a follow-up.
+     * those bytes held once the client has its reply.  The remainders of a
+     * partial unlock are confirmed in place
+     * (chimera_vfs_claim_project_held) before the old record goes.
      *
      * NLM keeps arbitrating node-locally, exactly as it did before ranges
      * projected at all: it also cancels, and a cancel of a projected ticket

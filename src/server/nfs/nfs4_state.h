@@ -36,16 +36,21 @@ struct nfs4_range_lease {
     struct chimera_vfs_file_state     *file_state;
     struct nfs4_range_lease           *next;
     /* Backend range records this lease holds besides its claim's own token:
-     * those of the grants it absorbed in a merge or cut by overlapping them.
-     * Merge and cut re-take the reshaped extent node-locally, so these
-     * records are what keeps the backend holding the bytes.  Released when
-     * the lease is released or cut. */
+     * those of the grants it absorbed in a merge, or in a re-lock of part of
+     * them in the same mode.  Merge re-takes the reshaped extent node-locally,
+     * so these records are what keeps the backend holding the bytes.  Each
+     * covers only bytes of this lease, in its mode.  Released when the lease
+     * is released, cut, or re-locked. */
     uint64_t                          *carried;
     uint32_t                           n_carried;
-    /* Set while a downgrade or a partial unlock gives this remainder its own
-     * backend record; see struct nfs4_regrant. */
+    /* Set while a re-lock in the other mode or a partial unlock gives this
+     * remainder its own backend record; see struct nfs4_regrant. */
     struct nfs4_regrant               *regrant;
     bool                               regrant_failed;
+    /* Held here without a record of its own: the backend refused one, so the
+     * bytes rely on the lock state's kept records.  Survives merges and cuts
+     * until a record is confirmed for them or they are no longer held. */
+    bool                               unbacked;
 };
 
 struct nfs_lock_state;
@@ -101,22 +106,20 @@ nfs4_range_lease_drop_carried_wait(
     struct nfs4_range_lease         *rl,
     struct chimera_vfs_release_wait *wait);
 
-/* A change to an owner's coverage that leaves remainder ranges: a downgrade
- * (the exclusive remainders of the grants a shared LOCK partly covers) or a
- * partial LOCKU (every remainder of the intervals the unlock cuts).  The
- * backend records of the old grants still name the whole old extent, and the
- * remainders are held node-locally until they have records of their own.  So
- * each remainder is confirmed with the backend in place, and the old records
- * are released only once every one of them has answered: no byte is ever left
- * without a backend record.  The caller replies after nfs4_regrant_finish. */
+/* A change to an owner's coverage that leaves remainders needing records of
+ * their own: a LOCK over part of grants of the other mode, or a partial LOCKU
+ * (every remainder of the intervals the unlock cuts).  The backend records of
+ * the old grants still name the whole old extent, and the remainders are held
+ * node-locally until they have records of their own.  So each remainder is
+ * confirmed with the backend in place, and the old records are released only
+ * once every one of them holds one.  A refused remainder stays held, unbacked,
+ * and the old records move to the lock state's kept list: no held byte is ever
+ * left without a backend record.  The caller replies after
+ * nfs4_regrant_finish. */
 struct nfs4_regrant {
     struct chimera_vfs_thread *vfs_thread;
     struct chimera_vfs_state  *vfs_state;
     struct nfs_lock_state     *lock_state;
-    /* Lease that adopts the old records when a remainder is refused.  When
-     * NULL, the first remainder that survives does; with none left they are
-     * released. */
-    struct nfs4_range_lease   *rl;
     /* Remainders that need a backend record of their own. */
     struct nfs4_range_lease  **piece;
     int                        n_piece;
@@ -138,7 +141,6 @@ nfs4_regrant_new(
     struct chimera_vfs_thread *vfs_thread,
     struct chimera_vfs_state  *vfs_state,
     struct nfs_lock_state     *lock_state,
-    struct nfs4_range_lease   *rl,
     int                        n_piece_max);
 
 SYMBOL_EXPORT void
@@ -157,9 +159,10 @@ SYMBOL_EXPORT void
 nfs4_regrant_start(
     struct nfs4_regrant *g);
 
-/* Run once g->done has fired, on the thread that replies.  Drops a refused
- * remainder, then releases the old records, counted against `wait` when one
- * is given, or keeps them when a remainder was refused.  Frees `g`. */
+/* Run once g->done has fired, on the thread that replies.  Releases the old
+ * records, or moves them to the lock state's kept list when a remainder was
+ * refused, and releases the kept list once no lease is unbacked.  Releases are
+ * counted against `wait` when one is given.  Frees `g`. */
 SYMBOL_EXPORT void
 nfs4_regrant_finish(
     struct nfs4_regrant             *g,
@@ -182,6 +185,32 @@ nfs4_range_unlock(
     uint64_t                         start,
     uint64_t                         end,
     struct chimera_vfs_release_wait *wait);
+
+/* Give `rl`, a granted and backend-confirmed range not yet on the list, the
+ * bytes it covers: the lock-owner's older intervals it overlaps are carved.
+ * Backend releases of records that are no longer needed are counted against
+ * `wait`.  The caller holds the LOCK pin of the lock state.
+ *
+ * Returns NULL when nothing is left to confirm.  Otherwise the caller sets
+ * g->done, calls nfs4_regrant_start, and calls nfs4_regrant_finish when done
+ * has fired. */
+SYMBOL_EXPORT struct nfs4_regrant *
+nfs4_range_replace(
+    struct chimera_vfs_thread       *vfs_thread,
+    struct chimera_vfs_state        *vfs_state,
+    struct nfs_lock_state           *lock_state,
+    struct nfs4_range_lease         *rl,
+    struct chimera_vfs_release_wait *wait);
+
+/* Coalesce `rl` with the lock-owner's same-mode intervals it abuts, and link
+ * it onto lock_state->range_leases.  Follows nfs4_range_replace and, when
+ * that returned one, nfs4_regrant_finish. */
+SYMBOL_EXPORT void
+nfs4_range_merge(
+    struct chimera_vfs_thread *vfs_thread,
+    struct chimera_vfs_state  *vfs_state,
+    struct nfs_lock_state     *lock_state,
+    struct nfs4_range_lease   *rl);
 
 /*
  * Unified NFSv4 state model.
@@ -598,6 +627,14 @@ struct nfs_lock_state {
      * byte-range.  LOCK appends, LOCKU removes the matching range, and
      * lock_state_cleanup drains the remainder. */
     struct nfs4_range_lease         *range_leases;
+
+    /* Old backend records that unbacked leases still rely on, released once
+     * no lease is unbacked.  Holding them may refuse other nodes more than is
+     * held here, never less.  kept_file is a reference on the file they are
+     * on, set while there are any. */
+    uint64_t                        *kept;
+    uint32_t                         n_kept;
+    struct chimera_vfs_file_state   *kept_file;
 
     /* LOCKs whose range claim is dispatched and not yet completed
      * (nfs_lock_state_lock_begin/_end).  Protected by lock_owner->lock.

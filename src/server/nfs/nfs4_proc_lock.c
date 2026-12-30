@@ -109,217 +109,6 @@ chimera_nfs4_lock_finish(
     chimera_nfs4_compound_complete(req, status);
 } /* chimera_nfs4_lock_finish */
 
-/* A downgrade leaves the remainder exclusive, but the backend record of the
- * old grant still names all of it, so the shared range keeps denying other
- * nodes' READ.  Each exclusive remainder therefore gets a backend record of
- * its own first (nfs4_regrant_start), and the old records are released once
- * every one of them is confirmed.  The LOCK reply waits for that, so no byte
- * is ever left without a backend record. */
-
-/*
- * POSIX replace (RFC 7530 section 9.3, and the fcntl semantics that
- * OPEN4_RESULT_LOCKTYPE_POSIX promises in section 16.16.5): a LOCK by a
- * lock-owner over bytes it already holds replaces that owner's coverage of
- * them.  A WRITE re-locked as READ is an atomic downgrade, a READ re-locked
- * as WRITE an atomic upgrade, and the parts of an old lock outside the new
- * range keep standing in their old mode.
- *
- * The claim core admits the new range next to the owner's old ones -- a
- * lock-owner never conflicts with itself -- so without this the old mode
- * lingers under the new one, and a downgraded range keeps denying every
- * other owner's READ.  Carve the new range out of the owner's other claims
- * with chimera_vfs_claim_range_replace, the new claim excepted.  The core
- * does it in one step under file->lock, so no waiter can slip into the bytes
- * between the old coverage going and its remainders standing.  The remainders
- * then get their own backend records in place (nfs4_regrant_start), so
- * no waiter can take their bytes while those records are confirmed either.
- *
- * A (lock-owner, file) pair has one lock stateid in every minor version
- * (chimera_nfs4_lock), so the owner's claims on this file are the entries on
- * lock_state->range_leases.  Runs before the same-mode merge, which then
- * coalesces any remainder that abuts the new range.  If the remainder leases
- * cannot be allocated the carve is skipped: the old coverage stays, holding
- * more than was asked for but never less.
- */
-/* Returns the regrant when the carve left exclusive remainders that need a
- * backend record, else NULL, and the caller grants the lock at once. */
-static struct nfs4_regrant *
-chimera_nfs4_lock_replace_coverage(
-    struct nfs_request      *req,
-    struct nfs_lock_state   *lock_state,
-    struct nfs4_range_lease *rl)
-{
-    struct chimera_vfs_state      *vfs_state = req->thread->vfs->vfs_state;
-    struct chimera_vfs_file_state *fs        = rl->file_state;
-    uint64_t                       n_start   = rl->claim.offset;
-    uint64_t                       n_end     =
-        (rl->claim.offset + rl->claim.length < rl->claim.offset)
-        ? UINT64_MAX : rl->claim.offset + rl->claim.length;
-    struct nfs4_range_lease      **pp     = &lock_state->range_leases;
-    struct nfs4_range_lease       *hits   = NULL;
-    int                            n_hits = 0;
-    struct nfs4_range_lease       *e;
-    struct nfs4_range_lease      **rem;
-    struct chimera_vfs_claim     **spare;
-    struct nfs4_regrant           *g = NULL;
-    int                            n_spare;
-    int                            spare_used = 0;
-    int                            i;
-
-    /* Detach every interval of this owner that overlaps the new range.  One
-     * that only abuts it stays for the same-mode merge. */
-    while (*pp) {
-        uint64_t e_start, e_end;
-
-        e       = *pp;
-        e_start = e->claim.offset;
-        e_end   = (e->claim.offset + e->claim.length < e->claim.offset)
-            ? UINT64_MAX : e->claim.offset + e->claim.length;
-
-        if (e_end <= n_start || n_end <= e_start) {
-            pp = &e->next;
-            continue;
-        }
-        *pp = e->next;
-        e->next = hits;
-        hits    = e;
-        n_hits++;
-    }
-
-    if (!hits) {
-        return NULL;
-    }
-
-    /* A straddled interval leaves at most a head and a tail.  Each spare is a
-     * whole range lease with its own file_state reference, so a consumed one
-     * only needs linking. */
-    n_spare = 2 * n_hits;
-    rem     = calloc((size_t) n_spare, sizeof(*rem));
-    spare   = calloc((size_t) n_spare, sizeof(*spare));
-
-    for (i = 0; rem && spare && i < n_spare; i++) {
-        rem[i] = calloc(1, sizeof(*rem[i]));
-        if (rem[i]) {
-            rem[i]->file_state = chimera_vfs_state_get(vfs_state, fs->fh,
-                                                       fs->fh_len, fs->fh_hash,
-                                                       true);
-        }
-        if (!rem[i] || !rem[i]->file_state) {
-            free(rem[i]);
-            break;
-        }
-        spare[i] = &rem[i]->claim;
-    }
-
-    if (!rem || !spare || i < n_spare) {
-        while (rem && i-- > 0) {
-            chimera_vfs_state_put(vfs_state, rem[i]->file_state);
-            free(rem[i]);
-        }
-        free(rem);
-        free(spare);
-        while (hits) {
-            e                        = hits;
-            hits                     = e->next;
-            e->next                  = lock_state->range_leases;
-            lock_state->range_leases = e;
-        }
-        return NULL;
-    }
-
-    /* Only a downgrade, a shared range over exclusive grants, needs the
-     * regrant.  Without its arrays the carve falls back to carrying every
-     * record, which holds more than asked but never less. */
-    if (!(rl->claim.used & CHIMERA_CLAIM_LW)) {
-        g = nfs4_regrant_new(req->thread->vfs_thread, vfs_state, lock_state,
-                             rl, n_spare);
-    }
-
-    /* A hit the new range partly covers leaves a remainder, which the core
-     * links node-locally without a record.  A hit the new range covers whole
-     * needs nothing kept: the new grant's own record holds those bytes.
-     * Records a hit carries move over either way, since they may hold bytes
-     * outside it.  The exception is an exclusive hit a downgrade partly
-     * covers: its own record is retired once its remainders hold their own,
-     * so it is not carried. */
-    for (e = hits; e; e = e->next) {
-        uint64_t e_start = e->claim.offset;
-        uint64_t e_end   =
-            (e->claim.offset + e->claim.length < e->claim.offset)
-            ? UINT64_MAX : e->claim.offset + e->claim.length;
-        bool     own = e_start < n_start || n_end < e_end;
-
-        if (g && own && (e->claim.used & CHIMERA_CLAIM_LW)) {
-            uint64_t token = chimera_vfs_claim_backend_take_token(
-                e->file_state, &e->claim);
-
-            if (token && !nfs4_regrant_retire(g, token)) {
-                nfs4_range_lease_adopt(vfs_state, rl, token);
-            }
-            nfs4_range_lease_carry(vfs_state, rl, e, false);
-        } else {
-            nfs4_range_lease_carry(vfs_state, rl, e, own);
-        }
-    }
-
-    /* No backend record was retired: the old coverage held none to keep, so
-     * the remainders need none either, and a regrant would only churn them. */
-    if (g && g->n_retire == 0) {
-        nfs4_regrant_free(g);
-        g = NULL;
-    }
-
-    chimera_vfs_claim_range_replace(vfs_state, fs, &rl->claim.owner,
-                                    /* except   */ &rl->claim,
-                                    rl->claim.offset, rl->claim.length,
-                                    /* new_mask */ 0,
-                                    spare, n_spare, &spare_used,
-                                    /* released_cb */ NULL, NULL);
-
-    if (spare_used > n_spare) {
-        spare_used = n_spare;
-    }
-
-    /* A consumed spare is now a linked claim carrying its parent's owner,
-     * mode and courtesy callbacks, with the remainder's geometry. */
-    for (i = 0; i < n_spare; i++) {
-        if (i < spare_used) {
-            rem[i]->next             = lock_state->range_leases;
-            lock_state->range_leases = rem[i];
-            if (g && (rem[i]->claim.used & CHIMERA_CLAIM_LW)) {
-                g->piece[g->n_piece++] = rem[i];
-            }
-        } else {
-            chimera_vfs_state_put(vfs_state, rem[i]->file_state);
-            free(rem[i]);
-        }
-    }
-    free(rem);
-    free(spare);
-
-    /* The core has unlinked every carved claim; free the leases that held
-     * them.  The release inside is a no-op for an unlinked claim, except for
-     * a backend token beyond the carve's bounded release batch. */
-    while (hits) {
-        e    = hits;
-        hits = e->next;
-        nfs4_range_lease_free(vfs_state, e);
-    }
-
-    if (!g) {
-        return NULL;
-    }
-    if (g->n_piece == 0) {
-        /* Nothing to project, so the retired records are kept, not dropped. */
-        for (i = 0; i < g->n_retire; i++) {
-            nfs4_range_lease_adopt(vfs_state, rl, g->retire[i]);
-        }
-        nfs4_regrant_free(g);
-        return NULL;
-    }
-    return g;
-} /* chimera_nfs4_lock_replace_coverage */
-
 /* Grant a LOCK whose range is admitted and projected: coalesce it with the
  * owner's same-mode neighbours it abuts, then send the reply. */
 static void
@@ -332,69 +121,8 @@ chimera_nfs4_lock_granted(
     struct nfs_state_table   *table      = &req->thread->shared->nfs4_state_table;
     struct nfs_lock_state    *lock_state = req->nfs_state_ref;
     struct chimera_vfs_state *vfs_state  = req->thread->vfs->vfs_state;
-    uint64_t                  n_start    = rl->claim.offset;
-    /* The claim core stores to-EOF as UINT64_MAX; computing the exclusive end
-     * overflow-safe maps a to-EOF (or wrapping) length to UINT64_MAX. */
-    uint64_t                  n_end =
-        (rl->claim.offset + rl->claim.length < rl->claim.offset)
-        ? UINT64_MAX : rl->claim.offset + rl->claim.length;
-    uint8_t                   n_mode     = rl->claim.used;
-    uint64_t                  orig_start = n_start;
-    uint64_t                  orig_end   = n_end;
-    struct nfs4_range_lease **pp         = &lock_state->range_leases;
 
-    /* POSIX consolidation (RFC 7530 section 16.10.4): coalesce this
-     * newly-granted range with any same-mode interval of the same
-     * lock-owner that it abuts (whatever it overlapped was carved out
-     * just above), so a single merged interval is what LOCKT reports and
-     * LOCKU operates on.  All entries on this lock_state share one
-     * lock-owner, so only the lock mode must match. */
-    while (*pp) {
-        struct nfs4_range_lease *e       = *pp;
-        uint64_t                 e_start = e->claim.offset;
-        uint64_t                 e_end   =
-            (e->claim.offset + e->claim.length < e->claim.offset)
-            ? UINT64_MAX : e->claim.offset + e->claim.length;
-
-        if (e->claim.used == n_mode &&
-            e_start <= n_end && n_start <= e_end) {
-            if (e_start < n_start) {
-                n_start = e_start;
-            }
-            if (e_end > n_end) {
-                n_end = e_end;
-            }
-            *pp = e->next;
-            /* The coalesced extent is re-taken node-locally below, so the
-             * absorbed grant's backend record is what keeps holding its
-             * bytes: it moves to the surviving lease. */
-            nfs4_range_lease_carry(vfs_state, rl, e, true);
-            nfs4_range_lease_free(vfs_state, e);
-        } else {
-            pp = &e->next;
-        }
-    }
-
-    if (n_start != orig_start || n_end != orig_end) {
-        /* Grew via merge: re-take the claim at the coalesced extent.
-         * Release+reacquire surgery, result ignored (a later step moves
-         * this to chimera_vfs_claim_range_replace). */
-        /* Likewise this grant's own record: taken off the claim so the
-         * release below does not drop it at the backend. */
-        nfs4_range_lease_carry(vfs_state, rl, rl, true);
-        chimera_vfs_claim_release_ranged(req->thread->vfs_thread,
-                                         vfs_state, rl->file_state,
-                                         &rl->claim);
-        rl->claim.offset = n_start;
-        rl->claim.length = (n_end == UINT64_MAX) ? UINT64_MAX : (n_end - n_start);
-        chimera_vfs_claim_try_acquire(vfs_state, rl->file_state, &rl->claim,
-                                      NULL);
-    }
-
-    /* Link the granted range claim onto the lock_state so LOCKU / teardown
-     * can find and release it. */
-    rl->next                 = lock_state->range_leases;
-    lock_state->range_leases = rl;
+    nfs4_range_merge(req->thread->vfs_thread, vfs_state, lock_state, rl);
 
     /* RFC 7530 §9.1.3: stateid.seqid starts at 1 for a new lock_stateid;
      * only increment when modifying an existing lock state -- including a
@@ -423,29 +151,108 @@ chimera_nfs4_lock_granted(
     chimera_nfs4_lock_finish(req, NFS4_OK);
 } /* chimera_nfs4_lock_granted */
 
-/* Last projection of a downgrade is in, on any thread.  The reply belongs to
- * the request's thread. */
-static void
-chimera_nfs4_regrant_finish_run(void *arg)
-{
-    struct nfs4_regrant     *g   = arg;
-    struct nfs_request      *req = g->done_arg;
-    struct nfs4_range_lease *rl  = g->rl;
+/* A LOCK over bytes the owner already holds (nfs4_range_replace) replies only
+ * once the backend has dropped every record it released: until then another
+ * node may still be refused what the new lock allows.  The release wait is
+ * armed before the surgery and disarmed after the last old record is queued,
+ * as for LOCKU. */
+struct chimera_nfs4_lock_replace {
+    struct chimera_vfs_release_wait wait;
+    struct nfs_request             *req;
+    struct nfs4_range_lease        *rl;
+};
 
-    /* Drops the old records, or keeps them when a remainder was refused. */
-    nfs4_regrant_finish(g, NULL);
+static void
+chimera_nfs4_lock_replace_run(void *arg)
+{
+    struct chimera_nfs4_lock_replace *rep = arg;
+    struct nfs_request               *req = rep->req;
+    struct nfs4_range_lease          *rl  = rep->rl;
+
+    free(rep);
     chimera_nfs4_lock_granted(req, rl);
-} /* chimera_nfs4_regrant_finish_run */
+} /* chimera_nfs4_lock_replace_run */
+
+static void
+chimera_nfs4_lock_wait_done(void *private_data)
+{
+    struct chimera_nfs4_lock_replace *rep = private_data;
+
+    nfs4_thread_run(rep->req->thread, chimera_nfs4_lock_replace_run, rep);
+} /* chimera_nfs4_lock_wait_done */
+
+/* Every remainder has answered.  Release the old records, or keep them when
+ * one was refused (nfs4_regrant_finish), and let the wait run down. */
+static void
+chimera_nfs4_regrant_run(void *arg)
+{
+    struct nfs4_regrant              *g   = arg;
+    struct chimera_nfs4_lock_replace *rep = g->done_arg;
+
+    nfs4_regrant_finish(g, &rep->wait);
+    chimera_vfs_release_wait_disarm(&rep->wait);
+} /* chimera_nfs4_regrant_run */
 
 static void
 chimera_nfs4_regrant_done(
     struct nfs4_regrant *g,
     void                *arg)
 {
-    struct nfs_request *req = arg;
+    struct chimera_nfs4_lock_replace *rep = arg;
 
-    nfs4_thread_run(req->thread, chimera_nfs4_regrant_finish_run, g);
+    nfs4_thread_run(rep->req->thread, chimera_nfs4_regrant_run, g);
 } /* chimera_nfs4_regrant_done */
+
+/* Whether the owner already holds any byte of `rl`. */
+static bool
+chimera_nfs4_lock_overlaps(
+    const struct nfs_lock_state   *lock_state,
+    const struct nfs4_range_lease *rl)
+{
+    const struct nfs4_range_lease *e;
+    uint64_t                       end = (rl->claim.offset + rl->claim.length < rl->claim.offset)
+        ? UINT64_MAX : rl->claim.offset + rl->claim.length;
+
+    for (e = lock_state->range_leases; e; e = e->next) {
+        uint64_t e_end = (e->claim.offset + e->claim.length < e->claim.offset)
+            ? UINT64_MAX : e->claim.offset + e->claim.length;
+
+        if (e->claim.offset < end && rl->claim.offset < e_end) {
+            return true;
+        }
+    }
+    return false;
+} /* chimera_nfs4_lock_overlaps */
+
+/* Grant an admitted LOCK that overlaps the owner's older ranges. */
+static void
+chimera_nfs4_lock_replace(
+    struct nfs_request      *req,
+    struct nfs_lock_state   *lock_state,
+    struct nfs4_range_lease *rl)
+{
+    struct chimera_nfs4_lock_replace *rep = calloc(1, sizeof(*rep));
+    struct nfs4_regrant              *g;
+
+    chimera_nfs_abort_if(!rep, "out of memory deferring an NFSv4 LOCK reply");
+    rep->req = req;
+    rep->rl  = rl;
+    chimera_vfs_release_wait_arm(&rep->wait, chimera_nfs4_lock_wait_done, rep);
+
+    g = nfs4_range_replace(req->thread->vfs_thread, req->thread->vfs->vfs_state,
+                           lock_state, rl, &rep->wait);
+    if (g) {
+        /* The reply also waits for the remainders' own records.  Nothing here
+         * touches req after the start. */
+        g->done     = chimera_nfs4_regrant_done;
+        g->done_arg = rep;
+        nfs4_regrant_start(g);
+        return;
+    }
+
+    /* The reply follows from the wait; nothing here touches req after this. */
+    chimera_vfs_release_wait_disarm(&rep->wait);
+} /* chimera_nfs4_lock_replace */
 
 /* The claim answer may come from any thread, but the reply is sent on the
 * request's own evpl.  The answer is copied and run on the home thread. */
@@ -472,14 +279,8 @@ chimera_nfs4_lock_complete_run(
     req->nfs_inflight_range = NULL;
 
     if (result == CHIMERA_CLAIM_GRANTED) {
-        struct nfs4_regrant *g = chimera_nfs4_lock_replace_coverage(
-            req, lock_state, rl);
-
-        if (g) {
-            /* The reply waits for the remainders' own records. */
-            g->done     = chimera_nfs4_regrant_done;
-            g->done_arg = req;
-            nfs4_regrant_start(g);
+        if (chimera_nfs4_lock_overlaps(lock_state, rl)) {
+            chimera_nfs4_lock_replace(req, lock_state, rl);
         } else {
             chimera_nfs4_lock_granted(req, rl);
         }

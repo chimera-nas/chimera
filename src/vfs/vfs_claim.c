@@ -1946,7 +1946,7 @@ chimera_vfs_claim_acquire(
     if (result == CHIMERA_CLAIM_GRANTED &&
         claim->klass == CHIMERA_CLAIM_CLASS_RANGE &&
         chimera_vfs_claim_backend_range_projects(state, file, thread, claim)) {
-        chimera_vfs_claim_backend_project_range_covered(thread, state, ticket);
+        chimera_vfs_claim_backend_project_range_covered(thread, state, ticket, false);
         return;
     }
 
@@ -1959,9 +1959,9 @@ chimera_vfs_claim_acquire(
 /* Confirm a range claim the core already holds with the backend, in place.
  * Unlike a ticketed acquire the claim is neither released nor admitted again,
  * so nothing can slip into its bytes while the backend answers.  cb fires
- * once: GRANTED with claim->backend_token set, or DENIED after the claim is
- * unlinked, as for a refused acquire.  A claim that does not project is
- * GRANTED inline. */
+ * once: GRANTED with claim->backend_token set, or DENIED with the claim still
+ * linked and without a token, unlike a refused acquire.  A claim that does not
+ * project is GRANTED inline. */
 SYMBOL_EXPORT void
 chimera_vfs_claim_project_held(
     struct chimera_vfs_thread          *thread,
@@ -1984,7 +1984,7 @@ chimera_vfs_claim_project_held(
 
     if (claim->klass == CHIMERA_CLAIM_CLASS_RANGE &&
         chimera_vfs_claim_backend_range_projects(state, file, thread, claim)) {
-        chimera_vfs_claim_backend_project_range_covered(thread, state, ticket);
+        chimera_vfs_claim_backend_project_range_covered(thread, state, ticket, true);
         return;
     }
 
@@ -2427,10 +2427,9 @@ chimera_vfs_claim_range_replace_common(
              * record the backend knows: the parent's token is released
              * below, so a remainder that inherited it would name a freed
              * record and re-release it later -- onto whatever record has
-             * since reused the id.  Clear it.  CLAIMTODO: the remainder is
-             * consequently held locally but unprojected until it is
-             * re-locked; projecting it needs a vfs thread here, which the
-             * carve path does not have. */
+             * since reused the id.  Clear it.  The remainder is held locally
+             * only; a caller that wants it at the backend confirms it with
+             * chimera_vfs_claim_project_held. */
             if (has_left && n_spare < n_spare_max && spare && spare[n_spare]) {
                 struct chimera_vfs_claim *left = spare[n_spare++];
 

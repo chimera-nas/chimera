@@ -327,7 +327,8 @@ chimera_vfs_claim_backend_project_range(
     struct chimera_vfs_thread          *thread,
     struct chimera_vfs_state           *state,
     struct chimera_vfs_pending_acquire *ticket,
-    bool                                serial_lane);
+    bool                                serial_lane,
+    bool                                held);
 
 /* The same for the caller-thread paths: when the backend keeps a token for the
  * file, wait for the token to cover the claim's bit first.  A wait that ends in
@@ -337,7 +338,8 @@ void
 chimera_vfs_claim_backend_project_range_covered(
     struct chimera_vfs_thread          *thread,
     struct chimera_vfs_state           *state,
-    struct chimera_vfs_pending_acquire *ticket);
+    struct chimera_vfs_pending_acquire *ticket,
+    bool                                held);
 
 bool
 chimera_vfs_claim_backend_range_projects(
