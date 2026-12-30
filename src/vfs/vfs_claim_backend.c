@@ -831,11 +831,14 @@ chimera_vfs_claim_record_reclaim(
 /* Share records (CHIMERA_VFS_CAP_CLAIM_SHARE)                        */
 /* ------------------------------------------------------------------ */
 
-/* One share operation queued per file on the ordered FIFO.  A share record
- * is addressed by owner and removed by owner, not by a token, so the queue
- * carries a snapshot of the owner and masks; one operation per file is in
- * flight at a time, so an update never overtakes the acquire or release
- * before it and a release never overtakes an update. */
+/* One share operation on a file, queued on the ordered FIFO and then on the
+ * active list while the backend has it.  A share record is addressed by owner
+ * and removed by owner, not by a token, so the queue carries a snapshot of the
+ * owner and masks.  At most one operation per file and claim session is in
+ * flight, so an update never overtakes the acquire or release before it and a
+ * release never overtakes an update.  Operations of different sessions run
+ * side by side, but one that asks for something never overtakes an earlier
+ * release or shrink (chimera_vfs_bl_share_waits_for). */
 struct chimera_vfs_bl_share {
     struct chimera_vfs_bl_share   *next;
     struct chimera_vfs_state      *state;
@@ -850,6 +853,7 @@ struct chimera_vfs_bl_share {
     uint8_t                        reclaim;    /* a reclaim acquire */
     uint8_t                        test;       /* a share test: no claim */
     uint8_t                        update;     /* apply masks when granted */
+    uint8_t                        shrink;     /* an update that only gives up */
     uint8_t                        release;    /* release the owner's record */
     uint8_t                        outcome;
     struct chimera_vfs_thread     *thread;     /* thread to deliver cb on */
@@ -857,6 +861,8 @@ struct chimera_vfs_bl_share {
     chimera_vfs_claim_record_cb_t  cb;
     void                          *private_data;
     struct chimera_vfs_thread_call call;
+    /* Links the requests one pump pass is about to dispatch. */
+    struct chimera_vfs_bl_share   *dispatch_next;
     /* An acquire or reclaim: the release of the record it may be granted,
      * allocated up front so that releasing never needs an allocation. */
     struct chimera_vfs_bl_share   *rel;
@@ -1021,6 +1027,38 @@ chimera_vfs_bl_share_link_locked(
     file->bl_share_tail = r;
 } /* chimera_vfs_bl_share_link_locked */
 
+/* Take a request the backend has answered off the active list.  Caller holds
+ * file->lock. */
+static void
+chimera_vfs_bl_share_unlink_active_locked(
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_bl_share   *r)
+{
+    struct chimera_vfs_bl_share **pp;
+
+    for (pp = &file->bl_share_active; *pp != r; pp = &(*pp)->next) {
+    }
+    *pp = r->next;
+} /* chimera_vfs_bl_share_unlink_active_locked */
+
+/* May `r` not start before `ahead`, which is in flight or queued before it, is
+ * over?  Within one claim session nothing overtakes.  Across sessions only an
+ * operation that asks for something waits, and only for one that gives
+ * something up: local admission let it in because those bits are gone here,
+ * so overtaking would get it refused.  A test takes nothing and names no
+ * session. */
+static bool
+chimera_vfs_bl_share_waits_for(
+    const struct chimera_vfs_bl_share *r,
+    const struct chimera_vfs_bl_share *ahead)
+{
+    if (!r->test && !ahead->test &&
+        r->owner.session_id == ahead->owner.session_id) {
+        return true;
+    }
+    return !r->release && !r->shrink && (ahead->release || ahead->shrink);
+} /* chimera_vfs_bl_share_waits_for */
+
 /* Queue the fire-and-forget release of an owner's share record, using the
  * request `r` reserved when the record was asked for.  The caller holds
  * file->lock and a reference on the file. */
@@ -1078,7 +1116,9 @@ chimera_vfs_bl_share_same_owner(
 /* The backend just granted `owner` a record, which replaces any older one: the
  * failed releases of that owner on this file have nothing left to remove, and
  * a backend without tokens would let one remove the new record.  Moves them,
- * waiting or queued, to *dead.  Caller holds file->lock. */
+ * waiting or queued, to *dead.  None can be in flight: an owner belongs to one
+ * claim session, whose operations on a file run one at a time.  This relies on
+ * that.  Caller holds file->lock. */
 static void
 chimera_vfs_bl_share_obsolete_locked(
     struct chimera_vfs_state         *state,
@@ -1209,9 +1249,10 @@ chimera_vfs_claim_backend_free_share_queue(struct chimera_vfs_file_state *file)
         free(r->rel);
         free(r);
     }
-    file->bl_share_head     = NULL;
-    file->bl_share_tail     = NULL;
-    file->bl_share_inflight = 0;
+    file->bl_share_head = NULL;
+    file->bl_share_tail = NULL;
+    /* Active requests are with the backend and are left to it. */
+    file->bl_share_active = NULL;
 } /* chimera_vfs_claim_backend_free_share_queue */
 
 /* Teardown: the releases still waiting for a retry.  Their file references go
@@ -1297,8 +1338,10 @@ chimera_vfs_bl_share_acquire_complete(
             }
         }
     }
-    if (file->bl_share_inflight > 0) {
-        file->bl_share_inflight--;
+    /* A request that is going to ask again stays active until it is back in
+     * the queue, so nothing of its session slips past it. */
+    if (!fallback) {
+        chimera_vfs_bl_share_unlink_active_locked(file, r);
     }
     if (late) {
         chimera_vfs_claim_backend_share_release_locked(state, file, r->rel, &owner, token);
@@ -1324,7 +1367,13 @@ chimera_vfs_bl_share_acquire_complete(
         r->flags        = 0;
         r->owner.flags &= (uint8_t) ~CHIMERA_CLAIM_OWNER_RECLAIM;
         evpl_mutex_lock(&file->lock);
-        chimera_vfs_bl_share_link_locked(file, r);
+        chimera_vfs_bl_share_unlink_active_locked(file, r);
+        /* At the head: it was queued before everything that is there. */
+        r->next             = file->bl_share_head;
+        file->bl_share_head = r;
+        if (!file->bl_share_tail) {
+            file->bl_share_tail = r;
+        }
         evpl_mutex_unlock(&file->lock);
         chimera_vfs_bl_post(state, file);
         return;
@@ -1371,13 +1420,11 @@ chimera_vfs_bl_share_release_complete(
     } /* switch */
 
     evpl_mutex_lock(&file->lock);
-    if (file->bl_share_inflight > 0) {
-        file->bl_share_inflight--;
-    }
+    chimera_vfs_bl_share_unlink_active_locked(file, r);
     more = (file->bl_share_head != NULL);
     if (transient) {
         /* Wait off the FIFO, so other share operations go on.  In one step
-         * with the in-flight count, so a later grant cannot miss it. */
+        * with leaving the active list, so a later grant cannot miss it. */
         evpl_mutex_lock(&state->service_lock);
         if (!state->share_draining) {
             first = (r->attempts == 0);
@@ -1427,31 +1474,14 @@ chimera_vfs_bl_share_release_complete(
     chimera_vfs_bl_share_release_free(r);
 } /* chimera_vfs_bl_share_release_complete */
 
-/* Dispatch the head of the file's share FIFO when none is in flight.
- * `thread` is the thread the backend request is allocated on and the share
- * callback is delivered to (the service thread when called from the drain). */
+/* Send one request to the backend.  It may complete, and be freed, before
+ * this returns. */
 static void
-chimera_vfs_bl_pump_share(
+chimera_vfs_bl_share_dispatch(
     struct chimera_vfs_thread     *thread,
-    struct chimera_vfs_state      *state,
-    struct chimera_vfs_file_state *file)
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_bl_share   *r)
 {
-    struct chimera_vfs_bl_share *r;
-
-    evpl_mutex_lock(&file->lock);
-    if (file->bl_share_inflight > 0 || !file->bl_share_head) {
-        evpl_mutex_unlock(&file->lock);
-        return;
-    }
-    r                   = file->bl_share_head;
-    file->bl_share_head = r->next;
-    if (!file->bl_share_head) {
-        file->bl_share_tail = NULL;
-    }
-    r->next = NULL;
-    file->bl_share_inflight++;
-    evpl_mutex_unlock(&file->lock);
-
     r->dthread = thread;
 
     if (r->release) {
@@ -1465,6 +1495,59 @@ chimera_vfs_bl_pump_share(
                                       CHIMERA_VFS_CLAIM_KLASS_SHARE, r->access, r->deny, 0,
                                       r->flags, SEEK_SET, 0, 0, &r->owner, r->prev_token, NULL,
                                       NULL, NULL, chimera_vfs_bl_share_acquire_complete, r);
+} /* chimera_vfs_bl_share_dispatch */
+
+/* Dispatch every queued share operation of `file` that may start now.
+ * `thread` is the thread the backend requests are allocated on and the share
+ * callbacks are delivered to (the service thread when called from the drain).
+ * The caller holds a reference on the file. */
+static void
+chimera_vfs_bl_pump_share(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file)
+{
+    struct chimera_vfs_bl_share **pp, **startp, *start = NULL, *tail = NULL;
+    struct chimera_vfs_bl_share  *r, *ahead, *next;
+
+    evpl_mutex_lock(&file->lock);
+    startp = &start;
+    for (pp = &file->bl_share_head; (r = *pp) != NULL;) {
+        for (ahead = file->bl_share_active; ahead; ahead = ahead->next) {
+            if (chimera_vfs_bl_share_waits_for(r, ahead)) {
+                break;
+            }
+        }
+        /* What stays queued before it holds it back just the same. */
+        if (!ahead) {
+            for (ahead = file->bl_share_head; ahead != r; ahead = ahead->next) {
+                if (chimera_vfs_bl_share_waits_for(r, ahead)) {
+                    break;
+                }
+            }
+            if (ahead == r) {
+                ahead = NULL;
+            }
+        }
+        if (ahead) {
+            tail = r;
+            pp   = &r->next;
+            continue;
+        }
+        *pp                   = r->next;
+        r->next               = file->bl_share_active;
+        file->bl_share_active = r;
+        r->dispatch_next      = NULL;
+        *startp               = r;
+        startp                = &r->dispatch_next;
+    }
+    file->bl_share_tail = tail;
+    evpl_mutex_unlock(&file->lock);
+
+    for (r = start; r; r = next) {
+        next = r->dispatch_next;
+        chimera_vfs_bl_share_dispatch(thread, file, r);
+    }
 } /* chimera_vfs_bl_pump_share */
 
 /* Enqueue one share operation and let the service thread run it. */
@@ -1570,6 +1653,7 @@ chimera_vfs_claim_share_ask(
     r->flags      = flags;
     r->reclaim    = (kind == 1);
     r->update     = (kind == 2);
+    r->shrink     = (kind == 2 && !cb);
     r->test       = (kind == 3);
     if (kind == 1) {
         r->owner.flags |= CHIMERA_CLAIM_OWNER_RECLAIM;

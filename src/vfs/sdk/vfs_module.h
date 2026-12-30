@@ -433,7 +433,10 @@ struct chimera_vfs_handle_state {
  * one claim owner per server, arbitrated with CHIMERA_VFS_OP_CLAIM_ACQUIRE /
  * _RELEASE of klass CHIMERA_VFS_CLAIM_KLASS_SHARE.  It uses the claim
  * session, keep time and reclaim flag of CHIMERA_VFS_CAP_CLAIM_SESSION and
- * needs no token capability.  Bit 36. */
+ * needs no token capability.  Chimera has at most one share operation in flight
+ * per file and claim session; operations of different sessions, and share
+ * tests, may be in flight on one file at once and complete in any order.
+ * Bit 36. */
 #define CHIMERA_VFS_CAP_CLAIM_SHARE           (1ULL << 36)
 
 /* If set, the module can natively answer a sparse READ_PLUS (RFC 7862 15.10):
