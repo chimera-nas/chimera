@@ -126,8 +126,6 @@ struct chimera_vfs_unlinked_ctl {
      * waiting for may be in a shard a sweep that stops early would not reach.
      * The close thread clears it. */
     uint32_t                            full_pass;
-    uint64_t                           *fence_issued;
-    uint64_t                           *fence_completed;
     uint64_t                            events[CHIMERA_VFS_UNLINKED_EV_NUM];
     uint64_t                            alive;
     /* Recallable references held on the file cache right now, read without a
@@ -149,8 +147,7 @@ void chimera_vfs_unlinked_ctl_init(
 void chimera_vfs_unlinked_ctl_destroy(
     struct chimera_vfs_unlinked_ctl *ctl);
 
-/* Point the file cache's inbox at the close thread: its doorbell, and the
- * issued/completed fence umount waits on. */
+/* Point the file cache's inbox at the close thread's doorbell. */
 void chimera_vfs_unlinked_attach_close_thread(
     struct vfs_open_cache           *cache,
     struct chimera_vfs_close_thread *close_thread);
@@ -163,6 +160,20 @@ void chimera_vfs_unlinked_event(
  * the shutdown drain can tell it has not finished. */
 uint64_t chimera_vfs_unlinked_drain(
     struct chimera_vfs_close_thread *close_thread);
+
+/* Close the handles that chimera_vfs_unlinked_drain() left waiting for room in
+ * their module's window, for as long as there is some.  Close thread only. */
+void chimera_vfs_unlinked_run_waiting(
+    struct chimera_vfs_close_thread *close_thread);
+
+/* How many handles of unlinked files of the mount are still to be closed,
+ * wherever they are on their way.  Adds to `moved` a number that changes when a
+ * list on which they wait for room has moved on.  Close thread only. */
+SYMBOL_EXPORT uint64_t
+chimera_vfs_unlinked_mount_work(
+    struct chimera_vfs_close_thread *close_thread,
+    const uint8_t                   *mount_id,
+    uint64_t                        *moved);
 
 /* Free what a destroyed cache still holds. */
 void chimera_vfs_unlinked_cache_destroy(

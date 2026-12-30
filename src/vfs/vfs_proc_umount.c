@@ -124,22 +124,65 @@ chimera_vfs_umount_complete(struct chimera_vfs_request *request)
  * client that is genuinely holding a file open, which is why it gives up
  * after common.umount_timeout_ms rather than waiting forever.
  */
-#define CHIMERA_VFS_UMOUNT_POLL_US 1000
+#define CHIMERA_VFS_UMOUNT_POLL_US              1000
+
+/*
+ * How long umount waits for the close thread to get on with what it still has
+ * for the mount, when common.umount_timeout_ms is shorter.  The time starts again
+ * whenever some of it is done, or a queue in which some of it waits has moved on,
+ * so a backlog that is moving is waited for however long it is, even one that is
+ * behind that of another mount or is still growing.  What has been sent and is
+ * not answered gets no such help: other traffic must not hide a backend that
+ * never answers.
+ *
+ * It is the close thread's answer that is timed, so a close thread that is itself
+ * stuck inside a module holds the umount for as long as it is.
+ */
+#define CHIMERA_VFS_UMOUNT_CLOSE_THREAD_US      5000000
+
+/* How often it asks. */
+#define CHIMERA_VFS_UMOUNT_CLOSE_THREAD_POLL_US 5000
 
 struct chimera_vfs_umount_wait {
-    struct evpl_timer           timer;
-    struct chimera_vfs_request *request;
-    uint64_t                    waited_us;
-    uint64_t                    started_ticks;
+    struct evpl_timer              timer;
+    struct chimera_vfs_request    *request;
+    uint64_t                       waited_us;
+    uint64_t                       started_ticks;
+    /* The question to the close thread, on its way there or back while asked is
+     * set.  Its answer: the closes and the claim requests of the mount that are
+     * not done; moved, which changes when a queue in which some of them wait has
+     * moved on, or a purge has finished a step; and busy, when it was asked in the
+     * middle of a pass and there may be more than it can see. */
+    struct chimera_vfs_thread_call call;
+    int                            asked;
+    int                            clear;
+    int                            forced; /* the mount goes, done or not */
+    int                            busy;
+    uint64_t                       closes;
+    uint64_t                       claims;
+    uint64_t                       moved;
+    /* What the last answer said, and when one last showed progress. */
+    uint64_t                       last_left;
+    uint64_t                       last_moved;
+    uint64_t                       progress_ticks;
+    struct chimera_vfs_bl_watch    watch;
 };
 
 static void chimera_vfs_umount_progress(
     struct chimera_vfs_request *request);
 
 
+static void
+chimera_vfs_umount_unlink(void *private_data)
+{
+    struct chimera_vfs_request *request = private_data;
+
+    chimera_vfs_mount_table_remove_mount(request->thread->vfs->mount_table, request->umount.mount);
+} /* chimera_vfs_umount_unlink */
+
 /*
- * Every handle on this mount is gone and every close they needed has run;
- * unlink it and hand the backend its UMOUNT.
+ * Every handle on this mount is gone, every close they needed has run, and it is
+ * out of the mount table: hand the backend its UMOUNT.
  */
 static void
 chimera_vfs_umount_dispatch(struct chimera_vfs_request *request)
@@ -147,8 +190,6 @@ chimera_vfs_umount_dispatch(struct chimera_vfs_request *request)
     struct chimera_vfs_thread *thread = request->thread;
     struct chimera_vfs        *vfs    = thread->vfs;
     struct chimera_vfs_mount  *mount  = request->umount.mount;
-
-    chimera_vfs_mount_table_remove_mount(vfs->mount_table, mount);
 
     /* Rootfs directories exist only to hold mount points; drop the ones this
      * mount point needed that nothing needs any longer, so a namespace path
@@ -198,6 +239,9 @@ chimera_vfs_umount_wait_stop(struct chimera_vfs_request *request)
     struct chimera_vfs_umount_wait *wait = request->umount.wait;
 
     if (wait) {
+        if (request->thread->vfs->vfs_state) {
+            chimera_vfs_claim_backend_unwatch(request->thread->vfs->vfs_state, &wait->watch);
+        }
         evpl_remove_timer(request->thread->evpl, &wait->timer);
         free(wait);
         request->umount.wait = NULL;
@@ -234,9 +278,15 @@ chimera_vfs_umount_sweep_cache(
     struct chimera_vfs_mount       *mount  = request->umount.mount;
     struct chimera_vfs_open_handle *purged  = NULL, *handle;
     uint64_t                        referenced;
+    uint32_t                        routed = 0;
 
     referenced = chimera_vfs_open_cache_purge_by_mount(cache, mount->root_fh,
-                                                       &purged);
+                                                       &purged, &routed);
+
+    /* The close thread has got handles that it did not have when it answered. */
+    if (routed && request->umount.wait) {
+        ((struct chimera_vfs_umount_wait *) request->umount.wait)->clear = 0;
+    }
 
     while (purged) {
         handle = purged;
@@ -314,6 +364,162 @@ chimera_vfs_umount_dump_referenced(
     }
 } /* chimera_vfs_umount_dump_referenced */
 
+static struct chimera_vfs_umount_wait *
+chimera_vfs_umount_wait_get(struct chimera_vfs_request *request)
+{
+    struct chimera_vfs_umount_wait *wait = request->umount.wait;
+
+    if (!wait) {
+        wait                 = calloc(1, sizeof(*wait));
+        wait->request        = request;
+        wait->started_ticks  = chimera_vfs_now_ticks();
+        request->umount.wait = wait;
+    }
+
+    return wait;
+} /* chimera_vfs_umount_wait_get */
+
+/* Back on the umount's own thread with the close thread's answer. */
+static void
+chimera_vfs_umount_close_thread_answer(void *private_data)
+{
+    struct chimera_vfs_umount_wait *wait    = private_data;
+    struct chimera_vfs_request     *request = wait->request;
+    struct chimera_vfs             *vfs     = request->thread->vfs;
+    uint64_t                        left    = wait->closes + wait->claims;
+    uint64_t                        limit_us;
+
+    wait->asked = 0;
+
+    if (left == 0 && !wait->busy) {
+        wait->clear = 1;
+        /* Should somebody still hold a handle, that wait starts now. */
+        wait->started_ticks  = chimera_vfs_now_ticks();
+        wait->waited_us      = 0;
+        wait->progress_ticks = 0;
+        chimera_vfs_umount_progress(request);
+        return;
+    }
+
+    /* Less than at the last look, not less than ever: more can have come since
+     * the least there was, and getting through that is progress as well. */
+    if (!wait->progress_ticks || left < wait->last_left || wait->moved != wait->last_moved) {
+        wait->progress_ticks = chimera_vfs_now_ticks();
+    }
+    wait->last_left  = left;
+    wait->last_moved = wait->moved;
+
+    limit_us = vfs->umount_timeout_us > CHIMERA_VFS_UMOUNT_CLOSE_THREAD_US ?
+        vfs->umount_timeout_us : CHIMERA_VFS_UMOUNT_CLOSE_THREAD_US;
+
+    if (chimera_vfs_elapsed_ns(wait->progress_ticks) / 1000 < limit_us) {
+        evpl_add_oneshot_timer(request->thread->evpl, &wait->timer,
+                               chimera_vfs_umount_wait_timer,
+                               CHIMERA_VFS_UMOUNT_CLOSE_THREAD_POLL_US);
+        return;
+    }
+
+    if (wait->closes || wait->busy) {
+        /* The backend still has files of this mount open. */
+        chimera_vfs_error("umount %s: giving up with %lu close(s) unfinished and no progress for "
+                          "%lu ms -- the mount stays registered and callers will see EBUSY",
+                          request->umount.mount->path, (unsigned long) wait->closes,
+                          (unsigned long) (limit_us / 1000));
+        chimera_vfs_umount_wait_stop(request);
+        chimera_vfs_umount_abandon(request);
+        return;
+    }
+
+    /* A backend that no longer takes or answers claim requests must not keep the
+     * mount. */
+    chimera_vfs_error("umount %s: going on with %lu claim request(s) unfinished and no progress "
+                      "for %lu ms -- the backend may still hold what they are about",
+                      request->umount.mount->path, (unsigned long) wait->claims,
+                      (unsigned long) (limit_us / 1000));
+    wait->clear  = 1;
+    wait->forced = 1;
+    chimera_vfs_umount_progress(request);
+} /* chimera_vfs_umount_close_thread_answer */
+
+/* On the close thread: count what it still has for the mount, queued or on its
+ * way to the backend.  When there is nothing, have the tokens of the mount's
+ * files that nobody uses given back, which can make some. */
+static void
+chimera_vfs_umount_close_thread_ask(void *private_data)
+{
+    struct chimera_vfs_umount_wait   *wait     = private_data;
+    struct chimera_vfs_thread        *umounter = wait->request->thread;
+    struct chimera_vfs               *vfs      = umounter->vfs;
+    struct chimera_vfs_close_thread  *ct       = &vfs->close_thread;
+    const uint8_t                    *mount_id = wait->request->umount.mount->root_fh;
+    const struct chimera_vfs_request *r;
+
+    if (vfs->vfs_state) {
+        chimera_vfs_claim_backend_watch(vfs->vfs_state, &wait->watch, mount_id);
+        /* On every ask: a release that was in flight at the first one and fails
+         * after it gets its extra attempt too, and one that fails again after
+         * that does not hold the umount. */
+        chimera_vfs_claim_backend_share_hurry(vfs->vfs_state, &wait->watch);
+    }
+
+    wait->moved  = 0;
+    wait->claims = chimera_vfs_claim_backend_mount_work(vfs->vfs_state, mount_id, &wait->moved);
+    wait->closes = chimera_vfs_unlinked_mount_work(ct, mount_id, &wait->moved);
+    wait->busy   = ct->taking || chimera_vfs_claim_backend_busy(vfs->vfs_state);
+
+    for (r = ct->vfs_thread->active_requests; r; r = r->active_next) {
+        if (r->fh_len < CHIMERA_VFS_MOUNT_ID_SIZE ||
+            memcmp(r->fh, mount_id, CHIMERA_VFS_MOUNT_ID_SIZE) != 0) {
+            continue;
+        }
+
+        /* An acquire counts as well: the backend's UMOUNT must not overtake it,
+         * and what it is granted has to be given back while the mount is there. */
+        wait->claims += r->opcode == CHIMERA_VFS_OP_CLAIM_RELEASE ||
+            r->opcode == CHIMERA_VFS_OP_CLAIM_ACQUIRE;
+        wait->closes += r->opcode == CHIMERA_VFS_OP_CLOSE;
+    }
+
+    if (!wait->claims && !wait->closes && !wait->busy) {
+        chimera_vfs_state_give_back_mount(vfs->vfs_state, mount_id);
+        wait->claims = chimera_vfs_claim_backend_mount_work(vfs->vfs_state, mount_id, &wait->moved);
+    }
+
+    wait->call.fn = chimera_vfs_umount_close_thread_answer;
+    chimera_vfs_thread_call_post(umounter, &wait->call);
+} /* chimera_vfs_umount_close_thread_ask */
+
+/*
+ * Whether to hold the umount for work that the close thread still has for the
+ * mount: closes of handles that it took out of the cache, those of unlinked files
+ * included, and claim requests, whether they wait for room in the module's window
+ * or the backend has not answered them.  The mount has to be there when they are
+ * sent, and the backend's UMOUNT must not overtake them: that would let an NFSv4
+ * DESTROY_CLIENTID pass this client's own CLOSEs.  Only the close thread can see
+ * all of it, so it is asked, and the umount goes on when it has answered.
+ */
+static int
+chimera_vfs_umount_close_thread_wait(struct chimera_vfs_request *request)
+{
+    struct chimera_vfs             *vfs  = request->thread->vfs;
+    struct chimera_vfs_umount_wait *wait = request->umount.wait;
+
+    if ((wait && wait->clear) || !vfs->close_thread.vfs_thread) {
+        return 0;
+    }
+
+    wait = chimera_vfs_umount_wait_get(request);
+
+    if (!wait->asked) {
+        wait->asked             = 1;
+        wait->call.fn           = chimera_vfs_umount_close_thread_ask;
+        wait->call.private_data = wait;
+        chimera_vfs_thread_call_post(vfs->close_thread.vfs_thread, &wait->call);
+    }
+
+    return 1;
+} /* chimera_vfs_umount_close_thread_wait */
+
 /*
  * Drive the umount forward: sweep both caches, and finish once nothing on the
  * mount remains.  Re-entered from a close completion or the poll timer, so it
@@ -326,7 +532,6 @@ chimera_vfs_umount_progress(struct chimera_vfs_request *request)
     struct chimera_vfs             *vfs    = thread->vfs;
     struct chimera_vfs_umount_wait *wait;
     uint64_t                        referenced;
-    int                             fence_wait = 0;
 
     /* A reference the holder agreed to give back must not keep the mount: ask
      * for it before waiting on anything.  Each is asked at most once, so this
@@ -355,34 +560,30 @@ chimera_vfs_umount_progress(struct chimera_vfs_request *request)
     }
 
     if (referenced == 0) {
-        /*
-         * The cache is clear of this mount, but that is not the same as the
-         * mount being quiet.  The close thread takes a handle out of the cache
-         * before issuing its backend CLOSE, so between those two points the
-         * handle is in neither place the sweep above looks -- and its CLOSE may
-         * still be on the wire.  Dispatching the backend UMOUNT here is what
-         * lets an NFSv4 DESTROY_CLIENTID overtake this client's own CLOSEs, and
-         * the server is then right to refuse it: state remains on the lease.
-         *
-         * Snapshot the close thread's issued count and wait for its completed
-         * count to reach it.  That drains the closes outstanding at this
-         * instant without waiting for global quiescence, so a busy unrelated
-         * mount cannot starve this umount.
-         */
-        if (!request->umount.close_fence_valid) {
-            request->umount.close_fence =
-                chimera_atomic_load_n(&vfs->close_thread.closes_issued, CHIMERA_MEMORY_ACQUIRE);
-            request->umount.close_fence_valid = 1;
-        }
-
-        if (chimera_atomic_load_n(&vfs->close_thread.closes_completed, CHIMERA_MEMORY_ACQUIRE) >=
-            request->umount.close_fence) {
-            chimera_vfs_umount_wait_stop(request);
-            chimera_vfs_umount_dispatch(request);
+        /* The cache is clear of this mount, but that is not the same as the mount
+         * being quiet: the close thread takes a handle out of the cache before it
+         * closes it, and has claim requests of its own.  No handle can come back,
+         * because nothing is opened on a mount that is going away. */
+        if (chimera_vfs_umount_close_thread_wait(request)) {
             return;
         }
 
-        fence_wait = 1;
+        /* Another thread can have queued something for the mount since the close
+         * thread looked: then it is asked again. */
+        wait = request->umount.wait;
+
+        if (!wait || wait->forced || !vfs->vfs_state) {
+            chimera_vfs_umount_unlink(request);
+        } else if (!chimera_vfs_claim_backend_if_no_news(vfs->vfs_state, &wait->watch,
+                                                         chimera_vfs_umount_unlink, request)) {
+            wait->clear = 0;
+            chimera_vfs_umount_close_thread_wait(request);
+            return;
+        }
+
+        chimera_vfs_umount_wait_stop(request);
+        chimera_vfs_umount_dispatch(request);
+        return;
     }
 
     /* Someone else still holds a handle.  Wait for them to drop it.
@@ -396,51 +597,26 @@ chimera_vfs_umount_progress(struct chimera_vfs_request *request)
     wait = request->umount.wait;
 
     if (!wait) {
-        if (fence_wait) {
-            chimera_vfs_info(
-                "umount %s: cache clear, waiting up to %lu ms for %lu deferred "
-                "close(s) still in flight",
-                request->umount.mount->path,
-                vfs->umount_timeout_us / 1000,
-                (unsigned long) (request->umount.close_fence -
-                                 chimera_atomic_load_n(&vfs->close_thread.closes_completed,
-                                                       CHIMERA_MEMORY_ACQUIRE)));
-        } else {
-            chimera_vfs_info(
-                "umount %s: %lu handle(s) still open after purging the cache; "
-                "waiting up to %lu ms for the holder(s) to close them",
-                request->umount.mount->path, referenced,
-                vfs->umount_timeout_us / 1000);
-        }
-        wait                 = calloc(1, sizeof(*wait));
-        wait->request        = request;
-        wait->started_ticks  = chimera_vfs_now_ticks();
-        request->umount.wait = wait;
+        chimera_vfs_info(
+            "umount %s: %lu handle(s) still open after purging the cache; "
+            "waiting up to %lu ms for the holder(s) to close them",
+            request->umount.mount->path, referenced,
+            vfs->umount_timeout_us / 1000);
+        wait = chimera_vfs_umount_wait_get(request);
     } else if (wait->waited_us >= vfs->umount_timeout_us) {
-        if (fence_wait) {
-            /* A close that never completes is a backend still holding the
-             * request, not a busy mount -- name it as such rather than
-             * reporting handles that are not, in fact, open. */
-            chimera_vfs_error(
-                "umount %s: giving up after %lu ms with %lu deferred close(s) "
-                "unfinished -- the mount stays registered and callers will see "
-                "EBUSY",
-                request->umount.mount->path, wait->waited_us / 1000,
-                (unsigned long) (request->umount.close_fence -
-                                 chimera_atomic_load_n(&vfs->close_thread.closes_completed,
-                                                       CHIMERA_MEMORY_ACQUIRE)));
-        } else {
-            chimera_vfs_error(
-                "umount %s: giving up with %lu handle(s) still open after %lu ms "
-                "-- the mount stays registered and callers will see EBUSY",
-                request->umount.mount->path, referenced,
-                wait->waited_us / 1000);
-            chimera_vfs_umount_dump_referenced(vfs, request->umount.mount);
-        }
+        chimera_vfs_error(
+            "umount %s: giving up with %lu handle(s) still open after %lu ms "
+            "-- the mount stays registered and callers will see EBUSY",
+            request->umount.mount->path, referenced,
+            wait->waited_us / 1000);
+        chimera_vfs_umount_dump_referenced(vfs, request->umount.mount);
         chimera_vfs_umount_wait_stop(request);
         chimera_vfs_umount_abandon(request);
         return;
     }
+
+    /* What the close thread said before is out of date by the time they do. */
+    wait->clear = 0;
 
     /* One-shot rather than periodic: evpl takes a one-shot out of the timer
      * set before running its callback, so the callback below is free to end
@@ -523,10 +699,8 @@ chimera_vfs_umount(
     request->proto_callback       = callback;
     request->proto_private_data   = private_data;
 
-    request->umount.pending_closes    = 0;
-    request->umount.close_fence       = 0;
-    request->umount.close_fence_valid = 0;
-    request->umount.wait              = NULL;
+    request->umount.pending_closes = 0;
+    request->umount.wait           = NULL;
 
     chimera_vfs_umount_progress(request);
 

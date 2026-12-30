@@ -38,19 +38,44 @@
  * var (units: milliseconds; clamped to [10, 60000]). */
 #define CHIMERA_CLOSE_SWEEP_INTERVAL_US_DEFAULT 1000000UL
 
-/* Default number of close requests the close thread keeps outstanding to one
- * module while it closes idle open handles (see max_inflight_closes in
- * vfs_module.h).  Large enough that modules whose closes complete quickly or
- * inline never notice it.  Overridable for the modules that do not set their
+/* Default number of requests the close thread keeps outstanding to one module
+ * (see max_inflight_closes in vfs_module.h).  Large enough that modules whose
+ * requests complete quickly or inline never notice it.  Overridable for the modules that do not set their
  * own value with the CHIMERA_CLOSE_SWEEP_MAX_INFLIGHT environment variable
  * (a number from 1 to 1000000; any other value is logged and ignored). */
-#define CHIMERA_VFS_CLOSE_WINDOW_DEFAULT        1000U
+#define CHIMERA_VFS_CLOSE_WINDOW_DEFAULT        1024U
 
 /* The close window that applies to a module: its max_inflight_closes when set,
  * else the default above (or its environment override). */
 SYMBOL_EXPORT uint32_t
 chimera_vfs_close_window(
     const struct chimera_vfs_module *module);
+
+/* The module's slot in the close thread's windows, set up on first use.  Only
+ * for the close thread's own vfs thread. */
+SYMBOL_EXPORT struct chimera_vfs_close_slot *
+chimera_vfs_close_slot_get(
+    struct chimera_vfs_thread       *thread,
+    const struct chimera_vfs_module *module);
+
+/* Whether the slot has room for one more request of the class. */
+SYMBOL_EXPORT int
+chimera_vfs_close_slot_room(
+    const struct chimera_vfs_close_slot *slot,
+    enum chimera_vfs_window_class        klass);
+
+/* One request of the class is over: it leaves the count, and the doorbell is
+ * rung if something waits for the room that is now free. */
+SYMBOL_EXPORT void
+chimera_vfs_close_slot_done(
+    struct chimera_vfs_close_slot *slot,
+    enum chimera_vfs_window_class  klass);
+
+/* Count a claim request of the close thread that is about to reach its module.
+ * chimera_vfs_request_free() takes it out again. */
+SYMBOL_EXPORT void
+chimera_vfs_close_slot_count(
+    struct chimera_vfs_request *request);
 
 #ifndef container_of
 #define container_of(ptr, type, member) ({            \
@@ -416,6 +441,7 @@ chimera_vfs_request_alloc_common(
     request->notify_gate          = NULL;
     request->notify_gate_wrapped  = 0;
     request->notify_gate_resume   = 0;
+    request->window_class         = 0;
     request->io_recall_all        = 0;
     request->io_recall_flush_only = 0;
     request->io_recall_single     = 0;
@@ -637,6 +663,7 @@ chimera_vfs_request_free(
     struct chimera_vfs_thread  *thread,
     struct chimera_vfs_request *request)
 {
+    struct chimera_vfs_module *module = request->module;
 
 #ifdef __clang_analyzer__
     chimera_vfs_abort_if(request->active_prev != request && request->active_next == NULL,
@@ -650,6 +677,12 @@ chimera_vfs_request_free(
     chimera_vfs_request_free_memory(request);
 
     LL_PREPEND(thread->free_requests, request);
+
+    if (unlikely(request->window_class) && thread->close_slots) {
+        thread->vfs->close_thread.claims_done++;
+        chimera_vfs_close_slot_done(&thread->close_slots[module->fh_magic],
+                                    (enum chimera_vfs_window_class) (request->window_class - 1));
+    }
 } /* chimera_vfs_request_free */
 
 static inline void
@@ -827,6 +860,10 @@ chimera_vfs_dispatch(struct chimera_vfs_request *request)
         request->status = CHIMERA_VFS_EROFS;
         request->complete(request);
         return;
+    }
+
+    if (unlikely(thread->close_slots)) {
+        chimera_vfs_close_slot_count(request);
     }
 
     if ((module->blocking_ops & CHIMERA_VFS_OP_BIT(request->opcode)) &&

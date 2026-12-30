@@ -40,8 +40,10 @@ chimera_vfs_claim_release_backend(
     void                                  *private_data)
 {
     void                       *mount_private;
+    /* Ungated, as the closes are: an umount waits for the releases that are
+     * queued, and refusing them would strand what they give back. */
     struct chimera_vfs_module  *module =
-        chimera_vfs_resolve_mount(thread, fh, fh_len, 1, &mount_private);
+        chimera_vfs_resolve_mount(thread, fh, fh_len, 0, &mount_private);
     struct chimera_vfs_request *request;
 
     request = chimera_vfs_request_alloc_common(thread, NULL, module,

@@ -110,7 +110,7 @@ struct chimera_vfs_file_state {
                                                         * when it ages out    */
     uint64_t                            bl_refused_at; /* stopwatch ticks of
                                                         * the last refusal    */
-    enum chimera_vfs_error bl_refused_status;              /* what waiters get */
+    enum chimera_vfs_error              bl_refused_status; /* what waiters get */
     uint8_t                             bl_retry;      /* the refusal said
                                                         * "try again": the
                                                         * idle sweep asks
@@ -150,6 +150,12 @@ struct chimera_vfs_file_state {
     uint8_t                             bl_idle_now;     /* the last user was a metadata operation: drop an empty cover now */
     uint8_t                             bl_work_queued;
     struct chimera_vfs_file_state      *bl_work_next;
+    /* On a list of files that wait for room in the module's window, by window
+     * class (see struct chimera_vfs_close_slot).  Apart from bl_work_queued, so
+     * that a file that waits can still be posted when something else happens to
+     * it.  Service thread only. */
+    uint8_t                             bl_deferred[CHIMERA_VFS_WINDOW_CLASSES];
+    struct chimera_vfs_file_state      *bl_deferred_next[CHIMERA_VFS_WINDOW_CLASSES];
     struct chimera_vfs_bl_record       *bl_record_head; /* record requests parked on the token */
     struct chimera_vfs_bl_rec_recall   *bl_rec_recall_head; /* record recalls not yet matched to a claim */
     uint32_t                            bl_rec_inflight;    /* record requests sent to the backend, not completed */
@@ -283,6 +289,28 @@ struct chimera_vfs_state {
      * by -- the confirm ahead of it, whether the backend answers inline or
      * from a delegation thread. */
     bool                              work_confirming;
+    /* Entries that the drain has taken off the FIFO since the start.  Service
+     * thread only. */
+    uint64_t                          work_taken;
+    /* Releases that a thread took off the FIFO to send itself (a flush, or a
+     * drain before a request for the same file) and that the module has not
+     * answered.  They are in no queue and are no request of the close thread, so
+     * this is where umount finds them.  Guarded by service_lock, under which
+     * they also leave the FIFO: there is no moment at which one is in neither. */
+    struct chimera_vfs_bl_work       *direct_head;
+    /* Umounts that want to know of new work for their mount.  Guarded by
+     * service_lock, like the two queues that the work goes through. */
+    struct chimera_vfs_bl_watch      *watches;
+    /* Files on the lists of the close thread's slots, by window class.  Service
+     * thread only. */
+    uint32_t                          bl_deferred_count[CHIMERA_VFS_WINDOW_CLASSES];
+    /* Above 0 while a pass of the service is running, which has taken files off
+     * the queue that nothing else can see.  A count, because a module can
+     * re-enter the thread's event loop, and so the service.  Guarded by
+     * service_lock. */
+    uint32_t                          service_running;
+    /* The last id given to a watch.  Guarded by service_lock. */
+    uint32_t                          watch_ids;
 };
 
 enum chimera_vfs_bl_work_type {
@@ -308,10 +336,22 @@ struct chimera_vfs_release_wait {
     void       *private_data;
 };
 
+/* An umount that watches for work of its mount: see
+ * chimera_vfs_claim_backend_watch. */
+struct chimera_vfs_bl_watch {
+    struct chimera_vfs_bl_watch *next;
+    uint8_t                      mount_id[CHIMERA_VFS_MOUNT_ID_SIZE];
+    bool                         on;
+    bool                         news;
+    /* Set when the watch is turned on, never 0; names the umount to the share
+     * releases it has hurried. */
+    uint32_t                     id;
+};
+
 struct chimera_vfs_bl_work {
     enum chimera_vfs_bl_work_type       type;
     struct chimera_vfs_pending_acquire *ticket; /* TICKET                  */
-    uint8_t                             fh[CHIMERA_VFS_FH_SIZE];
+    uint8_t                             fh[CHIMERA_VFS_FH_SIZE]; /* TICKET, RELEASE */
     uint8_t                             fh_len;
     uint64_t                            fh_hash;
     uint64_t                            token;  /* RELEASE                 */
@@ -319,6 +359,13 @@ struct chimera_vfs_bl_work {
     uint64_t                            session_id; /* SESSION_END, RECLAIM_DONE */
     struct chimera_vfs_release_wait    *wait;   /* RELEASE, NULL if unwaited */
     struct chimera_vfs_bl_work         *next;
+    /* A RELEASE that a thread took off the FIFO to send itself, from then until
+     * the module has answered: its place on direct_head, and the flush that
+     * waits for it (NULL for a drain). */
+    struct chimera_vfs_bl_work         *direct_prev;
+    struct chimera_vfs_bl_work         *direct_next;
+    struct chimera_vfs_state           *direct_state;
+    struct chimera_vfs_bl_flush        *flush;
 };
 
 /* -------------------------------------------------------------------- */
@@ -1463,10 +1510,82 @@ chimera_vfs_claim_backend_flush_releases(
     void                          *private_data);
 
 /* Drain the projection work queue; runs ONLY on the service thread (wired
- * into the close thread's timer and doorbell). */
-SYMBOL_EXPORT void
+ * into the close thread's timer and doorbell).  Work that the module's window
+ * has no room for stays queued, and the request that frees the room rings the
+ * service doorbell.  Returns whether releases are waiting for room. */
+SYMBOL_EXPORT bool
 chimera_vfs_claim_backend_service(
     struct chimera_vfs_state *state);
+
+/* Take every file off the lists of those that wait for room, without sending
+ * anything.  For the end of the service thread. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_drop_deferred(
+    struct chimera_vfs_state *state);
+
+/* How many entries are waiting to be sent, all told.  Service thread only. */
+SYMBOL_EXPORT uint64_t
+chimera_vfs_claim_backend_waiting(
+    struct chimera_vfs_state *state);
+
+/* How many claim requests of the mount are on their way to the module, short of
+ * those that are requests of the service thread already: releases and range
+ * confirms in the FIFO, files that wait to be served or for room, and releases
+ * that another thread sends.  Adds to `moved` a number that changes when a queue
+ * they are in has moved on.  Service thread only. */
+SYMBOL_EXPORT uint64_t
+chimera_vfs_claim_backend_mount_work(
+    struct chimera_vfs_state *state,
+    const uint8_t            *mount_id,
+    uint64_t                 *moved);
+
+/* Watch for work of the mount that is queued from now on, by any thread; forgets
+ * what there was before.  Call it before looking at what is queued. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_watch(
+    struct chimera_vfs_state    *state,
+    struct chimera_vfs_bl_watch *watch,
+    const uint8_t               *mount_id);
+
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_unwatch(
+    struct chimera_vfs_state    *state,
+    struct chimera_vfs_bl_watch *watch);
+
+/* Call `fn` if nothing was queued for the mount since the watch was last set.
+ * No thread can queue anything while it runs, so what fn does (taking the mount
+ * out of the table) and the look are one step: work that was queued before is
+ * seen, and work that comes later finds the mount gone.  Returns whether fn was
+ * called.  fn runs under service_lock. */
+SYMBOL_EXPORT bool
+chimera_vfs_claim_backend_if_no_news(
+    struct chimera_vfs_state    *state,
+    struct chimera_vfs_bl_watch *watch,
+    void (                      *fn )(void *private_data),
+    void                        *private_data);
+
+/* Have the share record releases of the watch's mount that failed, and wait to
+ * be sent again, sent now, unless this watch has hurried them before: each
+ * umount gives each such release one extra attempt, whenever it fails.  The
+ * watch must be on. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_share_hurry(
+    struct chimera_vfs_state          *state,
+    const struct chimera_vfs_bl_watch *watch);
+
+/* Whether the caller runs inside a pass of the service, which holds work that
+ * no queue shows.  Service thread only. */
+SYMBOL_EXPORT bool
+chimera_vfs_claim_backend_busy(
+    struct chimera_vfs_state *state);
+
+/* Give back the tokens of the mount's files that nothing uses, without waiting
+ * until they have been idle for long enough.  Only posts the files.  Service
+ * thread only. */
+SYMBOL_EXPORT void
+chimera_vfs_state_give_back_mount(
+    struct chimera_vfs_state *state,
+    const uint8_t            *mount_id);
 
 /* Recompute the file's union {rev_used, bind_deny} from its local claims
  * and post service work when the backend cover must change.  Cheap no-op

@@ -163,6 +163,22 @@ chimera_vfs_bl_token_claims_locked(struct chimera_vfs_file_state *file)
 /* Service queue                                                      */
 /* ------------------------------------------------------------------ */
 
+/* Tell the umounts that wait for this file's mount that there is something new
+ * for the module.  Caller holds service_lock. */
+static inline void
+chimera_vfs_bl_note_work(
+    struct chimera_vfs_state *state,
+    const uint8_t            *fh)
+{
+    struct chimera_vfs_bl_watch *watch;
+
+    for (watch = state->watches; unlikely(watch != NULL); watch = watch->next) {
+        if (memcmp(fh, watch->mount_id, CHIMERA_VFS_MOUNT_ID_SIZE) == 0) {
+            watch->news = true;
+        }
+    }
+} /* chimera_vfs_bl_note_work */
+
 /* Post `file` onto the service queue (idempotent).  Takes a file reference
  * that the service drain drops. */
 static void
@@ -172,6 +188,7 @@ chimera_vfs_bl_post(
 {
     evpl_mutex_lock(&state->service_lock);
     if (!file->bl_work_queued) {
+        chimera_vfs_bl_note_work(state, file->fh);
         file->bl_work_queued = 1;
         file->bl_work_next   = NULL;
         if (state->service_tail) {
@@ -192,6 +209,96 @@ chimera_vfs_bl_post(
     }
     evpl_mutex_unlock(&state->service_lock);
 } /* chimera_vfs_bl_post */
+
+/* ------------------------------------------------------------------ */
+/* Room in the module's window (service thread only)                  */
+/* ------------------------------------------------------------------ */
+
+/* The window that a request for `fh` from the service thread counts against, or
+ * NULL when nothing limits it: the service thread is not the close thread (a
+ * test can attach its own), or no module serves the handle, in which case the
+ * request fails by itself. */
+static struct chimera_vfs_close_slot *
+chimera_vfs_bl_slot(
+    struct chimera_vfs_state *state,
+    const uint8_t            *fh,
+    uint8_t                   fh_len)
+{
+    struct chimera_vfs_thread *thread = state->service_thread;
+    struct chimera_vfs_module *module;
+
+    if (!thread || !thread->close_slots) {
+        return NULL;
+    }
+
+    /* A mount that is going away still gets its releases. */
+    module = chimera_vfs_resolve_mount(thread, fh, fh_len, 0, NULL);
+
+    return module ? chimera_vfs_close_slot_get(thread, module) : NULL;
+} /* chimera_vfs_bl_slot */
+
+static inline bool
+chimera_vfs_bl_room(
+    const struct chimera_vfs_close_slot *slot,
+    enum chimera_vfs_window_class        klass)
+{
+    return !slot || chimera_vfs_close_slot_room(slot, klass);
+} /* chimera_vfs_bl_room */
+
+/* Put `file` aside until the slot has room for a request of the class.  This
+ * does not post the file: that would ring the doorbell, and the service would
+ * spin until something completed. */
+static void
+chimera_vfs_bl_defer(
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_close_slot *slot,
+    struct chimera_vfs_file_state *file,
+    enum chimera_vfs_window_class  klass)
+{
+    slot->waiting[klass] = 1;
+
+    if (file->bl_deferred[klass]) {
+        return;
+    }
+
+    /* Reference for the list.  The caller holds one, so this cannot miss. */
+    chimera_vfs_state_ref(state, file);
+
+    file->bl_deferred[klass]      = 1;
+    file->bl_deferred_next[klass] = NULL;
+
+    if (slot->deferred_tail[klass]) {
+        slot->deferred_tail[klass]->bl_deferred_next[klass] = file;
+    } else {
+        slot->deferred_head[klass] = file;
+    }
+    slot->deferred_tail[klass] = file;
+    state->bl_deferred_count[klass]++;
+} /* chimera_vfs_bl_defer */
+
+/* Take the first file off a list; its reference goes to the caller. */
+static struct chimera_vfs_file_state *
+chimera_vfs_bl_undefer(
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_close_slot *slot,
+    enum chimera_vfs_window_class  klass)
+{
+    struct chimera_vfs_file_state *file;
+
+    file = slot->deferred_head[klass];
+    if (file) {
+        slot->deferred_head[klass] = file->bl_deferred_next[klass];
+        if (!slot->deferred_head[klass]) {
+            slot->deferred_tail[klass] = NULL;
+        }
+        file->bl_deferred_next[klass] = NULL;
+        file->bl_deferred[klass]      = 0;
+        state->bl_deferred_count[klass]--;
+        slot->taken[klass]++;
+    }
+
+    return file;
+} /* chimera_vfs_bl_undefer */
 
 /* Lazy module scan: the close thread attaches before backends register, so
  * the capability probe happens on first use.  The modules array is stable
@@ -304,7 +411,9 @@ chimera_vfs_claim_cache_mode(
     }
     evpl_mutex_unlock(&file->lock);
 
-    module = chimera_vfs_get_module(thread, file->fh, file->fh_len);
+    /* Not gated on the mount going away: the answer is kept, and the mount stays
+     * when its umount fails. */
+    module = chimera_vfs_resolve_mount(thread, file->fh, file->fh_len, 0, NULL);
     if (module) {
         mode = chimera_vfs_cache_mode_from_caps(module->capabilities);
     }
@@ -379,6 +488,7 @@ struct chimera_vfs_bl_record {
     uint8_t                        need;    /* data bits the token must cover */
     bool                           reclaim; /* asked for with the reclaim flag, before the token */
     uint8_t                        outcome; /* carried by `call` */
+    struct chimera_vfs_close_slot *slot;    /* holds a place in this window until dispatched */
 };
 
 /* A record recall the backend sent, parked on the file until the service
@@ -633,6 +743,9 @@ chimera_vfs_bl_record_dispatch(void *private_data)
 {
     struct chimera_vfs_bl_record  *r    = private_data;
     struct chimera_vfs_file_state *file = r->file;
+    struct chimera_vfs_close_slot *slot = r->slot;
+
+    r->slot = NULL;
 
     chimera_vfs_claim_acquire_backend(r->dthread, file->fh, file->fh_len,
                                       file->fh_hash,
@@ -642,22 +755,38 @@ chimera_vfs_bl_record_dispatch(void *private_data)
                                       chimera_vfs_claim_backend_record_recall,
                                       r->state,
                                       chimera_vfs_bl_record_complete, r);
+
+    /* The request is counted by itself now, or it is over; `r` may be gone. */
+    if (slot) {
+        chimera_vfs_close_slot_done(slot, CHIMERA_VFS_WINDOW_ACQUIRE);
+    }
 } /* chimera_vfs_bl_record_dispatch */
 
 /* Decide every parked record request of `file` that can be decided now, from
  * `thread`, the calling thread: the backend request and the flush are
  * allocated on it and complete on it.  A request is taken off the list under
- * file->lock, so each is dispatched or finished exactly once. */
+ * file->lock, so each is dispatched or finished exactly once.
+ *
+ * On the service thread a request that could be dispatched stays parked while
+ * the module's window has no room for it, and the file waits for that room. */
 static void
 chimera_vfs_bl_pump_records(
     struct chimera_vfs_thread     *thread,
     struct chimera_vfs_state      *state,
     struct chimera_vfs_file_state *file)
 {
+    struct chimera_vfs_close_slot *slot = NULL;
+
+    if (thread == state->service_thread) {
+        slot = chimera_vfs_bl_slot(state, file->fh, file->fh_len);
+    }
+
     for (;;) {
         struct chimera_vfs_bl_record *r, **pp;
         uint8_t                       action = 0; /* 1 dispatch, 2 refuse, 3 wait */
         uint8_t                       gated, refused;
+        bool                          room = chimera_vfs_bl_room(slot, CHIMERA_VFS_WINDOW_ACQUIRE);
+        bool                          held = false;
 
         evpl_mutex_lock(&file->lock);
         gated   = chimera_vfs_bl_gated_locked(file);
@@ -681,6 +810,10 @@ chimera_vfs_bl_pump_records(
             } else if (r->need & gated) {
                 action = 3;
             }
+            if (action == 1 && !room) {
+                action = 0;
+                held   = true;
+            }
             if (action) {
                 *pp     = r->next;
                 r->next = NULL;
@@ -693,6 +826,9 @@ chimera_vfs_bl_pump_records(
         evpl_mutex_unlock(&file->lock);
 
         if (!action) {
+            if (held) {
+                chimera_vfs_bl_defer(state, slot, file, CHIMERA_VFS_WINDOW_ACQUIRE);
+            }
             return;
         }
         if (action == 2) {
@@ -704,6 +840,12 @@ chimera_vfs_bl_pump_records(
             chimera_vfs_bl_record_deliver(r, thread, CHIMERA_VFS_CLAIM_OUTCOME_WAITING);
         } else {
             r->dthread = thread;
+            if (slot) {
+                /* The request may have to wait for the file's releases, so take
+                 * its place now. */
+                r->slot = slot;
+                slot->count[CHIMERA_VFS_WINDOW_ACQUIRE]++;
+            }
             chimera_vfs_claim_backend_flush_releases(thread, state, file,
                                                      chimera_vfs_bl_record_dispatch, r);
         }
@@ -856,6 +998,7 @@ struct chimera_vfs_bl_share {
     uint8_t                          shrink;   /* an update that only gives up */
     uint8_t                          turnback; /* a shrink undoing a refused widening */
     uint8_t                          release;  /* release the owner's record */
+    uint8_t                          klass;    /* the window class whose place it has taken */
     uint8_t                          outcome;
     struct chimera_vfs_thread       *thread;   /* thread to deliver cb on */
     struct chimera_vfs_thread       *dthread;  /* thread it was dispatched on */
@@ -871,6 +1014,9 @@ struct chimera_vfs_bl_share {
      * wait before the next attempt. */
     uint32_t                         attempts;
     uint32_t                         retry_ms;
+    /* The id of the last umount watch that hurried it (0: none), so that each
+     * umount gives it one extra attempt, whenever it fails. */
+    uint32_t                         hurried_by;
     uint64_t                         failed_at; /* stopwatch ticks */
     /* A release or shrink someone waits for: counted down once, when the
      * backend first answers.  NULL when unwaited. */
@@ -919,7 +1065,10 @@ chimera_vfs_bl_share_file_capable(
     }
     evpl_mutex_unlock(&file->lock);
 
-    module = chimera_vfs_get_module(thread, file->fh, file->fh_len);
+    /* Not gated on the mount going away: without the module an open would be
+     * answered as granted with no record, and would stay so when the umount
+     * fails. */
+    module = chimera_vfs_resolve_mount(thread, file->fh, file->fh_len, 0, NULL);
     if (!module) {
         return false;
     }
@@ -1599,6 +1748,9 @@ chimera_vfs_bl_share_release_complete(
             if (first) {
                 file->bl_share_retries++;
                 r->retry_ms = CHIMERA_VFS_BL_SHARE_RETRY_MIN_MS;
+            } else if (r->retry_ms == 0) {
+                /* It was hurried, and still fails. */
+                r->retry_ms = CHIMERA_VFS_BL_SHARE_RETRY_MIN_MS;
             } else if (r->retry_ms < CHIMERA_VFS_BL_SHARE_RETRY_MAX_MS / 2) {
                 r->retry_ms *= 2;
             } else {
@@ -1682,12 +1834,39 @@ chimera_vfs_bl_pump_share(
     struct chimera_vfs_state      *state,
     struct chimera_vfs_file_state *file)
 {
-    struct chimera_vfs_bl_share **pp, **startp, *start = NULL, *tail = NULL;
-    struct chimera_vfs_bl_share  *r, *ahead, *next;
+    struct chimera_vfs_bl_share  **pp, **startp, *start = NULL, *tail = NULL;
+    struct chimera_vfs_bl_share   *r, *ahead, *next;
+    struct chimera_vfs_close_slot *slot;
+    bool                           held[CHIMERA_VFS_WINDOW_CLASSES] = { false };
+
+    /* This runs for every file that is served, and few have share operations. */
+    evpl_mutex_lock(&file->lock);
+    ahead = file->bl_share_head;
+    evpl_mutex_unlock(&file->lock);
+
+    if (!ahead) {
+        return;
+    }
+
+    slot = chimera_vfs_bl_slot(state, file->fh, file->fh_len);
 
     evpl_mutex_lock(&file->lock);
     startp = &start;
     for (pp = &file->bl_share_head; (r = *pp) != NULL;) {
+        /* What only gives something up counts as a release: another node can
+         * be waiting for it. */
+        r->klass = r->release || r->shrink ? CHIMERA_VFS_WINDOW_RELEASE
+                                           : CHIMERA_VFS_WINDOW_ACQUIRE;
+
+        /* No room was found for this class in this pass, so it cannot start
+         * either.  Leaving it queued here keeps a pass over very many waiting
+         * operations short. */
+        if (held[r->klass]) {
+            tail = r;
+            pp   = &r->next;
+            continue;
+        }
+
         for (ahead = file->bl_share_active; ahead; ahead = ahead->next) {
             if (chimera_vfs_bl_share_waits_for(r, ahead)) {
                 break;
@@ -1704,10 +1883,22 @@ chimera_vfs_bl_pump_share(
                 ahead = NULL;
             }
         }
+        if (!ahead) {
+            if (!chimera_vfs_bl_room(slot, r->klass)) {
+                /* It waits where it is, and holds back what must not overtake
+                 * it, like any other that cannot start yet. */
+                held[r->klass] = true;
+                ahead          = r;
+            }
+        }
         if (ahead) {
             tail = r;
             pp   = &r->next;
             continue;
+        }
+        if (slot) {
+            /* Several can start at once: take the place now. */
+            slot->count[r->klass]++;
         }
         *pp                   = r->next;
         r->next               = file->bl_share_active;
@@ -1720,8 +1911,25 @@ chimera_vfs_bl_pump_share(
     evpl_mutex_unlock(&file->lock);
 
     for (r = start; r; r = next) {
+        enum chimera_vfs_window_class klass = r->klass;
+
         next = r->dispatch_next;
+
+        if (slot) {
+            slot->close_thread->gives_up = r->shrink;
+        }
         chimera_vfs_bl_share_dispatch(thread, file, r);
+        if (slot) {
+            /* The request is counted by itself now, or it is over. */
+            slot->close_thread->gives_up = 0;
+            chimera_vfs_close_slot_done(slot, klass);
+        }
+    }
+
+    for (int c = CHIMERA_VFS_WINDOW_ACQUIRE; c <= CHIMERA_VFS_WINDOW_RELEASE; c++) {
+        if (held[c]) {
+            chimera_vfs_bl_defer(state, slot, file, c);
+        }
     }
 } /* chimera_vfs_bl_pump_share */
 
@@ -2269,12 +2477,16 @@ chimera_vfs_bl_step(
     struct chimera_vfs_state      *state,
     struct chimera_vfs_file_state *file)
 {
-    struct chimera_vfs_bl_op *op;
-    uint8_t                   rev, deny, held_rev, claim_rev, gated, refused;
-    uint8_t                   action     = 0; /* 1=acquire, 2=release(ack) */
-    uint64_t                  token      = 0;
-    uint8_t                   retained   = 0;
-    uint64_t                  prev_token = 0;
+    struct chimera_vfs_bl_op      *op;
+    struct chimera_vfs_close_slot *slot;
+    enum chimera_vfs_window_class  klass;
+    uint8_t                        rev, deny, held_rev, claim_rev, gated, refused;
+    uint8_t                        action     = 0; /* 1=acquire, 2=release(ack) */
+    uint64_t                       token      = 0;
+    uint8_t                        retained   = 0;
+    uint64_t                       prev_token = 0;
+    bool                           room_acquire, room_release;
+    int                            was;
 
     (void) chimera_vfs_claim_cache_mode(state->service_thread, file);
 
@@ -2287,8 +2499,7 @@ chimera_vfs_bl_step(
     /* Resolve the module once: a non-CAP_LEASE file disables projection. */
     if (!file->bl_probed) {
         struct chimera_vfs_module *module =
-            chimera_vfs_get_module(state->service_thread, file->fh,
-                                   file->fh_len);
+            chimera_vfs_resolve_mount(state->service_thread, file->fh, file->fh_len, 0, NULL);
 
         evpl_mutex_lock(&file->lock);
         file->bl_probed = 1;
@@ -2304,10 +2515,15 @@ chimera_vfs_bl_step(
         return;
     }
 
+    slot         = chimera_vfs_bl_slot(state, file->fh, file->fh_len);
+    room_acquire = chimera_vfs_bl_room(slot, CHIMERA_VFS_WINDOW_ACQUIRE);
+    room_release = chimera_vfs_bl_room(slot, CHIMERA_VFS_WINDOW_RELEASE);
+
     evpl_mutex_lock(&file->lock);
     chimera_vfs_bl_target_locked(file, &rev, &deny, &held_rev, &claim_rev);
     gated   = chimera_vfs_bl_gated_locked(file);
     refused = chimera_vfs_bl_refused_locked(file);
+    was     = file->bl_state;
 
     switch (file->bl_state) {
         case CHIMERA_VFS_BL_NONE:
@@ -2362,6 +2578,17 @@ chimera_vfs_bl_step(
         default:
             break;
     } /* switch */
+
+    klass = action == 2 ? CHIMERA_VFS_WINDOW_RELEASE : CHIMERA_VFS_WINDOW_ACQUIRE;
+
+    if ((action == 1 && !room_acquire) || (action == 2 && !room_release)) {
+        /* No room to ask now.  Leave the state as it was, before anyone has
+         * seen it change; the step is decided afresh when there is room. */
+        file->bl_state = was;
+        evpl_mutex_unlock(&file->lock);
+        chimera_vfs_bl_defer(state, slot, file, klass);
+        return;
+    }
     evpl_mutex_unlock(&file->lock);
 
     if (!action) {
@@ -2615,23 +2842,320 @@ chimera_vfs_bl_reclaim_done_dispatch(
     }
 } /* chimera_vfs_bl_reclaim_done_dispatch */
 
+/* Take the files that waited for room, releases before acquires, for as long as
+ * there is some.  Every file taken is stepped, which sends its request, finds
+ * that nothing is needed any more, or puts it aside again. */
+static void
+chimera_vfs_bl_run_deferred(struct chimera_vfs_state *state)
+{
+    static const enum chimera_vfs_window_class order[] = {
+        CHIMERA_VFS_WINDOW_RELEASE, CHIMERA_VFS_WINDOW_ACQUIRE
+    };
+    struct chimera_vfs_thread                 *thread = state->service_thread;
+    struct chimera_vfs_file_state             *file;
+
+    if (!thread || !thread->close_slots) {
+        return;
+    }
+
+    for (int o = 0; o < 2; o++) {
+        enum chimera_vfs_window_class klass = order[o];
+
+        for (int i = 0; i < CHIMERA_VFS_MAX_MODULES && state->bl_deferred_count[klass]; i++) {
+            struct chimera_vfs_close_slot *slot = &thread->close_slots[i];
+
+            while (slot->deferred_head[klass]) {
+                if (!chimera_vfs_close_slot_room(slot, klass)) {
+                    slot->waiting[klass] = 1;
+                    break;
+                }
+
+                file = chimera_vfs_bl_undefer(state, slot, klass);
+                chimera_vfs_bl_step(state, file);
+                chimera_vfs_state_put(state, file); /* list reference */
+            }
+        }
+    }
+} /* chimera_vfs_bl_run_deferred */
+
 SYMBOL_EXPORT void
+chimera_vfs_claim_backend_drop_deferred(struct chimera_vfs_state *state)
+{
+    struct chimera_vfs_thread     *thread = state->service_thread;
+    struct chimera_vfs_file_state *file;
+
+    if (!thread || !thread->close_slots) {
+        return;
+    }
+
+    for (int i = 0; i < CHIMERA_VFS_MAX_MODULES; i++) {
+        for (int c = 0; c < CHIMERA_VFS_WINDOW_CLASSES; c++) {
+            while ((file = chimera_vfs_bl_undefer(state, &thread->close_slots[i], c)) != NULL) {
+                chimera_vfs_state_put(state, file);
+            }
+        }
+    }
+} /* chimera_vfs_claim_backend_drop_deferred */
+
+SYMBOL_EXPORT uint64_t
+chimera_vfs_claim_backend_waiting(struct chimera_vfs_state *state)
+{
+    struct chimera_vfs_bl_work *w;
+    uint64_t                    n;
+
+    if (!state) {
+        return 0;
+    }
+
+    n = state->bl_deferred_count[CHIMERA_VFS_WINDOW_RELEASE];
+
+    evpl_mutex_lock(&state->service_lock);
+    for (w = state->work_head; w; w = w->next) {
+        n++;
+    }
+    evpl_mutex_unlock(&state->service_lock);
+
+    return n;
+} /* chimera_vfs_claim_backend_waiting */
+
+static inline bool
+chimera_vfs_bl_on_mount(
+    const uint8_t *fh,
+    const uint8_t *mount_id)
+{
+    return memcmp(fh, mount_id, CHIMERA_VFS_MOUNT_ID_SIZE) == 0;
+} /* chimera_vfs_bl_on_mount */
+
+SYMBOL_EXPORT uint64_t
+chimera_vfs_claim_backend_mount_work(
+    struct chimera_vfs_state *state,
+    const uint8_t            *mount_id,
+    uint64_t                 *moved)
+{
+    const struct chimera_vfs_close_slot *slots;
+    struct chimera_vfs_file_state       *file;
+    struct chimera_vfs_bl_share         *r;
+    struct chimera_vfs_bl_work          *w;
+    uint64_t                             n = 0, before;
+
+    if (!state) {
+        return 0;
+    }
+
+    evpl_mutex_lock(&state->service_lock);
+
+    for (w = state->work_head; w; w = w->next) {
+        n += (w->type == CHIMERA_VFS_BL_WORK_RELEASE || w->type == CHIMERA_VFS_BL_WORK_TICKET) &&
+            chimera_vfs_bl_on_mount(w->fh, mount_id);
+    }
+    if (n) {
+        /* All mounts share this queue, and it is served in order: whatever was
+         * taken off it was in front of these, or one of them. */
+        *moved += state->work_taken;
+    }
+
+    for (w = state->direct_head; w; w = w->direct_next) {
+        n += chimera_vfs_bl_on_mount(w->fh, mount_id);
+    }
+
+    for (file = state->service_head; file; file = file->bl_work_next) {
+        n += chimera_vfs_bl_on_mount(file->fh, mount_id);
+    }
+
+    /* A share record release that has failed and is to be sent again now.  One
+     * that has failed again after the umount hurried it waits for its next
+     * attempt, and nothing waits for that. */
+    for (r = state->share_retry_head; r; r = r->next) {
+        n += r->retry_ms == 0 && chimera_vfs_bl_on_mount(r->file->fh, mount_id);
+    }
+
+    evpl_mutex_unlock(&state->service_lock);
+
+    slots = state->service_thread ? state->service_thread->close_slots : NULL;
+
+    for (int c = CHIMERA_VFS_WINDOW_ACQUIRE; c <= CHIMERA_VFS_WINDOW_RELEASE; c++) {
+        for (int i = 0; slots && state->bl_deferred_count[c] && i < CHIMERA_VFS_MAX_MODULES; i++) {
+            before = n;
+            for (file = slots[i].deferred_head[c]; file; file = file->bl_deferred_next[c]) {
+                n += chimera_vfs_bl_on_mount(file->fh, mount_id);
+            }
+            if (n != before) {
+                *moved += slots[i].taken[c];
+            }
+        }
+    }
+
+    return n;
+} /* chimera_vfs_claim_backend_mount_work */
+
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_watch(
+    struct chimera_vfs_state    *state,
+    struct chimera_vfs_bl_watch *watch,
+    const uint8_t               *mount_id)
+{
+    evpl_mutex_lock(&state->service_lock);
+    if (!watch->on) {
+        memcpy(watch->mount_id, mount_id, CHIMERA_VFS_MOUNT_ID_SIZE);
+        watch->on = true;
+        /* 0 means no watch, so the id skips it when the counter wraps. */
+        if (++state->watch_ids == 0) {
+            ++state->watch_ids;
+        }
+        watch->id      = state->watch_ids;
+        watch->next    = state->watches;
+        state->watches = watch;
+    }
+    watch->news = false;
+    evpl_mutex_unlock(&state->service_lock);
+} /* chimera_vfs_claim_backend_watch */
+
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_unwatch(
+    struct chimera_vfs_state    *state,
+    struct chimera_vfs_bl_watch *watch)
+{
+    struct chimera_vfs_bl_watch **pp;
+
+    evpl_mutex_lock(&state->service_lock);
+    if (watch->on) {
+        for (pp = &state->watches; *pp != watch; pp = &(*pp)->next) {
+        }
+        *pp       = watch->next;
+        watch->on = false;
+    }
+    evpl_mutex_unlock(&state->service_lock);
+} /* chimera_vfs_claim_backend_unwatch */
+
+SYMBOL_EXPORT bool
+chimera_vfs_claim_backend_if_no_news(
+    struct chimera_vfs_state    *state,
+    struct chimera_vfs_bl_watch *watch,
+    void (                      *fn )(void *private_data),
+    void                        *private_data)
+{
+    bool quiet;
+
+    evpl_mutex_lock(&state->service_lock);
+    quiet = !watch->news;
+    if (quiet) {
+        fn(private_data);
+    }
+    evpl_mutex_unlock(&state->service_lock);
+
+    return quiet;
+} /* chimera_vfs_claim_backend_if_no_news */
+
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_share_hurry(
+    struct chimera_vfs_state          *state,
+    const struct chimera_vfs_bl_watch *watch)
+{
+    struct chimera_vfs_bl_share *r;
+    bool                         any = false;
+
+    evpl_mutex_lock(&state->service_lock);
+    for (r = state->share_retry_head; r; r = r->next) {
+        /* Once per release and umount: a release that fails again after this
+         * umount hurried it is not hurried again by the same umount. */
+        if (r->hurried_by != watch->id &&
+            chimera_vfs_bl_on_mount(r->file->fh, watch->mount_id)) {
+            r->hurried_by = watch->id;
+            r->retry_ms   = 0;
+            any           = true;
+        }
+    }
+    if (any && state->service_doorbell) {
+        evpl_ring_doorbell(state->service_doorbell);
+    }
+    evpl_mutex_unlock(&state->service_lock);
+} /* chimera_vfs_claim_backend_share_hurry */
+
+SYMBOL_EXPORT bool
+chimera_vfs_claim_backend_busy(struct chimera_vfs_state *state)
+{
+    bool busy;
+
+    if (!state) {
+        return false;
+    }
+
+    evpl_mutex_lock(&state->service_lock);
+    busy = state->service_running != 0;
+    evpl_mutex_unlock(&state->service_lock);
+
+    return busy;
+} /* chimera_vfs_claim_backend_busy */
+
+/* Whether the head of the ordered lane can be sent now.  `w` is a copy taken
+ * under service_lock: a cancel or a flush can free the entry itself.  A session
+ * notice goes to every module that keeps claim sessions, so all of them need
+ * room.  A lane entry counts as a release even when it is a TICKET, since
+ * releases queue behind it and only one is outstanding at a time. */
+static bool
+chimera_vfs_bl_lane_room(
+    struct chimera_vfs_state         *state,
+    const struct chimera_vfs_bl_work *w)
+{
+    struct chimera_vfs_thread     *thread = state->service_thread;
+    struct chimera_vfs_close_slot *slot;
+    bool                           room = true;
+
+    if (w->type == CHIMERA_VFS_BL_WORK_TICKET || w->type == CHIMERA_VFS_BL_WORK_RELEASE) {
+        slot = chimera_vfs_bl_slot(state, w->fh, w->fh_len);
+        room = chimera_vfs_bl_room(slot, CHIMERA_VFS_WINDOW_RELEASE);
+
+        if (!room) {
+            slot->waiting[CHIMERA_VFS_WINDOW_RELEASE] = 1;
+        }
+        return room;
+    }
+
+    if (!thread || !thread->close_slots) {
+        return true;
+    }
+
+    for (int i = 0; i < CHIMERA_VFS_MAX_MODULES; i++) {
+        struct chimera_vfs_module *module = state->vfs->modules[i];
+
+        if (module && (module->capabilities & CHIMERA_VFS_CAP_CLAIM_SESSION)) {
+            slot = chimera_vfs_close_slot_get(thread, module);
+
+            if (!chimera_vfs_close_slot_room(slot, CHIMERA_VFS_WINDOW_RELEASE)) {
+                slot->waiting[CHIMERA_VFS_WINDOW_RELEASE] = 1;
+                room                                      = false;
+            }
+        }
+    }
+
+    return room;
+} /* chimera_vfs_bl_lane_room */
+
+SYMBOL_EXPORT bool
 chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
 {
     struct chimera_vfs_file_state *head, *file, *next;
-    struct chimera_vfs_bl_work    *w;
+    struct chimera_vfs_bl_work    *w, *checked, peek;
     bool                           locked;
+    bool                           lane_held = false;
 
     /* A module that arbitrates ranges but not the cache aggregate still has
      * queued range releases (and session ends) to deliver. */
     if (!state || (!chimera_vfs_claim_backend_capable(state) &&
                    !chimera_vfs_claim_backend_range_capable(state) &&
                    !chimera_vfs_claim_share_capable(state))) {
-        return;
+        return false;
     }
 
     /* Before the splice, so the files it posts are served in this pass. */
     chimera_vfs_bl_share_retry_due(state);
+
+    evpl_mutex_lock(&state->service_lock);
+    state->service_running++;
+    evpl_mutex_unlock(&state->service_lock);
+
+    /* What waited longest goes first. */
+    chimera_vfs_bl_run_deferred(state);
 
     evpl_mutex_lock(&state->service_lock);
     head                = state->service_head;
@@ -2680,7 +3204,11 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
      * was queued behind, which is exactly the collision this FIFO exists to
      * prevent.  When the backend does answer inline the completion clears
      * the gate before project_range returns, so this loop keeps draining
-     * without a doorbell round trip. */
+     * without a doorbell round trip.
+     *
+     * An entry whose module has no room stays at the head and holds the lane,
+     * as a confirm does, because what is behind it must not overtake it.  The
+     * request that frees the room rings the doorbell. */
     for (;;) {
         /* Peek the head's type before committing.  A RELEASE or a
          * SESSION_END has to be selected AND dispatched under
@@ -2690,14 +3218,23 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
         evpl_mutex_lock(&state->service_lock);
         if (state->work_confirming) {
             /* A confirm is in flight; its completion resumes the drain. */
+            lane_held = state->work_head != NULL;
             evpl_mutex_unlock(&state->service_lock);
             break;
         }
-        w      = state->work_head;
-        locked = chimera_vfs_bl_work_takes_dispatch_lock(w);
+        checked = state->work_head;
+        locked  = chimera_vfs_bl_work_takes_dispatch_lock(checked);
+        if (checked) {
+            peek = *checked;
+        }
         evpl_mutex_unlock(&state->service_lock);
 
-        if (!w) {
+        if (!checked) {
+            break;
+        }
+
+        if (!chimera_vfs_bl_lane_room(state, &peek)) {
+            lane_held = true;
             break;
         }
 
@@ -2706,10 +3243,10 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
         }
 
         /* Re-read: the head may have changed while the lock was not held.
-         * Only take it if it still matches what we prepared for. */
+         * Only take it if it is still the entry we prepared for. */
         evpl_mutex_lock(&state->service_lock);
         w = state->work_head;
-        if (w && chimera_vfs_bl_work_takes_dispatch_lock(w) != locked) {
+        if (w != checked || (w && (w->type != peek.type || w->fh_hash != peek.fh_hash))) {
             w = NULL;
         }
         if (w) {
@@ -2718,7 +3255,8 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
                 state->work_tail = NULL;
             }
             w->next = NULL;
-            if (w->type == CHIMERA_VFS_BL_WORK_TICKET) {
+            state->work_taken++;
+            if (w->type == CHIMERA_VFS_BL_WORK_TICKET && !state->vfs->close_thread.last_service) {
                 state->work_confirming = true;
             }
         }
@@ -2733,9 +3271,14 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
 
         switch (w->type) {
             case CHIMERA_VFS_BL_WORK_TICKET:
-                chimera_vfs_claim_backend_project_range(state->service_thread,
-                                                        state, w->ticket, true,
-                                                        false);
+                /* In the last service nothing is asked for any more, and the one
+                 * who waits for the answer is gone: the entry is dropped, as
+                 * chimera_vfs_state_destroy() drops what is left. */
+                if (!state->vfs->close_thread.last_service) {
+                    chimera_vfs_claim_backend_project_range(state->service_thread,
+                                                            state, w->ticket, true,
+                                                            false);
+                }
                 break;
             case CHIMERA_VFS_BL_WORK_RELEASE: {
                 struct chimera_vfs_bl_release_report *r =
@@ -2781,6 +3324,12 @@ chimera_vfs_claim_backend_service(struct chimera_vfs_state *state)
         } /* switch */
         free(w);
     }
+
+    evpl_mutex_lock(&state->service_lock);
+    state->service_running--;
+    evpl_mutex_unlock(&state->service_lock);
+
+    return lane_held || state->bl_deferred_count[CHIMERA_VFS_WINDOW_RELEASE] > 0;
 } /* chimera_vfs_claim_backend_service */
 
 SYMBOL_EXPORT void
@@ -3154,7 +3703,7 @@ chimera_vfs_claim_backend_range_projects(
         return false;
     }
 
-    module = chimera_vfs_get_module(thread, file->fh, file->fh_len);
+    module = chimera_vfs_resolve_mount(thread, file->fh, file->fh_len, 0, NULL);
 
     if (!file->bl_range_probed) {
         evpl_mutex_lock(&file->lock);
@@ -3199,24 +3748,20 @@ chimera_vfs_claim_backend_range_projects(
     return true;
 } /* chimera_vfs_claim_backend_range_projects */
 
-/* Drain queued RELEASE entries matching `file` and dispatch them inline on
- * `thread`, IN ORDER, before a confirm for the same file: any admit that
- * observed the range free happens-after the release was enqueued (the
- * enqueue runs under file->lock), so draining here closes every
- * release-then-relock ordering regardless of which path released. */
-void
-chimera_vfs_claim_backend_drain_releases_fh(
-    struct chimera_vfs_thread *thread,
-    struct chimera_vfs_state  *state,
-    const uint8_t             *fh,
-    uint8_t                    fh_len,
-    uint64_t                   fh_hash)
+/* Take the queued releases of one file off the FIFO, in order, for the calling
+ * thread to send.  They go on the state's direct list under the same lock.
+ * Returns them linked through `next`, and how many there are. */
+static struct chimera_vfs_bl_work *
+chimera_vfs_bl_take_releases(
+    struct chimera_vfs_state *state,
+    const uint8_t            *fh,
+    uint8_t                   fh_len,
+    uint64_t                  fh_hash,
+    int                      *r_n)
 {
     struct chimera_vfs_bl_work *w, **pp;
     struct chimera_vfs_bl_work *mine = NULL, **mtail = &mine;
-
-    /* Selection and dispatch together: see bl_dispatch_lock in vfs_claim.h. */
-    evpl_mutex_lock(&state->bl_dispatch_lock);
+    int                         n = 0;
 
     evpl_mutex_lock(&state->service_lock);
     pp = &state->work_head;
@@ -3227,16 +3772,24 @@ chimera_vfs_claim_backend_drain_releases_fh(
             memcmp(w->fh, fh, w->fh_len) == 0) {
             *pp = w->next;
             if (state->work_tail == w) {
-                state->work_tail = NULL; /* fixed below */
+                state->work_tail = NULL; /* recomputed below */
             }
             w->next = NULL;
-            *mtail  = w;
-            mtail   = &w->next;
+            *mtail = w;
+            mtail = &w->next;
+            n++;
+
+            w->direct_state = state;
+            w->direct_prev  = NULL;
+            w->direct_next  = state->direct_head;
+            if (w->direct_next) {
+                w->direct_next->direct_prev = w;
+            }
+            state->direct_head = w;
             continue;
         }
         pp = &w->next;
     }
-    /* Recompute tail if we removed it. */
     if (!state->work_tail) {
         for (w = state->work_head; w; w = w->next) {
             state->work_tail = w;
@@ -3244,33 +3797,11 @@ chimera_vfs_claim_backend_drain_releases_fh(
     }
     evpl_mutex_unlock(&state->service_lock);
 
-    while ((w = mine)) {
-        mine = w->next;
-        chimera_vfs_claim_release_backend(thread, w->fh, w->fh_len, w->fh_hash,
-                                          w->klass,
-                                          w->token, 0,
-                                          SEEK_SET, 0, 0, NULL,
-                                          w->wait ?
-                                          chimera_vfs_release_wait_complete :
-                                          NULL,
-                                          w->wait);
-        free(w);
-    }
+    *r_n = n;
+    return mine;
+} /* chimera_vfs_bl_take_releases */
 
-    evpl_mutex_unlock(&state->bl_dispatch_lock);
-} /* chimera_vfs_claim_backend_drain_releases_fh */
-
-void
-chimera_vfs_claim_backend_drain_releases(
-    struct chimera_vfs_thread     *thread,
-    struct chimera_vfs_state      *state,
-    struct chimera_vfs_file_state *file)
-{
-    chimera_vfs_claim_backend_drain_releases_fh(thread, state, file->fh,
-                                                file->fh_len, file->fh_hash);
-} /* chimera_vfs_claim_backend_drain_releases */
-
-/* The same drain, but tells the caller when the backend has actually let
+/* A drain that tells the caller when the backend has actually let
  * the ranges go.
  *
  * Ordering the releases is enough WITHIN a node -- a later acquire drains
@@ -3288,41 +3819,65 @@ struct chimera_vfs_bl_flush {
 };
 
 static void
-chimera_vfs_bl_flush_complete(
-    enum chimera_vfs_error error_code,
-    void                  *private_data)
+chimera_vfs_bl_flush_complete(struct chimera_vfs_bl_flush *fl)
 {
-    struct chimera_vfs_bl_flush *fl = private_data;
-
-    (void) error_code;
-
     if (atomic_fetch_sub(&fl->outstanding, 1) == 1) {
         fl->cb(fl->private_data);
         free(fl);
     }
 } /* chimera_vfs_bl_flush_complete */
 
-/* One dispatched release of a flush: it reports to the wait the release was
- * queued with, and then to the flush itself. */
-struct chimera_vfs_bl_flush_item {
-    struct chimera_vfs_bl_flush     *fl;
-    struct chimera_vfs_release_wait *wait;
-};
-
+/* The module has answered a release that a thread sent itself: it reports to the
+ * wait it was queued with, and then to the flush, when it is part of one. */
 static void
-chimera_vfs_bl_flush_item_complete(
+chimera_vfs_bl_direct_complete(
     enum chimera_vfs_error error_code,
     void                  *private_data)
 {
-    struct chimera_vfs_bl_flush_item *it = private_data;
-    struct chimera_vfs_bl_flush      *fl = it->fl;
+    struct chimera_vfs_bl_work      *w     = private_data;
+    struct chimera_vfs_state        *state = w->direct_state;
+    struct chimera_vfs_release_wait *wait  = w->wait;
+    struct chimera_vfs_bl_flush     *fl    = w->flush;
 
-    if (it->wait) {
-        chimera_vfs_release_wait_complete(error_code, it->wait);
+    evpl_mutex_lock(&state->service_lock);
+    if (w->direct_prev) {
+        w->direct_prev->direct_next = w->direct_next;
+    } else {
+        state->direct_head = w->direct_next;
     }
-    free(it);
-    chimera_vfs_bl_flush_complete(error_code, fl);
-} /* chimera_vfs_bl_flush_item_complete */
+    if (w->direct_next) {
+        w->direct_next->direct_prev = w->direct_prev;
+    }
+    evpl_mutex_unlock(&state->service_lock);
+
+    free(w);
+
+    if (wait) {
+        chimera_vfs_release_wait_complete(error_code, wait);
+    }
+    if (fl) {
+        chimera_vfs_bl_flush_complete(fl);
+    }
+} /* chimera_vfs_bl_direct_complete */
+
+static void
+chimera_vfs_bl_send_direct(
+    struct chimera_vfs_thread   *thread,
+    struct chimera_vfs_bl_work  *mine,
+    struct chimera_vfs_bl_flush *fl)
+{
+    struct chimera_vfs_bl_work *w;
+
+    while ((w = mine)) {
+        mine     = w->next; /* the completion frees it */
+        w->flush = fl;
+        chimera_vfs_claim_release_backend(thread, w->fh, w->fh_len, w->fh_hash,
+                                          w->klass,
+                                          w->token, 0,
+                                          SEEK_SET, 0, 0, NULL,
+                                          chimera_vfs_bl_direct_complete, w);
+    }
+} /* chimera_vfs_bl_send_direct */
 
 SYMBOL_EXPORT void
 chimera_vfs_claim_backend_flush_releases(
@@ -3332,36 +3887,11 @@ chimera_vfs_claim_backend_flush_releases(
     void (                        *cb )(void *private_data),
     void                          *private_data)
 {
-    struct chimera_vfs_bl_work  *w, **pp;
-    struct chimera_vfs_bl_work  *mine = NULL, **mtail = &mine;
+    struct chimera_vfs_bl_work  *mine;
     struct chimera_vfs_bl_flush *fl;
-    int                          n = 0;
+    int                          n;
 
-    evpl_mutex_lock(&state->service_lock);
-    pp = &state->work_head;
-    while ((w = *pp)) {
-        if (w->type == CHIMERA_VFS_BL_WORK_RELEASE &&
-            w->fh_hash == file->fh_hash &&
-            w->fh_len == file->fh_len &&
-            memcmp(w->fh, file->fh, w->fh_len) == 0) {
-            *pp = w->next;
-            if (state->work_tail == w) {
-                state->work_tail = NULL; /* recomputed below */
-            }
-            w->next = NULL;
-            *mtail  = w;
-            mtail   = &w->next;
-            n++;
-            continue;
-        }
-        pp = &w->next;
-    }
-    if (!state->work_tail) {
-        for (w = state->work_head; w; w = w->next) {
-            state->work_tail = w;
-        }
-    }
-    evpl_mutex_unlock(&state->service_lock);
+    mine = chimera_vfs_bl_take_releases(state, file->fh, file->fh_len, file->fh_hash, &n);
 
     if (n == 0) {
         cb(private_data);
@@ -3375,23 +3905,42 @@ chimera_vfs_claim_backend_flush_releases(
      * fire the callback before the last release has been issued. */
     atomic_store(&fl->outstanding, n + 1);
 
-    while ((w = mine)) {
-        struct chimera_vfs_bl_flush_item *it = malloc(sizeof(*it));
-
-        chimera_vfs_abort_if(!it, "out of memory flushing backend releases");
-        it->fl   = fl;
-        it->wait = w->wait;
-        mine     = w->next;
-        chimera_vfs_claim_release_backend(thread, w->fh, w->fh_len, w->fh_hash,
-                                          w->klass,
-                                          w->token, 0,
-                                          SEEK_SET, 0, 0, NULL,
-                                          chimera_vfs_bl_flush_item_complete, it);
-        free(w);
-    }
-
-    chimera_vfs_bl_flush_complete(CHIMERA_VFS_OK, fl);
+    chimera_vfs_bl_send_direct(thread, mine, fl);
+    chimera_vfs_bl_flush_complete(fl);
 } /* chimera_vfs_claim_backend_flush_releases */
+
+/* Drain queued RELEASE entries matching `file` and dispatch them inline on
+ * `thread`, IN ORDER, before a confirm for the same file: any admit that
+ * observed the range free happens-after the release was enqueued (the
+ * enqueue runs under file->lock), so draining here closes every
+ * release-then-relock ordering regardless of which path released. */
+void
+chimera_vfs_claim_backend_drain_releases_fh(
+    struct chimera_vfs_thread *thread,
+    struct chimera_vfs_state  *state,
+    const uint8_t             *fh,
+    uint8_t                    fh_len,
+    uint64_t                   fh_hash)
+{
+    int n;
+
+    /* Selection and dispatch together: see bl_dispatch_lock in vfs_claim.h. */
+    evpl_mutex_lock(&state->bl_dispatch_lock);
+    chimera_vfs_bl_send_direct(thread,
+                               chimera_vfs_bl_take_releases(state, fh, fh_len, fh_hash, &n),
+                               NULL);
+    evpl_mutex_unlock(&state->bl_dispatch_lock);
+} /* chimera_vfs_claim_backend_drain_releases_fh */
+
+void
+chimera_vfs_claim_backend_drain_releases(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file)
+{
+    chimera_vfs_claim_backend_drain_releases_fh(thread, state, file->fh,
+                                                file->fh_len, file->fh_hash);
+} /* chimera_vfs_claim_backend_drain_releases */
 
 /* Cancel a RANGE acquire confirm that is still QUEUED on the work FIFO --
  * the confirm has not started, so yanking the entry means the callback will
@@ -3452,6 +4001,9 @@ chimera_vfs_bl_work_enqueue(
     struct chimera_vfs_bl_work *work)
 {
     evpl_mutex_lock(&state->service_lock);
+    if (work->fh_len) {
+        chimera_vfs_bl_note_work(state, work->fh);
+    }
     work->next = NULL;
     if (state->work_tail) {
         state->work_tail->next = work;
@@ -3669,11 +4221,15 @@ chimera_vfs_claim_backend_defer_ticket(
     struct chimera_vfs_state           *state,
     struct chimera_vfs_pending_acquire *ticket)
 {
-    struct chimera_vfs_bl_work *work;
+    struct chimera_vfs_file_state *file = ticket->file;
+    struct chimera_vfs_bl_work    *work;
 
     work         = calloc(1, sizeof(*work));
     work->type   = CHIMERA_VFS_BL_WORK_TICKET;
     work->ticket = ticket;
+    memcpy(work->fh, file->fh, file->fh_len);
+    work->fh_len  = file->fh_len;
+    work->fh_hash = file->fh_hash;
 
     chimera_vfs_bl_work_enqueue(state, work);
 } /* chimera_vfs_claim_backend_defer_ticket */

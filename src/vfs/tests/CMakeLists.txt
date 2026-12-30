@@ -227,13 +227,22 @@ add_test(chimera/vfs/unlinked_ref_test vfs_unlinked_ref_test)
 set_tests_properties(chimera/vfs/unlinked_ref_test PROPERTIES TIMEOUT 120)
 set(CHIMERA_TEST_TIER "${_unlinked_saved_tier}")
 
-# The close thread keeps no more closes outstanding to a module than the
-# module's max_inflight_closes (or the default).  "memwin" and "memdef" are
-# memfs with a delayed CLOSE, found in the executable's own exports.
+# The close thread keeps no more requests outstanding to a module than the
+# module's max_inflight_closes (or the default), whether they are closes or
+# claim requests.  "memwin" and "memdef" are memfs with a delayed CLOSE, and
+# "memclaim" with delayed claim requests too, found in the executable's own
+# exports.
 add_executable(vfs_close_window_test vfs_close_window_test.c)
 target_link_libraries(vfs_close_window_test chimera_vfs chimera_vfs_memfs_objs evpl)
 set_target_properties(vfs_close_window_test PROPERTIES ENABLE_EXPORTS ON)
 add_test(chimera/vfs/close_window_test vfs_close_window_test)
+add_test(chimera/vfs/close_window_claims_test vfs_close_window_test claims)
+add_test(chimera/vfs/close_window_backlog_test vfs_close_window_test backlog)
+add_test(chimera/vfs/close_window_umounts_test vfs_close_window_test umounts)
+add_test(chimera/vfs/close_window_inflight_test vfs_close_window_test inflight)
+add_test(chimera/vfs/close_window_delegated_test vfs_close_window_test delegated)
+add_test(chimera/vfs/close_window_slow_test vfs_close_window_test slow)
+add_test(chimera/vfs/close_window_patient_test vfs_close_window_test patient)
 
 add_executable(vfs_umount_wait_test vfs_umount_wait_test.c)
 target_link_libraries(vfs_umount_wait_test chimera_vfs evpl)

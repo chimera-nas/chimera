@@ -141,9 +141,6 @@ static void                        ( *arb_on_record )(
 static void                       *arb_on_record_arg;
 
 /* The same for the next token (aggregate) acquire. */
-static void                        ( *arb_on_token )(
-    void *arg);
-static void                       *arb_on_token_arg;
 
 /* When set, the next record acquire makes its recall calls and then keeps the
  * request instead of completing it: the test completes it later, so the
@@ -195,7 +192,6 @@ arb_reset(void)
     arb.share_no_token     = 0;
     arb.share_by_session   = 0;
     arb_on_record          = NULL;
-    arb_on_token           = NULL;
     arb_defer_next         = false;
     arb_defer_klass_mask   = ARB_DEFER_DEFAULT_MASK;
     arb_deferred           = NULL;
@@ -449,9 +445,6 @@ recordmod_acquire(struct chimera_vfs_request *request)
 
     if (klass == CHIMERA_VFS_CLAIM_KLASS_RECORD && arb_on_record) {
         arb_on_record(arb_on_record_arg);
-    }
-    if (klass == CHIMERA_VFS_CLAIM_KLASS_AGGREGATE && arb_on_token) {
-        arb_on_token(arb_on_token_arg);
     }
 
     evpl_mutex_lock(&arb.lock);
@@ -1054,6 +1047,9 @@ env_close_with_late_call(
     chimera_vfs_state_put(env->vfs->vfs_state, env->file);
     chimera_vfs_release(env->thread, env->handle);
 
+    /* A test may leave this set by an answer it did not wait for, and the
+     * umount is always answered later. */
+    env->done = 0;
     chimera_vfs_umount(env->thread, NULL, "/test", mount_cb, env);
     wait_done(env);
     assert(env->status == CHIMERA_VFS_OK);
@@ -1222,17 +1218,24 @@ arb_acquires(
 } /* arb_acquires */
 
 /* The service step has nothing queued and no backend op in flight for the
- * file: whatever the previous operation made it do has been done.  A step that
- * decides to ask the backend sets ACQUIRING or RELEASING in the same
- * critical section, so a stray ask cannot hide from this. */
+ * file: whatever the previous operation made it do has been done.  The service
+ * takes a file off its queue a moment before the step decides, so a pass that is
+ * running counts as something queued.  A step that decides to ask the backend
+ * sets ACQUIRING or RELEASING before its pass ends, so a stray ask cannot hide
+ * from this. */
 static bool
 file_settled(struct env *env)
 {
-    struct chimera_vfs_file_state *file = env->file;
+    struct chimera_vfs_file_state *file  = env->file;
+    struct chimera_vfs_state      *state = env->vfs->vfs_state;
     bool                           settled;
 
+    evpl_mutex_lock(&state->service_lock);
+    settled = !file->bl_work_queued && !state->service_running;
+    evpl_mutex_unlock(&state->service_lock);
+
     evpl_mutex_lock(&file->lock);
-    settled = !file->bl_work_queued &&
+    settled = settled &&
         file->bl_state != CHIMERA_VFS_BL_ACQUIRING &&
         file->bl_state != CHIMERA_VFS_BL_RELEASING;
     evpl_mutex_unlock(&file->lock);
@@ -2377,6 +2380,7 @@ test_a_plain_write_waits_out_a_recall_armed_in_grace(void)
     CHECK(chimera_vfs_claim_revoke_if_expired(env.vfs->vfs_state, &d1),
           "one deadline after the close the sweep revokes it");
     WAIT_FOR(env.evpl, env.done, "the parked write to complete");
+    env.done = 0;
     CHECK(env.status == CHIMERA_VFS_OK, "and the write goes through");
     CHECK(d1.break_state == CHIMERA_CLAIM_BREAK_REVOKED &&
           atomic_load(&probe.revokes) == 1, "the holder was revoked once");
@@ -2674,8 +2678,8 @@ test_refused_escalation_keeps_the_hold(void)
 
 /* ---- queued releases, parked records, threads ---------------------------- */
 
-/* Holds the VFS service thread inside a backend record acquire, so work
- * queued behind it stays queued and a parked request stays parked. */
+/* Holds the VFS service thread, so work queued for it stays queued and a
+ * parked request stays parked. */
 struct test_semaphore {
     evpl_mutex_t lock;
     evpl_cond_t  cond;
@@ -2718,24 +2722,22 @@ test_semaphore_destroy(struct test_semaphore *sem)
 } /* test_semaphore_destroy */
 
 struct blocker {
-    struct test_semaphore           entered;
-    struct test_semaphore           go;
-    struct env                      genv; /* the helper file's view of the instance */
-    struct chimera_vfs_open_handle *gh;
-    struct chimera_claim_owner      owner;
-    struct chimera_vfs_claim        claim;
-    struct rec                      rec;
+    struct chimera_vfs_thread_call call;
+    struct test_semaphore          entered;
+    struct test_semaphore          go;
+    _Atomic int                    left;
 };
 
 static void
-block_hook(void *arg)
+block_call(void *arg)
 {
     struct blocker *b = arg;
 
-    arb_on_token = NULL; /* once */
     test_semaphore_post(&b->entered);
     test_semaphore_wait(&b->go);
-} /* block_hook */
+    /* The blocker can be gone after this. */
+    atomic_store(&b->left, 1);
+} /* block_call */
 
 /* Wait until the arbiter holds no record of `node` (every release of a
  * claim's record has reached the backend). */
@@ -2746,100 +2748,28 @@ wait_no_records(int node)
              "the records to be released");
 } /* wait_no_records */
 
-static void
-wait_no_token(uint64_t token)
-{
-    WAIT_FOR(NULL, !arb_token_exists(token), "a record to be released");
-} /* wait_no_token */
-
-/* A second file on the instance of `env`, created next to the first. */
-static struct chimera_vfs_file_state *
-env_second_file(
-    struct env                      *env,
-    const char                      *name,
-    struct chimera_vfs_open_handle **handle_out,
-    uint8_t                         *fh_out,
-    uint32_t                        *fh_len_out)
-{
-    struct chimera_vfs_open_handle *keep_handle = env->handle;
-    uint8_t                         keep_fh[CHIMERA_VFS_FH_SIZE];
-    uint32_t                        keep_len = env->fh_len;
-    struct chimera_vfs_open_handle *mnt;
-    struct chimera_vfs_attrs        sattr;
-    struct chimera_vfs_file_state  *file;
-
-    memcpy(keep_fh, env->fh, keep_len);
-
-    chimera_vfs_open_fh(env->thread, &env->cred, env->dir_fh, env->dir_fh_len,
-                        CHIMERA_VFS_OPEN_INFERRED, openfh_cb, env);
-    wait_done(env);
-    assert(env->status == CHIMERA_VFS_OK);
-    mnt = env->handle;
-
-    memset(&sattr, 0, sizeof(sattr));
-    sattr.va_set_mask = CHIMERA_VFS_ATTR_MODE;
-    sattr.va_mode     = 0644;
-    chimera_vfs_open_at(env->thread, &env->cred, mnt, name, strlen(name),
-                        CHIMERA_VFS_OPEN_CREATE, &sattr, CHIMERA_VFS_ATTR_FH,
-                        0, 0, openat_cb, env);
-    wait_done(env);
-    assert(env->status == CHIMERA_VFS_OK);
-    chimera_vfs_release(env->thread, mnt);
-
-    *handle_out = env->handle;
-    memcpy(fh_out, env->fh, env->fh_len);
-    *fh_len_out = env->fh_len;
-    file = chimera_vfs_state_get(env->vfs->vfs_state, env->fh, env->fh_len,
-                                 chimera_vfs_hash(env->fh, env->fh_len), true);
-    assert(file != NULL);
-
-    env->handle = keep_handle;
-    memcpy(env->fh, keep_fh, keep_len);
-    env->fh_len = keep_len;
-    return file;
-} /* env_second_file */
-
-/* Hold the service thread: the token request of a second file reaches the
- * backend and stops there.  Returns once the thread is held.  The hook is on
- * the token, not on the record: only the service thread asks for a token,
- * while a record whose token is already in is asked for on the calling
- * thread, and the hook would then block the test itself. */
+/* Hold the service thread in a call posted to it.  Returns once the thread is
+ * held.  A backend request that blocks would not do: one that can be decided
+ * at once is sent from the asking thread, not from the service thread. */
 static void
 block_service_thread(
     struct env     *env,
     struct blocker *b)
 {
-    uint8_t  fh[CHIMERA_VFS_FH_SIZE];
-    uint32_t fh_len;
-
+    memset(b, 0, sizeof(*b));
     test_semaphore_init(&b->entered);
     test_semaphore_init(&b->go);
-    b->genv      = *env;
-    b->genv.file = env_second_file(env, "g", &b->gh, fh, &fh_len);
-    init_nfs_owner(&b->owner, 9, 999);
-
-
-    arb_on_token_arg = b;
-    arb_on_token     = block_hook;
-    take_delegation(&b->genv, &b->claim, &b->owner, false);
+    b->call.fn           = block_call;
+    b->call.private_data = b;
+    chimera_vfs_thread_call_post(env->vfs->vfs_state->service_thread, &b->call);
     test_semaphore_wait(&b->entered);
-    rec_ask(&b->genv, &b->claim, &b->rec);
 } /* block_service_thread */
 
 static void
-unblock_service_thread(
-    struct env     *env,
-    struct blocker *b)
+unblock_service_thread(struct blocker *b)
 {
-    uint64_t tok;
-
     test_semaphore_post(&b->go);
-    wait_rec(&b->rec);
-    tok = b->claim.backend_token;
-    chimera_vfs_claim_release(env->vfs->vfs_state, b->genv.file, &b->claim);
-    wait_no_token(tok);
-    chimera_vfs_state_put(env->vfs->vfs_state, b->genv.file);
-    chimera_vfs_release(env->thread, b->gh);
+    WAIT_FOR(NULL, atomic_load(&b->left), "the service thread to go on");
     test_semaphore_destroy(&b->entered);
     test_semaphore_destroy(&b->go);
 } /* unblock_service_thread */
@@ -2887,7 +2817,7 @@ test_a_flushed_record_release_keeps_its_klass(void)
     CHECK(arb_releases(0, CHIMERA_VFS_CLAIM_KLASS_RANGE) == 0,
           "and no range release for it");
 
-    unblock_service_thread(&env, &blk);
+    unblock_service_thread(&blk);
     chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &d2);
     wait_no_records(0);
     env_close(&env);
@@ -2951,7 +2881,7 @@ test_a_drained_record_release_keeps_its_klass(void)
     CHECK(arb_releases(0, CHIMERA_VFS_CLAIM_KLASS_RANGE) == 0,
           "and no range release for it");
 
-    unblock_service_thread(&env, &blk);
+    unblock_service_thread(&blk);
     env_close(&env);
 } /* test_a_drained_record_release_keeps_its_klass */
 
@@ -2974,13 +2904,13 @@ test_a_record_is_decided_on_the_service_thread_and_answered_on_the_asking_thread
     env_open(&env, CAPS_RECORD);
     init_nfs_owner(&c1, 1, 11);
 
-    block_service_thread(&env, &blk); /* the service thread is held in the helper file's token */
+    block_service_thread(&env, &blk);
 
     take_delegation(&env, &d1, &c1, false);
     rec_ask(&env, &d1, &r1);
     CHECK(!atomic_load(&r1.fired), "the record is parked: the service thread is held");
 
-    unblock_service_thread(&env, &blk);
+    unblock_service_thread(&blk);
     wait_rec(&r1);
     CHECK(r1.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "the record is granted");
     CHECK(env.vfs->vfs_state->service_thread != env.thread,
@@ -3025,12 +2955,12 @@ parked_record_loses_its_claim(bool release)
     } else {
         chimera_vfs_claim_revoke(&d1);
     }
-    unblock_service_thread(&env, &blk);
+    unblock_service_thread(&blk);
     wait_rec(&r1);
     CHECK(r1.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED,
           "the record of a claim that went away is refused");
-    CHECK(arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_RECORD) == 1,
-          "no record was asked for it (only the helper file's)");
+    CHECK(arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_RECORD) == 0,
+          "no record was asked for it");
     /* The service thread drops its own references a moment after it has
      * answered: the count settles back to what it was. */
     WAIT_FOR(NULL, env.file->refcount == refs, "the service thread to drop its references");
