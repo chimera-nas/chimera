@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: 2026 Chimera-NAS Project Contributors
+#
+# SPDX-License-Identifier: Unlicense
+#
+# Failing tests of the Extended workflow that already have an issue.
+#
+# One entry per line: a regular expression searched in the CTest test name,
+# then the reference shown next to it in the run summary (#1234, owner/repo#1234
+# or a URL).  scripts/extended_failure_summary.py reads this file; a failing test
+# that matches no line is shown as untracked, at the top.  Delete a line when its
+# issue is fixed.
+chimera/vfs/claim_record_test$                        #2010
+chimera/server/nfs/deleg_record$                      #2010
+chimera/pynfs/delegations/DELEG21_                    #2010
+libevpl/io_uring/rand_full_duplex_stream_tcp$         chimera-nas/libevpl#236
