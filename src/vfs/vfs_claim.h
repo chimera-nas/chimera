@@ -292,12 +292,15 @@ enum chimera_vfs_bl_work_type {
     CHIMERA_VFS_BL_WORK_RECLAIM_DONE, /* session finished reclaiming; not waited on */
 };
 
-/* Counts the RANGE releases an operation has queued and fires `done` once
- * every one has reached the backend.  The owner arms it with one reference
- * of its own, queues releases (each takes a reference while queued), then
- * disarms.  So `done` cannot fire while the owner is still queuing, however
- * fast the backend answers.  `done` runs on whichever thread drops the last
- * reference: the backend's completion, or the owner's disarm. */
+/* Counts the backend releases and share shrinks an operation has queued and
+ * fires `done` once the backend has answered every one.  The owner arms it
+ * with one reference of its own, queues them (each takes a reference while
+ * queued), then disarms.  So `done` cannot fire while the owner is still
+ * queuing, however fast the backend answers.  `done` runs on whichever thread
+ * drops the last reference: the backend's completion, or the owner's disarm.
+ * An owner that finds the wait idle after queuing may skip the disarm.  Work
+ * the owner leaves to a later step, which queues the releases, takes a hold
+ * first and puts it after queuing them; `done` cannot fire in between. */
 struct chimera_vfs_release_wait {
     _Atomic int outstanding;
     void        (*done)(
@@ -523,11 +526,11 @@ chimera_vfs_claim_release_ranged(
     struct chimera_vfs_file_state *file,
     struct chimera_vfs_claim      *claim);
 
-/* As chimera_vfs_claim_release_ranged, but the backend release of the
- * claim's token counts against `wait`.  Returns true when a release was
- * queued: the caller's wait is then held until the backend has completed it.
- * Returns false when the claim held no backend record, and nothing was
- * queued. */
+/* Release a claim of any kind, with the backend release of its token and of
+ * its share record counted against `wait` (which may be NULL).  Returns true
+ * when a release was queued: the caller's wait is then held until the backend
+ * has first answered it, whether or not that attempt succeeded.  Returns false
+ * when the claim held no backend record, and nothing was queued. */
 SYMBOL_EXPORT bool
 chimera_vfs_claim_release_ranged_wait(
     struct chimera_vfs_state        *state,
@@ -545,6 +548,24 @@ chimera_vfs_release_wait_arm(
 
 SYMBOL_EXPORT void
 chimera_vfs_release_wait_disarm(
+    struct chimera_vfs_release_wait *wait);
+
+/* A reference of its own, for releases to be queued later on any thread.  The
+ * caller holds one already.  Put drops it, and fires `done` if it was the
+ * last. */
+SYMBOL_EXPORT void
+chimera_vfs_release_wait_hold(
+    struct chimera_vfs_release_wait *wait);
+
+SYMBOL_EXPORT void
+chimera_vfs_release_wait_put(
+    struct chimera_vfs_release_wait *wait);
+
+/* True when only the owner's reference is left: nothing was queued, or the
+* backend has answered all of it.  Nobody else touches `wait` then, and `done`
+* has not fired.  Only the owner may ask, once it has queued everything. */
+SYMBOL_EXPORT bool
+chimera_vfs_release_wait_idle(
     struct chimera_vfs_release_wait *wait);
 
 SYMBOL_EXPORT void
@@ -614,6 +635,17 @@ chimera_vfs_claim_shrink(
     struct chimera_vfs_claim      *claim,
     uint8_t                        new_used,
     uint8_t                        new_denied);
+
+/* As chimera_vfs_claim_shrink, with the change of the claim's share record
+ * counted against `wait` (which may be NULL) until the backend has answered
+ * it.  Nothing is counted when the claim has no share record. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_shrink_wait(
+    struct chimera_vfs_file_state   *file,
+    struct chimera_vfs_claim        *claim,
+    uint8_t                          new_used,
+    uint8_t                          new_denied,
+    struct chimera_vfs_release_wait *wait);
 
 /* An open that is upgraded in place gains access bits its claim does not
  * carry (the claim keeps what admission saw).  Record `bits` (R and W only,

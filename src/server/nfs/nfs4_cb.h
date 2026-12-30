@@ -133,7 +133,7 @@ nfs4_cb_revoke_overdue_layouts(
 
 /* Run fn(arg) on `target`'s event loop (via its cb_doorbell).  A request's
  * reply must be sent from the thread that received it. */
-void
+SYMBOL_EXPORT void
 nfs4_thread_run(
     struct chimera_server_nfs_thread *target,
     void (                           *fn )(void *arg),

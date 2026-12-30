@@ -53,7 +53,7 @@ struct nfs_lock_state;
 /* Byte-range lock interval management (POSIX merge on LOCK / split on LOCKU).
  * Defined in nfs4_state.c.  `cb_private` is the owning nfs_client, wired onto
  * the claim's courtesy callbacks (is_alive/revoked). */
-struct nfs4_range_lease *
+SYMBOL_EXPORT struct nfs4_range_lease *
 nfs4_range_lease_insert(
     struct chimera_vfs_state         *vfs_state,
     struct nfs_lock_state            *lock_state,
@@ -71,7 +71,7 @@ nfs4_range_lease_free(
 
 /* Take ownership of a backend RANGE token that `dst` must keep holding,
  * released with its other carried records. */
-void
+SYMBOL_EXPORT void
 nfs4_range_lease_adopt(
     struct chimera_vfs_state *vfs_state,
     struct nfs4_range_lease  *dst,
@@ -499,69 +499,74 @@ struct nfs_open_owner {
 };
 
 struct nfs_open_state {
-    struct nfs_open_owner          *owner;
-    uint32_t                        principal_flavor;
-    uint32_t                        principal_machinename_len;
-    char                            principal_machinename[NFS4_OPAQUE_LIMIT];
-    uint64_t                        acceptor_hash;      /* nfs_acceptor_hash */
-    uint8_t                         fh[NFS4_FHSIZE];
-    uint16_t                        fh_len;
-    uint32_t                        share_access;       /* OPEN4_SHARE_ACCESS_* */
-    uint32_t                        share_deny;         /* OPEN4_SHARE_DENY_*   */
+    struct nfs_open_owner           *owner;
+    uint32_t                         principal_flavor;
+    uint32_t                         principal_machinename_len;
+    char                             principal_machinename[NFS4_OPAQUE_LIMIT];
+    uint64_t                         acceptor_hash;     /* nfs_acceptor_hash */
+    uint8_t                          fh[NFS4_FHSIZE];
+    uint16_t                         fh_len;
+    uint32_t                         share_access;      /* OPEN4_SHARE_ACCESS_* */
+    uint32_t                         share_deny;        /* OPEN4_SHARE_DENY_*   */
     /* Set of (share_access, share_deny) pairs this open-owner has OPENed on
      * this file, one bit per (access<<2 | deny) combo.  OPEN_DOWNGRADE must
      * land on the union of some subset of these events (RFC 7530 §16.19.4),
      * not merely a subset of the current bits, so the two dimensions must be
      * checked jointly -- an independent per-dimension history cannot tell
      * "OPEN(READ,NONE)+OPEN(WRITE,WRITE)" from "OPEN(READ,WRITE)+OPEN(WRITE,NONE)". */
-    uint16_t                        share_combos;
-    uint32_t                        seqid;              /* stateid.seqid */
+    uint16_t                         share_combos;
+    uint32_t                         seqid;             /* stateid.seqid */
 
     /* Slot identity (decoded from stateid.other). */
-    uint8_t                         shard;
-    uint32_t                        slot_idx;
-    uint32_t                        generation;
+    uint8_t                          shard;
+    uint32_t                         slot_idx;
+    uint32_t                         generation;
 
-    struct chimera_vfs_open_handle *handle;             /* +1 via chimera_vfs_dup_handle */
+    struct chimera_vfs_open_handle  *handle;            /* +1 via chimera_vfs_dup_handle */
 
     /* Retained companion handle after an access upgrade.  In-flight I/O may
      * still use it; when the primary is write-only, reads use this handle.
      * Two complementary handles cover the complete READ|WRITE union. */
-    struct chimera_vfs_open_handle *handle_superseded;
+    struct chimera_vfs_open_handle  *handle_superseded;
 
-    struct nfs_lock_state          *locks;              /* utlist via next_in_open */
-    UT_hash_handle                  hh;                 /* by fh in owner->states_by_fh */
+    struct nfs_lock_state           *locks;             /* utlist via next_in_open */
+    UT_hash_handle                   hh;                /* by fh in owner->states_by_fh */
 
     /* Claim-core ACCESS reservation (NFS4_OPEN construct) for cross-protocol
      * (NLM/SMB) share-mode coordination.  Held while the open_state is alive;
      * released in open_state_cleanup. */
-    struct chimera_vfs_claim        share_claim;
-    struct chimera_vfs_file_state  *share_file_state;
-    bool                            share_claim_held;
+    struct chimera_vfs_claim         share_claim;
+    struct chimera_vfs_file_state   *share_file_state;
+    bool                             share_claim_held;
     /* A share-record operation of this open is in flight (the first acquire,
      * a coalesced widening update, or a downgrade's shrink).  Protected by the
      * owner lock; a concurrent coalescing OPEN or OPEN_DOWNGRADE answers
      * NFS4ERR_DELAY rather than racing the open state's masks or installing
      * onto a state the in-flight acquire may yet destroy. */
-    uint8_t                         share_pending;
+    uint8_t                          share_pending;
     /* Set by the server-shutdown teardown (nfs_client_destroy_keep_claims)
      * before this state's lifetime reference is dropped; open_state_cleanup
      * then keeps its share record at the backend for reclaim, as lock states
      * keep their range claims. */
-    uint8_t                         keep_claims;
+    uint8_t                          keep_claims;
+
+    /* A CLOSE waiting for this state's backend releases.  Set with a hold on
+     * the wait before the lifetime reference is dropped; open_state_cleanup
+     * counts its releases against it and puts the hold. */
+    struct chimera_vfs_release_wait *close_wait;
 
     /* For an NFSv4 named-attribute (stream) open: a stream_holder taken on the
      * BASE file's vfs_state so a cross-protocol base delete-on-close defers while
      * this stream is open (the NFSv4 analogue of the SMB ADS stream holder).
      * NULL for an ordinary file open; released in open_state_cleanup. */
-    struct chimera_vfs_file_state  *base_stream_file_state;
+    struct chimera_vfs_file_state   *base_stream_file_state;
 
     /* Lifetime: starts at 1 for the state's slot; each acquire bumps it.
      * destroy() flips `destroyed` and drops the +1.  When refcount reaches
      * zero AND destroyed is set, the handle is released and the struct
      * freed by the last release. */
-    _Atomic uint32_t                refcount;
-    _Atomic uint8_t                 destroyed;
+    _Atomic uint32_t                 refcount;
+    _Atomic uint8_t                  destroyed;
 };
 
 struct nfs_lock_owner {
@@ -579,40 +584,40 @@ struct nfs_lock_owner {
 };
 
 struct nfs_lock_state {
-    struct nfs_lock_owner          *lock_owner;
-    struct nfs_open_state          *open_state;
-    uint32_t                        seqid;
+    struct nfs_lock_owner           *lock_owner;
+    struct nfs_open_state           *open_state;
+    uint32_t                         seqid;
 
-    uint8_t                         shard;
-    uint32_t                        slot_idx;
-    uint32_t                        generation;
+    uint8_t                          shard;
+    uint32_t                         slot_idx;
+    uint32_t                         generation;
 
-    struct chimera_vfs_open_handle *handle;             /* +1 distinct dup */
+    struct chimera_vfs_open_handle  *handle;            /* +1 distinct dup */
 
     /* vfs_state RANGE leases held by this lock_state, one per locked
      * byte-range.  LOCK appends, LOCKU removes the matching range, and
      * lock_state_cleanup drains the remainder. */
-    struct nfs4_range_lease        *range_leases;
+    struct nfs4_range_lease         *range_leases;
 
     /* LOCKs whose range claim is dispatched and not yet completed
      * (nfs_lock_state_lock_begin/_end).  Protected by lock_owner->lock.
      * While nonzero, FREE_STATEID answers NFS4ERR_DELAY rather than destroy
      * a state a LOCK is about to link a range onto, and a further LOCK cannot
      * pin: at most one LOCK carves range_leases at a time, regrant included. */
-    uint32_t                        locks_inflight;
+    uint32_t                         locks_inflight;
 
     /* Set while a LOCKU walks range_leases (nfs_lock_state_locku_begin/_end).
      * Protected by lock_owner->lock.  Excludes LOCK and LOCKU in both
      * directions: a LOCK cannot pin while it is set, and a LOCKU cannot start
      * while locks_inflight is nonzero, so a LOCK's carve and regrant never run
      * beside the walk. */
-    bool                            locku_inflight;
+    bool                             locku_inflight;
 
     /* utlist LL chains.  *_in_open is rooted on open_state->locks (CLOSE
      * cascade); *_in_owner is rooted on lock_owner->states (RELEASE_LOCKOWNER
      * cascade, wired up in Phase 4). */
-    struct nfs_lock_state          *next_in_open;
-    struct nfs_lock_state          *next_in_owner;
+    struct nfs_lock_state           *next_in_open;
+    struct nfs_lock_state           *next_in_owner;
 
     /* Linked-state flags, protected by open_state->owner->lock and
      * lock_owner->lock respectively.  Two destroyers can race (LOCKU vs the
@@ -620,18 +625,22 @@ struct nfs_lock_state {
      * idempotent, and these flags make the LIST unlinks idempotent too --
      * without them the loser deletes an already-removed node and corrupts
      * the utlist. */
-    uint8_t                         on_open_list;
-    uint8_t                         on_owner_list;
+    uint8_t                          on_open_list;
+    uint8_t                          on_owner_list;
 
     /* Set by the server-shutdown teardown (nfs_client_destroy_keep_claims)
      * before this state's lifetime reference is dropped, and read by
      * lock_state_cleanup on the last reference: the range claims of a claim
      * session are then dropped from this process without telling the VFS
      * backend, so it can keep them for the client to reclaim. */
-    uint8_t                         keep_claims;
+    uint8_t                          keep_claims;
 
-    _Atomic uint32_t                refcount;
-    _Atomic uint8_t                 destroyed;
+    /* As nfs_open_state.close_wait, for the releases of the ranges and read
+     * by lock_state_cleanup. */
+    struct chimera_vfs_release_wait *close_wait;
+
+    _Atomic uint32_t                 refcount;
+    _Atomic uint8_t                  destroyed;
 };
 
 /* Delegation recall lifecycle (cb_recall_state). */
@@ -1521,6 +1530,17 @@ nfs_open_state_destroy(
     struct nfs_open_state     *state,
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread);
+
+/* CLOSE: destroy the open state, then drop the acquire ref the caller holds.
+ * The backend releases of the open and of its lock states are counted against
+ * `wait`, including those made later, when another request drops the last
+ * reference to one of the states. */
+SYMBOL_EXPORT void
+nfs_open_state_close(
+    struct nfs_open_state           *state,
+    struct nfs_state_table          *table,
+    struct chimera_vfs_thread       *vfs_thread,
+    struct chimera_vfs_release_wait *wait);
 
 /* Lock-owner / lock-state equivalents.  find_or_create returns the lock_owner
 * with one caller-owned reference held (see nfs_open_owner_find_or_create). */

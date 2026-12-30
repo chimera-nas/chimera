@@ -840,38 +840,41 @@ chimera_vfs_claim_record_reclaim(
  * side by side, but one that asks for something never overtakes an earlier
  * release or shrink (chimera_vfs_bl_share_waits_for). */
 struct chimera_vfs_bl_share {
-    struct chimera_vfs_bl_share   *next;
-    struct chimera_vfs_state      *state;
-    struct chimera_vfs_file_state *file;
-    struct chimera_vfs_claim      *claim;     /* NULL for a release or test */
-    struct chimera_claim_owner     owner;
-    uint64_t                       token;      /* release: generation to match */
-    uint64_t                       prev_token; /* update: the claim's record generation */
-    uint8_t                        access;
-    uint8_t                        deny;
-    uint8_t                        flags;     /* CHIMERA_VFS_CLAIM_RECLAIM / TEST */
-    uint8_t                        reclaim;    /* a reclaim acquire */
-    uint8_t                        test;       /* a share test: no claim */
-    uint8_t                        update;     /* apply masks when granted */
-    uint8_t                        shrink;     /* an update that only gives up */
-    uint8_t                        turnback;   /* a shrink undoing a refused widening */
-    uint8_t                        release;    /* release the owner's record */
-    uint8_t                        outcome;
-    struct chimera_vfs_thread     *thread;     /* thread to deliver cb on */
-    struct chimera_vfs_thread     *dthread;    /* thread it was dispatched on */
-    chimera_vfs_claim_record_cb_t  cb;
-    void                          *private_data;
-    struct chimera_vfs_thread_call call;
+    struct chimera_vfs_bl_share     *next;
+    struct chimera_vfs_state        *state;
+    struct chimera_vfs_file_state   *file;
+    struct chimera_vfs_claim        *claim;   /* NULL for a release or test */
+    struct chimera_claim_owner       owner;
+    uint64_t                         token;    /* release: generation to match */
+    uint64_t                         prev_token; /* update: the claim's record generation */
+    uint8_t                          access;
+    uint8_t                          deny;
+    uint8_t                          flags;   /* CHIMERA_VFS_CLAIM_RECLAIM / TEST */
+    uint8_t                          reclaim;  /* a reclaim acquire */
+    uint8_t                          test;     /* a share test: no claim */
+    uint8_t                          update;   /* apply masks when granted */
+    uint8_t                          shrink;   /* an update that only gives up */
+    uint8_t                          turnback; /* a shrink undoing a refused widening */
+    uint8_t                          release;  /* release the owner's record */
+    uint8_t                          outcome;
+    struct chimera_vfs_thread       *thread;   /* thread to deliver cb on */
+    struct chimera_vfs_thread       *dthread;  /* thread it was dispatched on */
+    chimera_vfs_claim_record_cb_t    cb;
+    void                            *private_data;
+    struct chimera_vfs_thread_call   call;
     /* Links the requests one pump pass is about to dispatch. */
-    struct chimera_vfs_bl_share   *dispatch_next;
+    struct chimera_vfs_bl_share     *dispatch_next;
     /* An acquire or reclaim: the release of the record it may be granted,
      * allocated up front so that releasing never needs an allocation. */
-    struct chimera_vfs_bl_share   *rel;
+    struct chimera_vfs_bl_share     *rel;
     /* A release the backend failed: how often, when last, and how long to
      * wait before the next attempt. */
-    uint32_t                       attempts;
-    uint32_t                       retry_ms;
-    uint64_t                       failed_at; /* stopwatch ticks */
+    uint32_t                         attempts;
+    uint32_t                         retry_ms;
+    uint64_t                         failed_at; /* stopwatch ticks */
+    /* A release or shrink someone waits for: counted down once, when the
+     * backend first answers.  NULL when unwaited. */
+    struct chimera_vfs_release_wait *wait;
 };
 
 #define CHIMERA_VFS_BL_SHARE_RETRY_MIN_MS 1000
@@ -971,8 +974,9 @@ chimera_vfs_bl_share_finish(
     struct chimera_vfs_bl_share *r,
     uint8_t                      outcome)
 {
-    struct chimera_vfs_state      *state = r->state;
-    struct chimera_vfs_file_state *file  = r->file;
+    struct chimera_vfs_state        *state = r->state;
+    struct chimera_vfs_file_state   *file  = r->file;
+    struct chimera_vfs_release_wait *wait  = r->wait;
 
     if (r->cb) {
         r->cb(outcome, r->private_data);
@@ -987,6 +991,9 @@ chimera_vfs_bl_share_finish(
     chimera_vfs_state_put(state, file); /* the request's reference */
     free(r->rel); /* the reservation of an acquire that granted nothing */
     free(r);
+    if (wait) {
+        chimera_vfs_release_wait_complete(CHIMERA_VFS_OK, wait);
+    }
 } /* chimera_vfs_bl_share_finish */
 
 static void
@@ -1069,7 +1076,8 @@ chimera_vfs_claim_backend_share_release_locked(
     struct chimera_vfs_file_state    *file,
     struct chimera_vfs_bl_share      *r,
     const struct chimera_claim_owner *owner,
-    uint64_t                          token)
+    uint64_t                          token,
+    struct chimera_vfs_release_wait  *wait)
 {
     struct chimera_vfs_file_state *ref;
 
@@ -1081,6 +1089,10 @@ chimera_vfs_claim_backend_share_release_locked(
     r->owner   = *owner;
     r->token   = token;
     r->release = 1;
+    r->wait    = wait;
+    if (wait) {
+        atomic_fetch_add(&wait->outstanding, 1);
+    }
 
     /* The caller's reference keeps the file in the table, so this finds it. */
     ref = chimera_vfs_state_get(state, file->fh, file->fh_len, file->fh_hash, false);
@@ -1096,10 +1108,14 @@ chimera_vfs_claim_backend_share_release_locked(
 static void
 chimera_vfs_bl_share_release_free(struct chimera_vfs_bl_share *r)
 {
-    struct chimera_vfs_state *state = r->state;
+    struct chimera_vfs_state        *state = r->state;
+    struct chimera_vfs_release_wait *wait  = r->wait;
 
     chimera_vfs_state_put(state, r->file);
     free(r);
+    if (wait) {
+        chimera_vfs_release_wait_complete(CHIMERA_VFS_OK, wait);
+    }
     /* Last: shutdown waits for this count. */
     atomic_fetch_sub_explicit(&state->share_releases, 1, memory_order_release);
 } /* chimera_vfs_bl_share_release_free */
@@ -1413,7 +1429,8 @@ chimera_vfs_bl_share_acquire_complete(
         chimera_vfs_bl_share_unlink_active_locked(file, r);
     }
     if (late) {
-        chimera_vfs_claim_backend_share_release_locked(state, file, r->rel, &owner, token);
+        chimera_vfs_claim_backend_share_release_locked(state, file, r->rel, &owner, token,
+                                                       NULL);
         r->rel = NULL;
     }
     more = (file->bl_share_head != NULL);
@@ -1466,16 +1483,17 @@ chimera_vfs_bl_share_release_complete(
     enum chimera_vfs_error error_code,
     void                  *private_data)
 {
-    struct chimera_vfs_bl_share   *r         = private_data;
-    struct chimera_vfs_state      *state     = r->state;
-    struct chimera_vfs_file_state *file      = r->file;
-    bool                           failed    = false;
-    bool                           transient = false;
-    bool                           waiting   = false;
-    bool                           first     = false;
-    bool                           more;
-    uint64_t                       token   = r->token;
-    uint64_t                       fh_hash = file->fh_hash;
+    struct chimera_vfs_bl_share     *r         = private_data;
+    struct chimera_vfs_state        *state     = r->state;
+    struct chimera_vfs_file_state   *file      = r->file;
+    bool                             failed    = false;
+    bool                             transient = false;
+    bool                             waiting   = false;
+    bool                             first     = false;
+    bool                             more;
+    uint64_t                         token   = r->token;
+    uint64_t                         fh_hash = file->fh_hash;
+    struct chimera_vfs_release_wait *wait    = NULL;
 
     switch (error_code) {
         case CHIMERA_VFS_OK:
@@ -1517,6 +1535,10 @@ chimera_vfs_bl_share_release_complete(
             r->next                 = state->share_retry_head;
             state->share_retry_head = r;
             waiting                 = true;
+            /* A waiter never waits for retries.  Taken while the request is
+             * still ours: a later grant may free it. */
+            wait    = r->wait;
+            r->wait = NULL;
         }
         evpl_mutex_unlock(&state->service_lock);
     }
@@ -1536,6 +1558,9 @@ chimera_vfs_bl_share_release_complete(
                               (int) error_code,
                               (unsigned long long) fh_hash,
                               (unsigned long long) token);
+        }
+        if (wait) {
+            chimera_vfs_release_wait_complete(CHIMERA_VFS_OK, wait);
         }
         return;
     }
@@ -1629,16 +1654,17 @@ chimera_vfs_bl_pump_share(
 /* Enqueue one share operation and let the service thread run it. */
 static void
 chimera_vfs_claim_share_ask(
-    struct chimera_vfs_thread     *thread,
-    struct chimera_vfs_state      *state,
-    struct chimera_vfs_file_state *file,
-    struct chimera_vfs_claim      *claim,
-    uint8_t                        access,
-    uint8_t                        deny,
-    uint8_t                        kind,     /* 0 acquire, 1 reclaim, 2 update, 3 test */
-    uint8_t                        flags,
-    chimera_vfs_claim_record_cb_t  cb,
-    void                          *private_data)
+    struct chimera_vfs_thread       *thread,
+    struct chimera_vfs_state        *state,
+    struct chimera_vfs_file_state   *file,
+    struct chimera_vfs_claim        *claim,
+    uint8_t                          access,
+    uint8_t                          deny,
+    uint8_t                          kind,   /* 0 acquire, 1 reclaim, 2 update, 3 test */
+    uint8_t                          flags,
+    chimera_vfs_claim_record_cb_t    cb,
+    void                            *private_data,
+    struct chimera_vfs_release_wait *wait)
 {
     struct chimera_vfs_bl_share *r;
     struct chimera_claim_owner   owner;
@@ -1752,6 +1778,11 @@ chimera_vfs_claim_share_ask(
     }
 
     evpl_mutex_lock(&file->lock);
+    /* Counted only now that the request is certain to be queued. */
+    r->wait = wait;
+    if (wait) {
+        atomic_fetch_add(&wait->outstanding, 1);
+    }
     chimera_vfs_bl_share_link_locked(file, r);
     evpl_mutex_unlock(&file->lock);
 
@@ -1768,7 +1799,7 @@ chimera_vfs_claim_share_acquire(
     void                          *private_data)
 {
     chimera_vfs_claim_share_ask(thread, state, file, claim, 0, 0, 0, 0,
-                                cb, private_data);
+                                cb, private_data, NULL);
 } /* chimera_vfs_claim_share_acquire */
 
 SYMBOL_EXPORT void
@@ -1781,19 +1812,20 @@ chimera_vfs_claim_share_reclaim(
     void                          *private_data)
 {
     chimera_vfs_claim_share_ask(thread, state, file, claim, 0, 0, 1, 0,
-                                cb, private_data);
+                                cb, private_data, NULL);
 } /* chimera_vfs_claim_share_reclaim */
 
-SYMBOL_EXPORT void
-chimera_vfs_claim_share_update(
-    struct chimera_vfs_thread     *thread,
-    struct chimera_vfs_state      *state,
-    struct chimera_vfs_file_state *file,
-    struct chimera_vfs_claim      *claim,
-    uint8_t                        access,
-    uint8_t                        deny,
-    chimera_vfs_claim_record_cb_t  cb,
-    void                          *private_data)
+static void
+chimera_vfs_bl_share_change(
+    struct chimera_vfs_thread       *thread,
+    struct chimera_vfs_state        *state,
+    struct chimera_vfs_file_state   *file,
+    struct chimera_vfs_claim        *claim,
+    uint8_t                          access,
+    uint8_t                          deny,
+    chimera_vfs_claim_record_cb_t    cb,
+    void                            *private_data,
+    struct chimera_vfs_release_wait *wait)
 {
     bool linked, projected, conflict = false;
 
@@ -1841,8 +1873,37 @@ chimera_vfs_claim_share_update(
     }
 
     chimera_vfs_claim_share_ask(thread, state, file, claim, access, deny, 2, 0,
-                                cb, private_data);
+                                cb, private_data, wait);
+} /* chimera_vfs_bl_share_change */
+
+SYMBOL_EXPORT void
+chimera_vfs_claim_share_update(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim,
+    uint8_t                        access,
+    uint8_t                        deny,
+    chimera_vfs_claim_record_cb_t  cb,
+    void                          *private_data)
+{
+    chimera_vfs_bl_share_change(thread, state, file, claim, access, deny,
+                                cb, private_data, NULL);
 } /* chimera_vfs_claim_share_update */
+
+void
+chimera_vfs_claim_backend_share_shrink(
+    struct chimera_vfs_thread       *thread,
+    struct chimera_vfs_state        *state,
+    struct chimera_vfs_file_state   *file,
+    struct chimera_vfs_claim        *claim,
+    uint8_t                          access,
+    uint8_t                          deny,
+    struct chimera_vfs_release_wait *wait)
+{
+    chimera_vfs_bl_share_change(thread, state, file, claim, access, deny,
+                                NULL, NULL, wait);
+} /* chimera_vfs_claim_backend_share_shrink */
 
 static bool
 chimera_vfs_bl_share_local_conflict(
@@ -1881,7 +1942,7 @@ chimera_vfs_claim_share_test(
         return;
     }
     chimera_vfs_claim_share_ask(thread, state, file, NULL, access, deny, 3, 0,
-                                cb, private_data);
+                                cb, private_data, NULL);
 } /* chimera_vfs_claim_share_test */
 
 /* ------------------------------------------------------------------ */
@@ -3350,6 +3411,24 @@ chimera_vfs_release_wait_disarm(struct chimera_vfs_release_wait *wait)
 {
     chimera_vfs_release_wait_complete(CHIMERA_VFS_OK, wait);
 } /* chimera_vfs_release_wait_disarm */
+
+SYMBOL_EXPORT void
+chimera_vfs_release_wait_hold(struct chimera_vfs_release_wait *wait)
+{
+    atomic_fetch_add(&wait->outstanding, 1);
+} /* chimera_vfs_release_wait_hold */
+
+SYMBOL_EXPORT void
+chimera_vfs_release_wait_put(struct chimera_vfs_release_wait *wait)
+{
+    chimera_vfs_release_wait_complete(CHIMERA_VFS_OK, wait);
+} /* chimera_vfs_release_wait_put */
+
+SYMBOL_EXPORT bool
+chimera_vfs_release_wait_idle(struct chimera_vfs_release_wait *wait)
+{
+    return atomic_load(&wait->outstanding) == 1;
+} /* chimera_vfs_release_wait_idle */
 
 /* Release of a projected RANGE token, queued behind every previously queued
  * backend op: a subsequent acquire of the freed range must not overtake this

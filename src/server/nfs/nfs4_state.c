@@ -919,15 +919,21 @@ nfs_client_put(struct nfs_client *client)
  * same stateid, or DESTROY_CLIENTID racing CLOSE) are safe.
  *
  * keep marks every lock state it tears down so its cleanup keeps the claims
- * of a claim session (server shutdown only). */
+ * of a claim session (server shutdown only).
+ *
+ * wait, when given, is CLOSE's: each state torn down here takes a hold on it,
+ * which its cleanup puts after queuing its releases against the wait, whenever
+ * the last reference goes.  The caller holds the wait and an acquire ref on
+ * the open_state. */
 static void
 open_state_destroy_locked(
-    struct nfs_open_owner     *owner,
-    struct nfs_open_state     *state,
-    struct nfs_state_table    *table,
-    struct chimera_vfs_thread *vfs_thread,
-    bool                       expire,
-    bool                       keep)
+    struct nfs_open_owner           *owner,
+    struct nfs_open_state           *state,
+    struct nfs_state_table          *table,
+    struct chimera_vfs_thread       *vfs_thread,
+    bool                             expire,
+    bool                             keep,
+    struct chimera_vfs_release_wait *wait)
 {
     uint8_t prev_destroyed;
 
@@ -972,9 +978,13 @@ open_state_destroy_locked(
                 nfs_state_table_free_slot(table, ls->shard, ls->slot_idx);
             }
             /* Before the reference drop below: whoever drops the last one
-             * runs lock_state_cleanup and reads this. */
+             * runs lock_state_cleanup and reads these. */
             if (keep) {
                 ls->keep_claims = 1;
+            }
+            if (wait) {
+                chimera_vfs_release_wait_hold(wait);
+                ls->close_wait = wait;
             }
             uint32_t lprev = atomic_fetch_sub_explicit(&ls->refcount, 1,
                                                        memory_order_acq_rel);
@@ -994,14 +1004,23 @@ open_state_destroy_locked(
     }
 
     /* Before the reference drop below: whoever drops the last one runs
-     * open_state_cleanup and reads this. */
+     * open_state_cleanup and reads these. */
     if (keep) {
         state->keep_claims = 1;
+    }
+    if (wait) {
+        chimera_vfs_release_wait_hold(wait);
+        state->close_wait = wait;
     }
 
     uint32_t prev = atomic_fetch_sub_explicit(&state->refcount, 1,
                                               memory_order_acq_rel);
     if (prev == 1) {
+        /* A wait comes with an acquire ref, which keeps this from being the
+        * last one.  Saying so also lets the static analyzer see the ref. */
+        chimera_nfs_abort_if(wait != NULL,
+                             "open_state %p lost its last ref to destroy "
+                             "while the caller still held one", state);
         open_state_cleanup(state, table, vfs_thread);
     }
 } /* open_state_destroy_locked */
@@ -1062,7 +1081,7 @@ nfs_client_destroy_impl(
         {
             /* The whole client is going away (lease expiry / reboot /
              * DESTROY_CLIENTID); mark its stateids EXPIRED, not free. */
-            open_state_destroy_locked(oo, os, table, vfs_thread, true, keep);
+            open_state_destroy_locked(oo, os, table, vfs_thread, true, keep, NULL);
         }
         evpl_mutex_unlock(&oo->lock);
 
@@ -1162,7 +1181,7 @@ nfs_client_expire_state(
         struct nfs_open_state *os, *os_tmp;
         HASH_ITER(hh, oo->states_by_fh, os, os_tmp)
         {
-            open_state_destroy_locked(oo, os, table, vfs_thread, true, false);
+            open_state_destroy_locked(oo, os, table, vfs_thread, true, false, NULL);
         }
         evpl_mutex_unlock(&oo->lock);
 
@@ -1703,7 +1722,8 @@ open_state_cleanup(
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread)
 {
-    struct chimera_vfs_state *vfs_state = vfs_thread ? vfs_thread->vfs->vfs_state : NULL;
+    struct chimera_vfs_state        *vfs_state = vfs_thread ? vfs_thread->vfs->vfs_state : NULL;
+    struct chimera_vfs_release_wait *wait      = state->close_wait;
 
     (void) table;
 
@@ -1715,8 +1735,10 @@ open_state_cleanup(
                                                   state->share_file_state,
                                                   &state->share_claim);
         } else {
-            chimera_vfs_claim_release(vfs_state, state->share_file_state,
-                                      &state->share_claim);
+            (void) chimera_vfs_claim_release_ranged_wait(vfs_state,
+                                                         state->share_file_state,
+                                                         &state->share_claim,
+                                                         wait);
         }
         state->share_claim_held = false;
     }
@@ -1745,6 +1767,9 @@ open_state_cleanup(
     /* Release the owner ref taken in nfs_open_state_create. */
     nfs_open_owner_put(state->owner);
     free(state);
+    if (wait) {
+        chimera_vfs_release_wait_put(wait);
+    }
 } /* open_state_cleanup */
 
 void
@@ -1758,9 +1783,42 @@ nfs_open_state_destroy(
     evpl_mutex_lock(&owner->lock);
     /* A single open being closed/rolled back -- its stateid becomes invalid
      * (free), not expired. */
-    open_state_destroy_locked(owner, state, table, vfs_thread, false, false);
+    open_state_destroy_locked(owner, state, table, vfs_thread, false, false, NULL);
     evpl_mutex_unlock(&owner->lock);
 } /* nfs_open_state_destroy */
+
+void
+nfs_open_state_close(
+    struct nfs_open_state           *state,
+    struct nfs_state_table          *table,
+    struct chimera_vfs_thread       *vfs_thread,
+    struct chimera_vfs_release_wait *wait)
+{
+    struct nfs_open_owner *owner = state->owner;
+    uint32_t               prev;
+
+    evpl_mutex_lock(&owner->lock);
+    open_state_destroy_locked(owner, state, table, vfs_thread, false, false,
+                              wait);
+    evpl_mutex_unlock(&owner->lock);
+
+    /* The caller's ref.  When another request still holds one, cleanup runs
+     * on its release, and the hold taken above keeps the wait open until
+     * then. */
+    prev = atomic_fetch_sub_explicit(&state->refcount, 1, memory_order_acq_rel);
+    chimera_nfs_abort_if(prev == 0, "open_state refcount underflow on %p",
+                         state);
+    if (prev == 1) {
+        if (wait && !state->close_wait) {
+            /* Something else destroyed the open first, for instance the
+             * expiry of the client's lease, but the releases are still made
+             * here.  Nobody else holds a ref, so the wait can be set now. */
+            chimera_vfs_release_wait_hold(wait);
+            state->close_wait = wait;
+        }
+        open_state_cleanup(state, table, vfs_thread);
+    }
+} /* nfs_open_state_close */
 
 /* --- pNFS layout state ------------------------------------------------- */
 
@@ -2629,8 +2687,9 @@ lock_state_cleanup(
     struct nfs_state_table    *table,
     struct chimera_vfs_thread *vfs_thread)
 {
-    struct chimera_vfs_state *vfs_state = vfs_thread ? vfs_thread->vfs->vfs_state : NULL;
-    struct nfs4_range_lease  *rl, *tmp;
+    struct chimera_vfs_state        *vfs_state = vfs_thread ? vfs_thread->vfs->vfs_state : NULL;
+    struct chimera_vfs_release_wait *wait      = state->close_wait;
+    struct nfs4_range_lease         *rl, *tmp;
 
     /* Drain any byte-range claims still held (ranges not explicitly
      * released by LOCKU before CLOSE / lock-owner teardown). */
@@ -2651,9 +2710,10 @@ lock_state_cleanup(
                     nfs4_range_lease_drop_carried(vfs_state, rl);
                 }
             } else {
-                nfs4_range_lease_drop_carried(vfs_state, rl);
-                chimera_vfs_claim_release(vfs_state, rl->file_state,
-                                          &rl->claim);
+                nfs4_range_lease_drop_carried_wait(vfs_state, rl, wait);
+                (void) chimera_vfs_claim_release_ranged_wait(vfs_state,
+                                                             rl->file_state,
+                                                             &rl->claim, wait);
             }
             chimera_vfs_state_put(vfs_state, rl->file_state);
         }
@@ -2675,6 +2735,9 @@ lock_state_cleanup(
                                 NFS4_SLOT_TYPE_OPEN, vfs_thread);
     }
     free(state);
+    if (wait) {
+        chimera_vfs_release_wait_put(wait);
+    }
 } /* lock_state_cleanup */
 
 /* With `caller_holds_ref` the caller owns an acquire ref it drops afterwards,
