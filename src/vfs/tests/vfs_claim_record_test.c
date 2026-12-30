@@ -151,6 +151,11 @@ static struct chimera_vfs_request *arb_deferred;
 static bool                        arb_defer_release_next;
 static struct chimera_vfs_request *arb_deferred_release;
 
+/* Hold the next share acquire (1) or release (2) before the arbiter looks at
+ * it: its table changes only when the test lets it go. */
+static int                         arb_hold_share_next;
+static struct chimera_vfs_request *arb_held_share;
+
 /* Which klasses the deferral holds back: a bit per CHIMERA_VFS_CLAIM_KLASS_*.
  * The default is the record, so every test that defers one behaves as before. */
 #define ARB_DEFER_DEFAULT_MASK (1 << CHIMERA_VFS_CLAIM_KLASS_RECORD)
@@ -182,6 +187,8 @@ arb_reset(void)
     arb_deferred           = NULL;
     arb_defer_release_next = false;
     arb_deferred_release   = NULL;
+    arb_hold_share_next    = 0;
+    arb_held_share         = NULL;
     evpl_mutex_unlock(&arb.lock);
 } /* arb_reset */
 
@@ -679,10 +686,31 @@ recordmod_release(struct chimera_vfs_request *request)
 } /* recordmod_release */
 
 static void
+arb_let_share_go(void)
+{
+    struct chimera_vfs_request *request = arb_held_share;
+
+    arb_held_share = NULL;
+    if (request->opcode == CHIMERA_VFS_OP_CLAIM_ACQUIRE) {
+        recordmod_acquire(request);
+    } else {
+        recordmod_release(request);
+    }
+} /* arb_let_share_go */
+
+static void
 recordmod_dispatch(
     struct chimera_vfs_request *request,
     void                       *private_data)
 {
+    if ((arb_hold_share_next == 1 && request->opcode == CHIMERA_VFS_OP_CLAIM_ACQUIRE &&
+         request->claim_acquire.klass == CHIMERA_VFS_CLAIM_KLASS_SHARE) ||
+        (arb_hold_share_next == 2 && request->opcode == CHIMERA_VFS_OP_CLAIM_RELEASE &&
+         request->claim_release.klass == CHIMERA_VFS_CLAIM_KLASS_SHARE)) {
+        arb_hold_share_next = 0;
+        arb_held_share      = request;
+        return;
+    }
     if (request->opcode == CHIMERA_VFS_OP_LOOKUP_AT || request->opcode == CHIMERA_VFS_OP_GETATTR ||
         request->opcode == CHIMERA_VFS_OP_WRITE) {
         evpl_mutex_lock(&arb.lock);

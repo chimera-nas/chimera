@@ -130,7 +130,7 @@ share_queue_idle(struct env *env)
     bool idle;
 
     evpl_mutex_lock(&env->file->lock);
-    idle = env->file->bl_share_head == NULL && env->file->bl_share_inflight == 0 &&
+    idle = env->file->bl_share_head == NULL && env->file->bl_share_active == NULL &&
         env->file->bl_share_retries == 0;
     evpl_mutex_unlock(&env->file->lock);
     return idle;
@@ -1640,6 +1640,299 @@ test_shutdown_gives_up_on_an_unanswered_release(void)
     CHECK(took >= 4000 && took < 9000, "shutdown waits about five seconds");
 } /* test_shutdown_gives_up_on_an_unanswered_release */
 
+/* ---- clients side by side ----------------------------------------------- */
+
+/* Another requester beside `rig`, with its own reply flag: of the same client,
+ * or of a client of its own, with its own claim session. */
+static void
+share_rig_join(
+    struct share_rig       *peer,
+    const struct share_rig *rig,
+    bool                    new_client)
+{
+    *peer              = *rig;
+    peer->thread.again = 0;
+    if (new_client) {
+        peer->client = nfs_client_alloc(2, "share-rig-b", 11, 6, 1);
+        CHECK(peer->client->claim_session_id != rig->client->claim_session_id,
+              "the second client has a claim session of its own");
+    }
+    peer->session.client_unified = peer->client;
+} /* share_rig_join */
+
+static void
+share_rig_leave(struct share_rig *peer)
+{
+    nfs_client_destroy(peer->client, &test_shared.nfs4_state_table,
+                       peer->env->thread, true);
+} /* share_rig_leave */
+
+/* Client A's acquire is held back: B opens and closes the same file. */
+static void
+test_clients_do_not_wait_for_each_other(void)
+{
+    struct env       env;
+    struct share_rig rig, peer;
+    struct orex      ex;
+
+    fprintf(stderr, "\ntest_clients_do_not_wait_for_each_other\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, true);
+
+    arb_defer_share_next();
+    orex_open(&ex, &rig, "a", OPEN4_SHARE_ACCESS_READ, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "A's share acquire to be held back");
+
+    CHECK(try_open(&peer, "b", OPEN4_SHARE_ACCESS_READ, 0) == NFS4_OK,
+          "B opens while A's acquire is in flight");
+    close_owner(&peer, "b");
+    WAIT_FOR(env.evpl, share_records() == 1 && share_releases() == 1,
+             "and B's release goes through");
+
+    arb_complete_deferred();
+    wait_reply(&rig);
+    CHECK(ex.resop.opopen.status == NFS4_OK, "A's OPEN finishes");
+    orex_free(&ex);
+
+    share_rig_leave(&peer);
+    finish_rig(&rig, &env);
+} /* test_clients_do_not_wait_for_each_other */
+
+/* A's release is held back: B's conflicting open waits for it, and is then
+ * granted rather than refused. */
+static void
+test_acquire_does_not_overtake_a_release(void)
+{
+    struct env       env;
+    struct share_rig rig, peer;
+    struct orex      ex;
+
+    fprintf(stderr, "\ntest_acquire_does_not_overtake_a_release\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, true);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_DENY_WRITE) == NFS4_OK,
+          "A opens denying write");
+    arb_hold_share_next = 2;
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "A's release to be held back");
+
+    orex_open(&ex, &peer, "b", OPEN4_SHARE_ACCESS_WRITE, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    run_for_ms(&env, 100);
+    CHECK(!peer.thread.again && arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 1,
+          "B's acquire waits behind the release");
+
+    arb_let_share_go();
+    wait_reply(&peer);
+    CHECK(ex.resop.opopen.status == NFS4_OK, "and is then granted");
+    orex_free(&ex);
+
+    share_rig_leave(&peer);
+    finish_rig(&rig, &env);
+} /* test_acquire_does_not_overtake_a_release */
+
+/* The same with a shrink: A's OPEN_DOWNGRADE drops its deny-write. */
+static void
+test_acquire_does_not_overtake_a_shrink(void)
+{
+    struct env       env;
+    struct share_rig rig, peer;
+    struct orex      ex, dg;
+    struct stateid4  sid;
+    const uint32_t   R = OPEN4_SHARE_ACCESS_READ;
+
+    fprintf(stderr, "\ntest_acquire_does_not_overtake_a_shrink\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, true);
+
+    CHECK(try_open(&rig, "a", R, 0) == NFS4_OK, "A opens to read");
+    orex_open(&ex, &rig, "a", R, OPEN4_SHARE_DENY_WRITE, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    wait_reply(&rig);
+    CHECK(ex.resop.opopen.status == NFS4_OK, "A adds deny-write");
+    sid = ex.resop.opopen.resok4.stateid;
+    orex_free(&ex);
+
+    arb_hold_share_next = 1;
+    downgrade_request(&dg, &rig, &env, &sid, R, 0);
+    chimera_nfs4_open_downgrade(&rig.thread, &dg.req, &dg.argop, &dg.resop);
+    CHECK(dg.resop.opopen_downgrade.status == NFS4_OK, "A drops the deny");
+    orex_free(&dg);
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the shrink to be held back");
+
+    orex_open(&ex, &peer, "b", OPEN4_SHARE_ACCESS_WRITE, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    run_for_ms(&env, 100);
+    CHECK(!peer.thread.again && arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 2,
+          "B's acquire waits behind the shrink");
+
+    arb_let_share_go();
+    wait_reply(&peer);
+    CHECK(ex.resop.opopen.status == NFS4_OK, "and is then granted");
+    orex_free(&ex);
+
+    share_rig_leave(&peer);
+    finish_rig(&rig, &env);
+} /* test_acquire_does_not_overtake_a_shrink */
+
+/* Two owners of one client share its claim session: one at a time. */
+static void
+test_one_session_stays_in_order(void)
+{
+    struct env       env;
+    struct share_rig rig, peer;
+    struct orex      ex, ex2;
+
+    fprintf(stderr, "\ntest_one_session_stays_in_order\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, false);
+
+    arb_defer_share_next();
+    orex_open(&ex, &rig, "a", OPEN4_SHARE_ACCESS_READ, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the first acquire to be held back");
+
+    orex_open(&ex2, &peer, "a2", OPEN4_SHARE_ACCESS_READ, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex2.req);
+    run_for_ms(&env, 100);
+    CHECK(!peer.thread.again && arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 1,
+          "the second is not sent");
+
+    arb_complete_deferred();
+    wait_reply(&rig);
+    wait_reply(&peer);
+    CHECK(ex.resop.opopen.status == NFS4_OK && ex2.resop.opopen.status == NFS4_OK,
+          "both are granted");
+    orex_free(&ex);
+    orex_free(&ex2);
+
+    finish_rig(&rig, &env);
+} /* test_one_session_stays_in_order */
+
+static void
+test_held_acquire_does_not_hold_a_release(void)
+{
+    struct env       env;
+    struct share_rig rig, peer;
+    struct orex      ex;
+
+    fprintf(stderr, "\ntest_held_acquire_does_not_hold_a_release\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, true);
+
+    CHECK(try_open(&peer, "b", OPEN4_SHARE_ACCESS_READ, 0) == NFS4_OK, "B opens");
+    arb_defer_share_next();
+    orex_open(&ex, &rig, "a", OPEN4_SHARE_ACCESS_READ, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "A's acquire to be held back");
+
+    close_owner(&peer, "b");
+    WAIT_FOR(env.evpl, share_releases() == 1, "B's release to go through");
+
+    arb_complete_deferred();
+    wait_reply(&rig);
+    CHECK(ex.resop.opopen.status == NFS4_OK, "A's OPEN finishes");
+    orex_free(&ex);
+
+    share_rig_leave(&peer);
+    finish_rig(&rig, &env);
+} /* test_held_acquire_does_not_hold_a_release */
+
+/* A share test runs beside a held acquire and waits behind a release. */
+static void
+test_share_test_ordering(void)
+{
+    struct env       env;
+    struct share_rig rig;
+    struct orex      ex;
+    int              outcome = -1;
+
+    fprintf(stderr, "\ntest_share_test_ordering\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    arb_defer_share_next();
+    orex_open(&ex, &rig, "a", OPEN4_SHARE_ACCESS_READ, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the acquire to be held back");
+    chimera_vfs_claim_share_test(env.thread, env.vfs->vfs_state, env.file,
+                                 CHIMERA_CLAIM_R, 0, share_outcome_cb, &outcome);
+    WAIT_FOR(env.evpl, outcome != -1, "a test beside the held acquire");
+    arb_complete_deferred();
+    wait_reply(&rig);
+    orex_free(&ex);
+
+    outcome             = -1;
+    arb_hold_share_next = 2;
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the release to be held back");
+    chimera_vfs_claim_share_test(env.thread, env.vfs->vfs_state, env.file,
+                                 CHIMERA_CLAIM_R, 0, share_outcome_cb, &outcome);
+    run_for_ms(&env, 100);
+    CHECK(outcome == -1 && arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 2,
+          "a test waits behind the release");
+    arb_let_share_go();
+    WAIT_FOR(env.evpl, outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "and then answers");
+
+    finish_rig(&rig, &env);
+} /* test_share_test_ordering */
+
+/* B's acquire also waits for a release that is itself still queued, here behind
+ * an acquire of its own session. */
+static void
+test_acquire_waits_behind_a_queued_release(void)
+{
+    struct env       env;
+    struct share_rig rig, sibling, peer;
+    struct orex      ex, ex2;
+
+    fprintf(stderr, "\ntest_acquire_waits_behind_a_queued_release\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&sibling, &rig, false);
+    share_rig_join(&peer, &rig, true);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_DENY_WRITE) == NFS4_OK,
+          "A opens denying write");
+    arb_defer_share_next();
+    orex_open(&ex, &sibling, "a2", OPEN4_SHARE_ACCESS_READ, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "A's second acquire to be held back");
+    close_owner(&rig, "a");
+
+    orex_open(&ex2, &peer, "b", OPEN4_SHARE_ACCESS_WRITE, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex2.req);
+    run_for_ms(&env, 100);
+    CHECK(!peer.thread.again && share_releases() == 0 &&
+          arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 2,
+          "B's acquire waits behind the queued release");
+
+    arb_complete_deferred();
+    wait_reply(&sibling);
+    wait_reply(&peer);
+    CHECK(ex.resop.opopen.status == NFS4_OK, "A's second OPEN finishes");
+    CHECK(ex2.resop.opopen.status == NFS4_OK, "and B is granted");
+    orex_free(&ex);
+    orex_free(&ex2);
+
+    share_rig_leave(&peer);
+    finish_rig(&rig, &env);
+} /* test_acquire_waits_behind_a_queued_release */
+
 /* The OPEN path always runs with thread.active and completes inline or via
  * its resume; the compound continues only for an inactive thread, which this
  * test never uses. */
@@ -1694,6 +1987,15 @@ main(
     RUN(test_waiting_retry_blocks_nothing);
     RUN(test_retry_leaves_a_kept_record);
     RUN(test_permanent_release_error_is_not_retried);
+    RUN(test_clients_do_not_wait_for_each_other);
+    RUN(test_acquire_does_not_overtake_a_release);
+    RUN(test_acquire_does_not_overtake_a_shrink);
+    RUN(test_one_session_stays_in_order);
+    RUN(test_held_acquire_does_not_hold_a_release);
+    RUN(test_acquire_waits_behind_a_queued_release);
+    RUN(test_share_test_ordering);
+    /* Keep last: it abandons a request that only the arbiter still points to,
+     * and the next arb_reset() would turn that into a reported leak. */
     RUN(test_shutdown_gives_up_on_an_unanswered_release);
 
     fprintf(stderr, "All share record tests passed!\n");

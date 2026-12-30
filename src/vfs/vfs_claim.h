@@ -154,13 +154,14 @@ struct chimera_vfs_file_state {
     struct chimera_vfs_bl_rec_recall   *bl_rec_recall_head; /* record recalls not yet matched to a claim */
     uint32_t                            bl_rec_inflight;    /* record requests sent to the backend, not completed */
 
-    /* Share-record queue (guarded by file->lock, ordered FIFO per file): one share
-     * operation (acquire/update/release/test) in flight at a time, so an
+    /* Share-record queue (guarded by file->lock, ordered FIFO per file): the
+     * share operations (acquire/update/release/test) not yet sent, and those
+     * the backend has.  At most one per claim session is in flight, so an
      * update never overtakes the acquire or release before it.  Guarded by
-     * file->lock for the list and count, by service_lock for bl_work_queued. */
+     * file->lock for the lists, by service_lock for bl_work_queued. */
     struct chimera_vfs_bl_share        *bl_share_head;
     struct chimera_vfs_bl_share        *bl_share_tail;
-    uint32_t                            bl_share_inflight;
+    struct chimera_vfs_bl_share        *bl_share_active;
     uint8_t                             bl_share_probed;
     uint8_t                             bl_share_disabled; /* the file's module lacks CAP_CLAIM_SHARE */
     /* Releases that have failed and are not finished: waiting on the state's
