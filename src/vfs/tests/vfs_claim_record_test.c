@@ -27,6 +27,7 @@
 #include "evpl/evpl.h"
 #include "vfs/vfs.h"
 #include "common/misc.h"
+#include "common/test_host.h"
 #include "common/thread.h"
 #include "vfs/vfs_attr_cache.h"
 #include "vfs/vfs_claim.h"
@@ -157,6 +158,11 @@ static struct chimera_vfs_request *arb_deferred_release;
 static int                         arb_hold_share_next;
 static struct chimera_vfs_request *arb_held_share;
 
+/* Hold this many range releases; the test lets each go by index. */
+static int                         arb_hold_ranges;
+static struct chimera_vfs_request *arb_held_range[4];
+static int                         arb_n_held_range;
+
 /* Which klasses the deferral holds back: a bit per CHIMERA_VFS_CLAIM_KLASS_*.
  * The default is the record, so every test that defers one behaves as before. */
 #define ARB_DEFER_DEFAULT_MASK (1 << CHIMERA_VFS_CLAIM_KLASS_RECORD)
@@ -191,6 +197,9 @@ arb_reset(void)
     arb_deferred_release   = NULL;
     arb_hold_share_next    = 0;
     arb_held_share         = NULL;
+    arb_hold_ranges        = 0;
+    arb_n_held_range       = 0;
+    memset(arb_held_range, 0, sizeof(arb_held_range));
     evpl_mutex_unlock(&arb.lock);
 } /* arb_reset */
 
@@ -703,6 +712,16 @@ arb_let_share_go(void)
 } /* arb_let_share_go */
 
 static void
+arb_let_range_go(int i)
+{
+    struct chimera_vfs_request *request = arb_held_range[i];
+
+    arb_held_range[i] = NULL;
+    request->status   = CHIMERA_VFS_OK;
+    request->complete(request);
+} /* arb_let_range_go */
+
+static void
 recordmod_dispatch(
     struct chimera_vfs_request *request,
     void                       *private_data)
@@ -787,6 +806,12 @@ recordmod_dispatch(
         self = arb_node_locked(request->thread->vfs);
         arb.node[self].releases[CHIMERA_VFS_CLAIM_KLASS_RANGE]++;
         evpl_mutex_unlock(&arb.lock);
+        if (arb_hold_ranges) {
+            arb_hold_ranges--;
+            assert(arb_n_held_range < 4);
+            arb_held_range[arb_n_held_range++] = request;
+            return;
+        }
         request->status = CHIMERA_VFS_OK;
         request->complete(request);
         return;
@@ -7561,6 +7586,231 @@ test_a_backend_without_a_token_pays_nothing_for_opens_and_ranges(void)
     no_token_pays_nothing(CAPS_TOKEN, "token without a record, cache mode local");
 } /* test_a_backend_without_a_token_pays_nothing_for_opens_and_ranges */
 
+/* ---- waited share releases and shrinks --------------------------------- */
+
+/* memfs with claim sessions and share records, without an aggregate token:
+ * every share acquire is projected, while the OPEN cover wait stays off so
+ * these tests can drive the share path directly. */
+#define CAPS_SHARE          ((vfs_memfs.capabilities & ~(uint64_t) CHIMERA_VFS_CAP_CLAIM_AGGREGATE) | \
+                             CHIMERA_VFS_CAP_CLAIM_SESSION | CHIMERA_VFS_CAP_CLAIM_SHARE)
+
+#define PAST_FIRST_RETRY_MS 1500
+
+/* Run the test thread's loop for `ms`: for checks that something does not
+ * happen. */
+static void
+run_for_ms(
+    struct env *env,
+    uint64_t    ms)
+{
+    uint64_t t0 = mono_ms();
+
+    while (mono_ms() - t0 < ms) {
+        evpl_continue(env->evpl);
+    }
+} /* run_for_ms */
+
+static void
+count_done(void *private_data)
+{
+    atomic_fetch_add((_Atomic int *) private_data, 1);
+} /* count_done */
+
+static void
+waited_outcome_cb(
+    uint8_t outcome,
+    void   *private_data)
+{
+    *(int *) private_data = outcome;
+} /* waited_outcome_cb */
+
+/* A linked share claim of claim session 7 that denies write. */
+static void
+waited_claim_link(
+    struct env               *env,
+    struct chimera_vfs_claim *claim)
+{
+    struct chimera_claim_owner owner;
+
+    memset(&owner, 0, sizeof(owner));
+    owner.proto      = CHIMERA_CLAIM_PROTO_NFSV4;
+    owner.client_key = 0x7777;
+    owner.owner_lo   = 1;
+    chimera_vfs_claim_init_nfs4_open(claim, CHIMERA_CLAIM_R, CHIMERA_CLAIM_W,
+                                     &owner);
+    claim->record_session_id = 7;
+    CHECK(chimera_vfs_claim_try_acquire(env->vfs->vfs_state, env->file, claim,
+                                        NULL) == CHIMERA_CLAIM_GRANTED,
+          "the share claim links");
+} /* waited_claim_link */
+
+/* The same with its record at the backend. */
+static void
+waited_claim_open(
+    struct env               *env,
+    struct chimera_vfs_claim *claim)
+{
+    int outcome = -1;
+
+    waited_claim_link(env, claim);
+    chimera_vfs_claim_share_acquire(env->thread, env->vfs->vfs_state, env->file,
+                                    claim, waited_outcome_cb, &outcome);
+    WAIT_FOR(env->evpl, outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED,
+             "the share record");
+} /* waited_claim_open */
+
+static void
+test_waited_share_release_and_shrink(void)
+{
+    struct env                      env;
+    struct chimera_vfs_claim        claim;
+    struct chimera_vfs_release_wait wait;
+    _Atomic int                     fired;
+
+    fprintf(stderr, "\ntest_waited_share_release_and_shrink\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    waited_claim_open(&env, &claim);
+
+    /* A shrink. */
+    fired = 0;
+    chimera_vfs_release_wait_arm(&wait, count_done, (void *) &fired);
+    arb_hold_share_next = 1;
+    chimera_vfs_claim_shrink_wait(env.file, &claim, CHIMERA_CLAIM_R, 0, &wait);
+    chimera_vfs_release_wait_disarm(&wait);
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the shrink to be held back");
+    CHECK(fired == 0, "a waited shrink waits for the backend");
+    arb_let_share_go();
+    WAIT_FOR(env.evpl, fired == 1, "the shrink's waiter");
+    CHECK(arb_denied_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 0,
+          "and the record is narrower by then");
+
+    /* A release. */
+    fired = 0;
+    chimera_vfs_release_wait_arm(&wait, count_done, (void *) &fired);
+    arb_hold_share_next = 2;
+    CHECK(chimera_vfs_claim_release_ranged_wait(env.vfs->vfs_state, env.file,
+                                                &claim, &wait),
+          "a share release is queued");
+    chimera_vfs_release_wait_disarm(&wait);
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the release to be held back");
+    CHECK(fired == 0, "a waited release waits for the backend");
+    arb_let_share_go();
+    WAIT_FOR(env.evpl, fired == 1, "the release's waiter");
+    CHECK(arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 0,
+          "and the record is gone by then");
+    CHECK(fired == 1, "done fired once");
+
+    quiesce(&env);
+    env_close(&env);
+} /* test_waited_share_release_and_shrink */
+
+/* The waiter is answered by the first attempt, not by the retry. */
+static void
+test_waited_share_release_that_fails_is_answered_once(void)
+{
+    struct env                      env;
+    struct chimera_vfs_claim        claim;
+    struct chimera_vfs_release_wait wait;
+    _Atomic int                     fired = 0;
+
+    fprintf(stderr, "\ntest_waited_share_release_that_fails_is_answered_once\n");
+    arb_reset();
+    setenv("CHIMERA_CLOSE_SWEEP_INTERVAL_MS", "20", 1);
+    env_open(&env, CAPS_SHARE);
+    waited_claim_open(&env, &claim);
+
+    evpl_mutex_lock(&arb.lock);
+    arb.release_fail   = 1;
+    arb.release_status = CHIMERA_VFS_EIO;
+    evpl_mutex_unlock(&arb.lock);
+
+    chimera_vfs_release_wait_arm(&wait, count_done, (void *) &fired);
+    CHECK(chimera_vfs_claim_release_ranged_wait(env.vfs->vfs_state, env.file,
+                                                &claim, &wait),
+          "a share release is queued");
+    chimera_vfs_release_wait_disarm(&wait);
+    WAIT_FOR(env.evpl, fired == 1, "the waiter of the failed attempt");
+    CHECK(arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 1,
+          "answered while the record is still there");
+    WAIT_FOR(env.evpl, arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 0,
+             "the release to be retried");
+    run_for_ms(&env, PAST_FIRST_RETRY_MS);
+    CHECK(fired == 1, "the retry does not answer again");
+
+    quiesce(&env);
+    env_close(&env);
+    unsetenv("CHIMERA_CLOSE_SWEEP_INTERVAL_MS");
+} /* test_waited_share_release_that_fails_is_answered_once */
+
+/* A release queued behind its session's widening waits for both. */
+static void
+test_waited_share_release_behind_an_update(void)
+{
+    struct env                      env;
+    struct chimera_vfs_claim        claim;
+    struct chimera_vfs_release_wait wait;
+    _Atomic int                     fired   = 0;
+    int                             outcome = -1;
+
+    fprintf(stderr, "\ntest_waited_share_release_behind_an_update\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    waited_claim_open(&env, &claim);
+
+    arb_hold_share_next = 1;
+    chimera_vfs_claim_share_update(env.thread, env.vfs->vfs_state, env.file, &claim,
+                                   CHIMERA_CLAIM_R | CHIMERA_CLAIM_W,
+                                   CHIMERA_CLAIM_W, waited_outcome_cb, &outcome);
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the update to be held back");
+
+    chimera_vfs_release_wait_arm(&wait, count_done, (void *) &fired);
+    CHECK(chimera_vfs_claim_release_ranged_wait(env.vfs->vfs_state, env.file,
+                                                &claim, &wait),
+          "a share release is queued");
+    chimera_vfs_release_wait_disarm(&wait);
+    run_for_ms(&env, 100);
+    CHECK(fired == 0, "the release waits behind the update");
+
+    arb_hold_share_next = 2;
+    arb_let_share_go();
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the release to be held back");
+    CHECK(fired == 0, "and then for the backend");
+    arb_let_share_go();
+    WAIT_FOR(env.evpl, fired == 1, "the release's waiter");
+    WAIT_FOR(env.evpl, outcome != -1, "the update's callback");
+
+    quiesce(&env);
+    env_close(&env);
+} /* test_waited_share_release_behind_an_update */
+
+/* With no record at the backend there is nothing to wait for. */
+static void
+test_waited_change_without_a_record_fires_at_disarm(void)
+{
+    struct env                      env;
+    struct chimera_vfs_claim        claim;
+    struct chimera_vfs_release_wait wait;
+    _Atomic int                     fired = 0;
+
+    fprintf(stderr, "\ntest_waited_change_without_a_record_fires_at_disarm\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    waited_claim_link(&env, &claim);
+
+    chimera_vfs_release_wait_arm(&wait, count_done, (void *) &fired);
+    chimera_vfs_claim_shrink_wait(env.file, &claim, CHIMERA_CLAIM_R, 0, &wait);
+    CHECK(!chimera_vfs_claim_release_ranged_wait(env.vfs->vfs_state, env.file,
+                                                 &claim, &wait),
+          "nothing is queued");
+    CHECK(fired == 0, "not before the disarm");
+    chimera_vfs_release_wait_disarm(&wait);
+    CHECK(fired == 1, "at the disarm");
+
+    quiesce(&env);
+    env_close(&env);
+} /* test_waited_change_without_a_record_fires_at_disarm */
+
 int
 main(
     int    argc,
@@ -7726,6 +7976,11 @@ main(
     test_a_rename_waits_out_a_source_holder_that_never_answers();
     test_a_rename_waits_for_the_replaced_file_delegation_to_come_back();
     test_a_rename_waits_out_a_replaced_file_holder_that_never_answers();
+
+    test_waited_share_release_and_shrink();
+    test_waited_share_release_that_fails_is_answered_once();
+    test_waited_share_release_behind_an_update();
+    test_waited_change_without_a_record_fires_at_disarm();
 
     fprintf(stderr, "All claim record tests passed!\n");
     return 0;

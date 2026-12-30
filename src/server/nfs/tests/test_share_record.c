@@ -19,11 +19,13 @@
 #include "nfs4_stateid.h"
 #include "nfs4_status.h"
 #include "nfs4_callback.h"
+#include "nfs4_cb.h"
 #include "nfs4_lease.h"
 #include "nfs_common.h"
 #include "nfs4_procs.h"
 #include "nfs4_session.h"
 #include "server/server.h"
+#include "server/protocol.h"
 
 #ifdef __linux__
 /* ---- allocation failure -------------------------------------------------- */
@@ -70,11 +72,6 @@ calloc(
 } /* calloc */
 #endif /* ifdef __linux__ */
 
-/* memfs with claim sessions and share records, without an aggregate token:
- * every share acquire is projected, while the OPEN cover wait stays off so
- * these tests can drive the share path directly. */
-#define CAPS_SHARE        ((vfs_memfs.capabilities & ~(uint64_t) CHIMERA_VFS_CAP_CLAIM_AGGREGATE) | \
-                           CHIMERA_VFS_CAP_CLAIM_SESSION | CHIMERA_VFS_CAP_CLAIM_SHARE)
 #define CAPS_SESSION_ONLY ((vfs_memfs.capabilities & ~(uint64_t) CHIMERA_VFS_CAP_CLAIM_AGGREGATE) | \
                            CHIMERA_VFS_CAP_CLAIM_SESSION)
 
@@ -87,6 +84,18 @@ struct share_rig {
     struct nfs4_session              session;
     struct nfs_client               *client;
 };
+
+static void
+rig_resume_cb(
+    struct evpl          *evpl,
+    struct evpl_doorbell *doorbell)
+{
+    struct chimera_server_nfs_thread *thread =
+        container_of(doorbell, struct chimera_server_nfs_thread, cb_doorbell);
+
+    (void) evpl;
+    nfs4_cb_drain_resume_queue(thread);
+} /* rig_resume_cb */
 
 static void
 share_rig_open(
@@ -108,6 +117,8 @@ share_rig_open(
     rig->thread.vfs_thread = env->thread;
     rig->thread.evpl       = env->evpl;
     rig->thread.active     = 1;
+    evpl_mutex_init(&rig->thread.cb_recall_lock, NULL);
+    evpl_add_doorbell(env->evpl, &rig->thread.cb_doorbell, rig_resume_cb);
 
     rig->client                 = nfs_client_alloc(1, "share-rig", 9, 5, 1);
     rig->session.client_unified = rig->client;
@@ -122,6 +133,8 @@ share_rig_close(struct share_rig *rig)
         rig->client = NULL;
     }
     nfs_state_table_free(&test_shared.nfs4_state_table, rig->env->thread);
+    evpl_remove_doorbell(rig->env->evpl, &rig->thread.cb_doorbell);
+    evpl_mutex_destroy(&rig->thread.cb_recall_lock);
 } /* share_rig_close */
 
 static bool
@@ -555,6 +568,7 @@ test_open_downgrade_updates_record_and_waits_for_pending(void)
     CHECK(st != NULL && st->share_access == RW, "the base state is read-write");
     downgrade_request(&dg, &rig, &env, &sid, R, 0);
     chimera_nfs4_open_downgrade(&rig.thread, &dg.req, &dg.argop, &dg.resop);
+    wait_reply(&rig);
     CHECK(dg.resop.opopen_downgrade.status == NFS4_OK, "OPEN_DOWNGRADE succeeds");
     CHECK(st->share_access == R, "the open state is narrowed");
     WAIT_FOR(env.evpl,
@@ -599,6 +613,7 @@ test_open_downgrade_updates_record_and_waits_for_pending(void)
 
     downgrade_request(&dg, &rig, &env, &sid, R, 0);
     chimera_nfs4_open_downgrade(&rig.thread, &dg.req, &dg.argop, &dg.resop);
+    wait_reply(&rig);
     CHECK(dg.resop.opopen_downgrade.status == NFS4_OK,
           "the downgrade succeeds once the update settles");
     WAIT_FOR(env.evpl,
@@ -1149,22 +1164,6 @@ share_releases(void)
 {
     return arb_releases(0, CHIMERA_VFS_CLAIM_KLASS_SHARE);
 } /* share_releases */
-
-/* Run the test thread's loop for `ms`: for checks that something does not
- * happen.  Longer than the first retry delay of one second. */
-static void
-run_for_ms(
-    struct env *env,
-    uint64_t    ms)
-{
-    uint64_t t0 = mono_ms();
-
-    while (mono_ms() - t0 < ms) {
-        evpl_continue(env->evpl);
-    }
-} /* run_for_ms */
-
-#define PAST_FIRST_RETRY_MS 1500
 
 /* A read OPEN that denies write is closed while the backend answers EIO.  The
  * record must still go away, and only then may a writer open the file. */
@@ -1764,8 +1763,6 @@ test_acquire_does_not_overtake_a_shrink(void)
     arb_hold_share_next = 1;
     downgrade_request(&dg, &rig, &env, &sid, R, 0);
     chimera_nfs4_open_downgrade(&rig.thread, &dg.req, &dg.argop, &dg.resop);
-    CHECK(dg.resop.opopen_downgrade.status == NFS4_OK, "A drops the deny");
-    orex_free(&dg);
     WAIT_FOR(env.evpl, arb_held_share != NULL, "the shrink to be held back");
 
     orex_open(&ex, &peer, "b", OPEN4_SHARE_ACCESS_WRITE, 0, CLAIM_NULL);
@@ -1775,6 +1772,9 @@ test_acquire_does_not_overtake_a_shrink(void)
           "B's acquire waits behind the shrink");
 
     arb_let_share_go();
+    wait_reply(&rig);
+    CHECK(dg.resop.opopen_downgrade.status == NFS4_OK, "A drops the deny");
+    orex_free(&dg);
     wait_reply(&peer);
     CHECK(ex.resop.opopen.status == NFS4_OK, "and is then granted");
     orex_free(&ex);
@@ -2160,16 +2160,560 @@ test_close_while_widening_is_taken_back(void)
     finish_rig(&rig, &env);
 } /* test_close_while_widening_is_taken_back */
 
+/* ---- CLOSE and OPEN_DOWNGRADE answer after the backend ----------------- */
+
+static void
+close_request(
+    struct orex           *ex,
+    struct share_rig      *rig,
+    struct env            *env,
+    const struct stateid4 *sid)
+{
+    orex_base(ex, rig);
+    ex->argop.argop                = OP_CLOSE;
+    ex->argop.opclose.open_stateid = *sid;
+    memcpy(ex->req.fh, env->fh, env->fh_len);
+    ex->req.fhlen     = env->fh_len;
+    rig->thread.again = 0;
+} /* close_request */
+
+/* A read OPEN that denies write; returns its stateid. */
+static struct stateid4
+open_denying_write(
+    struct share_rig *rig,
+    const char       *owner)
+{
+    struct orex     ex;
+    struct stateid4 sid;
+
+    orex_open(&ex, rig, owner, OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_DENY_WRITE,
+              CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    wait_reply(rig);
+    CHECK(ex.resop.opopen.status == NFS4_OK, "the deny-write OPEN succeeds");
+    sid = ex.resop.opopen.resok4.stateid;
+    orex_free(&ex);
+    return sid;
+} /* open_denying_write */
+
+static void
+test_close_waits_for_the_share_release(void)
+{
+    struct env       env;
+    struct share_rig rig;
+    struct orex      ex;
+    struct stateid4  sid;
+
+    fprintf(stderr, "\ntest_close_waits_for_the_share_release\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    sid = open_denying_write(&rig, "a");
+
+    arb_hold_share_next = 2;
+    close_request(&ex, &rig, &env, &sid);
+    chimera_nfs4_close(&rig.thread, &ex.req, &ex.argop, &ex.resop);
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the release to be held back");
+    run_for_ms(&env, 100);
+    CHECK(!rig.thread.again, "CLOSE is not answered before the backend release");
+
+    arb_let_share_go();
+    wait_reply(&rig);
+    CHECK(ex.resop.opclose.status == NFS4_OK, "CLOSE answers OK");
+    CHECK(share_records() == 0, "and the record is gone by then");
+    orex_free(&ex);
+
+    finish_rig(&rig, &env);
+} /* test_close_waits_for_the_share_release */
+
+static void
+test_open_downgrade_waits_for_the_share_record(void)
+{
+    struct env       env;
+    struct share_rig rig;
+    struct orex      ex;
+    struct stateid4  sid;
+
+    fprintf(stderr, "\ntest_open_downgrade_waits_for_the_share_record\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    open_and_wait(&rig, "a", OPEN4_SHARE_ACCESS_READ, 0);
+    sid = open_denying_write(&rig, "a");
+
+    arb_hold_share_next = 1;
+    downgrade_request(&ex, &rig, &env, &sid, OPEN4_SHARE_ACCESS_READ, 0);
+    chimera_nfs4_open_downgrade(&rig.thread, &ex.req, &ex.argop, &ex.resop);
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the shrink to be held back");
+    run_for_ms(&env, 100);
+    CHECK(!rig.thread.again,
+          "OPEN_DOWNGRADE is not answered before the backend has the shrink");
+
+    arb_let_share_go();
+    wait_reply(&rig);
+    CHECK(ex.resop.opopen_downgrade.status == NFS4_OK, "OPEN_DOWNGRADE answers OK");
+    CHECK(arb_denied_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 0,
+          "and the record no longer denies by then");
+    orex_free(&ex);
+
+    finish_rig(&rig, &env);
+} /* test_open_downgrade_waits_for_the_share_record */
+
+/* Another request holds the open state: the claim stays with it, and CLOSE
+ * answers when that reference has gone and the backend has the release. */
+static void
+test_close_with_another_reference_waits_for_it(void)
+{
+    struct env             env;
+    struct share_rig       rig;
+    struct orex            ex;
+    struct stateid4        sid;
+    struct nfs_open_state *st;
+
+    fprintf(stderr, "\ntest_close_with_another_reference_waits_for_it\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    sid = open_denying_write(&rig, "a");
+    st  = find_state(&rig, "a");
+
+    arb_hold_share_next = 2;
+    close_request(&ex, &rig, &env, &sid);
+    chimera_nfs4_close(&rig.thread, &ex.req, &ex.argop, &ex.resop);
+    run_for_ms(&env, 100);
+    CHECK(!rig.thread.again, "CLOSE is not answered while the reference is held");
+    CHECK(share_records() == 1, "and the record stays");
+
+    release_state(&rig, st);
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the release to be held back");
+    run_for_ms(&env, 100);
+    CHECK(!rig.thread.again, "nor before the backend release");
+
+    arb_let_share_go();
+    wait_reply(&rig);
+    CHECK(ex.resop.opclose.status == NFS4_OK, "CLOSE answers OK");
+    CHECK(share_records() == 0, "and the record is gone by then");
+    orex_free(&ex);
+
+    finish_rig(&rig, &env);
+} /* test_close_with_another_reference_waits_for_it */
+
+/* Without a share record at the backend there is nothing to wait for, and the
+ * handlers answer before they return. */
+static void
+test_close_and_downgrade_without_a_record_answer_at_once(void)
+{
+    struct env       env;
+    struct share_rig rig;
+    struct orex      ex;
+    struct stateid4  sid;
+
+    fprintf(stderr, "\ntest_close_and_downgrade_without_a_record_answer_at_once\n");
+    arb_reset();
+    env_open(&env, CAPS_SESSION_ONLY);
+    share_rig_open(&rig, &env, false);
+    open_and_wait(&rig, "a", OPEN4_SHARE_ACCESS_READ, 0);
+    sid = open_denying_write(&rig, "a");
+
+    downgrade_request(&ex, &rig, &env, &sid, OPEN4_SHARE_ACCESS_READ, 0);
+    chimera_nfs4_open_downgrade(&rig.thread, &ex.req, &ex.argop, &ex.resop);
+    CHECK(rig.thread.again, "OPEN_DOWNGRADE answers before it returns");
+    CHECK(ex.resop.opopen_downgrade.status == NFS4_OK, "with OK");
+    sid = ex.resop.opopen_downgrade.resok4.open_stateid;
+    orex_free(&ex);
+
+    close_request(&ex, &rig, &env, &sid);
+    chimera_nfs4_close(&rig.thread, &ex.req, &ex.argop, &ex.resop);
+    CHECK(rig.thread.again, "CLOSE answers before it returns");
+    CHECK(ex.resop.opclose.status == NFS4_OK, "with OK");
+    orex_free(&ex);
+
+    finish_rig(&rig, &env);
+} /* test_close_and_downgrade_without_a_record_answer_at_once */
+
+/* A lock stateid under owner "a"'s open, holding one range with two backend
+ * records: that of its claim and one carried. */
+static struct nfs_lock_state *
+lock_with_two_records(
+    struct share_rig *rig,
+    struct env       *env,
+    struct stateid4  *lock_sid)
+{
+    struct nfs_open_state         *st;
+    struct nfs_lock_owner         *lock_owner;
+    struct nfs_lock_state         *lock_state;
+    struct nfs4_range_lease       *rl;
+    struct chimera_vfs_file_state *fs;
+    struct chimera_claim_owner     owner;
+    bool                           created;
+
+    st         = find_state(rig, "a");
+    lock_owner = nfs_lock_owner_find_or_create(rig->client, "l", 1, &created);
+    lock_state = nfs_lock_state_create(lock_owner, st, open_ref(env),
+                                       &test_shared.nfs4_state_table, lock_sid);
+    CHECK(lock_state != NULL, "the lock state");
+    nfs_lock_owner_put(lock_owner);
+    release_state(rig, st);
+
+    memset(&owner, 0, sizeof(owner));
+    owner.proto      = CHIMERA_CLAIM_PROTO_NFSV4;
+    owner.client_key = 1;
+    owner.owner_lo   = 2;
+    fs               = chimera_vfs_state_get(env->vfs->vfs_state, env->fh,
+                                             env->fh_len,
+                                             chimera_vfs_hash(env->fh, env->fh_len),
+                                             false);
+    rl = nfs4_range_lease_insert(env->vfs->vfs_state, lock_state, fs, &owner,
+                                 false, 0, 10, NULL);
+    CHECK(rl != NULL, "the range lock");
+    rl->claim.backend_token = 5000;
+    nfs4_range_lease_adopt(env->vfs->vfs_state, rl, 5001);
+
+    return lock_state;
+} /* lock_with_two_records */
+
+/* CLOSE with byte-range locks still held: their records must be released
+ * before the reply too. */
+static void
+test_close_waits_for_the_range_releases(void)
+{
+    struct env       env;
+    struct share_rig rig;
+    struct orex      ex;
+    struct stateid4  sid, lock_sid;
+
+    fprintf(stderr, "\ntest_close_waits_for_the_range_releases\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    sid = open_denying_write(&rig, "a");
+    lock_with_two_records(&rig, &env, &lock_sid);
+
+    arb_hold_ranges = 2;
+    close_request(&ex, &rig, &env, &sid);
+    chimera_nfs4_close(&rig.thread, &ex.req, &ex.argop, &ex.resop);
+    WAIT_FOR(env.evpl, arb_n_held_range == 2, "both range releases to be held back");
+    run_for_ms(&env, 100);
+    CHECK(!rig.thread.again, "CLOSE is not answered before the range releases");
+
+    arb_let_range_go(0);
+    run_for_ms(&env, 100);
+    CHECK(!rig.thread.again, "nor after only one of them");
+
+    arb_let_range_go(1);
+    wait_reply(&rig);
+    CHECK(ex.resop.opclose.status == NFS4_OK, "CLOSE answers OK");
+    orex_free(&ex);
+
+    finish_rig(&rig, &env);
+} /* test_close_waits_for_the_range_releases */
+
+/* Another request holds the lock state: its ranges are released when it lets
+ * go, and CLOSE answers after the backend has those releases. */
+static void
+test_close_with_a_held_lock_state_waits_for_it(void)
+{
+    struct env       env;
+    struct share_rig rig;
+    struct orex      ex;
+    struct stateid4  sid, lock_sid;
+    void            *state;
+    uint8_t          type;
+
+    fprintf(stderr, "\ntest_close_with_a_held_lock_state_waits_for_it\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    sid = open_denying_write(&rig, "a");
+    lock_with_two_records(&rig, &env, &lock_sid);
+    CHECK(nfs_state_table_acquire(&test_shared.nfs4_state_table, &lock_sid,
+                                  NFS4_SLOT_TYPE_LOCK, &state, &type) == NFS4_OK,
+          "another reference to the lock state");
+
+    arb_hold_ranges = 2;
+    close_request(&ex, &rig, &env, &sid);
+    chimera_nfs4_close(&rig.thread, &ex.req, &ex.argop, &ex.resop);
+    run_for_ms(&env, 100);
+    CHECK(!rig.thread.again, "CLOSE is not answered while the reference is held");
+    CHECK(arb_n_held_range == 0, "and the ranges stay");
+
+    nfs_state_table_release(&test_shared.nfs4_state_table, state, type,
+                            env.thread);
+    WAIT_FOR(env.evpl, arb_n_held_range == 2, "both range releases to be held back");
+    run_for_ms(&env, 100);
+    CHECK(!rig.thread.again, "nor before the backend range releases");
+
+    arb_let_range_go(0);
+    run_for_ms(&env, 100);
+    CHECK(!rig.thread.again, "nor after only one of them");
+
+    arb_let_range_go(1);
+    wait_reply(&rig);
+    CHECK(ex.resop.opclose.status == NFS4_OK, "CLOSE answers OK");
+    CHECK(share_records() == 0, "and the share record is gone by then");
+    orex_free(&ex);
+
+    finish_rig(&rig, &env);
+} /* test_close_with_a_held_lock_state_waits_for_it */
+
+static void
+count_wait_done(void *private_data)
+{
+    atomic_fetch_add((_Atomic int *) private_data, 1);
+} /* count_wait_done */
+
+/* Something else, such as lease expiry, destroys the open after CLOSE took its
+ * reference.  The release is then made as CLOSE drops it, and still waited
+ * for. */
+static void
+test_close_of_an_open_destroyed_elsewhere_waits(void)
+{
+    struct env                      env;
+    struct share_rig                rig;
+    struct nfs_open_state          *st;
+    struct chimera_vfs_release_wait wait;
+    _Atomic int                     done = 0;
+
+    fprintf(stderr, "\ntest_close_of_an_open_destroyed_elsewhere_waits\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    open_denying_write(&rig, "a");
+    st = find_state(&rig, "a"); /* the reference CLOSE holds */
+    nfs_open_state_destroy(st, &test_shared.nfs4_state_table, env.thread);
+    CHECK(share_records() == 1, "the record stays with the last reference");
+
+    arb_hold_share_next = 2;
+    chimera_vfs_release_wait_arm(&wait, count_wait_done, (void *) &done);
+    nfs_open_state_close(st, &test_shared.nfs4_state_table, env.thread, &wait);
+    chimera_vfs_release_wait_disarm(&wait);
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the release to be held back");
+    run_for_ms(&env, 100);
+    CHECK(done == 0, "the wait is open until the backend answers");
+
+    arb_let_share_go();
+    WAIT_FOR(env.evpl, done == 1, "the wait to end");
+    CHECK(share_records() == 0, "and the record is gone by then");
+
+    finish_rig(&rig, &env);
+} /* test_close_of_an_open_destroyed_elsewhere_waits */
+
+/* A thread with a VFS thread of its own, dropping the state reference it is
+ * handed.  It polls for it, so that the drop can fall on either side of the
+ * CLOSE. */
+struct dropper {
+    struct chimera_vfs *vfs;
+    _Atomic(struct nfs_open_state *) state;
+    _Atomic int         delay; /* spins before the drop */
+    _Atomic int         dropped;
+    _Atomic int         stop;
+};
+
+static void
+spin_for(int spins)
+{
+    for (volatile int i = 0; i < spins; i++) {
+    }
+} /* spin_for */
+
+static void *
+dropper_run(void *arg)
+{
+    struct dropper            *d    = arg;
+    struct evpl_thread_config *tcfg = evpl_thread_config_init();
+    struct chimera_vfs_thread *vfs_thread;
+    struct evpl               *evpl;
+    struct nfs_open_state     *st;
+
+    evpl_thread_config_set_wait_ms(tcfg, 1);
+    evpl       = evpl_create(tcfg);
+    vfs_thread = chimera_vfs_thread_init(evpl, d->vfs);
+
+    while (!atomic_load(&d->stop)) {
+        st = atomic_exchange(&d->state, NULL);
+        if (st) {
+            spin_for(atomic_load(&d->delay));
+            nfs_state_table_release(&test_shared.nfs4_state_table, st,
+                                    NFS4_SLOT_TYPE_OPEN, vfs_thread);
+            atomic_fetch_add(&d->dropped, 1);
+            evpl_continue(evpl);
+        } else {
+            chimera_thread_sleep_us(1);
+        }
+    }
+
+    chimera_vfs_thread_drain(vfs_thread);
+    chimera_vfs_thread_destroy(vfs_thread);
+    evpl_destroy(evpl);
+    return NULL;
+} /* dropper_run */
+
+/* CLOSE against the last other reference going on another thread: whichever
+ * comes first, the record is gone when CLOSE answers. */
+static void
+test_close_races_a_reference_dropped_elsewhere(void)
+{
+    struct env           env;
+    struct share_rig     rig;
+    struct orex          ex;
+    struct stateid4      sid;
+    struct dropper       d = { 0 };
+    evpl_native_thread_t tid;
+    int                  i;
+
+    fprintf(stderr, "\ntest_close_races_a_reference_dropped_elsewhere\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    d.vfs = env.vfs;
+    CHECK(evpl_native_thread_create(&tid, NULL, dropper_run, &d) == 0, "the second thread");
+
+    for (i = 0; i < 500; i++) {
+        sid = open_denying_write(&rig, "a");
+        close_request(&ex, &rig, &env, &sid);
+        /* Move the drop around the CLOSE from round to round: every other
+         * round holds back the drop, the rest hold back the CLOSE. */
+        atomic_store(&d.delay, (i & 1) ? (i % 100) * 200 : 0);
+        atomic_store(&d.state, find_state(&rig, "a"));
+        spin_for((i & 1) ? 0 : (i % 100) * 100);
+        chimera_nfs4_close(&rig.thread, &ex.req, &ex.argop, &ex.resop);
+        wait_reply(&rig);
+        CHECK(ex.resop.opclose.status == NFS4_OK, "CLOSE answers OK");
+        CHECK(share_records() == 0, "and the record is gone by then");
+        orex_free(&ex);
+        WAIT_FOR(env.evpl, atomic_load(&d.dropped) == i + 1, "the drop to finish");
+    }
+
+    atomic_store(&d.stop, 1);
+    CHECK(evpl_native_thread_join(tid, NULL) == 0, "the second thread ends");
+
+    finish_rig(&rig, &env);
+} /* test_close_races_a_reference_dropped_elsewhere */
+
+/* ---- thread drain -------------------------------------------------------- */
+
+/* The CLOSE that is waiting while its NFS thread is torn down, and the backend
+ * that answers it from inside that teardown. */
+struct drain_close {
+    struct chimera_server_nfs_thread *thread;
+    struct nfs_request               *req;
+    struct evpl_timer                 timer;
+    int                               ticks;
+    int                               replies;
+    nfsstat4                          status;
+};
+
+static struct drain_close *drain_close;
+
+/* For nfs_request_free in this file: the library does not export its own, and
+ * the request here holds no session reference. */
+void
+nfs4_request_release_sessions(struct nfs_request *req)
+{
+    CHECK(req->admitted_session == NULL && req->replay_session == NULL,
+          "no session reference to release");
+    req->session = NULL;
+} /* nfs4_request_release_sessions */
+
+/* Runs only while the drain is pumping the loop: nothing has moved for a few
+ * ticks, then the backend answers. */
+static void
+drain_close_tick(
+    struct evpl       *evpl,
+    struct evpl_timer *timer)
+{
+    struct drain_close *dc = container_of(timer, struct drain_close, timer);
+
+    CHECK(dc->replies == 0, "CLOSE is not answered before the backend release");
+    CHECK(dc->thread->active_requests == 1, "and is still in flight");
+    CHECK(dc->thread->cb_doorbell_armed &&
+          dc->thread->shared->cb_threads == dc->thread,
+          "and the thread can still be posted to");
+
+    if (++dc->ticks == 5) {
+        evpl_remove_timer(evpl, timer);
+        arb_let_share_go();
+    }
+} /* drain_close_tick */
+
+/* The server's own thread teardown, started while a CLOSE waits for the
+ * backend: it finishes only after CLOSE has been answered. */
+static void
+test_thread_drain_waits_for_a_close_in_flight(void)
+{
+    struct env                        env;
+    struct share_rig                  rig;
+    struct orex                       ex;
+    struct stateid4                   sid;
+    struct drain_close                dc         = { 0 };
+    struct evpl_rpc2_program         *programs[] = { NULL };
+    struct chimera_server_nfs_thread *thread;
+    struct nfs_request               *req;
+
+    fprintf(stderr, "\ntest_thread_drain_waits_for_a_close_in_flight\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    sid = open_denying_write(&rig, "a");
+
+    evpl_mutex_init(&test_shared.cb_threads_lock, NULL);
+    test_shared.nfs_server = evpl_rpc2_server_init(programs, 0);
+    thread                 = nfs_protocol.thread_init(env.evpl, env.thread, &test_shared);
+
+    /* The CLOSE as dispatch would run it: a request that the thread counts. */
+    close_request(&ex, &rig, &env, &sid);
+    req                            = nfs_request_alloc(thread, NULL, &ex.encoding);
+    req->session                   = &rig.session;
+    req->args_compound             = &ex.args;
+    req->res_compound.resarray     = &ex.resop;
+    req->res_compound.num_resarray = 1;
+    req->cred                      = env.cred;
+    req->minorversion              = 1;
+    req->index                     = 0;
+    req->fhlen                     = env.fh_len;
+    memcpy(req->fh, env.fh, env.fh_len);
+    dc.thread   = thread;
+    dc.req      = req;
+    drain_close = &dc;
+
+    arb_hold_share_next = 2;
+    thread->active      = 1;
+    chimera_nfs4_close(thread, req, &ex.argop, &ex.resop);
+    thread->active = 0;
+    CHECK(!thread->again, "CLOSE is waiting when it returns");
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the release to be held back");
+
+    evpl_add_timer(env.evpl, &dc.timer, drain_close_tick, 10000);
+    nfs_protocol.thread_destroy(thread);
+
+    CHECK(dc.ticks == 5 && dc.replies == 1, "the drain waited for the CLOSE");
+    CHECK(dc.status == NFS4_OK && ex.resop.opclose.status == NFS4_OK,
+          "CLOSE answers OK");
+    CHECK(share_records() == 0, "and the record is gone");
+    CHECK(test_shared.cb_threads == NULL, "and the thread is unlisted");
+    drain_close = NULL;
+    orex_free(&ex);
+
+    evpl_rpc2_server_destroy(test_shared.nfs_server);
+    test_shared.nfs_server = NULL;
+    evpl_mutex_destroy(&test_shared.cb_threads_lock);
+    finish_rig(&rig, &env);
+} /* test_thread_drain_waits_for_a_close_in_flight */
+
 /* The OPEN path always runs with thread.active and completes inline or via
- * its resume; the compound continues only for an inactive thread, which this
- * test never uses. */
+ * its resume; the compound continues only for an inactive thread, which only
+ * the drain test uses, for its CLOSE's deferred reply. */
 void
 chimera_nfs4_compound_process(
     struct nfs_request *req,
     nfsstat4            status)
 {
-    (void) req;
-    (void) status;
+    if (drain_close && req == drain_close->req) {
+        drain_close->replies++;
+        drain_close->status = status;
+        nfs_request_free(req->thread, req);
+        return;
+    }
     fprintf(stderr, "  FAIL: compound continued on an active test thread\n");
     abort();
 } /* chimera_nfs4_compound_process */
@@ -2225,6 +2769,15 @@ main(
     RUN(test_concurrent_widenings_of_one_client);
     RUN(test_widening_leaves_other_clients_to_the_backend);
     RUN(test_close_while_widening_is_taken_back);
+    RUN(test_close_waits_for_the_share_release);
+    RUN(test_open_downgrade_waits_for_the_share_record);
+    RUN(test_close_with_another_reference_waits_for_it);
+    RUN(test_close_waits_for_the_range_releases);
+    RUN(test_close_with_a_held_lock_state_waits_for_it);
+    RUN(test_close_of_an_open_destroyed_elsewhere_waits);
+    RUN(test_close_races_a_reference_dropped_elsewhere);
+    RUN(test_close_and_downgrade_without_a_record_answer_at_once);
+    RUN(test_thread_drain_waits_for_a_close_in_flight);
     /* Keep last: it abandons a request that only the arbiter still points to,
      * and the next arb_reset() would turn that into a reported leak. */
     RUN(test_shutdown_gives_up_on_an_unanswered_release);

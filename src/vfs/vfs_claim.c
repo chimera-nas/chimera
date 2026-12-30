@@ -2090,7 +2090,8 @@ chimera_vfs_claim_release_common(
         claim->backend_share_token = 0;
         chimera_vfs_claim_backend_share_release_locked(state, file,
                                                        claim->backend_share_rel,
-                                                       &share_owner, share_token);
+                                                       &share_owner, share_token,
+                                                       wait);
         claim->backend_share_rel = NULL;
         share_queued             = true;
     }
@@ -2108,7 +2109,7 @@ chimera_vfs_claim_release_common(
         chimera_vfs_claim_pump_io(state, file);
     }
     chimera_vfs_claim_backend_reeval(state, file);
-    return queued;
+    return queued || share_queued;
 } /* chimera_vfs_claim_release_common */
 
 SYMBOL_EXPORT void
@@ -2202,11 +2203,12 @@ chimera_vfs_claim_release_keep(
 } /* chimera_vfs_claim_release_keep */
 
 SYMBOL_EXPORT void
-chimera_vfs_claim_shrink(
-    struct chimera_vfs_file_state *file,
-    struct chimera_vfs_claim      *claim,
-    uint8_t                        new_used,
-    uint8_t                        new_denied)
+chimera_vfs_claim_shrink_wait(
+    struct chimera_vfs_file_state   *file,
+    struct chimera_vfs_claim        *claim,
+    uint8_t                          new_used,
+    uint8_t                          new_denied,
+    struct chimera_vfs_release_wait *wait)
 {
     bool share_projected;
 
@@ -2222,9 +2224,9 @@ chimera_vfs_claim_shrink(
         /* The shrunk masks go to the backend on the ordered share FIFO; a
          * shrink cannot be refused, and a failure only over-denies until the
          * next update or the release. */
-        chimera_vfs_claim_share_update(file->state->service_thread,
-                                       file->state, file, claim,
-                                       new_used, new_denied, NULL, NULL);
+        chimera_vfs_claim_backend_share_shrink(file->state->service_thread,
+                                               file->state, file, claim,
+                                               new_used, new_denied, wait);
     }
 
     if (file->state) {
@@ -2232,6 +2234,16 @@ chimera_vfs_claim_shrink(
         chimera_vfs_claim_pump_io(file->state, file);
         chimera_vfs_claim_backend_reeval(file->state, file);
     }
+} /* chimera_vfs_claim_shrink_wait */
+
+SYMBOL_EXPORT void
+chimera_vfs_claim_shrink(
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim,
+    uint8_t                        new_used,
+    uint8_t                        new_denied)
+{
+    chimera_vfs_claim_shrink_wait(file, claim, new_used, new_denied, NULL);
 } /* chimera_vfs_claim_shrink */
 
 SYMBOL_EXPORT void

@@ -3,12 +3,47 @@
 // SPDX-License-Identifier: LGPL-2.1-only
 
 #include "common/thread.h"
+#include <stdlib.h>
+
 #include "nfs4_procs.h"
+#include "nfs4_cb.h"
 #include "nfs4_status.h"
 #include "nfs4_session.h"
 #include "nfs4_state.h"
 #include "vfs/vfs_procs.h"
 #include "vfs/vfs_release.h"
+#include "vfs/vfs_claim.h"
+
+/* CLOSE replies only once the backend has answered the releases it made: the
+ * reply tells the client that the share reservation and the locks are gone,
+ * and no other node may still be refused by them.  Where another request still
+ * uses the open or one of its lock states, the releases are made when it lets
+ * go, and the reply follows them.  The wait may then end on that request's
+ * thread; the reply is still sent from this one. */
+struct chimera_nfs4_close_finish {
+    struct chimera_vfs_release_wait   wait;
+    struct chimera_server_nfs_thread *thread;
+    struct nfs_request               *req;
+};
+
+static void
+chimera_nfs4_close_finish_run(void *arg)
+{
+    struct chimera_nfs4_close_finish *fin = arg;
+    struct nfs_request               *req = fin->req;
+
+    free(fin);
+    chimera_nfs4_compound_complete(req, NFS4_OK);
+} /* chimera_nfs4_close_finish_run */
+
+static void
+chimera_nfs4_close_wait_done(void *private_data)
+{
+    struct chimera_nfs4_close_finish *fin = private_data;
+
+    nfs4_thread_run(fin->thread, chimera_nfs4_close_finish_run, fin);
+} /* chimera_nfs4_close_wait_done */
+
 void
 chimera_nfs4_close(
     struct chimera_server_nfs_thread *thread,
@@ -16,13 +51,14 @@ chimera_nfs4_close(
     struct nfs_argop4                *argop,
     struct nfs_resop4                *resop)
 {
-    struct CLOSE4args      *args   = &argop->opclose;
-    struct CLOSE4res       *res    = &resop->opclose;
-    struct nfs_state_table *table  = &thread->shared->nfs4_state_table;
-    bool                    is_v40 = (req->minorversion == 0);
-    void                   *state_void;
-    uint8_t                 state_type;
-    nfsstat4                status;
+    struct CLOSE4args                *args   = &argop->opclose;
+    struct CLOSE4res                 *res    = &resop->opclose;
+    struct nfs_state_table           *table  = &thread->shared->nfs4_state_table;
+    bool                              is_v40 = (req->minorversion == 0);
+    struct chimera_nfs4_close_finish *fin;
+    void                             *state_void;
+    uint8_t                           state_type;
+    nfsstat4                          status;
 
     if (req->fhlen == 0) {
         res->status = NFS4ERR_NOFILEHANDLE;
@@ -154,18 +190,23 @@ chimera_nfs4_close(
         evpl_mutex_unlock(&owner->lock);
     }
 
+    fin = calloc(1, sizeof(*fin));
+    chimera_nfs_abort_if(!fin, "out of memory deferring CLOSE");
+    fin->thread = thread;
+    fin->req    = req;
+    chimera_vfs_release_wait_arm(&fin->wait, chimera_nfs4_close_wait_done, fin);
+
     /* Destroy while we still hold the acquire-ref, then drop the ref.  The
      * acquire-ref pins the state across destroy so it cannot be freed under
      * us; destroy unhashes it (no new acquire can find it) and marks it
      * destroyed.  Dropping the acquire-ref last performs final cleanup -- or,
      * if a concurrent READ/WRITE still holds an acquire-ref, cleanup runs when
-     * that last ref is released.  Releasing before destroy would leave the
-     * state findable with destroyed=0, letting a racing destroyer (e.g. a
-     * retransmitted CLOSE on another nconnect connection, or lease teardown)
-     * free it before we dereference open_state below. */
-    nfs_open_state_destroy(open_state, table, thread->vfs_thread);
-    nfs_state_table_release(table, open_state, NFS4_SLOT_TYPE_OPEN,
-                            thread->vfs_thread);
+     * that last ref is released, and CLOSE is answered after it.  Releasing
+     * before destroy would leave the state findable with destroyed=0, letting
+     * a racing destroyer (e.g. a retransmitted CLOSE on another nconnect
+     * connection, or lease teardown) free it before we dereference open_state
+     * below. */
+    nfs_open_state_close(open_state, table, thread->vfs_thread, &fin->wait);
 
     /* RFC 8881 §16.2.3.1.2: CLOSE destroys the open state, so the COMPOUND's
      * current stateid must not continue to name it.  Invalidate it -- a
@@ -174,5 +215,14 @@ chimera_nfs4_close(
     chimera_nfs4_clear_current_stateid(req);
 
     res->status = NFS4_OK;
-    chimera_nfs4_compound_complete(req, NFS4_OK);
+
+    if (chimera_vfs_release_wait_idle(&fin->wait)) {
+        /* Nothing to wait for: answer from here, without a thread hop. */
+        chimera_nfs4_close_finish_run(fin);
+        return;
+    }
+
+    /* The compound completes in chimera_nfs4_close_finish_run;
+     * nothing here touches req after this. */
+    chimera_vfs_release_wait_disarm(&fin->wait);
 } /* chimera_nfs4_close */

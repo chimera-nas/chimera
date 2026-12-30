@@ -472,7 +472,20 @@ void chimera_vfs_claim_backend_share_release_locked(
     struct chimera_vfs_file_state    *file,
     struct chimera_vfs_bl_share      *r,
     const struct chimera_claim_owner *owner,
-    uint64_t                          token);
+    uint64_t                          token,
+    struct chimera_vfs_release_wait  *wait);
+
+/* Queue the change of a share record to narrower masks, counted against
+ * `wait` when it is queued. */
+void
+chimera_vfs_claim_backend_share_shrink(
+    struct chimera_vfs_thread       *thread,
+    struct chimera_vfs_state        *state,
+    struct chimera_vfs_file_state   *file,
+    struct chimera_vfs_claim        *claim,
+    uint8_t                          access,
+    uint8_t                          deny,
+    struct chimera_vfs_release_wait *wait);
 
 void
 chimera_vfs_claim_backend_share_post(
