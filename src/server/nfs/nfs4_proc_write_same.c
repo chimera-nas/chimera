@@ -136,6 +136,25 @@ chimera_nfs4_write_same_open_callback(
     chimera_nfs4_write_same_issue(req, handle);
 } /* chimera_nfs4_write_same_open_callback */
 
+static void
+chimera_nfs4_write_same_special_resume(
+    struct nfs_request *req,
+    nfsstat4            status)
+{
+    struct WRITE_SAME4res *res = &req->res_compound.resarray[req->index].opwrite_same;
+
+    if (status != NFS4_OK) {
+        res->wsr_status = status;
+        chimera_nfs4_compound_complete(req, res->wsr_status);
+        return;
+    }
+    chimera_vfs_open_fh(req->thread->vfs_thread, &req->cred,
+                        req->fh, req->fhlen,
+                        CHIMERA_VFS_OPEN_INFERRED,
+                        chimera_nfs4_write_same_open_callback,
+                        req);
+} /* chimera_nfs4_write_same_special_resume */
+
 void
 chimera_nfs4_write_same(
     struct chimera_server_nfs_thread *thread,
@@ -203,16 +222,10 @@ chimera_nfs4_write_same(
          * consult the shared client table. */
         if (!chimera_server_config_get_nfs_data_server(
                 thread->shared->config)) {
-            status = nfs4_clients_check_io_denied(
-                &thread->shared->nfs4_shared_clients,
-                req->fh,
-                req->fhlen,
-                OPEN4_SHARE_ACCESS_WRITE);
-            if (status != NFS4_OK) {
-                res->wsr_status = status;
-                chimera_nfs4_compound_complete(req, res->wsr_status);
-                return;
-            }
+            nfs4_clients_check_io_share_test(req, req->fh, req->fhlen, OPEN4_SHARE_ACCESS_WRITE,
+                                             chimera_nfs4_write_same_special_resume,
+                                             NULL);
+            return;
         }
 
         chimera_vfs_open_fh(thread->vfs_thread, &req->cred,

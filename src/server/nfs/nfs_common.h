@@ -127,6 +127,15 @@ typedef void (*nfs4_root_junction_resume_t)(
  * at most CHIMERA_IDMAP_WHO_MAX (256) = 308, against the 12 the table counts. */
 #define NFS4_OPEN_DELEG_EXTRA_BYTES 296
 
+struct nfs_open_state;
+
+enum nfs4_open_install_tail {
+    NFS4_OPEN_TAIL_NONE = 0,
+    NFS4_OPEN_TAIL_FINISH, /* delegation allowed, change attr in req */
+    NFS4_OPEN_TAIL_FH,     /* delegation allowed, no change attr */
+    NFS4_OPEN_TAIL_STREAM, /* no delegation, the base handle was released */
+};
+
 struct nfs_request {
     struct chimera_server_nfs_thread *thread;
     struct nfs4_session              *session;
@@ -249,6 +258,23 @@ struct nfs_request {
     bool                              open_cover_created; /* the VFS open created the file */
     bool                              open_cover_token;   /* this OPEN went through the cover wait */
     bool                              open_cover_no_deleg; /* offer no delegation (see the back half) */
+    /* An OPEN parked while its share record confirms (the install_state
+     * pending path): what the resume needs to finish it. */
+    uint8_t                           open_install_tail;
+    bool                              open_install_coalesce;
+    bool                              open_share_inline;
+    bool                              open_share_called;
+    uint8_t                           open_share_outcome;
+    uint32_t                          open_install_rflags;
+    uint64_t                          open_install_change;
+    bool                              open_install_change_valid;
+    struct nfs_open_state            *open_install_state;
+    struct nfs_open_owner            *open_install_owner;
+    struct chimera_vfs_open_handle   *open_install_handle;
+    /* A special-stateid I/O op parked while the share test answers. */
+    nfs4_share_test_resume_t          share_test_resume;
+    struct chimera_vfs_file_state    *share_test_file;
+    void                             *share_test_private;
     /* Per-owner seqid bookkeeping for the 4.0 LOCK flow.  For
      * new_lock_owner=true both open_owner (open_seqid) and lock_owner
      * (lock_seqid) advance; for new_lock_owner=false only the lock_owner

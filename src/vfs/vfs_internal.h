@@ -251,6 +251,8 @@ chimera_vfs_claim_klass_cap(uint8_t klass)
             return CHIMERA_VFS_CAP_CLAIM_RANGE;
         case CHIMERA_VFS_CLAIM_KLASS_RECORD:
             return CHIMERA_VFS_CAP_CLAIM_RECORD;
+        case CHIMERA_VFS_CLAIM_KLASS_SHARE:
+            return CHIMERA_VFS_CAP_CLAIM_SHARE;
         default:
             return CHIMERA_VFS_CAP_CLAIM_AGGREGATE;
     } // switch
@@ -261,7 +263,8 @@ static inline bool
 chimera_vfs_claim_klass_has_session(uint8_t klass)
 {
     return klass == CHIMERA_VFS_CLAIM_KLASS_RANGE ||
-           klass == CHIMERA_VFS_CLAIM_KLASS_RECORD;
+           klass == CHIMERA_VFS_CLAIM_KLASS_RECORD ||
+           klass == CHIMERA_VFS_CLAIM_KLASS_SHARE;
 } /* chimera_vfs_claim_klass_has_session */
 
 /* True when the mount that owns `fh` is served by a path-only module (no

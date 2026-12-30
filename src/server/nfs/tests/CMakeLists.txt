@@ -745,6 +745,24 @@ set_target_properties(test_deleg_record PROPERTIES ENABLE_EXPORTS ON)
 add_test(NAME chimera/server/nfs/deleg_record COMMAND test_deleg_record)
 set_tests_properties(chimera/server/nfs/deleg_record PROPERTIES TIMEOUT 60)
 
+# The NFSv4 OPEN share-record path and its special-stateid CLONE/COPY checks:
+# a share-capable test backend over memfs, real OPEN, OPEN_DOWNGRADE, CLONE and
+# COPY handlers.  The handlers are compiled in because chimera_nfs exports only
+# its public symbols.
+add_executable(test_share_record
+    test_share_record.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_clone.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_copy.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_open_downgrade.c)
+target_link_libraries(test_share_record chimera_nfs chimera_server chimera_vfs chimera_vfs_memfs_objs chimera_nfs_common chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB})
+target_include_directories(test_share_record PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/server/nfs
+    ${NFS_COMMON_INCLUDE_DIR})
+set_target_properties(test_share_record PROPERTIES ENABLE_EXPORTS ON)
+add_test(NAME chimera/server/nfs/share_record COMMAND test_share_record)
+set_tests_properties(chimera/server/nfs/share_record PROPERTIES TIMEOUT 60)
+
 # The cached-reply size table must be an upper bound for every state-changing
 # result: fills each result's variable fields to their limit and measures it.
 add_executable(test_nfs4_reply_bound

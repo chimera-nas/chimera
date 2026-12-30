@@ -134,6 +134,27 @@ chimera_nfs4_seek_typecheck_open_callback(
                         req);
 } /* chimera_nfs4_seek_typecheck_open_callback */
 
+static void
+chimera_nfs4_seek_special_resume(
+    struct nfs_request *req,
+    nfsstat4            status)
+{
+    struct SEEK4res *res = &req->res_compound.resarray[req->index].opseek;
+
+    if (status != NFS4_OK) {
+        res->sa_status = status;
+        chimera_nfs4_compound_complete(req, res->sa_status);
+        return;
+    }
+    chimera_vfs_open_fh(req->thread->vfs_thread, &req->cred,
+                        req->fh,
+                        req->fhlen,
+                        CHIMERA_VFS_OPEN_INFERRED | CHIMERA_VFS_OPEN_PATH |
+                        CHIMERA_VFS_OPEN_NOFOLLOW,
+                        chimera_nfs4_seek_typecheck_open_callback,
+                        req);
+} /* chimera_nfs4_seek_special_resume */
+
 void
 chimera_nfs4_seek(
     struct chimera_server_nfs_thread *thread,
@@ -184,23 +205,9 @@ chimera_nfs4_seek(
          * READ (and as DEALLOCATE does for deny-WRITE).  Without this the
          * offset check below runs first and reports NFS4ERR_NXIO for a
          * file the caller was never entitled to inspect. */
-        nfsstat4 dstatus = nfs4_clients_check_io_denied(
-            &thread->shared->nfs4_shared_clients,
-            req->fh, req->fhlen, OPEN4_SHARE_ACCESS_READ);
-
-        if (dstatus != NFS4_OK) {
-            res->sa_status = dstatus;
-            chimera_nfs4_compound_complete(req, res->sa_status);
-            return;
-        }
-
-        chimera_vfs_open_fh(thread->vfs_thread, &req->cred,
-                            req->fh,
-                            req->fhlen,
-                            CHIMERA_VFS_OPEN_INFERRED | CHIMERA_VFS_OPEN_PATH |
-                            CHIMERA_VFS_OPEN_NOFOLLOW,
-                            chimera_nfs4_seek_typecheck_open_callback,
-                            req);
+        nfs4_clients_check_io_share_test(req, req->fh, req->fhlen, OPEN4_SHARE_ACCESS_READ,
+                                         chimera_nfs4_seek_special_resume,
+                                         NULL);
         return;
     }
 

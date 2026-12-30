@@ -750,8 +750,18 @@ chimera_nfs4_lock(
                 args->locker.open_owner.open_stateid.seqid);
             if (status != NFS4_OK) {
                 res->status = status;
-                chimera_nfs4_lock_new_owner_reject(thread, req, open_state,
-                                                   lock_owner, res->status);
+                if (nfs4_seqid_should_advance(status)) {
+                    nfs_open_owner_get(open_state->owner);
+                    req->lock_4_0_open_owner = open_state->owner;
+                    req->lock_4_0_lock_owner = lock_owner;
+                    nfs_state_table_release(table, open_state,
+                                            NFS4_SLOT_TYPE_OPEN,
+                                            thread->vfs_thread);
+                    chimera_nfs4_lock_finish(req, status);
+                } else {
+                    chimera_nfs4_lock_new_owner_reject(thread, req, open_state,
+                                                       lock_owner, res->status);
+                }
                 return;
             }
 
@@ -1016,8 +1026,15 @@ chimera_nfs4_lock(
             }
             evpl_mutex_unlock(&lo->lock);
 
+            /* Transfer a borrow ref onto the request; dropped in
+             * chimera_nfs4_lock_finish.  lock_state is acquire-held here, so
+             * lock_state->lock_owner (== lo) is guaranteed alive. */
+            nfs_lock_owner_get(lo);
+            req->lock_4_0_lock_owner = lo;
+
             /* RFC 7530 §9.1.4.2: the supplied lock stateid must not be a
-             * superseded (old) or never-issued seqid. */
+             * superseded (old) or never-issued seqid.  An OLD_STATEID still
+             * consumes the lock_owner seqid, so finish advances and caches. */
             status = nfs4_stateid_check_seqid(
                 lock_state->seqid,
                 args->locker.lock_owner.lock_stateid.seqid);
@@ -1027,15 +1044,9 @@ chimera_nfs4_lock(
                                         thread->vfs_thread);
                 req->nfs_state_ref = NULL;
                 res->status        = status;
-                chimera_nfs4_compound_complete(req, res->status);
+                chimera_nfs4_lock_finish(req, status);
                 return;
             }
-
-            /* Transfer a borrow ref onto the request; dropped in
-             * chimera_nfs4_lock_finish.  lock_state is acquire-held here, so
-             * lock_state->lock_owner (== lo) is guaranteed alive. */
-            nfs_lock_owner_get(lo);
-            req->lock_4_0_lock_owner = lo;
         }
     }
 

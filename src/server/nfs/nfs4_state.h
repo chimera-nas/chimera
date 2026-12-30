@@ -315,6 +315,12 @@ nfs4_owner_seqid_classify(
         return NFS4_SEQID_NEW;
     }
     if (replay && replay->valid && replay->seqid == incoming) {
+        /* A reply of NFS4ERR_DELAY does not consume the operation: the client
+         * is expected to retry it.  Treat the duplicate seqid as a new
+         * attempt so the retry re-executes instead of replaying the delay. */
+        if (replay->status == NFS4ERR_DELAY) {
+            return NFS4_SEQID_NEW;
+        }
         return NFS4_SEQID_REPLAY;
     }
     return NFS4_SEQID_BAD;
@@ -345,7 +351,9 @@ nfs4_replay_record(
  * updated for almost every outcome of an owner-sequenced op.  The only
  * exceptions are these "infrastructure" errors -- the request hasn't
  * really been "consumed" by the owner state machine, so the seqid is
- * left untouched and the client retries with the same seqid.
+ * left untouched and the client retries with the same seqid.  Every other
+ * status, including NFS4ERR_DELAY, advances the seqid and caches the reply:
+ * the client retries with the next seqid.
  */
 static inline bool
 nfs4_seqid_should_advance(nfsstat4 status)
@@ -359,12 +367,6 @@ nfs4_seqid_should_advance(nfsstat4 status)
         case NFS4ERR_RESOURCE:
         case NFS4ERR_NOFILEHANDLE:
         case NFS4ERR_MOVED:
-        case NFS4ERR_DELAY:
-            /* RFC 7530 §9.1.7: NFS4ERR_DELAY (like the other "infrastructure"
-             * errors) leaves the owner seqid untouched -- the client retries
-             * the same seqid.  Recording it would make the retry replay the
-             * cached DELAY instead of re-executing (e.g. a recall in progress
-             * during OPEN). */
             return false;
         default:
             return true;
@@ -536,6 +538,17 @@ struct nfs_open_state {
     struct chimera_vfs_claim        share_claim;
     struct chimera_vfs_file_state  *share_file_state;
     bool                            share_claim_held;
+    /* A share-record operation of this open is in flight (the first acquire,
+     * a coalesced widening update, or a downgrade's shrink).  Protected by the
+     * owner lock; a concurrent coalescing OPEN or OPEN_DOWNGRADE answers
+     * NFS4ERR_DELAY rather than racing the open state's masks or installing
+     * onto a state the in-flight acquire may yet destroy. */
+    uint8_t                         share_pending;
+    /* Set by the server-shutdown teardown (nfs_client_destroy_keep_claims)
+     * before this state's lifetime reference is dropped; open_state_cleanup
+     * then keeps its share record at the backend for reclaim, as lock states
+     * keep their range claims. */
+    uint8_t                         keep_claims;
 
     /* For an NFSv4 named-attribute (stream) open: a stream_holder taken on the
      * BASE file's vfs_state so a cross-protocol base delete-on-close defers while
@@ -1377,6 +1390,30 @@ nfs_open_state_create(
     struct chimera_vfs_open_handle *handle_dup,
     struct nfs_state_table         *table,
     struct stateid4                *out_stateid);
+
+/* As nfs_open_state_create, with share_pending set before the state is
+ * published: the OPEN that creates it has not yet confirmed its cross-node
+ * share record, so a same-owner OPEN that finds it must not coalesce yet. */
+SYMBOL_EXPORT struct nfs_open_state *
+nfs_open_state_create_pending(
+    struct nfs_open_owner          *owner,
+    uint32_t                        principal_flavor,
+    const char                     *principal_machinename,
+    uint32_t                        principal_machinename_len,
+    const char                     *acceptor,
+    const uint8_t                  *fh,
+    uint16_t                        fh_len,
+    uint32_t                        share_access,
+    uint32_t                        share_deny,
+    struct chimera_vfs_open_handle *handle_dup,
+    struct nfs_state_table         *table,
+    struct stateid4                *out_stateid);
+
+/* Pin a live open_state across an async operation.  Release the reference with
+ * nfs_state_table_release(..., NFS4_SLOT_TYPE_OPEN, ...). */
+SYMBOL_EXPORT void
+nfs_open_state_get(
+    struct nfs_open_state *state);
 
 /* RFC 7530 §9.10 share-mode conflict check.  Walks every open_owner
  * on `client` other than `requesting_owner` looking for a state on

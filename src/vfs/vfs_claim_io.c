@@ -550,8 +550,7 @@ chimera_vfs_io_try(
          * covered: park (want recorded so the union in flight includes it)
          * unless the backend refused or failed the bit lately -- then answer
          * with the status it stored, whatever the token state. */
-        if (!file->bl_disabled &&
-            (need & (uint8_t) ~file->bl_held_used) &&
+        if (!file->bl_disabled && !chimera_vfs_token_covers(file->bl_held_used, need) &&
             chimera_vfs_claim_backend_capable(state)) {
             if (chimera_vfs_bl_refused_locked(file) & need) {
                 enum chimera_vfs_error answer = file->bl_refused_status;
@@ -1161,7 +1160,7 @@ chimera_vfs_io_cover_try(
     if (((file->bl_state == CHIMERA_VFS_BL_HELD) ||
          (file->bl_state == CHIMERA_VFS_BL_ACQUIRING && file->bl_token != 0 &&
           !(need & CHIMERA_CLAIM_W))) &&
-        (file->bl_held_used & need) == need) {
+        chimera_vfs_token_covers(file->bl_held_used, need)) {
         /* Covered.  A holding operation is counted in: the target now
          * includes the bits, so the token stays until the operation has given
          * the count up.  A wait-only one takes nothing, and leaves the same

@@ -995,6 +995,25 @@ nfs4_clients_check_io_denied(
     uint16_t                  fh_len,
     uint32_t                  requested_access);
 
+/* Asynchronous share test for an operation with no open state (a special
+ * stateid): tests the file's local share claims and the backend share
+ * records, then calls `resume(req, status)` on the request's thread with
+ * NFS4_OK, NFS4ERR_LOCKED or NFS4ERR_DELAY.  The caller must return right
+ * after calling this. */
+struct nfs_request;
+typedef void (*nfs4_share_test_resume_t)(
+    struct nfs_request *req,
+    nfsstat4            status);
+
+SYMBOL_EXPORT void
+nfs4_clients_check_io_share_test(
+    struct nfs_request      *req,
+    const uint8_t           *fh,
+    uint16_t                 fh_len,
+    uint32_t                 requested_access,
+    nfs4_share_test_resume_t resume,
+    void                    *resume_private);
+
 /* True if any client holds `fh` open; keeps a removed-but-open file's
  * handle valid regardless of which connection issues the PUTFH. */
 SYMBOL_EXPORT bool

@@ -154,6 +154,16 @@ struct chimera_vfs_file_state {
     struct chimera_vfs_bl_rec_recall   *bl_rec_recall_head; /* record recalls not yet matched to a claim */
     uint32_t                            bl_rec_inflight;    /* record requests sent to the backend, not completed */
 
+    /* Share-record queue (guarded by file->lock, ordered FIFO per file): one share
+     * operation (acquire/update/release/test) in flight at a time, so an
+     * update never overtakes the acquire or release before it.  Guarded by
+     * file->lock for the list and count, by service_lock for bl_work_queued. */
+    struct chimera_vfs_bl_share        *bl_share_head;
+    struct chimera_vfs_bl_share        *bl_share_tail;
+    uint32_t                            bl_share_inflight;
+    uint8_t                             bl_share_probed;
+    uint8_t                             bl_share_disabled; /* the file's module lacks CAP_CLAIM_SHARE */
+
     /* SMB protocol annex (delete-on-close deferral, stream holders).  Kept
      * verbatim: honest protocol bookkeeping, not arbitration. */
     uint8_t                             delete_pending;
@@ -221,6 +231,9 @@ struct chimera_vfs_state {
     /* The same probe for CHIMERA_VFS_CAP_CLAIM_SESSION. */
     _Atomic uint8_t                   session_capable;
     _Atomic uint8_t                   session_probed;
+    /* The same probe for CHIMERA_VFS_CAP_CLAIM_SHARE. */
+    _Atomic uint8_t                   share_capable;
+    _Atomic uint8_t                   share_probed;
     /* How long a session-capable backend should keep the claims of a claim
      * session when the server goes away; set once at start-up. */
     uint32_t                          keep_ms;
@@ -1308,6 +1321,74 @@ chimera_vfs_claim_record_reclaim(
     struct chimera_vfs_claim      *claim,
     chimera_vfs_claim_record_cb_t  cb,
     void                          *private_data);
+
+/* True when any registered module declares CHIMERA_VFS_CAP_CLAIM_SHARE. */
+SYMBOL_EXPORT bool
+chimera_vfs_claim_share_capable(
+    struct chimera_vfs_state *state);
+
+/* Ask the backend to confirm a linked ACCESS share claim as a share record.
+ * The core snapshots the owner, share masks and claim session under the file
+ * lock and queues the request on the file's ordered share FIFO.  `cb` fires
+ * once, on the thread that asked, with GRANTED, REFUSED or WAITING. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_share_acquire(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim,
+    chimera_vfs_claim_record_cb_t  cb,
+    void                          *private_data);
+
+/* As chimera_vfs_claim_share_acquire, with CHIMERA_VFS_CLAIM_OWNER_RECLAIM
+ * and CHIMERA_VFS_CLAIM_RECLAIM.  The claim is linked with reclaim_first set.
+ * A refused reclaim falls back to one ordinary acquire; WAITING is the
+ * caller's retry. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_share_reclaim(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim,
+    chimera_vfs_claim_record_cb_t  cb,
+    void                          *private_data);
+
+/* Update a projected share claim to new masks.  The claim's masks change only
+* when the backend grants; `cb` may be NULL for a fire-and-forget shrink.
+* A claim that is not projected takes the masks inline and answers GRANTED. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_share_update(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim,
+    uint8_t                        access,
+    uint8_t                        deny,
+    chimera_vfs_claim_record_cb_t  cb,
+    void                          *private_data);
+
+/* Test `access` against the share holds of the file: first the file's local
+ * share claims, with the rule of RFC 8881 §9.7 and no owner exemption, then
+ * (when the module has CHIMERA_VFS_CAP_CLAIM_SHARE) a KLASS_SHARE TEST at the
+ * backend.  `cb` fires once with GRANTED (no conflict), REFUSED or WAITING. */
+SYMBOL_EXPORT void
+chimera_vfs_claim_share_test(
+    struct chimera_vfs_thread     *thread,
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    uint8_t                        access,
+    uint8_t                        deny,
+    chimera_vfs_claim_record_cb_t  cb,
+    void                          *private_data);
+
+/* Queue the fire-and-forget release of a projected share claim's record (its
+ * backend_share is cleared by the caller under file->lock). */
+SYMBOL_EXPORT void
+chimera_vfs_claim_backend_share_release(
+    struct chimera_vfs_state      *state,
+    struct chimera_vfs_file_state *file,
+    struct chimera_claim_owner    *owner,
+    uint64_t                       token);
 
 /* Take a claim's backend RANGE token off it and return it (0 if the claim
  * was not projected).  For a protocol that reshapes an owner's ranges on the

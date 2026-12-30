@@ -76,6 +76,96 @@ chimera_nfs4_open_adds_write(
            !(held_share_access & OPEN4_SHARE_ACCESS_WRITE);
 } /* chimera_nfs4_open_adds_write */
 
+static uint8_t
+chimera_nfs4_open_claim_access(uint32_t share_access)
+{
+    uint8_t bits = 0;
+
+    if (share_access & OPEN4_SHARE_ACCESS_READ) {
+        bits |= CHIMERA_CLAIM_R;
+    }
+    if (share_access & OPEN4_SHARE_ACCESS_WRITE) {
+        bits |= CHIMERA_CLAIM_W;
+    }
+    return bits;
+} /* chimera_nfs4_open_claim_access */
+
+static uint8_t
+chimera_nfs4_open_claim_deny(uint32_t share_deny)
+{
+    uint8_t bits = 0;
+
+    if (share_deny & OPEN4_SHARE_DENY_READ) {
+        bits |= CHIMERA_CLAIM_R;
+    }
+    if (share_deny & OPEN4_SHARE_DENY_WRITE) {
+        bits |= CHIMERA_CLAIM_W;
+    }
+    return bits;
+} /* chimera_nfs4_open_claim_deny */
+
+static void
+chimera_nfs4_open_clear_share_pending(struct nfs_open_state *state)
+{
+    if (!state) {
+        return;
+    }
+    evpl_mutex_lock(&state->owner->lock);
+    state->share_pending = 0;
+    evpl_mutex_unlock(&state->owner->lock);
+} /* chimera_nfs4_open_clear_share_pending */
+
+/* Merge a coalesced OPEN into an existing state and return true when the
+ * caller still owns `handle` (false when the state kept it as the primary or
+ * superseded handle). */
+static bool
+chimera_nfs4_open_coalesce_apply(
+    struct nfs_open_state          *state,
+    const struct OPEN4args         *args,
+    struct chimera_vfs_open_handle *handle,
+    struct nfs_state_table         *table,
+    struct stateid4                *out_stateid)
+{
+    nfs_open_state_coalesce(state, args->share_access, args->share_deny,
+                            table, out_stateid);
+    /* Keep the write-capable handle as the primary handle.  A separate
+     * read-only handle must survive when the primary is write-only: the
+     * union of two OPEN grants does not turn an O_WRONLY host fd into
+     * O_RDWR.  Retain both until state cleanup, also protecting in-flight
+     * I/O that borrowed the old handle before this upgrade. */
+    if (state->handle && !state->handle_superseded &&
+        state->handle->access_mode != CHIMERA_VFS_ACCESS_MODE_RW &&
+        handle && handle->access_mode != state->handle->access_mode) {
+        if (handle->access_mode == CHIMERA_VFS_ACCESS_MODE_RO) {
+            state->handle_superseded = handle;
+        } else {
+            state->handle_superseded = state->handle;
+            state->handle            = handle;
+        }
+        return false;
+    }
+    return true;
+} /* chimera_nfs4_open_coalesce_apply */
+
+/* RFC 7530 §9.1.11 / §16.18.5: a reclaim-type OPEN confirms its owner without
+ * OPEN_CONFIRM, and any remaining unconfirmed 4.0 owner asks for it. */
+static void
+chimera_nfs4_open_confirm_owner(
+    struct nfs_request     *req,
+    const struct OPEN4args *args,
+    struct nfs_open_owner  *owner,
+    uint32_t               *rflags)
+{
+    if (req->minorversion == 0 && args->claim.claim == CLAIM_PREVIOUS) {
+        evpl_mutex_lock(&owner->lock);
+        owner->confirmed = true;
+        evpl_mutex_unlock(&owner->lock);
+    }
+    if (req->minorversion == 0 && !owner->confirmed) {
+        *rflags |= OPEN4_RESULT_CONFIRM;
+    }
+} /* chimera_nfs4_open_confirm_owner */
+
 /*
  * Acquire a cross-protocol SHARE reservation in the claim core for a freshly
  * created open_state.  Upstream's nfs_client_check_share_conflict already
@@ -135,6 +225,11 @@ chimera_nfs4_open_acquire_share(
 
     chimera_vfs_claim_init_nfs4_open(&state->share_claim, granted, denied,
                                      &owner);
+    /* The share record is owned by the client's claim session; a claim
+     * without a session is not projected.  A CLAIM_PREVIOUS reclaim asks the
+     * backend to take back the kept share record through the share reclaim
+     * call; reclaim_first is a cache-record field and does not apply here. */
+    state->share_claim.record_session_id = state->owner->client->claim_session_id;
     /* Courteous server: report this share reservation dead once the owning
      * client's lease lapses, so a conflicting open reclaims it; reclaim flags
      * the client for sweep teardown. */
@@ -155,7 +250,8 @@ chimera_nfs4_open_acquire_share(
     }
     if (result != CHIMERA_CLAIM_GRANTED) {
         chimera_vfs_state_put(vfs_state, file_state);
-        return NFS4ERR_SHARE_DENIED;
+        return args->claim.claim == CLAIM_PREVIOUS
+            ? NFS4ERR_RECLAIM_CONFLICT : NFS4ERR_SHARE_DENIED;
     }
 
     state->share_file_state = file_state;
@@ -832,7 +928,306 @@ chimera_nfs4_open_check_access(
  * or chimera_vfs_open_fh.  On create, ownership transfers to the new
  * open_state; on coalesce, the function calls chimera_vfs_release on it.
  */
+enum nfs4_install_result {
+    NFS4_INSTALL_OK,
+    NFS4_INSTALL_ERROR,
+    NFS4_INSTALL_PENDING,
+};
+
+static void
+chimera_nfs4_open_complete(
+    struct nfs_request *req,
+    nfsstat4            status);
+
+static void
+chimera_nfs4_open_share_done(
+    uint8_t outcome,
+    void   *private_data);
+
 static nfsstat4
+chimera_nfs4_open_install_commit(
+    struct nfs_request *req,
+    uint8_t             outcome);
+
+static void
+chimera_nfs4_open_finish_installed(
+    struct nfs_request *req,
+    uint32_t            install_rflags);
+
+/* The share record has answered asynchronously: finish the OPEN on the
+ * request's own thread. */
+static void
+chimera_nfs4_open_share_resume(void *private_data)
+{
+    struct nfs_request *req = private_data;
+    struct OPEN4res    *res = &req->res_compound.resarray[req->index].opopen;
+    nfsstat4            status;
+
+    status = chimera_nfs4_open_install_commit(req, req->open_share_outcome);
+    if (status != NFS4_OK) {
+        res->status = status;
+        if (req->handle) {
+            chimera_vfs_release(req->thread->vfs_thread, req->handle);
+            req->handle = NULL;
+        }
+        chimera_nfs4_open_complete(req, status);
+        return;
+    }
+    chimera_nfs4_open_finish_installed(req, req->open_install_rflags);
+} /* chimera_nfs4_open_share_resume */
+
+static void
+chimera_nfs4_open_share_done(
+    uint8_t outcome,
+    void   *private_data)
+{
+    struct nfs_request *req = private_data;
+
+    req->open_share_outcome = outcome;
+    req->open_share_called  = true;
+    if (req->open_share_inline) {
+        return;
+    }
+    chimera_nfs4_open_share_resume(req);
+} /* chimera_nfs4_open_share_done */
+
+/* Finish (or roll back) an OPEN whose share record has just answered.  The
+ * install_state pending path calls this from the resume; a synchronously
+ * answered request calls it inline from install_state and takes the caller's
+ * normal tail. */
+static nfsstat4
+chimera_nfs4_open_install_commit(
+    struct nfs_request *req,
+    uint8_t             outcome)
+{
+    struct OPEN4args               *args       = &req->args_compound->argarray[req->index].opopen;
+    struct OPEN4res                *res        = &req->res_compound.resarray[req->index].opopen;
+    struct nfs_open_owner          *owner      = req->open_install_owner;
+    struct nfs_open_state          *state      = req->open_install_state;
+    struct nfs_state_table         *table      = &req->thread->shared->nfs4_state_table;
+    struct chimera_vfs_thread      *vfs_thread = req->thread->vfs_thread;
+    struct chimera_vfs_open_handle *handle     = req->open_install_handle;
+    bool                            coalesce   = req->open_install_coalesce;
+    bool                            destroyed;
+
+    req->open_install_owner    = NULL;
+    req->open_install_state    = NULL;
+    req->open_install_handle   = NULL;
+    req->open_install_coalesce = false;
+
+    /* The request pins the state across the asynchronous share record (the
+     * find_state reference for a coalesce, nfs_open_state_get for a fresh
+     * state), so a lease sweep can mark it destroyed and unlink it without
+     * freeing it out from under the share completion.  Never install into a
+     * state that was torn down while the record was in flight. */
+    if (state &&
+        atomic_load_explicit(&state->destroyed, memory_order_acquire) != 0) {
+        chimera_nfs4_open_clear_share_pending(state);
+        if (coalesce && handle) {
+            chimera_vfs_release(vfs_thread, handle);
+        }
+        nfs_state_table_release(table, state, NFS4_SLOT_TYPE_OPEN, vfs_thread);
+        if (owner) {
+            nfs_open_owner_put(owner);
+        }
+        return NFS4ERR_EXPIRED;
+    }
+
+    if (outcome != CHIMERA_VFS_CLAIM_OUTCOME_GRANTED) {
+        nfsstat4 fail;
+
+        chimera_nfs4_open_clear_share_pending(state);
+        if (coalesce) {
+            /* The existing open state and its claim masks are untouched;
+             * release the incoming handle and the find_state reference. */
+            if (handle) {
+                chimera_vfs_release(vfs_thread, handle);
+            }
+            nfs_state_table_release(table, state, NFS4_SLOT_TYPE_OPEN,
+                                    vfs_thread);
+        } else if (state) {
+            /* Drop the lifetime reference and then the request's pin; the
+             * cleanup runs on the last release. */
+            nfs_open_state_destroy(state, table, vfs_thread);
+            nfs_state_table_release(table, state, NFS4_SLOT_TYPE_OPEN,
+                                    vfs_thread);
+        }
+        if (owner) {
+            nfs_open_owner_put(owner);
+        }
+        if (outcome == CHIMERA_VFS_CLAIM_OUTCOME_WAITING) {
+            fail = NFS4ERR_DELAY;
+        } else if (args->claim.claim == CLAIM_PREVIOUS) {
+            /* RFC 7530 §13.1.9.4: a reclaim refused because another client
+             * holds conflicting state is NFS4ERR_RECLAIM_CONFLICT. */
+            fail = NFS4ERR_RECLAIM_CONFLICT;
+        } else {
+            fail = NFS4ERR_SHARE_DENIED;
+        }
+        return fail;
+    }
+
+    if (coalesce && !state) {
+        /* A coalesced OPEN install must always carry the existing open
+         * state; treat a missing state as expired rather than dereferencing
+         * it. */
+        if (handle) {
+            chimera_vfs_release(vfs_thread, handle);
+        }
+        if (owner) {
+            nfs_open_owner_put(owner);
+        }
+        return NFS4ERR_EXPIRED;
+    }
+
+    if (coalesce) {
+        bool    conflict = false;
+        uint8_t old_access = 0, old_deny = 0;
+
+        /* The backend granted the widened masks (the claim core has applied
+         * them to the claim); merge into the existing open state now.  Repeat
+         * the same-owner conflict check under the owner lock that serialises
+         * mask changes; if an unexpected concurrent change made it fail, put
+         * the backend record back to the state's masks. */
+        evpl_mutex_lock(&state->owner->lock);
+        destroyed = atomic_load_explicit(&state->destroyed,
+                                         memory_order_acquire) != 0;
+        if (!destroyed) {
+            if ((state->share_access & args->share_deny) ||
+                (args->share_access & state->share_deny)) {
+                conflict = true;
+            } else if (!chimera_nfs4_open_coalesce_apply(state, args, handle,
+                                                         table, &res->resok4.stateid)) {
+                handle = NULL;
+            }
+            old_access = chimera_nfs4_open_claim_access(state->share_access);
+            old_deny   = chimera_nfs4_open_claim_deny(state->share_deny);
+        }
+        state->share_pending = 0;
+        evpl_mutex_unlock(&state->owner->lock);
+        if (destroyed) {
+            if (handle) {
+                chimera_vfs_release(vfs_thread, handle);
+            }
+            nfs_state_table_release(table, state, NFS4_SLOT_TYPE_OPEN,
+                                    vfs_thread);
+            if (owner) {
+                nfs_open_owner_put(owner);
+            }
+            return NFS4ERR_EXPIRED;
+        }
+        if (conflict) {
+            if (state->share_claim_held) {
+                chimera_vfs_claim_shrink(state->share_file_state,
+                                         &state->share_claim,
+                                         old_access, old_deny);
+            }
+            if (handle) {
+                chimera_vfs_release(vfs_thread, handle);
+            }
+            nfs_state_table_release(table, state, NFS4_SLOT_TYPE_OPEN,
+                                    vfs_thread);
+            if (owner) {
+                nfs_open_owner_put(owner);
+            }
+            return NFS4ERR_SHARE_DENIED;
+        }
+        if (handle) {
+            chimera_vfs_release(vfs_thread, handle);
+        }
+        /* Only after the share update is granted may the token keep the
+         * union of the coalesced opens' access bits. */
+        if (req->open_cover_token && state->share_claim_held) {
+            chimera_vfs_claim_token_widen(state->share_file_state,
+                                          &state->share_claim,
+                                          chimera_nfs4_open_cover_need(args->share_access));
+        }
+    } else if (state) {
+        evpl_mutex_lock(&state->owner->lock);
+        destroyed = atomic_load_explicit(&state->destroyed,
+                                         memory_order_acquire) != 0;
+        state->share_pending = 0;
+        evpl_mutex_unlock(&state->owner->lock);
+        if (destroyed) {
+            nfs_state_table_release(table, state, NFS4_SLOT_TYPE_OPEN,
+                                    vfs_thread);
+            if (owner) {
+                nfs_open_owner_put(owner);
+            }
+            return NFS4ERR_EXPIRED;
+        }
+    }
+
+    chimera_nfs4_open_confirm_owner(req, args, owner, &req->open_install_rflags);
+
+    /* Drop the request's state reference: the find_state reference for a
+     * coalesce or the pin on the fresh state. */
+    if (state) {
+        nfs_state_table_release(table, state, NFS4_SLOT_TYPE_OPEN, vfs_thread);
+    }
+    nfs_open_owner_put(owner);
+    return NFS4_OK;
+} /* chimera_nfs4_open_install_commit */
+
+/* The common tail of every OPEN from install_state on: the state is installed
+ * and its share record confirmed. */
+static void
+chimera_nfs4_open_finish_installed(
+    struct nfs_request *req,
+    uint32_t            install_rflags)
+{
+    struct OPEN4res         *res = &req->res_compound.resarray[req->index].opopen;
+    struct chimera_vfs_attrs change_attr;
+    bool                     have_change = false;
+
+    res->status        = NFS4_OK;
+    res->resok4.rflags = install_rflags | OPEN4_RESULT_LOCKTYPE_POSIX;
+
+    if (req->open_install_tail == NFS4_OPEN_TAIL_STREAM) {
+        res->resok4.delegation.delegation_type = OPEN_DELEGATE_NONE;
+        chimera_nfs4_open_complete(req, NFS4_OK);
+        return;
+    }
+
+    /* Release the parent handle before grant_delegation so the cb-probe
+    * defer path (which returns without completing the OPEN) does not leak
+    * it -- the resume callback only knows how to call open_complete. */
+    if (req->handle) {
+        chimera_vfs_release(req->thread->vfs_thread, req->handle);
+        req->handle = NULL;
+    }
+    if (req->open_install_tail == NFS4_OPEN_TAIL_FINISH &&
+        req->open_install_change_valid) {
+        memset(&change_attr, 0, sizeof(change_attr));
+        change_attr.va_set_mask = CHIMERA_VFS_ATTR_CHANGE;
+        change_attr.va_change   = req->open_install_change;
+        have_change             = true;
+    }
+    if (chimera_nfs4_open_grant_delegation(req, res,
+                                           have_change ? &change_attr : NULL)) {
+        return; /* parked; resume from nfs4_cb_null_complete */
+    }
+    chimera_nfs4_open_complete(req, NFS4_OK);
+} /* chimera_nfs4_open_finish_installed */
+
+/*
+ * Install a freshly-opened VFS handle into the unified state model, returning
+ * the stateid to send back to the client.  Handles same-owner re-OPEN
+ * coalescing per RFC 7530 §9.1.2: if an open_state already exists for
+ * (open_owner, fh), share bits are merged and stateid.seqid is bumped; the
+ * caller's incoming handle ref is released and the existing handle is reused.
+ *
+ * On entry, `handle` must be a +1 reference returned by chimera_vfs_open_at
+ * or chimera_vfs_open_fh.  On create, ownership transfers to the new
+ * open_state; on coalesce, the function calls chimera_vfs_release on it.
+ *
+ * A new open state or a widened same-owner open confirms its share record at
+ * the backend.  When the backend answers asynchronously the state and the
+ * request are saved in `req` and NFS4_INSTALL_PENDING is returned: the caller
+ * MUST return without touching the request, and chimera_nfs4_open_share_resume
+ * ends the OPEN.
+ */
+static enum nfs4_install_result
 chimera_nfs4_open_install_state(
     struct nfs_request             *req,
     struct chimera_vfs_open_handle *handle,
@@ -841,26 +1236,31 @@ chimera_nfs4_open_install_state(
     const uint8_t                  *base_fh,
     int                             base_fh_len,
     struct stateid4                *out_stateid,
-    uint32_t                       *out_rflags)
+    uint32_t                       *out_rflags,
+    nfsstat4                       *err)
 {
     struct OPEN4args      *args   = &req->args_compound->argarray[req->index].opopen;
     struct nfs_client     *client = req->session ? req->session->client_unified : NULL;
     struct nfs_open_owner *owner;
     struct nfs_open_state *existing;
-    bool                   created = false;
-    nfsstat4               status;
+    bool created = false;
+    nfsstat4 status;
 
-    *out_rflags = 0;
+    *out_rflags              = 0;
+    *err                     = NFS4_OK;
+    req->open_install_rflags = 0;
 
     if (!client) {
         chimera_vfs_release(req->thread->vfs_thread, handle);
-        return NFS4ERR_STALE_CLIENTID;
+        *err = NFS4ERR_STALE_CLIENTID;
+        return NFS4_INSTALL_ERROR;
     }
     if (nfs_client_lease_cancelled(client)) {
         /* The lease was cancelled while the VFS open was in flight: install
          * nothing the client could never confirm or close. */
         chimera_vfs_release(req->thread->vfs_thread, handle);
-        return NFS4ERR_EXPIRED;
+        *err = NFS4ERR_EXPIRED;
+        return NFS4_INSTALL_ERROR;
     }
 
     /* Enforce the object's ACL against the requested share access before the
@@ -871,7 +1271,8 @@ chimera_nfs4_open_install_state(
     status = chimera_nfs4_open_check_access(req, attr, file_created);
     if (status != NFS4_OK) {
         chimera_vfs_release(req->thread->vfs_thread, handle);
-        return status;
+        *err = status;
+        return NFS4_INSTALL_ERROR;
     }
 
     /* Resolve the open_owner on the completion path.  For a 4.0 OPEN the
@@ -912,92 +1313,143 @@ chimera_nfs4_open_install_state(
     existing = nfs_open_owner_find_state(owner, handle->fh, handle->fh_len);
 
     if (existing) {
+        struct chimera_claim_owner claim_owner;
+        uint8_t add_access  = 0, add_deny = 0;
+        uint8_t cand_access = 0, cand_deny = 0;
+        bool widened        = false;
+        bool adds_write     = false;
+        bool release_handle = true;
+
         /* RFC 7530 §9.9: a same-owner re-open is still a distinct share
          * request -- it must not ask for access the existing open denies, nor
-         * deny access the existing open holds.  (Plain deny=NONE upgrades, as
-         * normal clients issue, never trip this.) */
-        if ((existing->share_access & args->share_deny) ||
-            (args->share_access & existing->share_deny)) {
-            status = NFS4ERR_SHARE_DENIED;
+         * deny access the existing open holds.  A share-record change in flight
+         * (the first OPEN's acquire, another coalescing OPEN's update, or a
+         * downgrade's shrink) serialises all of this under the owner lock: a
+         * concurrent OPEN answers NFS4ERR_DELAY instead of coalescing onto a
+         * state whose acquire may yet fail or whose masks are in motion. */
+        evpl_mutex_lock(&owner->lock);
+        if (atomic_load_explicit(&existing->destroyed,
+                                 memory_order_acquire) != 0) {
+            evpl_mutex_unlock(&owner->lock);
             nfs_state_table_release(&req->thread->shared->nfs4_state_table,
                                     existing, NFS4_SLOT_TYPE_OPEN,
                                     req->thread->vfs_thread);
+            status = NFS4ERR_EXPIRED;
+            goto err_release_handle;
+        }
+        if (existing->share_pending) {
+            evpl_mutex_unlock(&owner->lock);
+            nfs_state_table_release(&req->thread->shared->nfs4_state_table,
+                                    existing, NFS4_SLOT_TYPE_OPEN,
+                                    req->thread->vfs_thread);
+            status = NFS4ERR_DELAY;
+            goto err_release_handle;
+        }
+        if ((existing->share_access & args->share_deny) ||
+            (args->share_access & existing->share_deny)) {
+            evpl_mutex_unlock(&owner->lock);
+            nfs_state_table_release(&req->thread->shared->nfs4_state_table,
+                                    existing, NFS4_SLOT_TYPE_OPEN,
+                                    req->thread->vfs_thread);
+            status = NFS4ERR_SHARE_DENIED;
             goto err_release_handle;
         }
         /* On 4.0 an open is usable only under the acceptor that made it
          * (struct nfs_state_scope), so another one may not join it. */
         if (req->minorversion == 0 &&
             existing->acceptor_hash != nfs_acceptor_hash(req->acceptor_principal)) {
-            status = NFS4ERR_ACCESS;
+            evpl_mutex_unlock(&owner->lock);
             nfs_state_table_release(&req->thread->shared->nfs4_state_table,
                                     existing, NFS4_SLOT_TYPE_OPEN,
                                     req->thread->vfs_thread);
+            status = NFS4ERR_ACCESS;
             goto err_release_handle;
         }
         /* The share claim stays as the first OPEN made it, so an upgrade to
          * write fires the write trigger here, once, for this OPEN. */
-        if (chimera_nfs4_open_adds_write(existing->share_access,
-                                         args->share_access)) {
-            struct chimera_claim_owner claim_owner;
-
+        adds_write = chimera_nfs4_open_adds_write(existing->share_access,
+                                                  args->share_access);
+        if (adds_write) {
             chimera_nfs4_open_claim_owner(owner, &claim_owner);
+        }
+        /* A coalesced OPEN that widens the share access or deny modes sends
+         * the candidate masks to the share record; the linked claim's masks
+         * (and the open state's) change only when the backend grants. */
+        if (existing->share_claim_held) {
+            uint8_t held_access = existing->share_claim.used;
+            uint8_t held_deny   = existing->share_claim.denied;
+
+            add_access  = chimera_nfs4_open_claim_access(args->share_access);
+            add_deny    = chimera_nfs4_open_claim_deny(args->share_deny);
+            cand_access = held_access | add_access;
+            cand_deny   = held_deny | add_deny;
+            widened     = (cand_access != held_access) ||
+                (cand_deny != held_deny);
+        }
+
+        if (widened) {
+            existing->share_pending    = 1;
+            req->open_install_state    = existing;
+            req->open_install_owner    = owner;
+            req->open_install_handle   = handle;
+            req->open_install_coalesce = true;
+            req->open_share_called     = false;
+            req->open_share_inline     = true;
+        } else {
+            release_handle = chimera_nfs4_open_coalesce_apply(
+                existing, args, handle,
+                &req->thread->shared->nfs4_state_table, out_stateid);
+        }
+        evpl_mutex_unlock(&owner->lock);
+
+        if (adds_write) {
             chimera_nfs4_open_fire_write_trigger(req->thread->vfs->vfs_state,
                                                  handle, &claim_owner,
                                                  CHIMERA_CLAIM_W);
         }
-        /* On a backend with a token the share claim's access is what keeps the
-         * token's bits, and it stays as the first OPEN made it.  Widen it by
-         * the access this OPEN adds, whatever the first one asked for, so the
-         * token keeps the bits of the union.  The open state is pinned by the
-         * reference find_state took, which keeps the share claim and its file
-         * state alive; no owner lock is held here, the same
-         * rule as the downgrade's shrink. */
-        if (req->open_cover_token && existing->share_claim_held) {
-            chimera_vfs_claim_token_widen(existing->share_file_state,
-                                          &existing->share_claim,
-                                          chimera_nfs4_open_cover_need(args->share_access));
-        }
-        nfs_open_state_coalesce(existing,
-                                args->share_access, args->share_deny,
-                                &req->thread->shared->nfs4_state_table,
-                                out_stateid);
-        /* Keep the write-capable handle as the primary handle.  A separate
-         * read-only handle must survive when the primary is write-only: the
-         * union of two OPEN grants does not turn an O_WRONLY host fd into
-         * O_RDWR.  Retain both until state cleanup, also protecting in-flight
-         * I/O that borrowed the old handle before this upgrade. */
-        if (existing->handle && !existing->handle_superseded &&
-            existing->handle->access_mode != CHIMERA_VFS_ACCESS_MODE_RW &&
-            handle->access_mode != existing->handle->access_mode) {
-            if (handle->access_mode == CHIMERA_VFS_ACCESS_MODE_RO) {
-                existing->handle_superseded = handle;
-            } else {
-                existing->handle_superseded = existing->handle;
-                existing->handle            = handle;
+
+        if (widened) {
+            chimera_vfs_claim_share_update(req->thread->vfs_thread,
+                                           req->thread->vfs->vfs_state,
+                                           existing->share_file_state,
+                                           &existing->share_claim,
+                                           cand_access, cand_deny,
+                                           chimera_nfs4_open_share_done,
+                                           req);
+            req->open_share_inline = false;
+
+            if (!req->open_share_called) {
+                req->open_install_rflags = *out_rflags;
+                return NFS4_INSTALL_PENDING;
             }
-        } else {
+            status = chimera_nfs4_open_install_commit(req,
+                                                      req->open_share_outcome);
+            if (status != NFS4_OK) {
+                *err = status;
+                return NFS4_INSTALL_ERROR;
+            }
+            *out_rflags = req->open_install_rflags;
+            return NFS4_INSTALL_OK;
+        }
+        if (release_handle) {
             chimera_vfs_release(req->thread->vfs_thread, handle);
         }
-        /* The SHARE reservation acquired on the first OPEN of this
-         * (owner, fh) stays in force.  Broadening share bits on
-         * coalesce is not re-checked cross-protocol in this pass —
-         * upstream's intra-client check is likewise coalesce-exempt. */
         nfs_state_table_release(&req->thread->shared->nfs4_state_table,
                                 existing, NFS4_SLOT_TYPE_OPEN,
                                 req->thread->vfs_thread);
     } else {
         struct nfs_open_state *new_state;
 
-        new_state = nfs_open_state_create(owner,
-                                          req->principal_flavor,
-                                          req->principal_machinename,
-                                          req->principal_machinename_len,
-                                          req->acceptor_principal,
-                                          handle->fh, handle->fh_len,
-                                          args->share_access, args->share_deny,
-                                          handle,
-                                          &req->thread->shared->nfs4_state_table,
-                                          out_stateid);
+        new_state = nfs_open_state_create_pending(owner,
+                                                  req->principal_flavor,
+                                                  req->principal_machinename,
+                                                  req->principal_machinename_len,
+                                                  req->acceptor_principal,
+                                                  handle->fh, handle->fh_len,
+                                                  args->share_access, args->share_deny,
+                                                  handle,
+                                                  &req->thread->shared->nfs4_state_table,
+                                                  out_stateid);
         if (!new_state) {
             /* The lease sweeper unpublished the owner between find_or_adopt
              * and here; installing would orphan the state. */
@@ -1031,39 +1483,69 @@ chimera_nfs4_open_install_state(
                 new_state->base_stream_file_state = base_fs;
             }
         }
+
+        /* Confirm the new state's share record (or reclaim the kept one for
+         * CLAIM_PREVIOUS) before the OPEN answers the client.  Pin the state:
+         * it is already published, and without a reference a lease sweep or
+         * client teardown could destroy and free it while the record is in
+         * flight. */
+        {
+            bool reclaim = (args->claim.claim == CLAIM_PREVIOUS);
+
+            nfs_open_state_get(new_state);
+            req->open_install_state    = new_state;
+            req->open_install_owner    = owner;
+            req->open_install_handle   = NULL;
+            req->open_install_coalesce = false;
+            req->open_share_called     = false;
+            req->open_share_inline     = true;
+            if (reclaim) {
+                chimera_vfs_claim_share_reclaim(req->thread->vfs_thread,
+                                                req->thread->vfs->vfs_state,
+                                                new_state->share_file_state,
+                                                &new_state->share_claim,
+                                                chimera_nfs4_open_share_done,
+                                                req);
+            } else {
+                chimera_vfs_claim_share_acquire(req->thread->vfs_thread,
+                                                req->thread->vfs->vfs_state,
+                                                new_state->share_file_state,
+                                                &new_state->share_claim,
+                                                chimera_nfs4_open_share_done,
+                                                req);
+            }
+            req->open_share_inline = false;
+
+            if (!req->open_share_called) {
+                req->open_install_rflags = *out_rflags;
+                return NFS4_INSTALL_PENDING;
+            }
+
+            status = chimera_nfs4_open_install_commit(req,
+                                                      req->open_share_outcome);
+            if (status != NFS4_OK) {
+                *err = status;
+                return NFS4_INSTALL_ERROR;
+            }
+            *out_rflags = req->open_install_rflags;
+            return NFS4_INSTALL_OK;
+        }
     }
 
-    /* RFC 7530 §9.1.11: the server MUST NOT require confirmation on a
-     * reclaim-type open.  After a restart every open_owner is new to this
-     * server, so a CLAIM_PREVIOUS that got this far confirms its owner, as
-     * nfsd does.  Asking for OPEN_CONFIRM instead makes the Linux client,
-     * whose reclaim compound has no GETFH, send it with an empty filehandle
-     * and drop the reclaimed state.  (CLAIM_DELEGATE_PREV, the other
-     * reclaim-type claim, is refused with NFS4ERR_NOTSUPP before here.) */
-    if (req->minorversion == 0 && args->claim.claim == CLAIM_PREVIOUS) {
-        evpl_mutex_lock(&owner->lock);
-        owner->confirmed = true;
-        evpl_mutex_unlock(&owner->lock);
-    }
-
-    /* RFC 7530 §16.18.5: signal OPEN4_RESULT_CONFIRM for an unconfirmed
-     * open_owner on a 4.0 client.  The client must then send OPEN_CONFIRM
-     * before issuing any further state-modifying op against this owner. */
-    if (req->minorversion == 0 && !owner->confirmed) {
-        *out_rflags |= OPEN4_RESULT_CONFIRM;
-    }
+    chimera_nfs4_open_confirm_owner(req, args, owner, out_rflags);
 
     /* Done with the synchronous borrow; release the find_or_adopt ref.  The
      * hash-table slot ref (and any open_state referencing this owner) keeps it
      * alive. */
     nfs_open_owner_put(owner);
-    return NFS4_OK;
+    return NFS4_INSTALL_OK;
 
  err_release_handle:
     chimera_vfs_release(req->thread->vfs_thread, handle);
  err_put_owner:
     nfs_open_owner_put(owner);
-    return status;
+    *err = status;
+    return NFS4_INSTALL_ERROR;
 } /* chimera_nfs4_open_install_state */
 
 /*
@@ -1462,40 +1944,34 @@ chimera_nfs4_open_cover_start(
 SYMBOL_EXPORT void
 chimera_nfs4_open_install_and_finish(struct nfs_request *req)
 {
-    struct OPEN4res                *res            = &req->res_compound.resarray[req->index].opopen;
-    struct chimera_vfs_open_handle *parent_handle  = req->handle;
-    uint32_t                        install_rflags = 0;
-    struct chimera_vfs_attrs        change_attr;
-    nfsstat4                        status;
+    struct OPEN4res         *res            = &req->res_compound.resarray[req->index].opopen;
+    uint32_t                 install_rflags = 0;
+    nfsstat4                 status         = NFS4_OK;
+    enum nfs4_install_result result;
 
-    status = chimera_nfs4_open_install_state(req, req->open_cover_handle, NULL,
+    req->open_install_tail         = NFS4_OPEN_TAIL_FINISH;
+    req->open_install_change_valid = req->open_cover_change_valid;
+    req->open_install_change       = req->open_cover_change;
+
+    result = chimera_nfs4_open_install_state(req, req->open_cover_handle, NULL,
                                              req->open_cover_created,
                                              NULL, 0,
                                              &res->resok4.stateid,
-                                             &install_rflags);
-    if (status != NFS4_OK) {
+                                             &install_rflags, &status);
+    if (result == NFS4_INSTALL_PENDING) {
+        return;
+    }
+    if (result == NFS4_INSTALL_ERROR) {
         res->status = status;
-        chimera_vfs_release(req->thread->vfs_thread, parent_handle);
+        if (req->handle) {
+            chimera_vfs_release(req->thread->vfs_thread, req->handle);
+            req->handle = NULL;
+        }
         chimera_nfs4_open_complete(req, status);
         return;
     }
 
-    res->status        = NFS4_OK;
-    res->resok4.rflags = install_rflags | OPEN4_RESULT_LOCKTYPE_POSIX;
-
-    /* Release the parent handle before grant_delegation so the cb-probe defer
-     * path (which returns without completing the OPEN) does not leak it. */
-    chimera_vfs_release(req->thread->vfs_thread, parent_handle);
-    if (req->open_cover_change_valid) {
-        memset(&change_attr, 0, sizeof(change_attr));
-        change_attr.va_set_mask = CHIMERA_VFS_ATTR_CHANGE;
-        change_attr.va_change   = req->open_cover_change;
-    }
-    if (chimera_nfs4_open_grant_delegation(req, res,
-                                           req->open_cover_change_valid ? &change_attr : NULL)) {
-        return; /* parked; resume from nfs4_cb_null_complete */
-    }
-    chimera_nfs4_open_complete(req, NFS4_OK);
+    chimera_nfs4_open_finish_installed(req, install_rflags);
 } /* chimera_nfs4_open_install_and_finish */
 
 static void
@@ -1594,66 +2070,74 @@ chimera_nfs4_open_exclusive_verify(
 
     /* Verifier matches - this is a retry, treat as success.  Capture FH and
      * lock capabilities before install_state may release the handle. */
-    {
-        uint32_t install_rflags = 0;
-        memcpy(req->fh, handle->fh, handle->fh_len);
-        req->fhlen = handle->fh_len;
+    memcpy(req->fh, handle->fh, handle->fh_len);
+    req->fhlen = handle->fh_len;
 
-        if (chimera_vfs_backend_has_token(req->thread->vfs_thread,
-                                          handle->fh, handle->fh_len)) {
-            /* Wait for the token before any state is installed: check the
-             * access now, while `attr` is valid, and write the reply parts
-             * that read the attributes.  This puts the access answer ahead of
-             * the client-expired answer; a lapsed client learns of its lapse
-             * on its next stateful operation, so the order costs it nothing. */
-            status = chimera_nfs4_open_check_access(req, attr, handle->r_created);
-            if (status != NFS4_OK) {
-                res->status = status;
-                chimera_vfs_release(req->thread->vfs_thread, handle);
-                chimera_vfs_release(req->thread->vfs_thread, parent_handle);
-                chimera_nfs4_open_complete(req, status);
-                return;
-            }
-            chimera_nfs4_set_changeinfo(&res->resok4.cinfo, dir_pre_attr, dir_post_attr);
-            chimera_nfs4_open_excl_attrset(req, args, res);
-            chimera_nfs4_open_cover_start(req, handle, attr, handle->r_created);
-            return;
-        }
+    req->open_install_tail         = NFS4_OPEN_TAIL_FINISH;
+    req->open_install_change_valid = attr &&
+        (attr->va_set_mask & (CHIMERA_VFS_ATTR_CHANGE | CHIMERA_VFS_ATTR_CTIME));
+    if (req->open_install_change_valid) {
+        req->open_install_change = chimera_nfs4_change_from_attrs(attr);
+    }
 
-        status = chimera_nfs4_open_install_state(req, handle, attr,
-                                                 handle->r_created,
-                                                 NULL, 0,
-                                                 &res->resok4.stateid,
-                                                 &install_rflags);
+    if (chimera_vfs_backend_has_token(req->thread->vfs_thread,
+                                      handle->fh, handle->fh_len)) {
+        /* Wait for the token before any state is installed: check the
+         * access now, while `attr` is valid, and write the reply parts
+         * that read the attributes.  This puts the access answer ahead of
+         * the client-expired answer; a lapsed client learns of its lapse
+         * on its next stateful operation, so the order costs it nothing. */
+        status = chimera_nfs4_open_check_access(req, attr, handle->r_created);
         if (status != NFS4_OK) {
             res->status = status;
+            chimera_vfs_release(req->thread->vfs_thread, handle);
             chimera_vfs_release(req->thread->vfs_thread, parent_handle);
             chimera_nfs4_open_complete(req, status);
             return;
         }
+        chimera_nfs4_set_changeinfo(&res->resok4.cinfo, dir_pre_attr, dir_post_attr);
+        chimera_nfs4_open_excl_attrset(req, args, res);
+        chimera_nfs4_open_cover_start(req, handle, attr, handle->r_created);
+        return;
+    }
 
-        res->status = NFS4_OK;
+    {
+        uint32_t                 install_rflags = 0;
+        nfsstat4                 err            = NFS4_OK;
+        enum nfs4_install_result result;
+
         /* An exclusive-create retry does not modify the directory, so cinfo
          * reports before == after == the directory's (unchanged) change
          * attribute rather than a bare zero, which a revalidating client would
-         * otherwise mistake for the directory changing. */
+         * otherwise mistake for the directory changing.  Written before the
+         * install so it survives a park on the share record. */
         chimera_nfs4_set_changeinfo(&res->resok4.cinfo, dir_pre_attr, dir_post_attr);
+        chimera_nfs4_open_excl_attrset(req, args, res);
+
+        result = chimera_nfs4_open_install_state(req, handle, attr,
+                                                 handle->r_created,
+                                                 NULL, 0,
+                                                 &res->resok4.stateid,
+                                                 &install_rflags, &err);
+        if (result == NFS4_INSTALL_PENDING) {
+            return;
+        }
+        if (result == NFS4_INSTALL_ERROR) {
+            res->status = err;
+            chimera_vfs_release(req->thread->vfs_thread, parent_handle);
+            chimera_nfs4_open_complete(req, err);
+            return;
+        }
+
         /* The claim core arbitrates byte ranges with POSIX semantics for
          * every backend now -- a CHIMERA_VFS_CAP_CLAIM_RANGE backend only
          * widens that arbitration past this node -- so the advertisement no
          * longer depends on the backend having a lock passthrough. */
+        res->status        = NFS4_OK;
         res->resok4.rflags = install_rflags | OPEN4_RESULT_LOCKTYPE_POSIX;
-    }
-    chimera_nfs4_open_excl_attrset(req, args, res);
 
-    /* Release the parent handle before grant_delegation so the cb-probe
-    * defer path (which returns without completing the OPEN) does not leak
-    * it -- the resume callback only knows how to call open_complete. */
-    chimera_vfs_release(req->thread->vfs_thread, parent_handle);
-    if (chimera_nfs4_open_grant_delegation(req, res, attr)) {
-        return; /* parked; resume from nfs4_cb_null_complete */
+        chimera_nfs4_open_finish_installed(req, install_rflags);
     }
-    chimera_nfs4_open_complete(req, NFS4_OK);
 } /* chimera_nfs4_open_exclusive_verify */
 
 /* The parts of an OPEN reply that read the file and directory attributes:
@@ -1752,67 +2236,68 @@ chimera_nfs4_open_at_complete(
         return;
     }
 
-    {
-        uint32_t install_rflags = 0;
-        nfsstat4 status;
+    /* Capture FH before install_state may release the handle (coalesce). */
+    memcpy(req->fh, handle->fh, handle->fh_len);
+    req->fhlen = handle->fh_len;
 
-        /* Capture FH before install_state may release the handle (coalesce). */
-        memcpy(req->fh, handle->fh, handle->fh_len);
-        req->fhlen = handle->fh_len;
+    req->open_install_tail         = NFS4_OPEN_TAIL_FINISH;
+    req->open_install_change_valid = attr &&
+        (attr->va_set_mask & (CHIMERA_VFS_ATTR_CHANGE | CHIMERA_VFS_ATTR_CTIME));
+    if (req->open_install_change_valid) {
+        req->open_install_change = chimera_nfs4_change_from_attrs(attr);
+    }
 
-        if (chimera_vfs_backend_has_token(req->thread->vfs_thread,
-                                          handle->fh, handle->fh_len)) {
-            /* Wait for the token before any state is installed: check the
-             * access now, while `attr` is valid, and write the reply parts
-             * that read the attributes.  This puts the access answer ahead of
-             * the client-expired answer; a lapsed client learns of its lapse
-             * on its next stateful operation, so the order costs it nothing. */
-            status = chimera_nfs4_open_check_access(req, attr, handle->r_created);
-            if (status != NFS4_OK) {
-                res->status = status;
-                chimera_vfs_release(req->thread->vfs_thread, handle);
-                chimera_vfs_release(req->thread->vfs_thread, parent_handle);
-                chimera_nfs4_open_complete(req, status);
-                return;
-            }
-            chimera_nfs4_open_at_reply_parts(req, args, res, set_attr, attr,
-                                             dir_pre_attr, dir_post_attr);
-            chimera_nfs4_open_cover_start(req, handle, attr, handle->r_created);
-            return;
-        }
+    if (chimera_vfs_backend_has_token(req->thread->vfs_thread,
+                                      handle->fh, handle->fh_len)) {
+        /* Wait for the token before any state is installed: check the
+         * access now, while `attr` is valid, and write the reply parts
+         * that read the attributes.  This puts the access answer ahead of
+         * the client-expired answer; a lapsed client learns of its lapse
+         * on its next stateful operation, so the order costs it nothing. */
+        nfsstat4 status = chimera_nfs4_open_check_access(req, attr,
+                                                         handle->r_created);
 
-        status = chimera_nfs4_open_install_state(req, handle, attr,
-                                                 handle->r_created,
-                                                 NULL, 0,
-                                                 &res->resok4.stateid,
-                                                 &install_rflags);
         if (status != NFS4_OK) {
             res->status = status;
+            chimera_vfs_release(req->thread->vfs_thread, handle);
             chimera_vfs_release(req->thread->vfs_thread, parent_handle);
             chimera_nfs4_open_complete(req, status);
             return;
         }
+        chimera_nfs4_open_at_reply_parts(req, args, res, set_attr, attr,
+                                         dir_pre_attr, dir_post_attr);
+        chimera_nfs4_open_cover_start(req, handle, attr, handle->r_created);
+        return;
+    }
 
-        res->status              = NFS4_OK;
+    {
+        uint32_t                 install_rflags = 0;
+        nfsstat4                 err            = NFS4_OK;
+        enum nfs4_install_result result;
+
         res->resok4.cinfo.atomic = 0;
         res->resok4.cinfo.before = 0;
         res->resok4.cinfo.after  = 0;
-        res->resok4.rflags       = install_rflags |
-            OPEN4_RESULT_LOCKTYPE_POSIX;
+        chimera_nfs4_open_at_reply_parts(req, args, res, set_attr, attr,
+                                         dir_pre_attr, dir_post_attr);
+
+        result = chimera_nfs4_open_install_state(req, handle, attr,
+                                                 handle->r_created,
+                                                 NULL, 0,
+                                                 &res->resok4.stateid,
+                                                 &install_rflags, &err);
+        if (result == NFS4_INSTALL_PENDING) {
+            return;
+        }
+        if (result == NFS4_INSTALL_ERROR) {
+            res->status = err;
+            chimera_vfs_release(req->thread->vfs_thread, parent_handle);
+            chimera_nfs4_open_complete(req, err);
+            return;
+        }
+
+        chimera_nfs4_open_finish_installed(req, install_rflags);
     }
-
-    chimera_nfs4_open_at_reply_parts(req, args, res, set_attr, attr,
-                                     dir_pre_attr, dir_post_attr);
-
-    /* Release the parent handle before grant_delegation so the cb-probe
-    * defer path (which returns without completing the OPEN) does not leak
-    * it -- the resume callback only knows how to call open_complete. */
-    chimera_vfs_release(req->thread->vfs_thread, parent_handle);
-    if (chimera_nfs4_open_grant_delegation(req, res, attr)) {
-        return; /* parked; resume from nfs4_cb_null_complete */
-    }
-
-    chimera_nfs4_open_complete(req, NFS4_OK);
 } /* chimera_nfs4_open_at_complete */
 
 struct nfs4_open_lookup_regular_ctx {
@@ -1955,7 +2440,6 @@ chimera_nfs4_open_claim_fh_complete(
     struct nfs_request             *req           = private_data;
     struct OPEN4res                *res           = &req->res_compound.resarray[req->index].opopen;
     struct chimera_vfs_open_handle *parent_handle = req->handle;
-    nfsstat4                        status;
 
     if (error_code != CHIMERA_VFS_OK) {
         res->status = chimera_nfs4_errno_to_nfsstat4(error_code);
@@ -1967,6 +2451,10 @@ chimera_nfs4_open_claim_fh_complete(
     /* CLAIM_FH/CLAIM_PREVIOUS: req->fh already carries the FH that was put
      * on the wire; no need to overwrite from handle->fh.  Capture lock caps
      * before install_state may release the handle. */
+    req->open_install_tail         = NFS4_OPEN_TAIL_FH;
+    req->open_install_change_valid = false;
+    res->resok4.num_attrset        = 0;
+
     if (chimera_vfs_backend_has_token(req->thread->vfs_thread,
                                       handle->fh, handle->fh_len)) {
         /* Wait for the token before any state is installed.  There are no
@@ -1974,44 +2462,37 @@ chimera_nfs4_open_claim_fh_complete(
         res->resok4.cinfo.atomic = 0;
         res->resok4.cinfo.before = 0;
         res->resok4.cinfo.after  = 0;
-        res->resok4.num_attrset  = 0;
         chimera_nfs4_open_cover_start(req, handle, NULL, false);
         return;
     }
 
     {
-        uint32_t install_rflags = 0;
+        uint32_t                 install_rflags = 0;
+        nfsstat4                 err            = NFS4_OK;
+        enum nfs4_install_result result;
 
-        status = chimera_nfs4_open_install_state(req, handle, NULL, false,
-                                                 NULL, 0,
-                                                 &res->resok4.stateid,
-                                                 &install_rflags);
-        if (status != NFS4_OK) {
-            res->status = status;
-            chimera_vfs_release(req->thread->vfs_thread, parent_handle);
-            chimera_nfs4_open_complete(req, status);
-            return;
-        }
-
-        res->status              = NFS4_OK;
         res->resok4.cinfo.atomic = 0;
         res->resok4.cinfo.before = 0;
         res->resok4.cinfo.after  = 0;
-        res->resok4.rflags       = install_rflags |
-            OPEN4_RESULT_LOCKTYPE_POSIX;
-    }
-    res->resok4.num_attrset = 0;
 
-    /* Release the parent handle before grant_delegation so the cb-probe
-    * defer path (which returns without completing the OPEN) does not leak
-    * it -- the resume callback only knows how to call open_complete. */
-    chimera_vfs_release(req->thread->vfs_thread, parent_handle);
-    /* CLAIM_FH/CLAIM_PREVIOUS does not getattr the file; sc is captured lazily
-     * on the first peer CB_GETATTR (combine_valid stays false). */
-    if (chimera_nfs4_open_grant_delegation(req, res, NULL)) {
-        return; /* parked; resume from nfs4_cb_null_complete */
+        result = chimera_nfs4_open_install_state(req, handle, NULL, false,
+                                                 NULL, 0,
+                                                 &res->resok4.stateid,
+                                                 &install_rflags, &err);
+        if (result == NFS4_INSTALL_PENDING) {
+            return;
+        }
+        if (result == NFS4_INSTALL_ERROR) {
+            res->status = err;
+            chimera_vfs_release(req->thread->vfs_thread, parent_handle);
+            chimera_nfs4_open_complete(req, err);
+            return;
+        }
+
+        /* CLAIM_FH/CLAIM_PREVIOUS does not getattr the file; sc is captured
+         * lazily on the first peer CB_GETATTR (combine_valid stays false). */
+        chimera_nfs4_open_finish_installed(req, install_rflags);
     }
-    chimera_nfs4_open_complete(req, NFS4_OK);
 } /* chimera_nfs4_open_claim_fh_complete */
 
 /*
@@ -2461,36 +2942,38 @@ chimera_nfs4_open_attrdir_stream_complete(
     memcpy(base_fh, base, base_fh_len);
 
     {
-        uint32_t install_rflags = 0;
-        nfsstat4 status;
+        uint32_t                 install_rflags = 0;
+        nfsstat4                 err            = NFS4_OK;
+        enum nfs4_install_result result;
 
         /* Capture the stream fh before install_state may release the handle. */
         memcpy(req->fh, oh->fh, oh->fh_len);
         req->fhlen = oh->fh_len;
 
-        status = chimera_nfs4_open_install_state(req, oh, attr,
+        req->open_install_tail         = NFS4_OPEN_TAIL_STREAM;
+        req->open_install_change_valid = false;
+        res->resok4.cinfo.atomic       = 0;
+        res->resok4.cinfo.before       = 0;
+        res->resok4.cinfo.after        = 0;
+        res->resok4.num_attrset        = 0;
+
+        result = chimera_nfs4_open_install_state(req, oh, attr,
                                                  oh->r_created,
                                                  base_fh, base_fh_len,
                                                  &res->resok4.stateid,
-                                                 &install_rflags);
-        if (status != NFS4_OK) {
-            res->status = status;
-            chimera_nfs4_open_complete(req, status);
+                                                 &install_rflags, &err);
+        if (result == NFS4_INSTALL_PENDING) {
+            return;
+        }
+        if (result == NFS4_INSTALL_ERROR) {
+            res->status = err;
+            chimera_nfs4_open_complete(req, err);
             return;
         }
 
-        res->status              = NFS4_OK;
-        res->resok4.cinfo.atomic = 0;
-        res->resok4.cinfo.before = 0;
-        res->resok4.cinfo.after  = 0;
-        res->resok4.rflags       = install_rflags |
-            OPEN4_RESULT_LOCKTYPE_POSIX;
-        res->resok4.num_attrset = 0;
+        /* Named attributes are never delegated. */
+        chimera_nfs4_open_finish_installed(req, install_rflags);
     }
-
-    /* Named attributes are never delegated. */
-    res->resok4.delegation.delegation_type = OPEN_DELEGATE_NONE;
-    chimera_nfs4_open_complete(req, NFS4_OK);
 } /* chimera_nfs4_open_attrdir_stream_complete */
 
 /*

@@ -993,6 +993,12 @@ open_state_destroy_locked(
         nfs_state_table_free_slot(table, state->shard, state->slot_idx);
     }
 
+    /* Before the reference drop below: whoever drops the last one runs
+     * open_state_cleanup and reads this. */
+    if (keep) {
+        state->keep_claims = 1;
+    }
+
     uint32_t prev = atomic_fetch_sub_explicit(&state->refcount, 1,
                                               memory_order_acq_rel);
     if (prev == 1) {
@@ -1320,8 +1326,8 @@ nfs_open_owner_find_state(
     return state;
 } /* nfs_open_owner_find_state */
 
-struct nfs_open_state *
-nfs_open_state_create(
+static struct nfs_open_state *
+open_state_create_common(
     struct nfs_open_owner          *owner,
     uint32_t                        principal_flavor,
     const char                     *principal_machinename,
@@ -1333,7 +1339,8 @@ nfs_open_state_create(
     uint32_t                        share_deny,
     struct chimera_vfs_open_handle *handle_dup,
     struct nfs_state_table         *table,
-    struct stateid4                *out_stateid)
+    struct stateid4                *out_stateid,
+    bool                            share_pending)
 {
     struct nfs_client     *client = owner->client;
     struct nfs_open_owner *published;
@@ -1365,16 +1372,17 @@ nfs_open_state_create(
                principal_machinename_len);
     }
     memcpy(state->fh, fh, fh_len);
-    state->fh_len       = fh_len;
-    state->share_access = share_access;
-    state->share_deny   = share_deny;
-    state->share_combos = nfs_open_combo_bit(share_access, share_deny);
-    state->seqid        = 1;
-    state->shard        = shard;
-    state->slot_idx     = slot_idx;
-    state->generation   = gen;
-    state->handle       = handle_dup;
-    state->locks        = NULL;
+    state->fh_len        = fh_len;
+    state->share_access  = share_access;
+    state->share_deny    = share_deny;
+    state->share_combos  = nfs_open_combo_bit(share_access, share_deny);
+    state->seqid         = 1;
+    state->shard         = shard;
+    state->slot_idx      = slot_idx;
+    state->generation    = gen;
+    state->handle        = handle_dup;
+    state->locks         = NULL;
+    state->share_pending = share_pending ? 1 : 0;
     atomic_init(&state->refcount, 1);
     atomic_init(&state->destroyed, 0);
 
@@ -1428,7 +1436,60 @@ nfs_open_state_create(
 
     evpl_mutex_unlock(&client->lock);
     return state;
+} /* open_state_create_common */
+
+SYMBOL_EXPORT struct nfs_open_state *
+nfs_open_state_create(
+    struct nfs_open_owner          *owner,
+    uint32_t                        principal_flavor,
+    const char                     *principal_machinename,
+    uint32_t                        principal_machinename_len,
+    const char                     *acceptor,
+    const uint8_t                  *fh,
+    uint16_t                        fh_len,
+    uint32_t                        share_access,
+    uint32_t                        share_deny,
+    struct chimera_vfs_open_handle *handle_dup,
+    struct nfs_state_table         *table,
+    struct stateid4                *out_stateid)
+{
+    return open_state_create_common(owner, principal_flavor,
+                                    principal_machinename,
+                                    principal_machinename_len, acceptor,
+                                    fh, fh_len, share_access, share_deny,
+                                    handle_dup, table, out_stateid, false);
 } /* nfs_open_state_create */
+
+SYMBOL_EXPORT struct nfs_open_state *
+nfs_open_state_create_pending(
+    struct nfs_open_owner          *owner,
+    uint32_t                        principal_flavor,
+    const char                     *principal_machinename,
+    uint32_t                        principal_machinename_len,
+    const char                     *acceptor,
+    const uint8_t                  *fh,
+    uint16_t                        fh_len,
+    uint32_t                        share_access,
+    uint32_t                        share_deny,
+    struct chimera_vfs_open_handle *handle_dup,
+    struct nfs_state_table         *table,
+    struct stateid4                *out_stateid)
+{
+    return open_state_create_common(owner, principal_flavor,
+                                    principal_machinename,
+                                    principal_machinename_len, acceptor,
+                                    fh, fh_len, share_access, share_deny,
+                                    handle_dup, table, out_stateid, true);
+} /* nfs_open_state_create_pending */
+
+void
+nfs_open_state_get(struct nfs_open_state *state)
+{
+    uint32_t prev = atomic_fetch_add_explicit(&state->refcount, 1,
+                                              memory_order_acq_rel);
+
+    chimera_nfs_abort_if(prev == 0, "open_state get after free on %p", state);
+} /* nfs_open_state_get */
 
 nfsstat4
 nfs_client_check_share_conflict(
@@ -1646,10 +1707,17 @@ open_state_cleanup(
 
     (void) table;
 
-    /* Release the cross-protocol SHARE reservation, if held. */
+    /* Release the cross-protocol SHARE reservation, if held.  A planned
+     * shutdown keeps the record at the backend for the client to reclaim. */
     if (vfs_state && state->share_claim_held) {
-        chimera_vfs_claim_release(vfs_state, state->share_file_state,
-                                  &state->share_claim);
+        if (state->keep_claims && vfs_thread) {
+            (void) chimera_vfs_claim_release_keep(vfs_thread, vfs_state,
+                                                  state->share_file_state,
+                                                  &state->share_claim);
+        } else {
+            chimera_vfs_claim_release(vfs_state, state->share_file_state,
+                                      &state->share_claim);
+        }
         state->share_claim_held = false;
     }
     if (vfs_state && state->share_file_state) {

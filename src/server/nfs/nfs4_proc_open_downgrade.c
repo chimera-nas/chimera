@@ -117,6 +117,24 @@ chimera_nfs4_open_downgrade(
         }
     }
 
+    /* A share-record change (the initial acquire, a coalescing OPEN's update,
+     * or another downgrade's shrink) is in flight: do not race it.  The
+     * retry re-executes the downgrade once the change settles; per RFC 7530
+     * §9.1.7 the DELAY reply still advances the owner seqid. */
+    if (open_state->share_pending) {
+        if (is_v40) {
+            owner->seqid = args->seqid;
+            nfs4_replay_record(&owner->replay, args->seqid,
+                               OP_OPEN_DOWNGRADE, NFS4ERR_DELAY, NULL);
+        }
+        evpl_mutex_unlock(&owner->lock);
+        nfs_state_table_release(table, open_state, NFS4_SLOT_TYPE_OPEN,
+                                thread->vfs_thread);
+        res->status = NFS4ERR_DELAY;
+        chimera_nfs4_compound_complete(req, res->status);
+        return;
+    }
+
     /* RFC 7530 §16.19.4: the new (access, deny) must be non-empty, a subset
      * of the current bits, and match the union of some subset of the OPENs in
      * effect for this owner+file -- checked jointly against the recorded event
@@ -152,6 +170,9 @@ chimera_nfs4_open_downgrade(
     open_state->share_combos = nfs_open_combo_bit(args->share_access,
                                                   args->share_deny);
     open_state->seqid = nfs4_stateid_seqid_next(open_state->seqid);
+    if (open_state->share_claim_held) {
+        open_state->share_pending = 1;
+    }
 
     nfs4_stateid_encode(&res->resok4.open_stateid,
                         open_state->seqid,
@@ -193,6 +214,11 @@ chimera_nfs4_open_downgrade(
 
         chimera_vfs_claim_shrink(open_state->share_file_state,
                                  &open_state->share_claim, granted, denied);
+        /* The shrunk masks are now queued on the ordered share FIFO; let a
+         * coalescing OPEN run behind them. */
+        evpl_mutex_lock(&owner->lock);
+        open_state->share_pending = 0;
+        evpl_mutex_unlock(&owner->lock);
     }
 
     nfs_state_table_release(table, open_state, NFS4_SLOT_TYPE_OPEN,

@@ -28,7 +28,7 @@ struct chimera_vfs_request;
  * chimera_vfs_register() refuses a module built against a different
  * version, so a stale out-of-tree binary fails loudly at load time
  * instead of corrupting memory. */
-#define CHIMERA_VFS_SDK_VERSION            10
+#define CHIMERA_VFS_SDK_VERSION            11
 
 /* If set, module requires open handles for path operations
  * such as mkdir, remove, open_at, etc.  Equivalent to POSIX open
@@ -427,6 +427,14 @@ struct chimera_vfs_handle_state {
  * With this bit and without CHIMERA_VFS_CAP_CLAIM_AGGREGATE, chimera grants
  * no cache claims.  Bit 35. */
 #define CHIMERA_VFS_CAP_SHARED_STORE          (1ULL << 35)
+
+/* If set, the module arbitrates share claims (one open's share access and
+ * deny masks) across servers that share a store: a binding share record of
+ * one claim owner per server, arbitrated with CHIMERA_VFS_OP_CLAIM_ACQUIRE /
+ * _RELEASE of klass CHIMERA_VFS_CLAIM_KLASS_SHARE.  It uses the claim
+ * session, keep time and reclaim flag of CHIMERA_VFS_CAP_CLAIM_SESSION and
+ * needs no token capability.  Bit 36. */
+#define CHIMERA_VFS_CAP_CLAIM_SHARE           (1ULL << 36)
 
 /* If set, the module can natively answer a sparse READ_PLUS (RFC 7862 15.10):
  * given an offset it classifies the leading byte-run as DATA or HOLE from its

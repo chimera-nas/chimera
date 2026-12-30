@@ -152,6 +152,9 @@ chimera_nfs4_clone_finish(
         if (refs->dst_own) {
             chimera_vfs_release(req->thread->vfs_thread, refs->dst_own);
         }
+        if (req->share_test_private == refs) {
+            req->share_test_private = NULL;
+        }
         free(refs);
     }
 
@@ -516,10 +519,82 @@ chimera_nfs4_clone_fail(
         nfs_state_table_release(table, refs->dst_state, refs->dst_type,
                                 req->thread->vfs_thread);
     }
+    if (req->share_test_private == refs) {
+        req->share_test_private = NULL;
+    }
     free(refs);
     res->cl_status = status;
     chimera_nfs4_compound_complete(req, res->cl_status);
 } /* chimera_nfs4_clone_fail */
+
+static void
+chimera_nfs4_clone_after_share(
+    struct nfs_request           *req,
+    struct nfs4_clone_state_refs *refs);
+
+static void
+chimera_nfs4_clone_share_dst(
+    struct nfs_request *req,
+    nfsstat4            status)
+{
+    struct nfs4_clone_state_refs *refs  = req->share_test_private;
+    struct nfs_state_table       *table = &req->thread->shared->nfs4_state_table;
+
+    if (status != NFS4_OK) {
+        chimera_nfs4_clone_fail(req, refs, table, status);
+        return;
+    }
+    chimera_nfs4_clone_after_share(req, refs);
+} /* chimera_nfs4_clone_share_dst */
+
+static void
+chimera_nfs4_clone_share_src(
+    struct nfs_request *req,
+    nfsstat4            status)
+{
+    struct nfs4_clone_state_refs *refs  = req->share_test_private;
+    struct nfs_state_table       *table = &req->thread->shared->nfs4_state_table;
+
+    if (status != NFS4_OK) {
+        chimera_nfs4_clone_fail(req, refs, table, status);
+        return;
+    }
+    if (refs->dst_special) {
+        nfs4_clients_check_io_share_test(req, req->fh, req->fhlen,
+                                         OPEN4_SHARE_ACCESS_WRITE,
+                                         chimera_nfs4_clone_share_dst, refs);
+        return;
+    }
+    chimera_nfs4_clone_after_share(req, refs);
+} /* chimera_nfs4_clone_share_src */
+
+static void
+chimera_nfs4_clone_after_share(
+    struct nfs_request           *req,
+    struct nfs4_clone_state_refs *refs)
+{
+    struct chimera_server_nfs_thread *thread = req->thread;
+
+    req->nfs_state_ref = refs;
+
+    if (refs->src_special || refs->src_deleg) {
+        /* As for the destination: reject a non-regular source and never
+         * follow a symlink out of the saved filehandle's object. */
+        chimera_vfs_open_fh(thread->vfs_thread, &req->cred,
+                            req->saved_fh,
+                            req->saved_fhlen,
+                            CHIMERA_VFS_OPEN_INFERRED |
+                            CHIMERA_VFS_OPEN_READ_ONLY |
+                            CHIMERA_VFS_OPEN_NOFOLLOW |
+                            CHIMERA_VFS_OPEN_REGULAR_ONLY,
+                            chimera_nfs4_clone_src_open_complete,
+                            req);
+    } else if (refs->dst_special || refs->dst_deleg) {
+        chimera_nfs4_clone_open_dst(req);
+    } else {
+        chimera_nfs4_clone_begin(req);
+    }
+} /* chimera_nfs4_clone_after_share */
 
 void
 chimera_nfs4_clone(
@@ -599,16 +674,6 @@ chimera_nfs4_clone(
             chimera_nfs4_clone_fail(req, refs, table, status);
             return;
         }
-    } else {
-        status = nfs4_clients_check_io_denied(
-            &thread->shared->nfs4_shared_clients,
-            req->saved_fh, req->saved_fhlen, OPEN4_SHARE_ACCESS_READ);
-        if (status != NFS4_OK) {
-            free(refs);
-            res->cl_status = status;
-            chimera_nfs4_compound_complete(req, res->cl_status);
-            return;
-        }
     }
 
     if (!refs->dst_special) {
@@ -647,33 +712,21 @@ chimera_nfs4_clone(
             chimera_nfs4_clone_fail(req, refs, table, status);
             return;
         }
-    } else {
-        status = nfs4_clients_check_io_denied(
-            &thread->shared->nfs4_shared_clients,
-            req->fh, req->fhlen, OPEN4_SHARE_ACCESS_WRITE);
-        if (status != NFS4_OK) {
-            chimera_nfs4_clone_fail(req, refs, table, status);
-            return;
+    }
+
+    if (refs->src_special || refs->dst_special) {
+        req->share_test_private = refs;
+        if (refs->src_special) {
+            nfs4_clients_check_io_share_test(req, req->saved_fh, req->saved_fhlen,
+                                             OPEN4_SHARE_ACCESS_READ,
+                                             chimera_nfs4_clone_share_src, refs);
+        } else {
+            nfs4_clients_check_io_share_test(req, req->fh, req->fhlen,
+                                             OPEN4_SHARE_ACCESS_WRITE,
+                                             chimera_nfs4_clone_share_dst, refs);
         }
+        return;
     }
 
-    req->nfs_state_ref = refs;
-
-    if (refs->src_special || refs->src_deleg) {
-        /* As for the destination: reject a non-regular source and never
-         * follow a symlink out of the saved filehandle's object. */
-        chimera_vfs_open_fh(thread->vfs_thread, &req->cred,
-                            req->saved_fh,
-                            req->saved_fhlen,
-                            CHIMERA_VFS_OPEN_INFERRED |
-                            CHIMERA_VFS_OPEN_READ_ONLY |
-                            CHIMERA_VFS_OPEN_NOFOLLOW |
-                            CHIMERA_VFS_OPEN_REGULAR_ONLY,
-                            chimera_nfs4_clone_src_open_complete,
-                            req);
-    } else if (refs->dst_special || refs->dst_deleg) {
-        chimera_nfs4_clone_open_dst(req);
-    } else {
-        chimera_nfs4_clone_begin(req);
-    }
+    chimera_nfs4_clone_after_share(req, refs);
 } /* chimera_nfs4_clone */
