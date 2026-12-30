@@ -140,6 +140,11 @@ static void                        ( *arb_on_record )(
     void *);
 static void                       *arb_on_record_arg;
 
+/* The same for the next token (aggregate) acquire. */
+static void                        ( *arb_on_token )(
+    void *arg);
+static void                       *arb_on_token_arg;
+
 /* When set, the next record acquire makes its recall calls and then keeps the
  * request instead of completing it: the test completes it later, so the
  * completion arrives after the service thread has run. */
@@ -190,6 +195,7 @@ arb_reset(void)
     arb.share_no_token     = 0;
     arb.share_by_session   = 0;
     arb_on_record          = NULL;
+    arb_on_token           = NULL;
     arb_defer_next         = false;
     arb_defer_klass_mask   = ARB_DEFER_DEFAULT_MASK;
     arb_deferred           = NULL;
@@ -443,6 +449,9 @@ recordmod_acquire(struct chimera_vfs_request *request)
 
     if (klass == CHIMERA_VFS_CLAIM_KLASS_RECORD && arb_on_record) {
         arb_on_record(arb_on_record_arg);
+    }
+    if (klass == CHIMERA_VFS_CLAIM_KLASS_AGGREGATE && arb_on_token) {
+        arb_on_token(arb_on_token_arg);
     }
 
     evpl_mutex_lock(&arb.lock);
@@ -2337,10 +2346,12 @@ test_a_plain_write_waits_out_a_recall_armed_in_grace(void)
     env_open(&env, CAPS_RECORD);
     init_nfs_owner(&c1, 1, 0);
     take_delegation_with_probe(&env, &d1, &c1, true, &probe);
-    d1.recall_deadline_ms = 100;
+    /* Long against the 20 turns of the event loop below: a turn waits 1 ms, but
+     * a system timer can round that up to 16 ms. */
+    d1.recall_deadline_ms = 1000;
     chimera_vfs_claim_set_grace(env.vfs->vfs_state, true);
     chimera_vfs_claim_recall_arm(env.file, &d1);
-    chimera_thread_sleep_us(150000);                      /* past the raw deadline */
+    chimera_thread_sleep_us(1100000);                     /* past the raw deadline */
     chimera_vfs_claim_set_grace(env.vfs->vfs_state, false);
 
     /* No actor: the write takes the implicit claim and drives the breaks. */
@@ -2355,7 +2366,7 @@ test_a_plain_write_waits_out_a_recall_armed_in_grace(void)
     CHECK(!chimera_vfs_claim_revoke_if_expired(env.vfs->vfs_state, &d1),
           "the sweep does not revoke it yet");
 
-    chimera_thread_sleep_us(150000);                      /* one deadline after the close */
+    chimera_thread_sleep_us(1100000);                     /* one deadline after the close */
     CHECK(chimera_vfs_claim_revoke_if_expired(env.vfs->vfs_state, &d1),
           "one deadline after the close the sweep revokes it");
     WAIT_FOR(env.evpl, env.done, "the parked write to complete");
@@ -2714,7 +2725,7 @@ block_hook(void *arg)
 {
     struct blocker *b = arg;
 
-    arb_on_record = NULL; /* once */
+    arb_on_token = NULL; /* once */
     test_semaphore_post(&b->entered);
     test_semaphore_wait(&b->go);
 } /* block_hook */
@@ -2781,8 +2792,11 @@ env_second_file(
     return file;
 } /* env_second_file */
 
-/* Hold the service thread: a record request on a second file reaches the
- * backend and stops there.  Returns once the thread is held. */
+/* Hold the service thread: the token request of a second file reaches the
+ * backend and stops there.  Returns once the thread is held.  The hook is on
+ * the token, not on the record: only the service thread asks for a token,
+ * while a record whose token is already in is asked for on the calling
+ * thread, and the hook would then block the test itself. */
 static void
 block_service_thread(
     struct env     *env,
@@ -2796,12 +2810,13 @@ block_service_thread(
     b->genv      = *env;
     b->genv.file = env_second_file(env, "g", &b->gh, fh, &fh_len);
     init_nfs_owner(&b->owner, 9, 999);
-    take_delegation(&b->genv, &b->claim, &b->owner, false);
 
-    arb_on_record     = block_hook;
-    arb_on_record_arg = b;
-    rec_ask(&b->genv, &b->claim, &b->rec);
+
+    arb_on_token_arg = b;
+    arb_on_token     = block_hook;
+    take_delegation(&b->genv, &b->claim, &b->owner, false);
     test_semaphore_wait(&b->entered);
+    rec_ask(&b->genv, &b->claim, &b->rec);
 } /* block_service_thread */
 
 static void
@@ -2952,7 +2967,7 @@ test_a_record_is_decided_on_the_service_thread_and_answered_on_the_asking_thread
     env_open(&env, CAPS_RECORD);
     init_nfs_owner(&c1, 1, 11);
 
-    block_service_thread(&env, &blk); /* the service thread is held in the helper file's record */
+    block_service_thread(&env, &blk); /* the service thread is held in the helper file's token */
 
     take_delegation(&env, &d1, &c1, false);
     rec_ask(&env, &d1, &r1);
@@ -6563,9 +6578,10 @@ test_close_drops_the_open_bits(void)
     WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
 
     chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &c);
-    /* The empty token goes after the idle time; no clock: backdate and sweep. */
-    backdate_idle(&env, 60 * 1000);
-    chimera_vfs_state_reap_idle(env.vfs->vfs_state, 30 * 1000);
+    /* The empty token goes after the idle time; no clock: backdate and sweep.
+     * Backdating waits until the clock is that old, so the time is short. */
+    backdate_idle(&env, 300);
+    chimera_vfs_state_reap_idle(env.vfs->vfs_state, 100);
     WAIT_FOR(env.evpl, token_held() == 0, "the token to drop after the close");
     env_close(&env);
 } /* test_close_drops_the_open_bits */
@@ -7114,6 +7130,7 @@ test_a_second_retry_refusal_is_asked_again_after_its_own_window(void)
     struct env                 env;
     struct chimera_claim_owner owner;
     struct chimera_vfs_claim   c;
+    int                        asks;
 
     fprintf(stderr, "\ntest_a_second_retry_refusal_is_asked_again_after_its_own_window\n");
     arb_reset();
@@ -7128,10 +7145,13 @@ test_a_second_retry_refusal_is_asked_again_after_its_own_window(void)
     quiesce(&env);
     WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
 
-    /* Inside the new window nothing is asked. */
+    /* Inside the new window nothing is asked.  The periodic sweep may have
+     * asked once by itself before the stamp was moved, so the asks are counted
+     * from here. */
+    asks = arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE);
     chimera_vfs_state_reap_idle(env.vfs->vfs_state, 3600 * 1000);
     WAIT_FOR(env.evpl, file_settled(&env), "the service step to go idle");
-    CHECK(arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) == 2,
+    CHECK(arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) == asks,
           "no ask inside the second window");
 
     arb.fail = 0;
@@ -7561,9 +7581,12 @@ test_a_quiet_open_on_b_keeps_its_bit_past_idle_against_a_delegation_on_a(void)
     CHECK(ra.outcome != CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "a's read delegation is not granted");
     CHECK(da.backend_token == 0, "and holds no record");
     CHECK(arb_recalls_against(0) >= 1, "the backend recalled node b instead");
-    quiesce(&b);
-    CHECK(arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) == (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W),
-          "the open's bits are still in node b's token after the recall");
+
+    /* A recall is answered by giving the token back and asking again for the
+     * bits the open needs, so for a moment there is no token. */
+    WAIT_FOR(b.evpl, arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) ==
+             (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W),
+             "the open's bits to be in node b's token after the recall");
 
     chimera_vfs_claim_release(a.vfs->vfs_state, a.file, &da);
     env_close(&a);
