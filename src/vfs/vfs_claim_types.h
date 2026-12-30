@@ -237,6 +237,9 @@ struct chimera_vfs_claim {
      * release of an old claim cannot remove a newer record of the same owner. */
     uint8_t                         backend_share;
     uint64_t                        backend_share_token;
+    /* The release of that record, allocated when it was asked for so that
+     * releasing cannot fail.  Set and cleared with backend_share. */
+    struct chimera_vfs_bl_share    *backend_share_rel;
 
     /* The backend asked for this claim's record back.  Set under file->lock
      * when the break starts.  recall_deadline_ms is how long the holder has

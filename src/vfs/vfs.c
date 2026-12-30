@@ -416,6 +416,7 @@ chimera_vfs_close_thread_wake_shutdown(
     int                              shutdown     = close_thread->shutdown;
     uint64_t                         min_age, count, completed;
     uint32_t                         full_pass;
+    uint32_t                         releases;
 
     min_age = shutdown ? 0 : chimera_vfs_close_sweep_min_age_ns();
 
@@ -448,8 +449,12 @@ chimera_vfs_close_thread_wake_shutdown(
      * still in the cache. */
     count += chimera_vfs_unlinked_drain(close_thread);
 
-    /* Backend-lease service work rides this doorbell too. */
+    /* Backend-lease service work rides this doorbell too.  At shutdown the
+     * failed share record releases get their last attempt now. */
     if (close_thread->vfs->vfs_state) {
+        if (shutdown) {
+            chimera_vfs_claim_backend_share_drain(close_thread->vfs->vfs_state);
+        }
         chimera_vfs_claim_backend_service(close_thread->vfs->vfs_state);
     }
 
@@ -481,7 +486,26 @@ chimera_vfs_close_thread_wake_shutdown(
         chimera_vfs_close_thread_log_held(close_thread->vfs->vfs_open_file_cache, "file");
     }
 
-    if (count == 0 && close_thread->num_pending == 0) {
+    /* Share record releases still outstanding keep the drain going, but not
+    * for ever: an arbiter that does not answer must not stop a shutdown. */
+    releases = close_thread->vfs->vfs_state ?
+        chimera_vfs_claim_backend_share_releases(close_thread->vfs->vfs_state) : 0;
+
+    if (releases) {
+        if (close_thread->shutdown_share_started == 0) {
+            close_thread->shutdown_share_started = chimera_vfs_now_ticks();
+        } else if (chimera_vfs_ticks_to_ns(chimera_vfs_now_ticks() -
+                                           close_thread->shutdown_share_started) >
+                   5000000000ULL) {
+            if (count == 0 && close_thread->num_pending == 0) {
+                chimera_vfs_error("shutdown: leaving %u share record releases "
+                                  "unfinished after 5s", releases);
+            }
+            releases = 0;
+        }
+    }
+
+    if (count == 0 && close_thread->num_pending == 0 && releases == 0) {
         /* Fully drained: hand off to the waiter in chimera_vfs_destroy.  Signal
          * under the lock so the wakeup can't be lost against its cond_wait. */
         evpl_mutex_lock(&close_thread->lock);

@@ -25,6 +25,51 @@
 #include "nfs4_session.h"
 #include "server/server.h"
 
+#ifdef __linux__
+/* ---- allocation failure -------------------------------------------------- */
+
+/* calloc is interposed for the whole test program so that a test can make the
+ * calling thread's allocations fail.  Other threads are not affected. */
+enum calloc_fault {
+    CALLOC_OK,
+    CALLOC_FAIL_ALL,
+    CALLOC_FAIL_NTH,  /* only the calloc_arg-th call from now */
+    CALLOC_FAIL_SIZE, /* every request of calloc_arg bytes */
+};
+
+static __thread enum calloc_fault calloc_fault;
+static __thread size_t            calloc_arg;
+static __thread size_t            calloc_failed_size;
+static void                      *(*volatile real_malloc)(
+    size_t) = malloc;
+
+SYMBOL_EXPORT void *
+calloc(
+    size_t n,
+    size_t size)
+{
+    size_t bytes = n * size;
+    void  *p;
+
+    if (size && n > SIZE_MAX / size) {
+        return NULL;
+    }
+    if (calloc_fault == CALLOC_FAIL_ALL ||
+        (calloc_fault == CALLOC_FAIL_NTH && --calloc_arg == 0) ||
+        (calloc_fault == CALLOC_FAIL_SIZE && bytes == calloc_arg)) {
+        calloc_failed_size = bytes;
+        return NULL;
+    }
+    /* Through a volatile pointer: the compiler must not turn this pair back
+     * into a call to calloc. */
+    p = real_malloc(bytes);
+    if (p) {
+        memset(p, 0, bytes);
+    }
+    return p;
+} /* calloc */
+#endif /* ifdef __linux__ */
+
 /* memfs with claim sessions and share records, without an aggregate token:
  * every share acquire is projected, while the OPEN cover wait stays off so
  * these tests can drive the share path directly. */
@@ -85,7 +130,8 @@ share_queue_idle(struct env *env)
     bool idle;
 
     evpl_mutex_lock(&env->file->lock);
-    idle = env->file->bl_share_head == NULL && env->file->bl_share_inflight == 0;
+    idle = env->file->bl_share_head == NULL && env->file->bl_share_inflight == 0 &&
+        env->file->bl_share_retries == 0;
     evpl_mutex_unlock(&env->file->lock);
     return idle;
 } /* share_queue_idle */
@@ -1025,6 +1071,575 @@ test_clone_and_copy_share_checks_use_the_right_fh(void)
     finish_rig(&rig, &env);
 } /* test_clone_and_copy_share_checks_use_the_right_fh */
 
+/* ---- reliable release --------------------------------------------------- */
+
+/* One OPEN by `owner`; returns its status. */
+static nfsstat4
+try_open(
+    struct share_rig *rig,
+    const char       *owner,
+    uint32_t          access,
+    uint32_t          deny)
+{
+    struct orex ex;
+    nfsstat4    status;
+
+    orex_open(&ex, rig, owner, access, deny, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    wait_reply(rig);
+    status = ex.resop.opopen.status;
+    orex_free(&ex);
+    return status;
+} /* try_open */
+
+/* CLOSE: the state goes and its claim is released. */
+static void
+close_owner(
+    struct share_rig *rig,
+    const char       *owner)
+{
+    struct nfs_open_state *st = find_state(rig, owner);
+
+    CHECK(st != NULL, "the state to close exists");
+    nfs_open_state_destroy(st, &test_shared.nfs4_state_table, rig->env->thread);
+    release_state(rig, st);
+} /* close_owner */
+
+static uint32_t
+share_records(void)
+{
+    return arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE);
+} /* share_records */
+
+static void
+fail_share_releases(
+    int                    count,
+    enum chimera_vfs_error status)
+{
+    evpl_mutex_lock(&arb.lock);
+    arb.release_fail   = count;
+    arb.release_status = status;
+    evpl_mutex_unlock(&arb.lock);
+} /* fail_share_releases */
+
+static uint32_t
+share_retries(struct env *env)
+{
+    uint32_t n;
+
+    evpl_mutex_lock(&env->file->lock);
+    n = env->file->bl_share_retries;
+    evpl_mutex_unlock(&env->file->lock);
+    return n;
+} /* share_retries */
+
+static bool
+share_queued(struct env *env)
+{
+    bool queued;
+
+    evpl_mutex_lock(&env->file->lock);
+    queued = env->file->bl_share_head != NULL;
+    evpl_mutex_unlock(&env->file->lock);
+    return queued;
+} /* share_queued */
+
+static int
+share_releases(void)
+{
+    return arb_releases(0, CHIMERA_VFS_CLAIM_KLASS_SHARE);
+} /* share_releases */
+
+/* Run the test thread's loop for `ms`: for checks that something does not
+ * happen.  Longer than the first retry delay of one second. */
+static void
+run_for_ms(
+    struct env *env,
+    uint64_t    ms)
+{
+    uint64_t t0 = mono_ms();
+
+    while (mono_ms() - t0 < ms) {
+        evpl_continue(env->evpl);
+    }
+} /* run_for_ms */
+
+#define PAST_FIRST_RETRY_MS 1500
+
+/* A read OPEN that denies write is closed while the backend answers EIO.  The
+ * record must still go away, and only then may a writer open the file. */
+static void
+test_release_retried_after_backend_error(void)
+{
+    struct env       env;
+    struct share_rig rig;
+
+    fprintf(stderr, "\ntest_release_retried_after_backend_error\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_DENY_WRITE) == NFS4_OK,
+          "the deny-write OPEN succeeds");
+    fail_share_releases(1, CHIMERA_VFS_EIO);
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, arb_releases(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 1,
+             "the first release attempt");
+    CHECK(share_records() == 1, "the failed release left the record");
+    CHECK(try_open(&rig, "b", OPEN4_SHARE_ACCESS_WRITE, 0) == NFS4ERR_DELAY,
+          "a conflicting OPEN is turned away while the record is there");
+
+    WAIT_FOR(env.evpl, share_records() == 0, "the release to be retried");
+    CHECK(try_open(&rig, "b", OPEN4_SHARE_ACCESS_WRITE, 0) == NFS4_OK,
+          "the conflicting OPEN then succeeds");
+
+    finish_rig(&rig, &env);
+} /* test_release_retried_after_backend_error */
+
+#ifdef __linux__
+static void
+test_release_needs_no_allocation(void)
+{
+    struct env       env;
+    struct share_rig rig;
+
+    fprintf(stderr, "\ntest_release_needs_no_allocation\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_DENY_WRITE) == NFS4_OK,
+          "the deny-write OPEN succeeds");
+    calloc_fault = CALLOC_FAIL_ALL;
+    close_owner(&rig, "a");
+    calloc_fault = CALLOC_OK;
+
+    WAIT_FOR(env.evpl, share_records() == 0, "the release to reach the backend");
+    CHECK(try_open(&rig, "b", OPEN4_SHARE_ACCESS_WRITE, 0) == NFS4_OK,
+          "a conflicting OPEN then succeeds");
+
+    finish_rig(&rig, &env);
+} /* test_release_needs_no_allocation */
+#endif /* ifdef __linux__ */
+
+static void
+share_outcome_cb(
+    uint8_t outcome,
+    void   *private_data)
+{
+    *(int *) private_data = outcome;
+} /* share_outcome_cb */
+
+/* A claim of its own claim session on `file`, linked and not yet projected. */
+static void
+link_share_claim(
+    struct env                    *env,
+    struct chimera_vfs_file_state *file,
+    struct chimera_vfs_claim      *claim)
+{
+    struct chimera_claim_owner owner;
+
+    memset(&owner, 0, sizeof(owner));
+    owner.proto      = CHIMERA_CLAIM_PROTO_NFSV4;
+    owner.client_key = 0x8888;
+    owner.owner_lo   = 1;
+    chimera_vfs_claim_init_nfs4_open(claim, CHIMERA_CLAIM_R, 0, &owner);
+    claim->record_session_id = 7;
+    CHECK(chimera_vfs_claim_try_acquire(env->vfs->vfs_state, file, claim, NULL) ==
+          CHIMERA_CLAIM_GRANTED, "the local share claim links");
+} /* link_share_claim */
+
+#ifdef __linux__
+static void
+test_acquire_allocation_failure_asks_to_retry(void)
+{
+    struct env               env;
+    struct share_rig         rig;
+    struct chimera_vfs_claim claim;
+    int                      n, reclaim, outcome;
+
+    fprintf(stderr, "\ntest_acquire_allocation_failure_asks_to_retry\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    link_share_claim(&env, env.file, &claim);
+
+    /* The request, then the reserved release. */
+    for (reclaim = 0; reclaim < 2; reclaim++) {
+        for (n = 1; n <= 2; n++) {
+            outcome      = -1;
+            calloc_fault = CALLOC_FAIL_NTH;
+            calloc_arg   = n;
+            if (reclaim) {
+                chimera_vfs_claim_share_reclaim(env.thread, env.vfs->vfs_state, env.file,
+                                                &claim, share_outcome_cb, &outcome);
+            } else {
+                chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, env.file,
+                                                &claim, share_outcome_cb, &outcome);
+            }
+            calloc_fault = CALLOC_OK;
+            CHECK(outcome == CHIMERA_VFS_CLAIM_OUTCOME_WAITING,
+                  "a failed allocation answers WAITING");
+        }
+    }
+    CHECK(arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 0, "nothing was sent");
+
+    /* A widening update and a test: not a conflict either. */
+    outcome = -1;
+    chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, env.file,
+                                    &claim, share_outcome_cb, &outcome);
+    WAIT_FOR(env.evpl, outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "the record");
+    outcome      = -1;
+    calloc_fault = CALLOC_FAIL_ALL;
+    chimera_vfs_claim_share_update(env.thread, env.vfs->vfs_state, env.file, &claim,
+                                   CHIMERA_CLAIM_R | CHIMERA_CLAIM_W, 0,
+                                   share_outcome_cb, &outcome);
+    calloc_fault = CALLOC_OK;
+    CHECK(outcome == CHIMERA_VFS_CLAIM_OUTCOME_WAITING,
+          "a widening without memory answers WAITING");
+    CHECK(claim.used == CHIMERA_CLAIM_R, "and the claim keeps its masks");
+    outcome      = -1;
+    calloc_fault = CALLOC_FAIL_ALL;
+    chimera_vfs_claim_share_test(env.thread, env.vfs->vfs_state, env.file,
+                                 CHIMERA_CLAIM_R, 0, share_outcome_cb, &outcome);
+    calloc_fault = CALLOC_OK;
+    CHECK(outcome == CHIMERA_VFS_CLAIM_OUTCOME_WAITING,
+          "a share test without memory answers WAITING");
+    CHECK(arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 1,
+          "neither reached the backend");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &claim);
+    WAIT_FOR(env.evpl, share_records() == 0, "the record's release");
+
+    /* The same through OPEN: fail every allocation of the request's size. */
+    calloc_fault = CALLOC_FAIL_SIZE;
+    calloc_arg   = calloc_failed_size;
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, 0) == NFS4ERR_DELAY,
+          "the OPEN answers DELAY");
+    calloc_fault = CALLOC_OK;
+    CHECK(!has_open_state(&rig, &env), "no state is left");
+    CHECK(claims_held_on(&env) == 0, "no claim is left");
+    CHECK(share_records() == 0, "no record is left");
+
+    finish_rig(&rig, &env);
+} /* test_acquire_allocation_failure_asks_to_retry */
+#endif /* ifdef __linux__ */
+
+/* The same owner opens again before the failed release is retried.  The retry
+ * must not remove the new record, whether or not the backend has tokens. */
+static void
+reopen_before_retry(bool no_token)
+{
+    struct env       env;
+    struct share_rig rig;
+
+    arb_reset();
+    arb.share_no_token = no_token;
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_DENY_WRITE) == NFS4_OK,
+          "the deny-write OPEN succeeds");
+    fail_share_releases(1, CHIMERA_VFS_EIO);
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, share_retries(&env) == 1, "the release to wait for a retry");
+
+    /* A reopen the backend refuses replaces nothing: the retry stays. */
+    set_arb_refuse(CHIMERA_VFS_CLAIM_KLASS_SHARE);
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, 0) == NFS4ERR_SHARE_DENIED,
+          "the refused reopen");
+    CHECK(share_retries(&env) == 1, "a refusal keeps the retry");
+    clear_arb_faults();
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_DENY_WRITE) == NFS4_OK,
+          "the reopen succeeds");
+    CHECK(share_retries(&env) == 0, "the grant discards the retry");
+    run_for_ms(&env, PAST_FIRST_RETRY_MS);
+    CHECK(share_releases() == 1, "the old release is not sent again");
+    CHECK(share_records() == 1, "the new record stays");
+    CHECK(arb_denied_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == CHIMERA_CLAIM_W,
+          "and still denies write at the backend");
+    CHECK(try_open(&rig, "b", OPEN4_SHARE_ACCESS_WRITE, 0) == NFS4ERR_SHARE_DENIED,
+          "and a conflicting OPEN is refused");
+
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, share_records() == 0, "the new record's release");
+    finish_rig(&rig, &env);
+} /* reopen_before_retry */
+
+static void
+test_reopen_before_retry_keeps_new_record(void)
+{
+    fprintf(stderr, "\ntest_reopen_before_retry_keeps_new_record\n");
+    reopen_before_retry(false);
+    reopen_before_retry(true);
+} /* test_reopen_before_retry_keeps_new_record */
+
+/* The retry comes due while the reopen is in flight, so it is back in the
+ * file's FIFO behind it when the grant arrives. */
+static void
+test_grant_discards_a_requeued_retry(void)
+{
+    struct env       env;
+    struct share_rig rig;
+    struct orex      ex;
+
+    fprintf(stderr, "\ntest_grant_discards_a_requeued_retry\n");
+    arb_reset();
+    arb.share_no_token = 1;
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, 0) == NFS4_OK, "the OPEN succeeds");
+    fail_share_releases(1, CHIMERA_VFS_EIO);
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, share_retries(&env) == 1, "the release to wait for a retry");
+
+    arb_defer_share_next();
+    orex_open(&ex, &rig, "a", OPEN4_SHARE_ACCESS_READ, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the reopen to be held back");
+    WAIT_FOR(env.evpl, share_queued(&env), "the retry to be queued behind it");
+    arb_complete_deferred();
+    wait_reply(&rig);
+    CHECK(ex.resop.opopen.status == NFS4_OK, "the reopen succeeds");
+    orex_free(&ex);
+    CHECK(share_retries(&env) == 0 && !share_queued(&env), "the queued retry is gone");
+    run_for_ms(&env, 100);
+    CHECK(share_releases() == 1, "it was never sent");
+    CHECK(share_records() == 1, "the new record stays");
+
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, share_records() == 0, "the new record's release");
+    finish_rig(&rig, &env);
+} /* test_grant_discards_a_requeued_retry */
+
+/* A grant for a claim that is already gone releases the record at once; that
+ * release is retried like any other. */
+static void
+test_late_grant_release_is_retried(void)
+{
+    struct env             env;
+    struct share_rig       rig;
+    struct orex            ex;
+    struct nfs_open_state *st;
+
+    fprintf(stderr, "\ntest_late_grant_release_is_retried\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    arb_defer_share_next();
+    orex_open(&ex, &rig, "t", OPEN4_SHARE_ACCESS_READ, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the share acquire to be held back");
+    st = find_state(&rig, "t");
+    nfs_open_state_destroy(st, &test_shared.nfs4_state_table, env.thread);
+    release_state(&rig, st);
+
+    fail_share_releases(1, CHIMERA_VFS_EIO);
+    arb_complete_deferred();
+    wait_reply(&rig);
+    orex_free(&ex);
+    WAIT_FOR(env.evpl, share_releases() == 2 && share_records() == 0,
+             "the late release to be retried");
+
+    finish_rig(&rig, &env);
+} /* test_late_grant_release_is_retried */
+
+/* The client and its claim session end while the retry waits. */
+static void
+test_session_end_while_retry_waits(void)
+{
+    struct env       env;
+    struct share_rig rig;
+
+    fprintf(stderr, "\ntest_session_end_while_retry_waits\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, 0) == NFS4_OK, "the OPEN succeeds");
+    fail_share_releases(1, CHIMERA_VFS_EIO);
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, share_retries(&env) == 1, "the release to wait for a retry");
+
+    nfs_client_destroy(rig.client, &test_shared.nfs4_state_table, env.thread, false);
+    rig.client                 = NULL;
+    rig.session.client_unified = NULL;
+
+    WAIT_FOR(env.evpl, share_records() == 0, "the retry to remove the record");
+    finish_rig(&rig, &env);
+} /* test_session_end_while_retry_waits */
+
+/* Shut the VFS down while the backend still fails the release.  A server does
+ * not unmount first, so the last attempt reaches the backend; with `umount`
+ * the handle is stale by then. */
+static void
+shutdown_while_retry_waits(bool umount)
+{
+    struct env       env;
+    struct share_rig rig;
+    uint64_t         t0;
+
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, 0) == NFS4_OK, "the OPEN succeeds");
+    fail_share_releases(-1, CHIMERA_VFS_EIO);
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, share_retries(&env) == 1, "the release to wait for a retry");
+    share_rig_close(&rig);
+    quiesce(&env);
+
+    t0 = mono_ms();
+    if (umount) {
+        env_close(&env);
+    } else {
+        chimera_vfs_state_put(env.vfs->vfs_state, env.file);
+        chimera_vfs_release(env.thread, env.handle);
+        chimera_vfs_thread_destroy(env.thread);
+        chimera_vfs_destroy(env.vfs);
+        evpl_destroy(env.evpl);
+        prometheus_metrics_destroy(env.metrics);
+    }
+    CHECK(mono_ms() - t0 < 4000, "shutdown ends without waiting out the retries");
+    CHECK(share_releases() == (umount ? 1 : 2), "one last attempt");
+    CHECK(share_records() == 1, "the record is left to the claim session");
+} /* shutdown_while_retry_waits */
+
+static void
+test_shutdown_while_retry_waits(void)
+{
+    fprintf(stderr, "\ntest_shutdown_while_retry_waits\n");
+    shutdown_while_retry_waits(false);
+    shutdown_while_retry_waits(true);
+} /* test_shutdown_while_retry_waits */
+
+static void
+test_waiting_retry_blocks_nothing(void)
+{
+    struct env               env;
+    struct share_rig         rig;
+    struct extra_file        other = { 0 };
+    struct chimera_vfs_claim claim;
+    int                      outcome = -1;
+
+    fprintf(stderr, "\ntest_waiting_retry_blocks_nothing\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    create_extra_file(&env, "g", &other);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, 0) == NFS4_OK, "the OPEN succeeds");
+    fail_share_releases(1, CHIMERA_VFS_EIO);
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, share_retries(&env) == 1, "the release to wait for a retry");
+
+    CHECK(try_open(&rig, "b", OPEN4_SHARE_ACCESS_READ, 0) == NFS4_OK,
+          "another owner opens the same file");
+    close_owner(&rig, "b");
+    WAIT_FOR(env.evpl, share_releases() == 2, "and closes it");
+
+    link_share_claim(&env, other.file, &claim);
+    chimera_vfs_claim_share_acquire(env.thread, env.vfs->vfs_state, other.file,
+                                    &claim, share_outcome_cb, &outcome);
+    WAIT_FOR(env.evpl, outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED,
+             "a share record on another file");
+    chimera_vfs_claim_release(env.vfs->vfs_state, other.file, &claim);
+    WAIT_FOR(env.evpl, share_releases() == 3, "and its release");
+    CHECK(share_retries(&env) == 1, "all while the retry was still waiting");
+
+    WAIT_FOR(env.evpl, share_records() == 0, "the retry");
+    extra_file_release(&env, &other);
+    finish_rig(&rig, &env);
+} /* test_waiting_retry_blocks_nothing */
+
+static void
+test_retry_leaves_a_kept_record(void)
+{
+    struct env       env;
+    struct share_rig rig;
+
+    fprintf(stderr, "\ntest_retry_leaves_a_kept_record\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, 0) == NFS4_OK, "the first OPEN");
+    fail_share_releases(1, CHIMERA_VFS_EIO);
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, share_retries(&env) == 1, "the release to wait for a retry");
+    CHECK(try_open(&rig, "k", OPEN4_SHARE_ACCESS_READ, 0) == NFS4_OK, "the kept OPEN");
+
+    nfs_client_destroy_keep_claims(rig.client, &test_shared.nfs4_state_table,
+                                   env.thread);
+    rig.client                 = NULL;
+    rig.session.client_unified = NULL;
+
+    WAIT_FOR(env.evpl, share_records() == 1 && share_releases() == 2,
+             "only the closed owner's record to go");
+    finish_rig(&rig, &env);
+    CHECK(share_releases() == 2 && share_records() == 1,
+          "the kept record is never released");
+} /* test_retry_leaves_a_kept_record */
+
+static void
+test_permanent_release_error_is_not_retried(void)
+{
+    struct env       env;
+    struct share_rig rig;
+
+    fprintf(stderr, "\ntest_permanent_release_error_is_not_retried\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, 0) == NFS4_OK, "the OPEN succeeds");
+    fail_share_releases(-1, CHIMERA_VFS_EACCES);
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, share_releases() == 1 &&
+             chimera_vfs_claim_backend_share_releases(env.vfs->vfs_state) == 0,
+             "the release to be dropped");
+    CHECK(share_retries(&env) == 0, "nothing waits");
+    run_for_ms(&env, PAST_FIRST_RETRY_MS);
+    CHECK(share_releases() == 1, "it is not sent again");
+
+    finish_rig(&rig, &env);
+} /* test_permanent_release_error_is_not_retried */
+
+/* A release the backend never answers holds a shutdown up for five seconds, not
+ * for ever. */
+static void
+test_shutdown_gives_up_on_an_unanswered_release(void)
+{
+    struct env       env;
+    struct share_rig rig;
+    uint64_t         t0, took;
+
+    fprintf(stderr, "\ntest_shutdown_gives_up_on_an_unanswered_release\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    CHECK(try_open(&rig, "a", OPEN4_SHARE_ACCESS_READ, 0) == NFS4_OK, "the OPEN succeeds");
+    arb_defer_release();
+    close_owner(&rig, "a");
+    WAIT_FOR(env.evpl, arb_deferred_release != NULL, "the release to be held back");
+    share_rig_close(&rig);
+    quiesce(&env);
+
+    t0 = mono_ms();
+    chimera_vfs_state_put(env.vfs->vfs_state, env.file);
+    chimera_vfs_release(env.thread, env.handle);
+    chimera_vfs_thread_destroy(env.thread);
+    chimera_vfs_destroy(env.vfs);
+    took = mono_ms() - t0;
+    evpl_destroy(env.evpl);
+    prometheus_metrics_destroy(env.metrics);
+    CHECK(took >= 4000 && took < 9000, "shutdown waits about five seconds");
+} /* test_shutdown_gives_up_on_an_unanswered_release */
+
 /* The OPEN path always runs with thread.active and completes inline or via
  * its resume; the compound continues only for an inactive thread, which this
  * test never uses. */
@@ -1049,6 +1664,8 @@ main(
     int    argc,
     char **argv)
 {
+    /* A short service sweep, so a due retry is picked up promptly. */
+    setenv("CHIMERA_CLOSE_SWEEP_INTERVAL_MS", "20", 1);
     chimera_log_init();
     if (argc > 1) {
         run_filter = argv[1];
@@ -1064,6 +1681,20 @@ main(
     RUN(test_teardown_with_share_acquire_in_flight);
     RUN(test_open_without_share_capability_is_local_only);
     RUN(test_clone_and_copy_share_checks_use_the_right_fh);
+    RUN(test_release_retried_after_backend_error);
+#ifdef __linux__
+    RUN(test_release_needs_no_allocation);
+    RUN(test_acquire_allocation_failure_asks_to_retry);
+#endif /* ifdef __linux__ */
+    RUN(test_reopen_before_retry_keeps_new_record);
+    RUN(test_grant_discards_a_requeued_retry);
+    RUN(test_late_grant_release_is_retried);
+    RUN(test_session_end_while_retry_waits);
+    RUN(test_shutdown_while_retry_waits);
+    RUN(test_waiting_retry_blocks_nothing);
+    RUN(test_retry_leaves_a_kept_record);
+    RUN(test_permanent_release_error_is_not_retried);
+    RUN(test_shutdown_gives_up_on_an_unanswered_release);
 
     fprintf(stderr, "All share record tests passed!\n");
     return 0;

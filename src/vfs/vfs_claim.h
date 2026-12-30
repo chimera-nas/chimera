@@ -163,6 +163,9 @@ struct chimera_vfs_file_state {
     uint32_t                            bl_share_inflight;
     uint8_t                             bl_share_probed;
     uint8_t                             bl_share_disabled; /* the file's module lacks CAP_CLAIM_SHARE */
+    /* Releases that have failed and are not finished: waiting on the state's
+     * retry list, or back in the FIFO. */
+    uint32_t                            bl_share_retries;
 
     /* SMB protocol annex (delete-on-close deferral, stream holders).  Kept
      * verbatim: honest protocol bookkeeping, not arbitration. */
@@ -265,6 +268,13 @@ struct chimera_vfs_state {
      * unlock / zerobytelength, pynfs LOCK13). */
     struct chimera_vfs_bl_work       *work_head;
     struct chimera_vfs_bl_work       *work_tail;
+    /* Failed share releases waiting to be retried, off their file's FIFO so
+     * they block nothing.  The list and share_draining are guarded by
+     * service_lock (file->lock is taken first where both are held).
+     * share_releases counts every release not yet finished. */
+    struct chimera_vfs_bl_share      *share_retry_head;
+    bool                              share_draining;
+    _Atomic uint32_t                  share_releases;
     /* Set while a TICKET popped from the FIFO has a backend confirm in
      * flight; guarded by service_lock.  The lane is strictly serial: the
      * drain stops here and is resumed by the confirm's completion, so an
@@ -1381,14 +1391,16 @@ chimera_vfs_claim_share_test(
     chimera_vfs_claim_record_cb_t  cb,
     void                          *private_data);
 
-/* Queue the fire-and-forget release of a projected share claim's record (its
- * backend_share is cleared by the caller under file->lock). */
+/* The service thread is draining for shutdown: every failed share release
+ * gets one last attempt now, and no failure after this is retried. */
 SYMBOL_EXPORT void
-chimera_vfs_claim_backend_share_release(
-    struct chimera_vfs_state      *state,
-    struct chimera_vfs_file_state *file,
-    struct chimera_claim_owner    *owner,
-    uint64_t                       token);
+chimera_vfs_claim_backend_share_drain(
+    struct chimera_vfs_state *state);
+
+/* Share releases not finished yet: queued, in flight or waiting to retry. */
+SYMBOL_EXPORT uint32_t
+chimera_vfs_claim_backend_share_releases(
+    struct chimera_vfs_state *state);
 
 /* Take a claim's backend RANGE token off it and return it (0 if the claim
  * was not projected).  For a protocol that reshapes an owner's ranges on the

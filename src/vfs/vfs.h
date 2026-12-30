@@ -227,6 +227,8 @@ struct chimera_vfs_close_thread {
     uint64_t                      shutdown_completed;
     uint64_t                      shutdown_count;
     int                           shutdown_stall_logged;
+    /* When the drain began waiting for share record releases (ticks). */
+    uint64_t                      shutdown_share_started;
     struct evpl_doorbell          doorbell;
     struct evpl_timer             timer;
     evpl_mutex_t                  lock;
