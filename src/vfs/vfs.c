@@ -1468,11 +1468,31 @@ chimera_vfs_free_all_cpu_call_rcu_data_parallel(void)
 
 #endif /* CHIMERA_HAVE_URCU */
 
+/*
+ * One OS thread can enter chimera_vfs_thread_init more than once -- e.g. a
+ * server VFS module (diskfs) loaded in-process gives the thread an inner VFS
+ * context on top of the outer one.  A double register aborts under liburcu
+ * and would double-hold the quiescence domain without it, so register (and
+ * install the loop hooks) exactly once per thread, on the first entry, and
+ * tear down on the last.  Thread-local, so no locking is needed.
+ */
+static CHIMERA_THREAD_LOCAL int chimera_vfs_rcu_refs;
+
 SYMBOL_EXPORT void
 chimera_vfs_destroy(struct chimera_vfs *vfs)
 {
     struct chimera_vfs_module *module;
     int                        i;
+    bool                       online = chimera_vfs_rcu_refs > 0;
+
+    /* A caller that still has a VFS thread of another instance is an RCU
+     * reader, and it runs no event loop while it blocks below.  Without
+     * liburcu a queued grace period then holds back every new reader, and the
+     * threads this function waits for are among them: go offline for the wait,
+     * the same rule as in chimera_rcu_barrier. */
+    if (online) {
+        chimera_rcu_thread_offline();
+    }
 
     evpl_mutex_lock(&vfs->close_thread.lock);
     vfs->close_thread.shutdown = 1;
@@ -1515,6 +1535,10 @@ chimera_vfs_destroy(struct chimera_vfs *vfs)
         evpl_thread_destroy(vfs->async_delegation_threads[i].evpl_thread);
     }
     free(vfs->async_delegation_threads);
+
+    if (online) {
+        chimera_rcu_thread_online();
+    }
 
     chimera_vfs_mount_table_destroy(vfs->mount_table);
 
@@ -1761,16 +1785,6 @@ static const struct evpl_loop_hooks chimera_vfs_rcu_hooks = {
     .pre_wait      = chimera_vfs_rcu_offline,
     .post_wait     = chimera_vfs_rcu_online,
 };
-
-/*
- * One OS thread can enter chimera_vfs_thread_init more than once -- e.g. a
- * server VFS module (diskfs) loaded in-process gives the thread an inner VFS
- * context on top of the outer one.  A double register aborts under liburcu
- * and would double-hold the quiescence domain without it, so register (and
- * install the loop hooks) exactly once per thread, on the first entry, and
- * tear down on the last.  Thread-local, so no locking is needed.
- */
-static CHIMERA_THREAD_LOCAL int chimera_vfs_rcu_refs;
 
 SYMBOL_EXPORT struct chimera_vfs_thread *
 chimera_vfs_thread_init(
