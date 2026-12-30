@@ -73,26 +73,9 @@ set_target_properties(test_keep_claims PROPERTIES ENABLE_EXPORTS ON)
 add_test(NAME chimera/server/nfs/keep_claims COMMAND test_keep_claims)
 set_tests_properties(chimera/server/nfs/keep_claims PROPERTIES TIMEOUT 60)
 
-# A partial LOCKU against a real VFS: a shim module over memfs logs the range
-# acquires and claim releases that reach the backend, in order, so the test can
-# check that every remainder has a record of its own before the old one is
-# released.  Built like test_keep_claims.
-add_executable(test_locku_split test_locku_split.c)
-target_link_libraries(test_locku_split chimera_nfs chimera_server chimera_vfs chimera_vfs_memfs_objs chimera_nfs_common chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB})
-target_include_directories(test_locku_split PRIVATE
-    ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/src/server/nfs
-    ${NFS_COMMON_INCLUDE_DIR})
-set_target_properties(test_locku_split PROPERTIES ENABLE_EXPORTS ON)
-add_test(NAME chimera/server/nfs/locku_split COMMAND test_locku_split)
-set_tests_properties(chimera/server/nfs/locku_split PROPERTIES TIMEOUT 60)
-
-# A stateid is usable only from requests under the acceptor its client record was
-# created under: real op handlers against fixture client records of two acceptors.
-# chimera_nfs exports only its public symbols, so the state, session and
-# handler sources are compiled in.
-add_executable(test_stateid_scope
-    test_stateid_scope.c
+# chimera_nfs exports only its public symbols, so a test of the state, session
+# and handler internals compiles those sources in.
+set(NFS_STATE_TEST_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_close.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_open_downgrade.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_proc_free_stateid.c
@@ -113,6 +96,32 @@ add_executable(test_stateid_scope
     ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_callback.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_peer_probe.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../nfs4_cb.c)
+
+# Partial LOCKU and re-LOCK against a real VFS: a shim module over memfs logs the
+# acquires and claim releases that reach the backend, in order, so the test can
+# check that every remainder has a record of its own before the old one is
+# released, and that the live records match what LOCK and LOCKU leave held.
+# The lease sweep is internal to chimera_nfs, so this is built from the sources,
+# like test_stateid_scope.
+add_executable(test_locku_split
+    test_locku_split.c
+    ${NFS_STATE_TEST_SOURCES})
+target_link_libraries(test_locku_split chimera_vfs chimera_vfs_memfs_objs chimera_common evpl evpl_rpc2 ${CHIMERA_UUID_LIB} ${CHIMERA_RCU_LIBS})
+add_dependencies(test_locku_split chimera_nfs_common)
+target_compile_definitions(test_locku_split PRIVATE CHIMERA_NFS_BUILD)
+target_include_directories(test_locku_split PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/server/nfs
+    ${NFS_COMMON_INCLUDE_DIR})
+set_target_properties(test_locku_split PROPERTIES ENABLE_EXPORTS ON)
+add_test(NAME chimera/server/nfs/locku_split COMMAND test_locku_split)
+set_tests_properties(chimera/server/nfs/locku_split PROPERTIES TIMEOUT 120)
+
+# A stateid is usable only from requests under the acceptor its client record was
+# created under: real op handlers against fixture client records of two acceptors.
+add_executable(test_stateid_scope
+    test_stateid_scope.c
+    ${NFS_STATE_TEST_SOURCES})
 target_include_directories(test_stateid_scope PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${CMAKE_SOURCE_DIR}/src

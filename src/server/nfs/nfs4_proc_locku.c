@@ -110,8 +110,9 @@ chimera_nfs4_locku_wait_done(void *private_data)
     nfs4_thread_run(fin->thread, chimera_nfs4_locku_finish_run, fin);
 } /* chimera_nfs4_locku_wait_done */
 
-/* Every remainder of the cut has answered.  Release the old records and let
- * the wait run down. */
+/* Every remainder of the cut has answered.  Release the old records, or keep
+ * them when one was refused (nfs4_regrant_finish), and let the wait run
+ * down. */
 static void
 chimera_nfs4_locku_regrant_run(void *arg)
 {

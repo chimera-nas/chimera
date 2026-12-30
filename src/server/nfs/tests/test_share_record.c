@@ -2408,6 +2408,97 @@ test_close_waits_for_the_range_releases(void)
     finish_rig(&rig, &env);
 } /* test_close_waits_for_the_range_releases */
 
+/* recordmod, but with every byte-range record refused. */
+static void
+refuse_ranges_dispatch(
+    struct chimera_vfs_request *request,
+    void                       *private_data)
+{
+    if (request->opcode == CHIMERA_VFS_OP_CLAIM_ACQUIRE &&
+        request->claim_acquire.klass == CHIMERA_VFS_CLAIM_KLASS_RANGE) {
+        request->claim_acquire.r_granted = 0;
+        request->claim_acquire.r_token   = 0;
+        request->status                  = CHIMERA_VFS_OK;
+        request->complete(request);
+        return;
+    }
+    recordmod_dispatch(request, private_data);
+} /* refuse_ranges_dispatch */
+
+static void
+kept_regrant_done(
+    struct nfs4_regrant *g,
+    void                *arg)
+{
+    atomic_store((_Atomic int *) arg, 1);
+} /* kept_regrant_done */
+
+static void
+kept_wait_done(void *arg)
+{
+    atomic_store((_Atomic int *) arg, 1);
+} /* kept_wait_done */
+
+/* CLOSE of a lock state with kept records, left by a LOCKU whose remainders the
+ * backend refused: it answers after the backend has their releases. */
+static void
+test_close_waits_for_the_kept_range_releases(void)
+{
+    struct env                      env;
+    struct share_rig                rig;
+    struct orex                     ex;
+    struct stateid4                 sid, lock_sid;
+    struct nfs_lock_state          *lock_state;
+    struct chimera_vfs_release_wait wait;
+    struct nfs4_regrant            *g;
+    _Atomic int                     done   = 0;
+    _Atomic int                     waited = 0;
+
+    fprintf(stderr, "\ntest_close_waits_for_the_kept_range_releases\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    sid        = open_denying_write(&rig, "a");
+    lock_state = lock_with_two_records(&rig, &env, &lock_sid);
+
+    /* What LOCKU does, with both remainders refused. */
+    vfs_recordmod.dispatch = refuse_ranges_dispatch;
+    chimera_vfs_release_wait_arm(&wait, kept_wait_done, (void *) &waited);
+    g = nfs4_range_unlock(env.thread, env.vfs->vfs_state, lock_state, 3, 5, &wait);
+    CHECK(g != NULL, "the remainders need records");
+    g->done     = kept_regrant_done;
+    g->done_arg = &done;
+    nfs4_regrant_start(g);
+    WAIT_FOR(env.evpl, atomic_load(&done), "the remainders to be answered");
+    nfs4_regrant_finish(g, &wait);
+    chimera_vfs_release_wait_disarm(&wait);
+    WAIT_FOR(env.evpl, atomic_load(&waited), "the LOCKU releases");
+    vfs_recordmod.dispatch = recordmod_dispatch;
+    CHECK(lock_state->n_kept == 2 && lock_state->kept[0] == 5000 &&
+          lock_state->kept[1] == 5001, "both old records are kept");
+
+    /* The unbacked remainders hold no record: only the kept ones are left. */
+    arb_hold_ranges = 2;
+    close_request(&ex, &rig, &env, &sid);
+    chimera_nfs4_close(&rig.thread, &ex.req, &ex.argop, &ex.resop);
+    WAIT_FOR(env.evpl, arb_n_held_range == 2, "both kept releases to be held back");
+    CHECK(arb_held_range[0]->claim_release.token + arb_held_range[1]->claim_release.token ==
+          5000 + 5001, "they are the kept records");
+    run_for_ms(&env, 100);
+    CHECK(!rig.thread.again, "CLOSE is not answered before the kept releases");
+
+    arb_let_range_go(0);
+    run_for_ms(&env, 100);
+    CHECK(!rig.thread.again, "nor after only one of them");
+
+    arb_let_range_go(1);
+    wait_reply(&rig);
+    CHECK(ex.resop.opclose.status == NFS4_OK, "CLOSE answers OK");
+    orex_free(&ex);
+
+    finish_rig(&rig, &env);
+} /* test_close_waits_for_the_kept_range_releases */
+
 /* Another request holds the lock state: its ranges are released when it lets
  * go, and CLOSE answers after the backend has those releases. */
 static void
@@ -2773,6 +2864,7 @@ main(
     RUN(test_open_downgrade_waits_for_the_share_record);
     RUN(test_close_with_another_reference_waits_for_it);
     RUN(test_close_waits_for_the_range_releases);
+    RUN(test_close_waits_for_the_kept_range_releases);
     RUN(test_close_with_a_held_lock_state_waits_for_it);
     RUN(test_close_of_an_open_destroyed_elsewhere_waits);
     RUN(test_close_races_a_reference_dropped_elsewhere);
