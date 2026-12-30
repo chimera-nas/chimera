@@ -602,8 +602,23 @@ jobs:
               cmake -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DREQUIRE_NETNS_TESTS=ON ${{ matrix.cmake_extra }} /workspace
               ninja
               ccache --show-stats || true
+              mkdir -p /workspace/ctest-results
               /workspace/scripts/cap_ctest_output.sh \
-              ctest -C extended --output-on-failure --test-output-size-failed 65536 --timeout 300 -j "$(nproc)"'
+              ctest -C extended --output-on-failure --test-output-size-failed 65536 --timeout 300 -j "$(nproc)" \
+                    --output-junit /workspace/ctest-results/results.xml'
+
+      # The JUnit file names every failing test even when the console log was
+      # capped (cap_ctest_output.sh keeps ~4 MB), and feeds the failure-summary
+      # job at the end of this workflow.  if: always(): a failing job is the one
+      # whose results matter.
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ctest-${{ matrix.image_name }}-${{ matrix.arch }}-${{ matrix.build_type }}
+          path: ctest-results/
+          if-no-files-found: warn
+          retention-days: 7
 
 
   # Devcontainer extended run: build once per cell, then shard the tests by
@@ -1037,10 +1052,21 @@ jobs:
 
       - name: Test
         run: |
+          mkdir -p "${{ github.workspace }}/ctest-results"
           cd "${{ runner.temp }}/build"
           "${{ github.workspace }}/scripts/cap_ctest_output.sh" \
             ctest -C extended --output-on-failure --test-output-size-failed 65536 \
-                  --timeout 300 -j "$(sysctl -n hw.ncpu)"
+                  --timeout 300 -j "$(sysctl -n hw.ncpu)" \
+                  --output-junit "${{ github.workspace }}/ctest-results/results.xml"
+
+      - name: Upload ctest results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ctest-macos-${{ matrix.build_type }}
+          path: ctest-results/
+          if-no-files-found: warn
+          retention-days: 7
 
   # Informational measurement of the full smbtorture smb2 matrix (655 subtests x
   # 6 VFS backends).  The gating suite only registers the subtests in the
@@ -1637,3 +1663,43 @@ jobs:
           path: ctest-results/
           if-no-files-found: warn
           retention-days: 30
+
+  # One page for the whole run: the failing tests grouped by test, with how many
+  # of the jobs that ran each one it failed in and which issue tracks it.  This
+  # run has about a hundred jobs and each log is capped, so finding what broke
+  # meant opening them one by one.  The report goes to the run summary and never
+  # fails the run (the test jobs stay the source of truth).  A failing test that
+  # .github/extended_known_failures.txt does not list is shown as untracked.
+  failure-summary:
+    name: Failure summary
+    needs: [test, test-dev, macos, windows, windows-smb-client, windows-ifstest]
+    if: ${{ always() }}
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download test-result artifacts
+        uses: actions/download-artifact@v6
+        with:
+          pattern: ctest-*
+          path: results
+
+      - name: Render the summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          # Jobs that failed before they ran a test have no JUnit file; the API
+          # still lists them.  Best effort: the report works without the list.
+          gh api --paginate "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name' \
+            > failed-jobs.txt || : > failed-jobs.txt
+          python3 scripts/extended_failure_summary.py results \
+            --known .github/extended_known_failures.txt --repo "$GH_REPO" \
+            --failed-jobs failed-jobs.txt >> "$GITHUB_STEP_SUMMARY"
