@@ -648,6 +648,13 @@ chimera_vfs_claim_trigger_row(
     bool is_dir   = (victim->construct == CHIMERA_CONSTRUCT_DIR_LEASE);
     bool is_deleg = (victim->construct == CHIMERA_CONSTRUCT_DELEG_R ||
                      victim->construct == CHIMERA_CONSTRUCT_DELEG_W);
+    /* A backend that confirms cache records holds a read delegation as a
+     * whole-file record of its own, which the client's own writes and locks
+     * would meet there.  Read under file->lock, and resolved before any
+     * delegation is granted. */
+    bool own_rdeleg = is_deleg && !(victim->used & CHIMERA_CLAIM_CW) &&
+        victim->file && victim->file->bl_cache_probed &&
+        victim->file->bl_cache_mode == CHIMERA_VFS_CACHE_RECORD;
     bool awaited    = chimera_vfs_claim_awaited(victim);
     bool same_owner = actor &&
         chimera_claim_owner_equal(&victim->owner, &actor->owner);
@@ -682,10 +689,9 @@ chimera_vfs_claim_trigger_row(
             if (is_dir) {
                 return; /* dir caches break via DIR_CONTENT only */
             }
-            /* A read delegation is stale after its own client's write, so it
-             * is never exempt; a write delegation, a lease or a coherent
-             * oplock of the writer is. */
-            if (!(is_deleg && !(victim->used & CHIMERA_CLAIM_CW)) &&
+            /* The writer's own delegation, lease or coherent oplock is
+             * exempt, except a read delegation with a record at the backend. */
+            if (!own_rdeleg &&
                 (same_owner || same_key ||
                  (awaited && actor &&
                   chimera_claim_owner_same_client(&victim->owner,

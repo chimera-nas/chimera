@@ -39,7 +39,8 @@ chimera_nfs4_open_claim_owner(
 
 /*
  * A write OPEN stales every read cache on the file, the way a WRITE does, so
- * it recalls a read delegation held by another client and the opener's own.
+ * it recalls a read delegation held by another client.  The opener's own is
+ * recalled only where the backend holds a record for it.
  * An OPEN that asks only for read access fires nothing.
  */
 SYMBOL_EXPORT void
