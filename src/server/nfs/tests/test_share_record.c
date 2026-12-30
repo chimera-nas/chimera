@@ -677,6 +677,46 @@ test_open_share_reclaim_refused_and_fallback(void)
     finish_rig(&rig, &env);
 } /* test_open_share_reclaim_refused_and_fallback */
 
+/* A kept delegation of the reclaiming client can hold the token back, and it
+ * goes away only once the client got its open back. */
+static void
+test_open_share_reclaim_does_not_wait_for_the_token(void)
+{
+    struct env       env;
+    struct share_rig rig;
+    struct orex      ex;
+    const uint32_t   B = OPEN4_SHARE_ACCESS_BOTH;
+
+    fprintf(stderr, "\ntest_open_share_reclaim_does_not_wait_for_the_token\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD | CHIMERA_VFS_CAP_CLAIM_SHARE);
+    share_rig_open(&rig, &env, false);
+    set_arb_wait(CHIMERA_VFS_CLAIM_KLASS_AGGREGATE);
+
+    /* An ordinary open does wait, and nothing is left of it. */
+    orex_open(&ex, &rig, "n", B, 0, CLAIM_FH);
+    chimera_nfs4_open_cover_start(&ex.req, ex.req.open_cover_handle, NULL, false);
+    wait_reply(&rig);
+    CHECK(ex.resop.opopen.status == NFS4ERR_DELAY,
+          "an ordinary OPEN answers DELAY while the token is held back");
+    CHECK(arb.node[0].acquires[CHIMERA_VFS_CLAIM_KLASS_SHARE] == 0,
+          "and asks for no share record");
+    orex_free(&ex);
+
+    orex_open(&ex, &rig, "p", B, 0, CLAIM_PREVIOUS);
+    chimera_nfs4_open_cover_start(&ex.req, ex.req.open_cover_handle, NULL, false);
+    wait_reply(&rig);
+    CHECK(ex.resop.opopen.status == NFS4_OK,
+          "a reclaim succeeds while the token is held back");
+    CHECK(arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 1,
+          "and holds its share record");
+    CHECK(has_open_state(&rig, &env), "and installed its state");
+    orex_free(&ex);
+
+    clear_arb_faults();
+    finish_rig(&rig, &env);
+} /* test_open_share_reclaim_does_not_wait_for_the_token */
+
 /* ---- late release, shutdown keep and teardown -------------------------- */
 
 static void
@@ -2831,6 +2871,7 @@ main(
     RUN(test_open_share_coalesce_widening_refused_keeps_state);
     RUN(test_open_downgrade_updates_record_and_waits_for_pending);
     RUN(test_open_share_reclaim_refused_and_fallback);
+    RUN(test_open_share_reclaim_does_not_wait_for_the_token);
     RUN(test_close_reopen_same_owner_keeps_new_record);
     RUN(test_shutdown_keep_preserves_share_record);
     RUN(test_teardown_with_share_acquire_in_flight);
