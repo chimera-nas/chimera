@@ -761,7 +761,7 @@ target_include_directories(test_share_record PRIVATE
     ${NFS_COMMON_INCLUDE_DIR})
 set_target_properties(test_share_record PROPERTIES ENABLE_EXPORTS ON)
 add_test(NAME chimera/server/nfs/share_record COMMAND test_share_record)
-set_tests_properties(chimera/server/nfs/share_record PROPERTIES TIMEOUT 60)
+set_tests_properties(chimera/server/nfs/share_record PROPERTIES TIMEOUT 180)
 
 # The cached-reply size table must be an upper bound for every state-changing
 # result: fills each result's variable fields to their limit and measures it.

@@ -464,11 +464,13 @@ chimera_vfs_bl_refused_locked(struct chimera_vfs_file_state *file)
 } /* chimera_vfs_bl_refused_locked */
 
 /* Share-record release queued from the release path under file->lock (the
- * claim's backend_share is cleared by the caller); post the file after
- * unlocking to let the service thread run the FIFO. */
+ * claim's backend_share is cleared by the caller), in the request `r` the
+ * claim reserved (backend_share_rel); it allocates nothing.  Post the file
+ * after unlocking to let the service thread run the FIFO. */
 void chimera_vfs_claim_backend_share_release_locked(
     struct chimera_vfs_state         *state,
     struct chimera_vfs_file_state    *file,
+    struct chimera_vfs_bl_share      *r,
     const struct chimera_claim_owner *owner,
     uint64_t                          token);
 
@@ -476,6 +478,11 @@ void
 chimera_vfs_claim_backend_share_post(
     struct chimera_vfs_state      *state,
     struct chimera_vfs_file_state *file);
+
+/* Free the failed share releases still waiting, during state teardown. */
+void
+chimera_vfs_claim_backend_free_share_retries(
+    struct chimera_vfs_state *state);
 
 /* Free the per-file share-operation FIFO during state teardown. */
 void

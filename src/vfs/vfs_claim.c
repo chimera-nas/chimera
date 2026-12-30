@@ -70,6 +70,8 @@ chimera_vfs_state_destroy(struct chimera_vfs_state *state)
         free(work);
     }
 
+    chimera_vfs_claim_backend_free_share_retries(state);
+
     for (i = 0; i < CHIMERA_VFS_STATE_NUM_SHARDS; i++) {
         struct chimera_vfs_state_shard *shard = &state->shards[i];
         uint32_t                        s;
@@ -2086,9 +2088,11 @@ chimera_vfs_claim_release_common(
         }
         claim->backend_share       = 0;
         claim->backend_share_token = 0;
-        chimera_vfs_claim_backend_share_release_locked(state, file, &share_owner,
-                                                       share_token);
-        share_queued = true;
+        chimera_vfs_claim_backend_share_release_locked(state, file,
+                                                       claim->backend_share_rel,
+                                                       &share_owner, share_token);
+        claim->backend_share_rel = NULL;
+        share_queued             = true;
     }
     evpl_mutex_unlock(&file->lock);
 
@@ -2188,6 +2192,9 @@ chimera_vfs_claim_release_keep(
     claim->backend_token       = 0;
     claim->backend_share       = 0;
     claim->backend_share_token = 0;
+    /* A kept record is never released: drop the reserved request. */
+    free(claim->backend_share_rel);
+    claim->backend_share_rel = NULL;
     evpl_mutex_unlock(&file->lock);
 
     chimera_vfs_claim_backend_reeval(state, file);

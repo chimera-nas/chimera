@@ -126,6 +126,9 @@ static struct {
     int                   fail_status;
     int                   wait_on;    /* bit per klass: answer WAITING, grant nothing */
     int                   recall_on_grant; /* bit per klass: call the holder's own recall callback right after the grant */
+    int                   release_fail; /* share releases left to fail with release_status; -1: every one */
+    int                   release_status;
+    int                   share_no_token; /* share records answer token 0 and are released by owner */
     uint64_t              next_token;
 } arb = { .lock = EVPL_MUTEX_INITIALIZER, .next_token = 1000 };
 
@@ -170,6 +173,9 @@ arb_reset(void)
     arb.fail_status        = 0;
     arb.wait_on            = 0;
     arb.recall_on_grant    = 0;
+    arb.release_fail       = 0;
+    arb.release_status     = 0;
+    arb.share_no_token     = 0;
     arb_on_record          = NULL;
     arb_defer_next         = false;
     arb_defer_klass_mask   = ARB_DEFER_DEFAULT_MASK;
@@ -597,6 +603,9 @@ recordmod_acquire(struct chimera_vfs_request *request)
         request->claim_acquire.r_granted = want;
         request->claim_acquire.r_token   = tok;
         request->claim_acquire.r_outcome = CHIMERA_VFS_CLAIM_OUTCOME_GRANTED;
+        if (klass == CHIMERA_VFS_CLAIM_KLASS_SHARE && arb.share_no_token) {
+            request->claim_acquire.r_token = 0;
+        }
         if ((arb.recall_on_grant & (1 << klass)) && t->recall_cb) {
             cbs[ncb]  = t->recall_cb;
             args[ncb] = t->recall_arg;
@@ -631,10 +640,27 @@ recordmod_release(struct chimera_vfs_request *request)
     evpl_mutex_lock(&arb.lock);
     self = arb_node_locked(request->thread->vfs);
     arb.node[self].releases[klass]++;
+    if (klass == CHIMERA_VFS_CLAIM_KLASS_SHARE && arb.release_fail) {
+        if (arb.release_fail > 0) {
+            arb.release_fail--;
+        }
+        request->status = arb.release_status;
+        evpl_mutex_unlock(&arb.lock);
+        request->complete(request);
+        return;
+    }
     for (i = 0; i < ARB_MAX_TOKENS; i++) {
-        struct arb_token *h = &arb.t[i];
+        struct arb_token *h     = &arb.t[i];
+        int               match = h->token == request->claim_release.token;
 
-        if (h->token == request->claim_release.token && h->node == self) {
+        if (klass == CHIMERA_VFS_CLAIM_KLASS_SHARE && arb.share_no_token) {
+            /* No generations: the record is named by file and owner alone. */
+            match = h->token && h->klass == klass && h->fh_len == request->fh_len &&
+                memcmp(h->fh, request->fh, request->fh_len) == 0 &&
+                arb_owner_eq(&h->owner, &request->claim_release.owner);
+        }
+
+        if (match && h->node == self) {
             h->used &= request->claim_release.retained;
             if (!h->used) {
                 memset(h, 0, sizeof(*h));
