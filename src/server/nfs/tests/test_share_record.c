@@ -1933,6 +1933,233 @@ test_acquire_waits_behind_a_queued_release(void)
     finish_rig(&rig, &env);
 } /* test_acquire_waits_behind_a_queued_release */
 
+/* ---- widening against another owner of the same client -------------------- */
+
+/* The arbiter in these tests keeps one holder per claim session: it does not
+ * see a conflict between two owners of one client, which is left to us. */
+
+static void
+open_and_wait(
+    struct share_rig *rig,
+    const char       *owner,
+    uint32_t          access,
+    uint32_t          deny)
+{
+    CHECK(try_open(rig, owner, access, deny) == NFS4_OK, "the OPEN succeeds");
+} /* open_and_wait */
+
+static void
+start_open(
+    struct orex      *ex,
+    struct share_rig *rig,
+    const char       *owner,
+    uint32_t          access,
+    uint32_t          deny)
+{
+    orex_open(ex, rig, owner, access, deny, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex->req);
+} /* start_open */
+
+static nfsstat4
+finish_open(
+    struct orex      *ex,
+    struct share_rig *rig)
+{
+    nfsstat4 status;
+
+    wait_reply(rig);
+    status = ex->resop.opopen.status;
+    orex_free(ex);
+    return status;
+} /* finish_open */
+
+static void
+check_masks(
+    struct share_rig *rig,
+    const char       *owner,
+    uint32_t          access,
+    uint8_t           used,
+    uint8_t           denied)
+{
+    struct nfs_open_state *st = find_state(rig, owner);
+
+    CHECK(st != NULL && st->share_access == access, "the state's access");
+    CHECK(st->share_claim.used == used && st->share_claim.denied == denied,
+          "the claim's masks");
+    release_state(rig, st);
+} /* check_masks */
+
+/* O1 widens read to read+write; while the update is with the backend, O2 of the
+ * same client opens with deny-write.  O1 must be refused and put back.  With
+ * `shrink_fails` the backend also fails to take the widening back. */
+static void
+widening_loses_to_a_sibling(bool shrink_fails)
+{
+    struct env       env;
+    struct share_rig rig, peer;
+    struct orex      ex, ex2;
+    const uint32_t   R  = OPEN4_SHARE_ACCESS_READ;
+    const uint32_t   RW = OPEN4_SHARE_ACCESS_BOTH;
+
+    arb_reset();
+    arb.share_by_session = 1;
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, false);
+
+    open_and_wait(&rig, "o1", R, 0);
+    arb_defer_share_next();
+    start_open(&ex, &rig, "o1", RW, 0);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the widening to be held back");
+    start_open(&ex2, &peer, "o2", R, OPEN4_SHARE_DENY_WRITE);
+
+    /* The next share acquire is the one that takes the widening back. */
+    arb_hold_share_next = 1;
+    arb_complete_deferred();
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the widening to be taken back");
+    CHECK(!rig.thread.again && !peer.thread.again, "neither OPEN has answered");
+    if (shrink_fails) {
+        arb.fail        = 1 << CHIMERA_VFS_CLAIM_KLASS_SHARE;
+        arb.fail_status = CHIMERA_VFS_EIO;
+    }
+    arb_let_share_go();
+    CHECK(finish_open(&ex, &rig) == NFS4ERR_SHARE_DENIED, "O1's widening is refused");
+    clear_arb_faults();
+    if (shrink_fails) {
+        /* O2's acquire may have met the fault as well. */
+        wait_reply(&peer);
+        orex_free(&ex2);
+    } else {
+        CHECK(finish_open(&ex2, &peer) == NFS4_OK, "O2 is granted");
+        check_masks(&peer, "o2", R, CHIMERA_CLAIM_R, CHIMERA_CLAIM_W);
+        CHECK(arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == CHIMERA_CLAIM_R,
+              "the backend no longer records a write");
+    }
+    check_masks(&rig, "o1", R, CHIMERA_CLAIM_R, 0);
+
+    finish_rig(&rig, &env);
+} /* widening_loses_to_a_sibling */
+
+static void
+test_widening_rechecks_its_own_client(void)
+{
+    fprintf(stderr, "\ntest_widening_rechecks_its_own_client\n");
+    widening_loses_to_a_sibling(false);
+    widening_loses_to_a_sibling(true);
+} /* test_widening_rechecks_its_own_client */
+
+/* Two owners of one client widen into each other: exactly one succeeds. */
+static void
+test_concurrent_widenings_of_one_client(void)
+{
+    struct env       env;
+    struct share_rig rig, peer;
+    struct orex      ex, ex2;
+    const uint32_t   R  = OPEN4_SHARE_ACCESS_READ;
+    const uint32_t   RW = OPEN4_SHARE_ACCESS_BOTH;
+
+    fprintf(stderr, "\ntest_concurrent_widenings_of_one_client\n");
+    arb_reset();
+    arb.share_by_session = 1;
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, false);
+
+    open_and_wait(&rig, "o1", R, 0);
+    open_and_wait(&rig, "o2", R, 0);
+    arb_defer_share_next();
+    start_open(&ex, &rig, "o1", RW, 0);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the first widening to be held back");
+    start_open(&ex2, &peer, "o2", R, OPEN4_SHARE_DENY_WRITE);
+    arb_complete_deferred();
+
+    CHECK(finish_open(&ex, &rig) == NFS4_OK, "the first widening succeeds");
+    CHECK(finish_open(&ex2, &peer) == NFS4ERR_SHARE_DENIED, "the second is refused");
+    check_masks(&rig, "o1", RW, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W, 0);
+    check_masks(&rig, "o2", R, CHIMERA_CLAIM_R, 0);
+    CHECK(arb_denied_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 0,
+          "the backend no longer records the deny");
+
+    finish_rig(&rig, &env);
+} /* test_concurrent_widenings_of_one_client */
+
+/* Against another client the backend's answer decides, so that the two are not
+ * both refused. */
+static void
+test_widening_leaves_other_clients_to_the_backend(void)
+{
+    struct env       env;
+    struct share_rig rig, peer;
+    struct orex      ex, ex2;
+    const uint32_t   R  = OPEN4_SHARE_ACCESS_READ;
+    const uint32_t   RW = OPEN4_SHARE_ACCESS_BOTH;
+
+    fprintf(stderr, "\ntest_widening_leaves_other_clients_to_the_backend\n");
+    arb_reset();
+    arb.share_by_session = 1;
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, true);
+
+    open_and_wait(&rig, "o1", R, 0);
+    arb_defer_share_next();
+    start_open(&ex, &rig, "o1", RW, 0);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the widening to be held back");
+    arb_hold_share_next = 1;
+    start_open(&ex2, &peer, "o2", R, OPEN4_SHARE_DENY_WRITE);
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the other client's acquire to be held back");
+
+    /* The other client's claim is linked locally while the widening lands. */
+    arb_complete_deferred();
+    CHECK(finish_open(&ex, &rig) == NFS4_OK, "the widening succeeds");
+    arb_let_share_go();
+    CHECK(finish_open(&ex2, &peer) == NFS4ERR_DELAY, "the backend turns the other away");
+
+    share_rig_leave(&peer);
+    finish_rig(&rig, &env);
+} /* test_widening_leaves_other_clients_to_the_backend */
+
+/* O1 is closed while its widening is being taken back. */
+static void
+test_close_while_widening_is_taken_back(void)
+{
+    struct env             env;
+    struct share_rig       rig, peer;
+    struct orex            ex, ex2;
+    struct nfs_open_state *st;
+    const uint32_t         R  = OPEN4_SHARE_ACCESS_READ;
+    const uint32_t         RW = OPEN4_SHARE_ACCESS_BOTH;
+
+    fprintf(stderr, "\ntest_close_while_widening_is_taken_back\n");
+    arb_reset();
+    arb.share_by_session = 1;
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, false);
+
+    open_and_wait(&rig, "o1", R, 0);
+    arb_defer_share_next();
+    start_open(&ex, &rig, "o1", RW, 0);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the widening to be held back");
+    start_open(&ex2, &peer, "o2", R, OPEN4_SHARE_DENY_WRITE);
+    arb_hold_share_next = 1;
+    arb_complete_deferred();
+    WAIT_FOR(env.evpl, arb_held_share != NULL, "the widening to be taken back");
+
+    st = find_state(&rig, "o1");
+    nfs_open_state_destroy(st, &test_shared.nfs4_state_table, env.thread);
+    release_state(&rig, st);
+
+    arb_let_share_go();
+    CHECK(finish_open(&ex, &rig) == NFS4ERR_EXPIRED, "the closed OPEN answers EXPIRED");
+    CHECK(finish_open(&ex2, &peer) == NFS4_OK, "O2 is granted");
+    WAIT_FOR(env.evpl, share_records() == 1, "O1's record to go");
+    close_owner(&peer, "o2");
+    WAIT_FOR(env.evpl, share_records() == 0, "and O2's");
+
+    finish_rig(&rig, &env);
+} /* test_close_while_widening_is_taken_back */
+
 /* The OPEN path always runs with thread.active and completes inline or via
  * its resume; the compound continues only for an inactive thread, which this
  * test never uses. */
@@ -1994,6 +2221,10 @@ main(
     RUN(test_held_acquire_does_not_hold_a_release);
     RUN(test_acquire_waits_behind_a_queued_release);
     RUN(test_share_test_ordering);
+    RUN(test_widening_rechecks_its_own_client);
+    RUN(test_concurrent_widenings_of_one_client);
+    RUN(test_widening_leaves_other_clients_to_the_backend);
+    RUN(test_close_while_widening_is_taken_back);
     /* Keep last: it abandons a request that only the arbiter still points to,
      * and the next arb_reset() would turn that into a reported leak. */
     RUN(test_shutdown_gives_up_on_an_unanswered_release);

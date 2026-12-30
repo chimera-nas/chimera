@@ -129,6 +129,7 @@ static struct {
     int                   release_fail; /* share releases left to fail with release_status; -1: every one */
     int                   release_status;
     int                   share_no_token; /* share records answer token 0 and are released by owner */
+    int                   share_by_session; /* share records of one claim session do not conflict */
     uint64_t              next_token;
 } arb = { .lock = EVPL_MUTEX_INITIALIZER, .next_token = 1000 };
 
@@ -181,6 +182,7 @@ arb_reset(void)
     arb.release_fail       = 0;
     arb.release_status     = 0;
     arb.share_no_token     = 0;
+    arb.share_by_session   = 0;
     arb_on_record          = NULL;
     arb_defer_next         = false;
     arb_defer_klass_mask   = ARB_DEFER_DEFAULT_MASK;
@@ -529,7 +531,9 @@ recordmod_acquire(struct chimera_vfs_request *request)
                 slot = i;
             } else if (h->fh_hash == request->fh_hash && h->fh_len == request->fh_len &&
                        memcmp(h->fh, request->fh, request->fh_len) == 0 &&
-                       ((h->deny & want) || (want_deny & h->used))) {
+                       ((h->deny & want) || (want_deny & h->used)) &&
+                       !(arb.share_by_session &&
+                         h->owner.session_id == request->claim_acquire.owner.session_id)) {
                 conflicts++;
             }
             continue;
