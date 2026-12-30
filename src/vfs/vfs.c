@@ -151,11 +151,16 @@ chimera_vfs_delegation_thread_shutdown(
 
     evpl_remove_doorbell(evpl, &delegation_thread->doorbell);
 
+    /* A request that was queued and not looked at has an owner that waits for
+     * it.  Hand it to the module, which completes what it has when its thread
+     * goes. */
+    chimera_vfs_delegation_drain(delegation_thread);
+
     chimera_vfs_thread_destroy(delegation_thread->vfs_thread);
 } /* chimera_vfs_delegation_thread_shutdown */
 
-/* Number of closes the sweep may keep outstanding to a module that does not
- * set max_inflight_closes: CHIMERA_CLOSE_SWEEP_MAX_INFLIGHT when it is set to
+/* Number of requests the close thread may keep outstanding to a module that does
+ * not set max_inflight_closes: CHIMERA_CLOSE_SWEEP_MAX_INFLIGHT when it is set to
  * a number in [1, 1000000], else CHIMERA_VFS_CLOSE_WINDOW_DEFAULT. */
 static uint32_t
 chimera_vfs_close_default_window(void)
@@ -197,10 +202,199 @@ chimera_vfs_close_window(const struct chimera_vfs_module *module)
     return chimera_vfs_close_default_window();
 } /* chimera_vfs_close_window */
 
+/* How many more requests of the class can be sent to the module now.
+ *
+ * Each class has an eighth of the window kept for it.  The least a class keeps
+ * only matters for a window below 16, where releases keep two places; see
+ * chimera_vfs_close_slot_get().  What a class is not using of that is not
+ * available to the other two, and all the rest goes to whoever comes first.  So
+ * one class alone can use about three quarters of a window of 16 or more (about
+ * seven eighths for a module that keeps nothing for acquires, see
+ * chimera_vfs_close_slot_get()), and one that is below its kept part can send,
+ * whatever the others have
+ * outstanding and however long they take: sending from the kept part adds to the
+ * count exactly what it takes off the reserve.
+ *
+ * That is more than a matter of fairness.  An acquire can stay outstanding for
+ * as long as another node takes to give something back, and that node may itself
+ * be waiting for a release of ours.
+ *
+ * Negative when requests that had to stay in order with another one went out
+ * with it without being asked about here. */
+static int64_t
+chimera_vfs_close_slot_free(
+    const struct chimera_vfs_close_slot *slot,
+    enum chimera_vfs_window_class        klass)
+{
+    int64_t room = slot->window;
+
+    for (int c = 0; c < CHIMERA_VFS_WINDOW_CLASSES; c++) {
+        if (c != (int) klass && slot->count[c] < slot->kept[c]) {
+            room -= slot->kept[c];
+        } else {
+            room -= slot->count[c];
+        }
+    }
+
+    return room;
+} /* chimera_vfs_close_slot_free */
+
+SYMBOL_EXPORT int
+chimera_vfs_close_slot_room(
+    const struct chimera_vfs_close_slot *slot,
+    enum chimera_vfs_window_class        klass)
+{
+    if (slot->close_thread->last_service) {
+        return klass != CHIMERA_VFS_WINDOW_ACQUIRE;
+    }
+
+    return chimera_vfs_close_slot_free(slot, klass) > 0;
+} /* chimera_vfs_close_slot_room */
+
+SYMBOL_EXPORT struct chimera_vfs_close_slot *
+chimera_vfs_close_slot_get(
+    struct chimera_vfs_thread       *thread,
+    const struct chimera_vfs_module *module)
+{
+    struct chimera_vfs_close_slot *slot = &thread->close_slots[module->fh_magic];
+    uint32_t                       w;
+
+    if (slot->window) {
+        return slot;
+    }
+
+    w = chimera_vfs_close_window(module);
+
+    if (module->capabilities & (CHIMERA_VFS_CAP_CLAIM_AGGREGATE | CHIMERA_VFS_CAP_CLAIM_RANGE |
+                                CHIMERA_VFS_CAP_CLAIM_RECORD | CHIMERA_VFS_CAP_CLAIM_SESSION |
+                                CHIMERA_VFS_CAP_CLAIM_SHARE)) {
+        /* A window of at least 4, so that the least each kind needs (below) fits
+         * with a place to spare.  Less than this could stop for good. */
+        if (w < 4) {
+            w = 4;
+        }
+
+        /* Each kind keeps an eighth of the window.  That is more than enough
+         * for a large window, and only a window below 16 has an eighth of less
+         * than 2, so the least below only matters there.  For 8192 all three
+         * kinds keep 1024.  For 16 they keep 2 each, for 8 and for 4 they keep
+         * 1 (close), 1 (acquire) and 2 (release).
+         *
+         * The least is 1 for every kind, so that each can always send one.
+         * Releases get 2, because one place can be held for long by a range
+         * confirm, which is counted as a release: with one place, the release
+         * of a delegation would then wait for it. */
+        for (int c = 0; c < CHIMERA_VFS_WINDOW_CLASSES; c++) {
+            uint32_t least = c == CHIMERA_VFS_WINDOW_RELEASE ? 2 : 1;
+
+            slot->kept[c] = w / 8 > least ? w / 8 : least;
+        }
+
+        /* Nothing is kept for acquires by a module that is never sent one.  An
+         * acquire of a token needs CHIMERA_VFS_CAP_CLAIM_AGGREGATE, one of a cache
+         * record CHIMERA_VFS_CAP_CLAIM_RECORD and one of a share record
+         * CHIMERA_VFS_CAP_CLAIM_SHARE, and
+         * chimera_vfs_request_alloc_common() refuses it for a module without the
+         * capability.  A range acquire counts as a release, and so does a
+         * session notice.  A part kept for them would only be lost to the
+         * others. */
+        if (!(module->capabilities & (CHIMERA_VFS_CAP_CLAIM_AGGREGATE | CHIMERA_VFS_CAP_CLAIM_RECORD |
+                                      CHIMERA_VFS_CAP_CLAIM_SHARE))) {
+            slot->kept[CHIMERA_VFS_WINDOW_ACQUIRE] = 0;
+        }
+    }
+
+    slot->close_thread = &thread->vfs->close_thread;
+    slot->window       = w;
+
+    return slot;
+} /* chimera_vfs_close_slot_get */
+
+/* Ring for a class once a fair amount of room is free for it, not for every
+ * request that finishes.  A wake for closes costs a walk over the open cache, so
+ * it waits for more, unless the other classes leave the closes only what is kept
+ * for them. */
+SYMBOL_EXPORT void
+chimera_vfs_close_slot_done(
+    struct chimera_vfs_close_slot *slot,
+    enum chimera_vfs_window_class  klass)
+{
+    int ring = 0;
+
+    slot->count[klass]--;
+
+    for (int c = 0; c < CHIMERA_VFS_WINDOW_CLASSES; c++) {
+        uint32_t want;
+
+        if (!slot->waiting[c]) {
+            continue;
+        }
+
+        want = c == CHIMERA_VFS_WINDOW_CLOSE && slot->count[c] > slot->kept[c] / 2 ?
+            slot->window / 16 * 3 : slot->window / 16;
+
+        if (chimera_vfs_close_slot_free(slot, c) < (int64_t) (want ? want : 1)) {
+            continue;
+        }
+
+        slot->waiting[c] = 0;
+        ring             = 1;
+
+        if (c == CHIMERA_VFS_WINDOW_CLOSE) {
+            slot->woken = 1;
+        }
+    }
+
+    /* The doorbell is gone once the thread has given up its windows. */
+    if (ring && slot->close_thread->vfs_thread->close_slots) {
+        evpl_ring_doorbell(&slot->close_thread->doorbell);
+    }
+} /* chimera_vfs_close_slot_done */
+
+/* The closes are not counted here but where their handles are taken.  Other
+ * requests of this thread are steps in the purge of an unlinked file, and use
+ * the place that the close of that file already has. */
+SYMBOL_EXPORT void
+chimera_vfs_close_slot_count(struct chimera_vfs_request *request)
+{
+    struct chimera_vfs_close_thread *close_thread = &request->thread->vfs->close_thread;
+    enum chimera_vfs_window_class    klass;
+
+    if (request->window_class) {
+        return;
+    }
+
+    switch (request->opcode) {
+        case CHIMERA_VFS_OP_CLAIM_ACQUIRE:
+            /* A range is asked for from the ordered lane, one at a time, and
+             * releases wait behind it. */
+            klass = request->claim_acquire.klass == CHIMERA_VFS_CLAIM_KLASS_RANGE ||
+                close_thread->gives_up ?
+                CHIMERA_VFS_WINDOW_RELEASE : CHIMERA_VFS_WINDOW_ACQUIRE;
+            /* It is about this request, not about one that its answer sends. */
+            close_thread->gives_up = 0;
+            break;
+        case CHIMERA_VFS_OP_CLAIM_RELEASE:
+        case CHIMERA_VFS_OP_CLAIM_SESSION_END:
+        case CHIMERA_VFS_OP_CLAIM_RECLAIM_DONE:
+            klass = CHIMERA_VFS_WINDOW_RELEASE;
+            break;
+        default:
+            return;
+    } /* switch */
+
+    if (klass == CHIMERA_VFS_WINDOW_RELEASE) {
+        close_thread->releases_sent++;
+    }
+
+    request->window_class = (uint8_t) (klass + 1);
+    request->thread->close_slots[request->module->fh_magic].count[klass]++;
+} /* chimera_vfs_close_slot_count */
+
 /* Offered the handles the sweep would close, oldest first: takes one if the
  * module has room for another close.  If it has none the handle stays in the
  * cache and the sweep goes on to the handles behind it, so one module that is
- * full does not keep the others from being closed.  The close that frees
+ * full does not keep the others from being closed.  The request that frees
  * enough room rings the doorbell to run the sweep again.
  *
  * A sweep that rings for that reason (early_stop) is only after the modules
@@ -218,27 +412,16 @@ chimera_vfs_close_admit(
     struct chimera_vfs_module *module)
 {
     struct chimera_vfs_close_thread *close_thread = ctx;
-    struct chimera_vfs_close_slot   *slot         = &close_thread->slots[module->fh_magic];
+    struct chimera_vfs_close_slot   *slot         = chimera_vfs_close_slot_get(close_thread->vfs_thread, module);
 
-    /* The first time a module is offered a handle, fill in its slot.  The close
-     * callback finds the thread through the slot, which is set before the
-     * close of any handle taken from here is issued. */
-    if (!slot->window) {
-        uint32_t window = chimera_vfs_close_window(module);
-        uint32_t freed  = window / 4 ? window / 4 : 1;
-
-        slot->close_thread = close_thread;
-        slot->wake_at      = window - freed;
-        slot->window       = window;
-    }
-
-    if (slot->inflight < slot->window) {
-        slot->inflight++;
+    /* Handles of unlinked files that wait were first. */
+    if (!slot->unlinked_head && chimera_vfs_close_slot_room(slot, CHIMERA_VFS_WINDOW_CLOSE)) {
+        slot->count[CHIMERA_VFS_WINDOW_CLOSE]++;
         return CHIMERA_VFS_CLOSE_ADMIT_TAKE;
     }
 
-    /* No room: the close that frees enough will continue the sweep. */
-    slot->waiting = 1;
+    /* No room: the request that frees enough will continue the sweep. */
+    slot->waiting[CHIMERA_VFS_WINDOW_CLOSE] = 1;
 
     if (slot->want_pass == close_thread->pass_id &&
         slot->refused_pass != close_thread->pass_id) {
@@ -262,20 +445,11 @@ chimera_vfs_close_thread_callback(
     struct chimera_vfs_close_slot   *slot         = private_data;
     struct chimera_vfs_close_thread *close_thread = slot->close_thread;
 
-    slot->inflight--;
-
     close_thread->num_pending--;
 
-    chimera_atomic_add_fetch(&close_thread->closes_completed, 1, CHIMERA_MEMORY_RELEASE);
+    close_thread->closes_completed++;
 
-    /* Continue a sweep that left handles of this module in the cache, once a
-     * fair share of the window is free: a ring for every close would send the
-     * sweep over the cache for one handle at a time. */
-    if (slot->waiting && slot->inflight <= slot->wake_at) {
-        slot->waiting = 0;
-        slot->woken   = 1;
-        evpl_ring_doorbell(&close_thread->doorbell);
-    }
+    chimera_vfs_close_slot_done(slot, CHIMERA_VFS_WINDOW_CLOSE);
 } /* chimera_vfs_close_thread_callback */
 
 static uint64_t
@@ -291,7 +465,7 @@ chimera_vfs_close_thread_sweep(
 
     handles = chimera_vfs_open_cache_defer_close(cache, chimera_vfs_now_ticks(), min_age,
                                                  chimera_vfs_close_admit, close_thread,
-                                                 &count, &close_thread->closes_issued);
+                                                 &count);
 
     while (handles) {
 
@@ -299,8 +473,8 @@ chimera_vfs_close_thread_sweep(
         LL_DELETE(handles, handle);
 
         if (chimera_vfs_open_handle_needs_backend_close(handle)) {
-            /* The module's slot was counted when the cache admitted the
-             * handle; the callback gives it back. */
+            /* The close was counted when the cache admitted the handle; the
+             * callback takes it out again. */
             close_thread->num_pending++;
 
             chimera_vfs_close(thread,
@@ -312,9 +486,8 @@ chimera_vfs_close_thread_sweep(
                               chimera_vfs_close_thread_callback,
                               &close_thread->slots[handle->vfs_module->fh_magic]);
         } else {
-            /* Nothing to close, so the fence slot this handle took when it left
-             * the cache is settled here rather than by a callback. */
-            chimera_atomic_add_fetch(&close_thread->closes_completed, 1, CHIMERA_MEMORY_RELEASE);
+            /* Nothing to close: it is done already. */
+            close_thread->closes_completed++;
         }
 
         /* defer_close removed the handle from the bucket but frees the struct
@@ -330,6 +503,10 @@ chimera_vfs_close_thread_sweep(
 static uint64_t
 chimera_vfs_close_sweep_min_age_ns(
     void);
+
+static void
+chimera_vfs_take_completions(
+    struct chimera_vfs_thread *thread);
 
 /* Sweep both open caches.  The one swept first alternates from pass to pass:
  * with a fixed order, a backlog of idle path handles would take every slot a
@@ -361,15 +538,17 @@ chimera_vfs_close_thread_sweep_caches(
     for (int i = 0; i < CHIMERA_VFS_MAX_MODULES; i++) {
         struct chimera_vfs_close_slot *slot = &close_thread->slots[i];
 
-        if (slot->waiting || slot->woken) {
+        if (slot->waiting[CHIMERA_VFS_WINDOW_CLOSE] || slot->woken) {
             slot->woken     = 0;
             slot->want_pass = close_thread->pass_id;
             close_thread->pass_want++;
         }
     }
 
+    close_thread->taking++;
     count  = chimera_vfs_close_thread_sweep(evpl, close_thread, first, min_age);
     count += chimera_vfs_close_thread_sweep(evpl, close_thread, second, min_age);
+    close_thread->taking--;
 
     return count;
 } /* chimera_vfs_close_thread_sweep_caches */
@@ -407,6 +586,84 @@ chimera_vfs_close_thread_log_held(
     }
 } /* chimera_vfs_close_thread_log_held */
 
+/* Whether a module that had no room for a close is waiting for the sweep. */
+static int
+chimera_vfs_close_thread_sweep_wanted(const struct chimera_vfs_close_thread *close_thread)
+{
+    for (int i = 0; i < CHIMERA_VFS_MAX_MODULES; i++) {
+        if (close_thread->slots[i].woken) {
+            return 1;
+        }
+    }
+
+    return 0;
+} /* chimera_vfs_close_thread_sweep_wanted */
+
+/* The drain is over.  Other threads can still have released claims and posted
+ * service work since the last pass: detach first, so that those posts stop, then
+ * send what has landed.  Nothing continues this, so releases do not wait for
+ * room, and what waits to acquire something is dropped. */
+static void
+chimera_vfs_close_thread_last_service(struct chimera_vfs_close_thread *close_thread)
+{
+    struct chimera_vfs_state *state = close_thread->vfs->vfs_state;
+    uint64_t                  sent  = close_thread->releases_sent;
+
+    if (state) {
+        chimera_vfs_claim_backend_detach(state);
+    }
+
+    close_thread->last_service = 1;
+
+    if (state) {
+        chimera_vfs_claim_backend_service(state);
+        chimera_vfs_claim_backend_drop_deferred(state);
+    }
+
+    /* What this has sent gets the time that any request gets.  When there is
+     * nothing new, a drain that has given up does not wait once more. */
+    if (close_thread->releases_sent != sent) {
+        close_thread->shutdown_started = chimera_vfs_now_ticks();
+    }
+} /* chimera_vfs_close_thread_last_service */
+
+/* Wait for the last answers, then go quiet and tell chimera_vfs_destroy. */
+static void
+chimera_vfs_close_thread_finish(struct chimera_vfs_close_thread *close_thread)
+{
+    uint64_t inflight = close_thread->vfs_thread->num_active_requests;
+
+    /* A module re-entered the event loop from the last service. */
+    if (chimera_vfs_claim_backend_busy(close_thread->vfs->vfs_state)) {
+        return;
+    }
+
+    if (close_thread->claims_done != close_thread->shutdown_claims_done) {
+        close_thread->shutdown_started     = chimera_vfs_now_ticks();
+        close_thread->shutdown_claims_done = close_thread->claims_done;
+    }
+
+    if (inflight &&
+        chimera_vfs_ticks_to_ns(chimera_vfs_now_ticks() -
+                                close_thread->shutdown_started) <= 5000000000ULL) {
+        evpl_ring_doorbell(&close_thread->doorbell);
+        return;
+    }
+
+    if (inflight && !close_thread->shutdown_stall_logged) {
+        close_thread->shutdown_stall_logged = 1;
+        chimera_vfs_error("shutdown: going on with %" PRIu64 " request(s) unanswered for 5s", inflight);
+    }
+
+    close_thread->quiet = 1;
+
+    /* Signal under the lock so the wakeup can't be lost against its cond_wait. */
+    evpl_mutex_lock(&close_thread->lock);
+    close_thread->signaled = 1;
+    evpl_cond_signal(&close_thread->cond);
+    evpl_mutex_unlock(&close_thread->lock);
+} /* chimera_vfs_close_thread_finish */
+
 static void
 chimera_vfs_close_thread_wake_shutdown(
     struct evpl          *evpl,
@@ -414,9 +671,18 @@ chimera_vfs_close_thread_wake_shutdown(
 {
     struct chimera_vfs_close_thread *close_thread = container_of(doorbell, struct chimera_vfs_close_thread, doorbell);
     int                              shutdown     = close_thread->shutdown;
-    uint64_t                         min_age, count, completed;
+    uint64_t                         min_age, count = 0, completed, inflight;
     uint32_t                         full_pass;
-    uint32_t                         releases;
+    int                              claims = 0, stalled = 0, swept;
+
+    if (close_thread->quiet) {
+        return;
+    }
+
+    if (close_thread->last_service) {
+        chimera_vfs_close_thread_finish(close_thread);
+        return;
+    }
 
     min_age = shutdown ? 0 : chimera_vfs_close_sweep_min_age_ns();
 
@@ -426,6 +692,10 @@ chimera_vfs_close_thread_wake_shutdown(
     if (shutdown) {
         chimera_vfs_unlinked_abandon_recallable(close_thread);
     }
+
+    /* Handles of unlinked files that waited for room go before the sweep, which
+     * would take it. */
+    chimera_vfs_unlinked_run_waiting(close_thread);
 
     /* Sweep OUTSIDE close_thread->lock.  A module's close can re-enter this
      * thread's event loop, which re-fires this doorbell (and the periodic
@@ -437,25 +707,36 @@ chimera_vfs_close_thread_wake_shutdown(
      * The sweep holds no cache lock while it issues closes.
      *
      * A pass woken by a freed slot stops early.  One that was asked for a
-     * particular handle (see chimera_vfs_open_cache_expedite_close) must not. */
+     * particular handle (see chimera_vfs_open_cache_expedite_close) must not.  A
+     * doorbell rung only for claim work or for the unlinked-file inbox needs no
+     * pass at all. */
     full_pass = chimera_atomic_exchange_n(&close_thread->vfs->vfs_open_file_cache->unlinked.full_pass,
                                           0, CHIMERA_MEMORY_SEQ_CST);
 
-    count = chimera_vfs_close_thread_sweep_caches(evpl, close_thread, min_age,
-                                                  !shutdown && !full_pass);
+    /* At shutdown, once a pass has found the caches empty, there is no need to
+     * walk them again while only claim releases are left.  The last word before
+     * the drain ends is a pass all the same. */
+    swept = !(shutdown && close_thread->shutdown_caches_empty) || full_pass;
+
+    if (swept && (shutdown || full_pass || chimera_vfs_close_thread_sweep_wanted(close_thread))) {
+        count = chimera_vfs_close_thread_sweep_caches(evpl, close_thread, min_age,
+                                                      !shutdown && !full_pass);
+    }
 
     /* Handles of unlinked files that left the cache since the last pass.  A
      * non-zero count keeps the shutdown drain going, like a handle that is
      * still in the cache. */
     count += chimera_vfs_unlinked_drain(close_thread);
 
-    /* Backend-lease service work rides this doorbell too.  At shutdown the
-     * failed share record releases get their last attempt now. */
+    /* Backend-lease service work rides this doorbell too.  The sweep has left it
+     * its share of the modules' windows.  At shutdown the failed share record
+     * releases get their last attempt now. */
     if (close_thread->vfs->vfs_state) {
         if (shutdown) {
             chimera_vfs_claim_backend_share_drain(close_thread->vfs->vfs_state);
         }
-        chimera_vfs_claim_backend_service(close_thread->vfs->vfs_state);
+        claims = chimera_vfs_claim_backend_service(close_thread->vfs->vfs_state) ||
+            chimera_vfs_claim_backend_share_releases(close_thread->vfs->vfs_state) != 0;
     }
 
     if (!shutdown) {
@@ -465,54 +746,60 @@ chimera_vfs_close_thread_wake_shutdown(
     /* The drain is stalled when it has made no progress for 5 s, not when it
      * has simply taken that long: a backlog behind a small window can take
      * longer than that and still be moving.  Progress is a close that
-     * finished or a handle that left the cache. */
-    completed = chimera_atomic_load_n(&close_thread->closes_completed, CHIMERA_MEMORY_ACQUIRE);
+     * finished, a handle that left the cache, a release that was sent or a
+     * claim request that was answered. */
+    completed = close_thread->closes_completed;
+    inflight  = close_thread->vfs_thread->num_active_requests;
 
     if (close_thread->shutdown_started == 0 ||
         completed != close_thread->shutdown_completed ||
+        close_thread->releases_sent != close_thread->shutdown_sent ||
+        close_thread->claims_done != close_thread->shutdown_claims_done ||
         count < close_thread->shutdown_count) {
-        close_thread->shutdown_started   = chimera_vfs_now_ticks();
-        close_thread->shutdown_completed = completed;
-        close_thread->shutdown_count     = count;
-    } else if (!close_thread->shutdown_stall_logged &&
-               (count || close_thread->num_pending) &&
-               chimera_vfs_ticks_to_ns(chimera_vfs_now_ticks() -
+        close_thread->shutdown_started     = chimera_vfs_now_ticks();
+        close_thread->shutdown_completed   = completed;
+        close_thread->shutdown_sent        = close_thread->releases_sent;
+        close_thread->shutdown_claims_done = close_thread->claims_done;
+        close_thread->shutdown_count       = count;
+    } else if (chimera_vfs_ticks_to_ns(chimera_vfs_now_ticks() -
                                        close_thread->shutdown_started) > 5000000000ULL) {
+        stalled = 1;
+    }
+
+    if (stalled && !close_thread->shutdown_stall_logged &&
+        (count || close_thread->num_pending || claims || inflight)) {
         close_thread->shutdown_stall_logged = 1;
         chimera_vfs_error("shutdown: close drain made no progress for 5s with %" PRIu64
-                          " handles in the open caches and %d closes in flight",
-                          count, close_thread->num_pending);
+                          " handles in the open caches, %d closes in flight, %" PRIu64
+                          " requests unanswered and %" PRIu64
+                          " claim releases waiting for room",
+                          count, close_thread->num_pending, inflight,
+                          chimera_vfs_claim_backend_waiting(close_thread->vfs->vfs_state));
         chimera_vfs_close_thread_log_held(close_thread->vfs->vfs_open_path_cache, "path");
         chimera_vfs_close_thread_log_held(close_thread->vfs->vfs_open_file_cache, "file");
     }
 
-    /* Share record releases still outstanding keep the drain going, but not
-    * for ever: an arbiter that does not answer must not stop a shutdown. */
-    releases = close_thread->vfs->vfs_state ?
-        chimera_vfs_claim_backend_share_releases(close_thread->vfs->vfs_state) : 0;
+    /* Claim releases that wait for room keep the drain going as well: they were
+     * queued in time and must still reach the backend.  So do requests that are
+     * not answered, since an answer can make another release.  But a backend that
+     * has stopped answering does not hold the shutdown up. */
+    close_thread->shutdown_caches_empty = count == 0 && close_thread->num_pending == 0;
 
-    if (releases) {
-        if (close_thread->shutdown_share_started == 0) {
-            close_thread->shutdown_share_started = chimera_vfs_now_ticks();
-        } else if (chimera_vfs_ticks_to_ns(chimera_vfs_now_ticks() -
-                                           close_thread->shutdown_share_started) >
-                   5000000000ULL) {
-            if (count == 0 && close_thread->num_pending == 0) {
-                chimera_vfs_error("shutdown: leaving %u share record releases "
-                                  "unfinished after 5s", releases);
-            }
-            releases = 0;
+    if (close_thread->shutdown_caches_empty && ((!claims && !inflight) || stalled)) {
+        if (!swept) {
+            close_thread->shutdown_caches_empty = 0;
+            evpl_ring_doorbell(doorbell);
+            return;
         }
-    }
 
-    if (count == 0 && close_thread->num_pending == 0 && releases == 0) {
-        /* Fully drained: hand off to the waiter in chimera_vfs_destroy.  Signal
-         * under the lock so the wakeup can't be lost against its cond_wait. */
-        evpl_mutex_lock(&close_thread->lock);
-        close_thread->signaled = 1;
-        evpl_cond_signal(&close_thread->cond);
-        evpl_mutex_unlock(&close_thread->lock);
-        return;
+        /* Not from inside a pass, which still holds work to send: the one outside
+         * goes on with it and comes back here. */
+        if (!close_thread->taking &&
+            !chimera_vfs_claim_backend_busy(close_thread->vfs->vfs_state)) {
+            chimera_vfs_close_thread_last_service(close_thread);
+            chimera_vfs_close_thread_finish(close_thread);
+            return;
+        }
     }
 
     /* Closes still in flight -- keep sweeping until they complete. */
@@ -555,12 +842,18 @@ chimera_vfs_close_thread_wake_timer(
     struct chimera_vfs_close_thread *close_thread = container_of(timer, struct chimera_vfs_close_thread, timer);
     uint64_t                         min_age;
 
+    /* Nothing is started any more once the drain is over. */
+    if (close_thread->last_service) {
+        return;
+    }
+
     min_age = chimera_vfs_close_sweep_min_age_ns();
 
     /* No lock: the periodic sweep touches only this thread's state (num_pending)
      * and the open caches (guarded by their own per-shard locks).  Holding
      * close_thread->lock here would self-deadlock if a close re-enters the event
      * loop and re-fires this timer (see chimera_vfs_close_thread_wake_shutdown). */
+    chimera_vfs_unlinked_run_waiting(close_thread);
     chimera_vfs_close_thread_sweep_caches(evpl, close_thread, min_age, 0);
     chimera_vfs_unlinked_drain(close_thread);
 
@@ -613,6 +906,9 @@ chimera_vfs_close_thread_init(
     close_thread->evpl       = evpl;
     close_thread->vfs_thread = chimera_vfs_thread_init(evpl, close_thread->vfs);
 
+    /* From here on this thread's requests are held to their modules' windows. */
+    close_thread->vfs_thread->close_slots = close_thread->slots;
+
     /* The close thread doubles as the claim core's backend-lease service
      * thread: aggregate CAP_LEASE dispatches and recall drains run here. */
     if (close_thread->vfs->vfs_state) {
@@ -639,13 +935,17 @@ chimera_vfs_close_thread_shutdown(
 {
     struct chimera_vfs_close_thread *close_thread = private_data;
 
-    /* Umount/RmFs teardown traffic on other vfs threads can still release
-     * claims and post service work; detach first so those posts stop ringing
-     * the doorbell we are about to destroy, then drain what already landed. */
+    /* The thread is quiet, and the delegation threads are gone.  Requests that
+     * their modules only completed when they went have been handed back here:
+     * finish them, now that whatever they send runs on this thread. */
+    chimera_vfs_take_completions(close_thread->vfs_thread);
+
     if (close_thread->vfs->vfs_state) {
-        chimera_vfs_claim_backend_detach(close_thread->vfs->vfs_state);
-        chimera_vfs_claim_backend_service(close_thread->vfs->vfs_state);
+        chimera_vfs_claim_backend_drop_deferred(close_thread->vfs->vfs_state);
     }
+
+    /* A request that finishes from here on has no doorbell to ring. */
+    close_thread->vfs_thread->close_slots = NULL;
 
     evpl_remove_doorbell(evpl, &close_thread->doorbell);
     evpl_remove_timer(evpl, &close_thread->timer);
@@ -1503,7 +1803,9 @@ chimera_vfs_destroy(struct chimera_vfs *vfs)
 
     evpl_ring_doorbell(&vfs->close_thread.doorbell);
 
-    evpl_cond_wait(&vfs->close_thread.cond, &vfs->close_thread.lock);
+    while (!vfs->close_thread.signaled) {
+        evpl_cond_wait(&vfs->close_thread.cond, &vfs->close_thread.lock);
+    }
     evpl_mutex_unlock(&vfs->close_thread.lock);
 
     /* Stop the identity resolver first: its workers ring protocol/delegation
@@ -1514,29 +1816,27 @@ chimera_vfs_destroy(struct chimera_vfs *vfs)
         vfs->identity = NULL;
     }
 
-    /* Stop the close thread before the delegation threads.  The shutdown-drain
-     * handshake above (signaled only when num_pending == 0) already guarantees
-     * every close the close thread dispatched to a delegation thread has
-     * completed and rung back, so no in-flight delegated close remains.  But the
-     * close thread's event loop is still running after that handshake -- its
-     * periodic timer sweep and idle-lease reaper can issue *new* closes, which
-     * for a backend whose close blocks (cairn, linux) route through a
-     * delegation thread and ring its doorbell.  If the delegation threads (and
-     * their doorbells) were torn down first, such a late close would ring a
-     * closed doorbell fd -> EBADF fatal abort (a use-after-close of the
-     * doorbell's eventfd).  Quiescing the close thread first closes that window;
-     * its own doorbell/timer-driven completions need no delegation thread. */
-    evpl_thread_destroy(vfs->close_thread.evpl_thread);
-
+    /* The close thread is quiet from the handshake above on: it starts nothing
+     * any more, so it does not ring a delegation thread that is gone.  But it is
+     * still there, and has to be, while the delegation threads stop.  A backend
+     * that never answered can still have some of its requests, and a module
+     * completes what it has when its thread goes, which hands them back to the
+     * thread that owns them. */
     for (i = 0; i < vfs->num_sync_delegation_threads; i++) {
         evpl_thread_destroy(vfs->sync_delegation_threads[i].evpl_thread);
     }
     free(vfs->sync_delegation_threads);
+    vfs->sync_delegation_threads     = NULL;
+    vfs->num_sync_delegation_threads = 0;
 
     for (i = 0; i < vfs->num_async_delegation_threads; i++) {
         evpl_thread_destroy(vfs->async_delegation_threads[i].evpl_thread);
     }
     free(vfs->async_delegation_threads);
+    vfs->async_delegation_threads     = NULL;
+    vfs->num_async_delegation_threads = 0;
+
+    evpl_thread_destroy(vfs->close_thread.evpl_thread);
 
     if (online) {
         chimera_rcu_thread_online();
@@ -1622,12 +1922,10 @@ chimera_vfs_thread_call_post(
     evpl_mutex_unlock(&thread->lock);
 } /* chimera_vfs_thread_call_post */
 
+/* Run what other threads have handed to this one. */
 static void
-chimera_vfs_process_completion(
-    struct evpl          *evpl,
-    struct evpl_doorbell *doorbell)
+chimera_vfs_take_completions(struct chimera_vfs_thread *thread)
 {
-    struct chimera_vfs_thread      *thread = container_of(doorbell, struct chimera_vfs_thread, doorbell);
     struct chimera_vfs_request     *complete_requests, *unblocked_requests, *io_resume_requests, *request;
     struct chimera_vfs_thread_call *calls, *call;
 
@@ -1678,6 +1976,23 @@ chimera_vfs_process_completion(
     /* Deliver any identity-resolver jobs that completed for this thread. */
     chimera_vfs_identity_thread_complete(thread);
 
+} /* chimera_vfs_take_completions */
+
+static void
+chimera_vfs_process_completion(
+    struct evpl          *evpl,
+    struct evpl_doorbell *doorbell)
+{
+    struct chimera_vfs_thread *thread = container_of(doorbell, struct chimera_vfs_thread, doorbell);
+
+    /* A close thread that is quiet leaves what comes back to it: finishing one
+     * request can send another, and the delegation threads are being stopped.
+     * It takes them when that is over. */
+    if (unlikely(thread->close_slots) && thread->vfs->close_thread.quiet) {
+        return;
+    }
+
+    chimera_vfs_take_completions(thread);
 } /* chimera_vfs_process_completion */
 
 SYMBOL_EXPORT void

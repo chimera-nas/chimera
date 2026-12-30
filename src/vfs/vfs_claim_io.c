@@ -1029,6 +1029,69 @@ chimera_vfs_state_reap_idle(
 #undef CHIMERA_VFS_CLAIM_REAP_BATCH
 } /* chimera_vfs_state_reap_idle */
 
+/* What the reaper does for a file that has been idle for long enough, now, for
+ * the files of a mount that is going away: once it has gone, nothing can be
+ * given back any more.  A file that something still uses is left alone. */
+SYMBOL_EXPORT void
+chimera_vfs_state_give_back_mount(
+    struct chimera_vfs_state *state,
+    const uint8_t            *mount_id)
+{
+    if (!state || !chimera_vfs_claim_backend_capable(state)) {
+        return;
+    }
+
+    for (int b = 0; b < CHIMERA_VFS_STATE_NUM_SHARDS; b++) {
+        struct chimera_vfs_state_shard *shard = &state->shards[b];
+        struct chimera_vfs_file_state  *file, **found = NULL;
+        uint32_t                        n = 0, cap = 0;
+
+        evpl_mutex_lock(&shard->lock);
+        for (uint32_t s = 0; shard->count && s < shard->nslots; s++) {
+            for (file = shard->slots[s]; file; file = file->bucket_next) {
+                if (memcmp(file->fh, mount_id, CHIMERA_VFS_MOUNT_ID_SIZE) != 0 ||
+                    (!file->implicit_active && file->bl_state != CHIMERA_VFS_BL_HELD)) {
+                    continue;
+                }
+                if (n == cap) {
+                    cap   = cap ? cap * 2 : 64;
+                    found = realloc(found, cap * sizeof(*found));
+                    chimera_vfs_abort_if(!found, "out of memory giving back a mount's tokens");
+                }
+                file->refcount++;
+                found[n++] = file;
+            }
+        }
+        evpl_mutex_unlock(&shard->lock);
+
+        for (uint32_t i = 0; i < n; i++) {
+            bool drain;
+
+            file = found[i];
+
+            evpl_mutex_lock(&file->lock);
+            drain = file->implicit_active && !file->implicit_draining &&
+                file->implicit_inflight == 0;
+            if (drain) {
+                file->implicit_draining = 1;
+            }
+            if (file->bl_state == CHIMERA_VFS_BL_HELD) {
+                /* The reeval takes this back when a claim needs the token. */
+                file->bl_idle_now = 1;
+            }
+            evpl_mutex_unlock(&file->lock);
+
+            if (drain) {
+                chimera_vfs_implicit_finish_drain(state, file);
+            } else {
+                chimera_vfs_claim_backend_reeval(state, file);
+            }
+            chimera_vfs_state_put(state, file);
+        }
+        free(found);
+    }
+} /* chimera_vfs_state_give_back_mount */
+
 /* A token protects cached file data, so only a regular file waits for one.
  * `mode` is the file type the caller already has (0 when it has none).  With
  * no type, the handle's cached attributes answer: an RCU read, no lock, no

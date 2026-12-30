@@ -79,9 +79,7 @@ chimera_vfs_unlinked_attach_close_thread(
     struct vfs_open_cache           *cache,
     struct chimera_vfs_close_thread *close_thread)
 {
-    cache->unlinked.doorbell        = &close_thread->doorbell;
-    cache->unlinked.fence_issued    = &close_thread->closes_issued;
-    cache->unlinked.fence_completed = &close_thread->closes_completed;
+    cache->unlinked.doorbell = &close_thread->doorbell;
 } /* chimera_vfs_unlinked_attach_close_thread */
 
 void
@@ -136,22 +134,62 @@ chimera_vfs_unlinked_record_delete(
     chimera_vfs_unlinked_alive_add(&cache->unlinked, -1);
 } /* chimera_vfs_unlinked_record_delete */
 
+/* The running list is doubly linked with a NULL at both ends, newest first.  Its
+ * order does not matter: it is only walked to count and to find an item. */
+static void
+chimera_vfs_unlinked_running_add(
+    struct chimera_vfs_close_thread  *ct,
+    struct chimera_vfs_unlinked_work *work)
+{
+    work->prev = NULL;
+    work->next = ct->unlinked_running;
+
+    if (work->next) {
+        work->next->prev = work;
+    }
+
+    ct->unlinked_running = work;
+} /* chimera_vfs_unlinked_running_add */
+
+static void
+chimera_vfs_unlinked_running_remove(
+    struct chimera_vfs_close_thread  *ct,
+    struct chimera_vfs_unlinked_work *work)
+{
+    if (work->prev) {
+        work->prev->next = work->next;
+    } else {
+        ct->unlinked_running = work->next;
+    }
+
+    if (work->next) {
+        work->next->prev = work->prev;
+    }
+
+    work->prev = NULL;
+    work->next = NULL;
+} /* chimera_vfs_unlinked_running_remove */
+
 static void
 chimera_vfs_unlinked_work_finish(struct chimera_vfs_unlinked_work *work)
 {
     struct chimera_vfs_close_thread *ct    = work->close_thread;
     struct vfs_open_cache           *cache = ct->vfs->vfs_open_file_cache;
 
+    chimera_vfs_unlinked_running_remove(ct, work);
+
     if (work->last) {
         chimera_vfs_unlinked_record_delete(cache, work);
     }
 
-    if (work->fenced) {
-        chimera_atomic_add_fetch(&ct->closes_completed, 1, CHIMERA_MEMORY_RELEASE);
-    }
+    ct->closes_completed++;
 
     if (work->pending) {
         ct->num_pending--;
+    }
+
+    if (work->slot) {
+        chimera_vfs_close_slot_done(work->slot, CHIMERA_VFS_WINDOW_CLOSE);
     }
 
     free(work);
@@ -189,6 +227,7 @@ chimera_vfs_unlinked_close_step(struct chimera_vfs_unlinked_work *work)
     }
 
     if (work->close_ref.needs_close) {
+        work->close_sent = 1;
         chimera_vfs_close_ref_dispatch(ct->vfs_thread, &work->close_ref,
                                        chimera_vfs_unlinked_close_done, work);
     } else {
@@ -207,6 +246,7 @@ chimera_vfs_unlinked_backing_removed(
     struct chimera_vfs_close_thread  *ct   = work->close_thread;
     struct chimera_vfs_unlinked      *rec  = work->rec;
 
+    work->steps++;
     chimera_vfs_release(ct->vfs_thread, work->ds_root);
     work->ds_root = NULL;
 
@@ -233,6 +273,8 @@ chimera_vfs_unlinked_ds_root_opened(
     struct chimera_vfs_unlinked_work *work = private_data;
     struct chimera_vfs_close_thread  *ct   = work->close_thread;
     struct chimera_vfs_unlinked      *rec  = work->rec;
+
+    work->steps++;
 
     if (error_code != CHIMERA_VFS_OK) {
         chimera_vfs_error("pNFS: failed to delete data-server backing file %s (err=%d); space leaked",
@@ -309,6 +351,8 @@ chimera_vfs_unlinked_recheck_done(
 {
     struct chimera_vfs_unlinked_work *work = private_data;
     struct chimera_vfs_close_thread  *ct   = work->close_thread;
+
+    work->steps++;
 
     if (error_code == CHIMERA_VFS_OK &&
         (attr->va_set_mask & CHIMERA_VFS_ATTR_NLINK) &&
@@ -756,6 +800,7 @@ chimera_vfs_unlinked_process(
     work->close_thread = ct;
     work->pending      = 1;
     ct->num_pending++;
+    chimera_vfs_unlinked_running_add(ct, work);
 
     if (work->carrierless) {
         /* The count was settled when the open failed. */
@@ -785,12 +830,124 @@ chimera_vfs_unlinked_process(
     }
 } /* chimera_vfs_unlinked_process */
 
+static int
+chimera_vfs_unlinked_on_mount(
+    const struct chimera_vfs_unlinked_work *work,
+    const uint8_t                          *mount_id)
+{
+    if (work->kind != CHIMERA_VFS_UNLINKED_WORK_HANDLE) {
+        return 0;
+    }
+
+    /* The record's handle, for an item that has nothing open to close. */
+    return memcmp(work->close_ref.needs_close ? work->close_ref.fh : work->rec->fh,
+                  mount_id, CHIMERA_VFS_MOUNT_ID_SIZE) == 0;
+} /* chimera_vfs_unlinked_on_mount */
+
+SYMBOL_EXPORT uint64_t
+chimera_vfs_unlinked_mount_work(
+    struct chimera_vfs_close_thread *ct,
+    const uint8_t                   *mount_id,
+    uint64_t                        *moved)
+{
+    struct chimera_vfs_unlinked_ctl  *ctl = &ct->vfs->vfs_open_file_cache->unlinked;
+    struct chimera_vfs_unlinked_work *work;
+    uint64_t                          n = 0, before;
+
+    evpl_mutex_lock(&ctl->lock);
+    for (work = ctl->work_head; work; work = work->next) {
+        n += chimera_vfs_unlinked_on_mount(work, mount_id);
+    }
+    evpl_mutex_unlock(&ctl->lock);
+
+    for (int i = 0; i < CHIMERA_VFS_MAX_MODULES && ct->unlinked_waiting; i++) {
+        before = n;
+        for (work = ct->slots[i].unlinked_head; work; work = work->next) {
+            n += chimera_vfs_unlinked_on_mount(work, mount_id);
+        }
+        if (n != before) {
+            *moved += ct->slots[i].taken[CHIMERA_VFS_WINDOW_CLOSE];
+        }
+    }
+
+    /* An item whose backend close has been sent is a request on the close thread
+     * and is counted there, with the closes of idle handles. */
+    for (work = ct->unlinked_running; work; work = work->next) {
+        if (!work->close_sent && chimera_vfs_unlinked_on_mount(work, mount_id)) {
+            *moved += work->steps;
+            n++;
+        }
+    }
+
+    return n;
+} /* chimera_vfs_unlinked_mount_work */
+
+/* The window the item's backend close counts against, NULL when it has none. */
+static struct chimera_vfs_close_slot *
+chimera_vfs_unlinked_slot(
+    struct chimera_vfs_close_thread        *ct,
+    const struct chimera_vfs_unlinked_work *work)
+{
+    if (work->kind != CHIMERA_VFS_UNLINKED_WORK_HANDLE || !work->close_ref.needs_close ||
+        !ct->vfs_thread->close_slots) {
+        return NULL;
+    }
+
+    return chimera_vfs_close_slot_get(ct->vfs_thread, work->close_ref.module);
+} /* chimera_vfs_unlinked_slot */
+
+static void
+chimera_vfs_unlinked_start(
+    struct chimera_vfs_close_thread  *ct,
+    struct chimera_vfs_close_slot    *slot,
+    struct chimera_vfs_unlinked_work *work)
+{
+    if (slot) {
+        work->slot = slot;
+        slot->count[CHIMERA_VFS_WINDOW_CLOSE]++;
+    }
+    chimera_vfs_unlinked_process(ct, work);
+} /* chimera_vfs_unlinked_start */
+
+void
+chimera_vfs_unlinked_run_waiting(struct chimera_vfs_close_thread *ct)
+{
+    struct chimera_vfs_unlinked_work *work;
+
+    for (int i = 0; i < CHIMERA_VFS_MAX_MODULES && ct->unlinked_waiting; i++) {
+        struct chimera_vfs_close_slot *slot = &ct->slots[i];
+
+        while ((work = slot->unlinked_head) != NULL) {
+            if (!chimera_vfs_close_slot_room(slot, CHIMERA_VFS_WINDOW_CLOSE)) {
+                slot->waiting[CHIMERA_VFS_WINDOW_CLOSE] = 1;
+                break;
+            }
+
+            slot->unlinked_head = work->next;
+            if (!slot->unlinked_head) {
+                slot->unlinked_tail = NULL;
+            }
+            work->next = NULL;
+            ct->unlinked_waiting--;
+            slot->taken[CHIMERA_VFS_WINDOW_CLOSE]++;
+
+            chimera_vfs_unlinked_start(ct, slot, work);
+        }
+    }
+} /* chimera_vfs_unlinked_run_waiting */
+
+/* Take the inbox.  A handle whose module has no room waits on the module's list,
+ * behind those that wait already.  Returns how many items there were, with the
+ * ones that wait. */
 uint64_t
 chimera_vfs_unlinked_drain(struct chimera_vfs_close_thread *ct)
 {
     struct chimera_vfs_unlinked_ctl  *ctl = &ct->vfs->vfs_open_file_cache->unlinked;
     struct chimera_vfs_unlinked_work *list, *work;
+    struct chimera_vfs_close_slot    *slot;
     uint64_t                          count = 0;
+
+    ct->taking++;
 
     evpl_mutex_lock(&ctl->lock);
     list           = ctl->work_head;
@@ -801,11 +958,29 @@ chimera_vfs_unlinked_drain(struct chimera_vfs_close_thread *ct)
     while (list) {
         work = list;
         list = work->next;
-        chimera_vfs_unlinked_process(ct, work);
+        slot = chimera_vfs_unlinked_slot(ct, work);
+
+        if (slot && (slot->unlinked_head ||
+                     !chimera_vfs_close_slot_room(slot, CHIMERA_VFS_WINDOW_CLOSE))) {
+            work->next = NULL;
+            if (slot->unlinked_tail) {
+                slot->unlinked_tail->next = work;
+            } else {
+                slot->unlinked_head = work;
+            }
+            slot->unlinked_tail                     = work;
+            slot->waiting[CHIMERA_VFS_WINDOW_CLOSE] = 1;
+            ct->unlinked_waiting++;
+            continue;
+        }
+
+        chimera_vfs_unlinked_start(ct, slot, work);
         count++;
     }
 
-    return count;
+    ct->taking--;
+
+    return count + ct->unlinked_waiting;
 } /* chimera_vfs_unlinked_drain */
 
 void

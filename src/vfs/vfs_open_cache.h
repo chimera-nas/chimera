@@ -124,6 +124,7 @@ enum chimera_vfs_unlinked_work_kind {
 };
 
 struct chimera_vfs_unlinked_work {
+    struct chimera_vfs_unlinked_work *prev; /* on the close thread's running list only, NULL first */
     struct chimera_vfs_unlinked_work *next;
     struct chimera_vfs_unlinked      *rec;
     uint8_t                           kind;
@@ -131,9 +132,6 @@ struct chimera_vfs_unlinked_work {
     struct chimera_vfs_recall_call   *calls;
     uint32_t                          ncalls;
     struct chimera_vfs_close_ref      close_ref;
-    /* Counted in the close fence umount waits on (the handle left the cache
-     * through the idle sweep or a umount). */
-    uint8_t                           fenced;
     /* The last handle was a pending open that failed, so there is no backend
      * open to close and the handle count was already settled. */
     uint8_t                           carrierless;
@@ -141,8 +139,16 @@ struct chimera_vfs_unlinked_work {
      * is the purge.  And the thread that owns the item. */
     uint8_t                           last;
     struct chimera_vfs_close_thread  *close_thread;
-    /* Counted in the close thread's in-flight total until finished. */
+    /* Counted in the close thread's in-flight total until finished, and in the
+     * window of the module that has the handle open (NULL when none does). */
     uint8_t                           pending;
+    /* The backend close has been sent: the request is on the close thread's
+     * list of active requests from then on, and is counted there. */
+    uint8_t                           close_sent;
+    /* How many steps of its purge have finished: umount sees by it that a purge
+     * that takes long is moving. */
+    uint32_t                          steps;
+    struct chimera_vfs_close_slot    *slot;
     /* How the purge ended, for the record's final count. */
     uint8_t                           failed;
     uint8_t                           relinked;
@@ -205,8 +211,7 @@ static inline void
 chimera_vfs_unlinked_route(
     struct vfs_open_cache          *cache,
     struct vfs_open_cache_shard    *shard,
-    struct chimera_vfs_open_handle *handle,
-    int                             fenced)
+    struct chimera_vfs_open_handle *handle)
 {
     struct chimera_vfs_unlinked_work *work;
     struct chimera_vfs_unlinked      *rec;
@@ -217,12 +222,7 @@ chimera_vfs_unlinked_route(
 
     work = calloc(1, sizeof(*work));
     chimera_vfs_close_ref_capture(&work->close_ref, handle);
-    work->rec    = rec;
-    work->fenced = fenced;
-
-    if (fenced && cache->unlinked.fence_issued) {
-        chimera_atomic_add_fetch(cache->unlinked.fence_issued, 1, CHIMERA_MEMORY_RELEASE);
-    }
+    work->rec = rec;
 
     chimera_vfs_unlinked_queue(cache, work);
 } /* chimera_vfs_unlinked_route */
@@ -680,7 +680,7 @@ chimera_vfs_open_cache_release(
                 routed = !!(handle->flags & CHIMERA_VFS_OPEN_HANDLE_UNLINKED);
 
                 if (routed) {
-                    chimera_vfs_unlinked_route(cache, shard, handle, 0);
+                    chimera_vfs_unlinked_route(cache, shard, handle);
                 } else {
                     chimera_vfs_close_ref_capture(&close_ref, handle);
                 }
@@ -781,7 +781,7 @@ chimera_vfs_open_cache_evict(
             routed = !!(handle->flags & CHIMERA_VFS_OPEN_HANDLE_UNLINKED);
 
             if (routed) {
-                chimera_vfs_unlinked_route(cache, shard, handle, 0);
+                chimera_vfs_unlinked_route(cache, shard, handle);
             } else {
                 chimera_vfs_close_ref_capture(&close_ref, handle);
             }
@@ -981,7 +981,7 @@ chimera_vfs_open_cache_acquire(
             if (unlikely(existing->flags & CHIMERA_VFS_OPEN_HANDLE_UNLINKED)) {
                 /* The close thread closes it.  The open this victim made room
                  * for need not wait for that, so go on at once. */
-                chimera_vfs_unlinked_route(cache, shard, existing, 0);
+                chimera_vfs_unlinked_route(cache, shard, existing);
                 prometheus_counter_increment(shard->acquire);
                 chimera_vfs_open_cache_free(shard, existing);
                 evpl_mutex_unlock(&shard->lock);
@@ -1100,7 +1100,7 @@ chimera_vfs_open_cache_insert(
             routed = !!(existing->flags & CHIMERA_VFS_OPEN_HANDLE_UNLINKED);
 
             if (routed) {
-                chimera_vfs_unlinked_route(cache, shard, existing, 0);
+                chimera_vfs_unlinked_route(cache, shard, existing);
             } else {
                 chimera_vfs_close_ref_capture(&close_ref, existing);
             }
@@ -1136,7 +1136,7 @@ chimera_vfs_open_cache_insert(
                 routed = !!(victim->flags & CHIMERA_VFS_OPEN_HANDLE_UNLINKED);
 
                 if (routed) {
-                    chimera_vfs_unlinked_route(cache, shard, victim, 0);
+                    chimera_vfs_unlinked_route(cache, shard, victim);
                 } else {
                     chimera_vfs_close_ref_capture(&close_ref, victim);
                 }
@@ -1202,8 +1202,7 @@ chimera_vfs_open_cache_defer_close(
     uint64_t                   min_age,
     chimera_vfs_close_admit_fn admit,
     void                      *admit_ctx,
-    uint64_t                  *r_count,
-    uint64_t                  *r_issued)
+    uint64_t                  *r_count)
 {
     struct vfs_open_cache_shard    *shard;
     struct chimera_vfs_open_handle *handle, *next, *closed = NULL;
@@ -1263,20 +1262,13 @@ chimera_vfs_open_cache_defer_close(
 
             if (unlikely(handle->flags & CHIMERA_VFS_OPEN_HANDLE_UNLINKED)) {
                 /* Not closed by the sweep: the close thread's unlinked-file
-                 * inbox takes it, and counts it in the close fence itself. */
-                chimera_vfs_unlinked_route(cache, shard, handle, 1);
+                 * inbox takes it. */
+                chimera_vfs_unlinked_route(cache, shard, handle);
                 chimera_vfs_open_cache_free(shard, handle);
                 continue;
             }
 
             LL_PREPEND(closed, handle);
-
-            /* Count the handle as taken here, under the same shard lock that
-             * removes it, so that no observer can find it absent from both the
-             * cache and the close fence.  Bumping this after the loop instead
-             * would leave exactly that window, which is the race the fence
-             * exists to close. */
-            chimera_atomic_add_fetch(r_issued, 1, CHIMERA_MEMORY_RELEASE);
         }
 
         /* Count AFTER processing - this is the number of handles still in the cache */
@@ -1310,6 +1302,8 @@ chimera_vfs_open_cache_defer_close(
  * does not can simply be freed.  Either way it is gone by the time the caller
  * is done with the list.
  *
+ * Those of unlinked files go to the close thread instead; *r_routed counts them.
+ *
  * Referenced handles are counted, not touched -- their holder is still using
  * them.  umount waits for that count to reach zero, so every handle on the
  * mount is genuinely gone (and every close that had to run has run) before
@@ -1324,7 +1318,8 @@ static inline uint64_t
 chimera_vfs_open_cache_purge_by_mount(
     struct vfs_open_cache           *cache,
     const uint8_t                   *mount_id,
-    struct chimera_vfs_open_handle **r_purged)
+    struct chimera_vfs_open_handle **r_purged,
+    uint32_t                        *r_routed)
 {
     struct vfs_open_cache_shard    *shard;
     struct chimera_vfs_open_handle *handle, *next;
@@ -1363,8 +1358,9 @@ chimera_vfs_open_cache_purge_by_mount(
                 shard->open_handles--;
 
                 if (unlikely(handle->flags & CHIMERA_VFS_OPEN_HANDLE_UNLINKED)) {
-                    /* The close thread closes it; the fence makes umount wait. */
-                    chimera_vfs_unlinked_route(cache, shard, handle, 1);
+                    /* The close thread closes it, and umount asks that thread. */
+                    chimera_vfs_unlinked_route(cache, shard, handle);
+                    (*r_routed)++;
                     chimera_vfs_open_cache_free(shard, handle);
                     handle = next;
                     continue;
@@ -1687,7 +1683,7 @@ chimera_vfs_open_cache_release_doc(
             routed = !!(handle->flags & CHIMERA_VFS_OPEN_HANDLE_UNLINKED);
 
             if (routed) {
-                chimera_vfs_unlinked_route(cache, shard, handle, 0);
+                chimera_vfs_unlinked_route(cache, shard, handle);
             } else {
                 chimera_vfs_close_ref_capture(&close_ref, handle);
             }

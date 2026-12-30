@@ -249,28 +249,49 @@ registration for good.  The server also refuses a module whose `init()` failed
 as the source.  A module that does not supply an epoch leaves it NULL.  The module struct layout changes, so
 modules built against earlier SDK versions must be rebuilt.
 
-Version 10 adds the optional `chimera_vfs_module.max_inflight_closes`.  The
-close thread closes the open handles that have gone idle in the open cache in
-a loop, which can be thousands of handles in one pass.  A module whose requests
-wait in a bounded queue, such as a submission ring, sets it to a number of
-close requests that fits the queue with room to spare (see below), and the
-close thread keeps no more than that outstanding to the module: it issues the
-rest as earlier closes complete, and the handles that have to wait stay in the open cache, where an
-open can still find them.  A module that is at its limit does not hold up the
-closes of other modules.  The count is per module.  A module that leaves it 0
-gets chimera's default of 1000, or the value of the
-`CHIMERA_CLOSE_SWEEP_MAX_INFLIGHT` environment variable (a number from 1 to
-1000000; any other value is logged and ignored) when that is set; a non-zero
+Version 10 adds the optional `chimera_vfs_module.max_inflight_closes`: the most
+requests the close thread keeps outstanding to the module.  The close thread
+closes the open handles that have gone idle in the open cache, and it sends the
+claim core's backend requests: the acquires and releases of tokens, records and
+ranges, and the claim session notices.  Either can come thousands at a time.  A
+module whose requests wait in a bounded queue, such as a submission ring, sets
+the field to a number that fits the queue, and the close thread sends the rest
+as earlier requests complete.  A handle that has to wait stays in the open cache,
+where an open can still find it; a claim request stays queued.  The count is per
+module.  A module that leaves it 0 gets chimera's default of 1024, or the value
+of the `CHIMERA_CLOSE_SWEEP_MAX_INFLIGHT` environment variable (a number from 1
+to 1000000; any other value is logged and ignored) when that is set; a non-zero
 value in the module takes precedence over both.  Closes of handles that never
-had a backend open are not counted.
+had a backend open are not counted.  The module struct layout changes, so
+modules built against earlier SDK versions must be rebuilt.
 
-The limit covers only the closes of idle handles that the close thread issues.
-The closes of unlinked files, the closes an umount issues for its mount's
-handles, and the close of a handle evicted from a full open cache are not
-counted, and are sent to the module regardless.  A module should therefore set
-the limit below the size of its queue, leaving room for those, and still handle
-a request that finds the queue full.  The module struct layout
-changes, so modules built against earlier SDK versions must be rebuilt.
+The requests are of three kinds: closes (of idle handles and of unlinked files),
+acquires, and releases (with the session notices and the range confirms that
+wait in the same queue).  Each kind has an eighth of the limit kept for it, and
+the rest goes to whichever comes first.  One kind alone can therefore have about
+three quarters of a limit of 16 or more outstanding, and a kind that is below its
+eighth can send, however long the others take.  That matters because an acquire
+can stay outstanding until another node gives something back, and that node may
+be waiting for a release of ours.  Nothing is kept for acquires by a module with
+none of `CHIMERA_VFS_CAP_CLAIM_AGGREGATE`, `CHIMERA_VFS_CAP_CLAIM_RECORD` and
+`CHIMERA_VFS_CAP_CLAIM_SHARE`, since it is never sent one, and closes alone can then have about seven eighths of
+the limit.
+
+A module without a claim capability has the whole limit for closes.  One with a
+claim capability gets a limit of at least 4.  Below a limit of 16 an eighth is
+less than 2, and at least two places are kept for releases then, since one can be
+taken for long by a range confirm.  The steps
+by which an unlinked file is purged (a lookup, a remove on the data server) are
+not counted apart from its close, and when the data server's files are in
+another module, they are not held to that module's limit.
+
+The limit is for the close thread alone.  The closes an umount issues for its
+mount's handles, the close of a handle evicted from a full open cache, and the
+claims that a client's request asks for directly are sent by other threads and
+are not counted.  A module that shares one queue between threads should leave
+room for those.  Releases that must reach the backend before another request for
+the same file go out with it, even above the limit, and a module may send
+requests of its own, so a module must handle a full queue whatever it sets.
 
 ## Windows-identity ACLs (`CHIMERA_VFS_CAP_ACL_WINDOWS`)
 

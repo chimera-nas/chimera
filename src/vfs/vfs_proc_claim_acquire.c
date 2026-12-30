@@ -68,8 +68,14 @@ chimera_vfs_claim_acquire_backend(
     void                                  *private_data)
 {
     void                       *mount_private;
+    /* A file's token is asked for on a mount that is going away too.  A file that
+     * is still open there can need it, and a refusal is remembered: the file would
+     * go on failing when the umount ends with the mount busy.  The umount waits for
+     * the answer and has a token given back that nothing uses.  Records and ranges
+     * are new promises to a client, and are refused. */
     struct chimera_vfs_module  *module =
-        chimera_vfs_resolve_mount(thread, fh, fh_len, 1, &mount_private);
+        chimera_vfs_resolve_mount(thread, fh, fh_len,
+                                  klass != CHIMERA_VFS_CLAIM_KLASS_AGGREGATE, &mount_private);
     struct chimera_vfs_request *request;
 
     request = chimera_vfs_request_alloc_common(thread, NULL, module,

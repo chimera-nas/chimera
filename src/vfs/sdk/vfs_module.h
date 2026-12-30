@@ -529,21 +529,42 @@ struct chimera_vfs_module {
     uint64_t blocking_ops;
 
     /* Optional
-     * The most close requests the close thread keeps outstanding to this
-     * module at one time.  The close thread closes the open handles that have
-     * gone idle in a loop, which can be thousands of handles at once.  A
-     * module whose requests wait in a bounded queue (a submission ring, a
-     * connection's credits) may not be able to take them all; it sets this to
-     * a value that fits, and chimera issues the rest as earlier closes
-     * complete, leaving the handles that have to wait in the open cache.
+     * The most requests the close thread keeps outstanding to this module at
+     * one time.  The close thread closes the open handles that have gone idle,
+     * and it also sends the claim core's backend requests: the acquires and
+     * releases of tokens, records and ranges, and the claim session notices.
+     * Either can come thousands at a time.  A module whose requests wait in a
+     * bounded queue (a submission ring, a connection's credits) may not be able
+     * to take them all; it sets this to a value that fits, and chimera sends
+     * the rest as earlier requests complete.  A handle that has to wait stays
+     * in the open cache, a claim request stays queued.
      *
-     * The limit applies to the closes of idle handles that this sweep issues.
-     * It does not cover the closes of unlinked files, the closes an umount
-     * issues for the handles of its mount, or the close of a handle evicted
-     * from a full open cache; those go to the module without regard to it, and
-     * the module can also be sent other requests meanwhile.  A module that
-     * sets it to the exact size of a queue can therefore still find the queue
-     * full, and should leave headroom and handle a full queue.
+     * Closes, acquires and releases each have an eighth of the limit kept for
+     * them, and the rest goes to whichever comes first, so one kind alone can
+     * have about three quarters of a limit of 16 or more outstanding.  Nothing
+     * is kept for acquires by a module with none of
+     * CHIMERA_VFS_CAP_CLAIM_AGGREGATE, CHIMERA_VFS_CAP_CLAIM_RECORD and
+     * CHIMERA_VFS_CAP_CLAIM_SHARE, since it is never sent one, and closes alone can then have about seven eighths of
+     * the limit.  A module without a claim capability has the whole
+     * limit for closes.  One with such a capability gets a limit of at least 4.
+     * Below a limit of 16 an eighth is less than 2, and at least two places are
+     * kept for releases then, since one can be taken for long by a range
+     * confirm.
+     *
+     * The closes include those of unlinked files.  The steps by which such a
+     * file is purged (a lookup, a remove on the data server) are not counted
+     * apart from its close.  When the data server's files are in another
+     * module, those steps are not held to that module's limit.
+     *
+     * The limit is for the close thread alone.  Other threads send the module
+     * requests at the same time, among them the closes an umount issues for the
+     * handles of its mount, the close of a handle evicted from a full open
+     * cache, and claims that a client's request asks for directly.  A module
+     * that shares one queue between threads should leave room for those.  Even
+     * the queue of the close thread can still be found full: releases that must
+     * reach the backend before another request for the same file go out with it
+     * above the limit, and a module may send requests of its own.  So a module
+     * must handle a full queue whatever it sets.
      *
      * 0 uses chimera's default, CHIMERA_VFS_CLOSE_WINDOW_DEFAULT, or the value
      * of the CHIMERA_CLOSE_SWEEP_MAX_INFLIGHT environment variable when that

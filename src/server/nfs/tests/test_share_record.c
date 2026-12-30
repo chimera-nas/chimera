@@ -1673,9 +1673,9 @@ test_session_end_while_retry_waits(void)
     finish_rig(&rig, &env);
 } /* test_session_end_while_retry_waits */
 
-/* Shut the VFS down while the backend still fails the release.  A server does
- * not unmount first, so the last attempt reaches the backend; with `umount`
- * the handle is stale by then. */
+/* Shut the VFS down while the backend still fails the release.  The last attempt
+ * reaches the backend: a server does not unmount first, and an umount has it made
+ * while the mount is still there. */
 static void
 shutdown_while_retry_waits(bool umount)
 {
@@ -1706,7 +1706,7 @@ shutdown_while_retry_waits(bool umount)
         prometheus_metrics_destroy(env.metrics);
     }
     CHECK(mono_ms() - t0 < 4000, "shutdown ends without waiting out the retries");
-    CHECK(share_releases() == (umount ? 1 : 2), "one last attempt");
+    CHECK(share_releases() == 2, "one last attempt");
     CHECK(share_records() == 1, "the record is left to the claim session");
 } /* shutdown_while_retry_waits */
 

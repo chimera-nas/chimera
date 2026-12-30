@@ -659,6 +659,9 @@ struct chimera_vfs_request {
         struct chimera_vfs_request *request);
     uint8_t                            notify_gate_wrapped;
     uint8_t                            notify_gate_resume;
+    /* Core-owned: how the close thread's window counts this request (see
+     * chimera_vfs_close_slot_count), 0 when it does not. */
+    uint8_t                            window_class;
 
     /* Windows-identity ACLs (vfs_acl_windows.c), on a mount whose ACLs are
      * stored SID-only.  Core-owned: a module never reads or writes these.
@@ -964,13 +967,6 @@ struct chimera_vfs_request {
              * issuing them, so a close completing inline cannot finish the
              * umount mid-sweep. */
             int                       pending_closes;
-            /* Close-fence snapshot: the value chimera_vfs_close_thread's
-             * closes_issued had once this mount's cache came up empty.  The
-             * backend UMOUNT waits for closes_completed to reach it, so a
-             * CLOSE the close thread already took out of the cache cannot
-             * still be on the wire when the backend tears the mount down. */
-            uint64_t                  close_fence;
-            int                       close_fence_valid;
             /* Poll state while waiting for handles still referenced by
              * someone else to be dropped (chimera_vfs_umount_wait). */
             void                     *wait;
