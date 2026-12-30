@@ -1922,6 +1922,19 @@ chimera_nfs4_open_cover_start(
     req->open_cover_token    = true;
     req->open_cover_no_deleg = false;
 
+    if (args->claim.claim == CLAIM_PREVIOUS && !req->open_reclaim &&
+        chimera_vfs_claim_share_capable(req->thread->vfs->vfs_state)) {
+        /* The share record is reclaimed before the token is asked for.  The
+         * backend may still keep a write delegation of this client from before
+         * the restart, and a token request waits behind it.  The client may
+         * reclaim the delegation only after it has the open back, so waiting
+         * here would hold both up until the backend drops what it kept.  The
+         * share record itself refuses or waits for a holder behind another
+         * node. */
+        chimera_nfs4_open_install_and_finish(req);
+        return;
+    }
+
     chimera_vfs_cover_wait(req->thread->vfs_thread, &req->cred,
                            handle->fh, handle->fh_len, handle->fh_hash,
                            chimera_nfs4_open_cover_need(args->share_access),
