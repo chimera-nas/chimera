@@ -1158,10 +1158,12 @@ open_trigger_setup(
     struct env            *env,
     struct nfs_delegation *d,
     uint64_t               client,
-    bool                   write)
+    bool                   write,
+    bool                   records)
 {
     arb_reset();
-    env_open(env, CAPS_TOKEN);
+    env_open(env, records ? CAPS_RECORD : CAPS_TOKEN);
+    (void) chimera_vfs_claim_cache_mode(env->thread, env->file);
     atomic_store(&hook_breaks, 0);
     make_deleg(env, d, client, write);
     d->claim.break_cb = counting_break_cb;
@@ -1183,7 +1185,7 @@ test_write_open_recalls_a_foreign_read_delegation(void)
     struct nfs_delegation d;
 
     fprintf(stderr, "\ntest_write_open_recalls_a_foreign_read_delegation\n");
-    open_trigger_setup(&env, &d, 1, false);
+    open_trigger_setup(&env, &d, 1, false, false);
     fire_the_open(&env, 2, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W);
     WAIT_FOR(env.evpl, atomic_load(&hook_breaks) >= 1, "the read delegation to be recalled");
     CHECK(d.claim.break_state == CHIMERA_CLAIM_BREAK_BREAKING, "and it is breaking");
@@ -1197,12 +1199,30 @@ test_write_open_recalls_the_openers_own_read_delegation(void)
     struct nfs_delegation d;
 
     fprintf(stderr, "\ntest_write_open_recalls_the_openers_own_read_delegation\n");
-    open_trigger_setup(&env, &d, 1, false);
+    open_trigger_setup(&env, &d, 1, false, true);
     fire_the_open(&env, 1, CHIMERA_CLAIM_W);
     WAIT_FOR(env.evpl, atomic_load(&hook_breaks) >= 1, "the opener's own read delegation to be recalled");
     CHECK(d.claim.break_state == CHIMERA_CLAIM_BREAK_BREAKING, "and it is breaking");
     open_trigger_teardown(&env, &d);
 } /* test_write_open_recalls_the_openers_own_read_delegation */
+
+/* Without a record at the backend the opener keeps its read delegation; the
+ * write open of another client is the positive signal. */
+static void
+test_write_open_leaves_the_openers_own_read_delegation_without_records(void)
+{
+    struct env            env;
+    struct nfs_delegation d;
+
+    fprintf(stderr, "\ntest_write_open_leaves_the_openers_own_read_delegation_without_records\n");
+    open_trigger_setup(&env, &d, 1, false, false);
+    fire_the_open(&env, 1, CHIMERA_CLAIM_W);
+    CHECK(d.claim.break_state == CHIMERA_CLAIM_BREAK_IDLE, "the opener's own write open leaves it");
+    fire_the_open(&env, 2, CHIMERA_CLAIM_W);
+    WAIT_FOR(env.evpl, atomic_load(&hook_breaks) >= 1, "a write open of another client to recall it");
+    CHECK(atomic_load(&hook_breaks) == 1, "and only that open did");
+    open_trigger_teardown(&env, &d);
+} /* test_write_open_leaves_the_openers_own_read_delegation_without_records */
 
 /* The read open comes first; the write open after it is the positive signal
  * that the trigger works on this file, so the count is read after it and must
@@ -1214,7 +1234,7 @@ test_read_open_does_not_fire(void)
     struct nfs_delegation d;
 
     fprintf(stderr, "\ntest_read_open_does_not_fire\n");
-    open_trigger_setup(&env, &d, 1, false);
+    open_trigger_setup(&env, &d, 1, false, false);
     fire_the_open(&env, 2, CHIMERA_CLAIM_R);
     CHECK(d.claim.break_state == CHIMERA_CLAIM_BREAK_IDLE, "a read open leaves the delegation alone");
     fire_the_open(&env, 2, CHIMERA_CLAIM_W);
@@ -1234,7 +1254,7 @@ test_write_open_leaves_a_write_delegation_of_the_same_client(void)
     struct nfs_delegation d;
 
     fprintf(stderr, "\ntest_write_open_leaves_a_write_delegation_of_the_same_client\n");
-    open_trigger_setup(&env, &d, 1, true);
+    open_trigger_setup(&env, &d, 1, true, true);
     fire_the_open(&env, 1, CHIMERA_CLAIM_W);
     CHECK(d.claim.break_state == CHIMERA_CLAIM_BREAK_IDLE, "the write open of the same client leaves it");
     fire_the_open(&env, 2, CHIMERA_CLAIM_W);
@@ -1751,7 +1771,7 @@ test_a_coalesced_open_fires_only_when_it_adds_write(void)
     CHECK(chimera_nfs4_open_adds_write(R, W), "read to write adds write");
     CHECK(chimera_nfs4_open_adds_write(R, R | W), "read to read-write adds write");
 
-    open_trigger_setup(&env, &d, 1, false);
+    open_trigger_setup(&env, &d, 1, false, true);
     fire_the_coalesced_open(&env, 1, R, R);
     fire_the_coalesced_open(&env, 1, W, W);
     CHECK(d.claim.break_state == CHIMERA_CLAIM_BREAK_IDLE, "no added write leaves the delegation alone");
@@ -2987,6 +3007,7 @@ main(
     RUN(test_a_recall_flag_delegation_is_returned_like_any_other);
     RUN(test_write_open_recalls_a_foreign_read_delegation);
     RUN(test_write_open_recalls_the_openers_own_read_delegation);
+    RUN(test_write_open_leaves_the_openers_own_read_delegation_without_records);
     RUN(test_read_open_does_not_fire);
     RUN(test_write_open_leaves_a_write_delegation_of_the_same_client);
     RUN(test_record_acquire_carries_the_clients_session);

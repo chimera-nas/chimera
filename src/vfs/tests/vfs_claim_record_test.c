@@ -3944,7 +3944,8 @@ write_as(
     wait_done(env);
 } /* write_as */
 
-/* A client's own write recalls its own read delegation and does not wait for it. */
+/* Where the backend holds a record for it, a client's own write recalls its own
+ * read delegation and does not wait for it. */
 static void
 test_own_write_recalls_own_read_delegation(void)
 {
@@ -3955,8 +3956,10 @@ test_own_write_recalls_own_read_delegation(void)
 
     fprintf(stderr, "\ntest_own_write_recalls_own_read_delegation\n");
     arb_reset();
-    env_open(&env, CAPS_TOKEN);
+    env_open(&env, CAPS_RECORD);
     env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+    CHECK(chimera_vfs_claim_cache_mode(env.thread, env.file) == CHIMERA_VFS_CACHE_RECORD,
+          "the backend confirms records");
     init_nfs_owner(&c1, 1, 11);
     memset(&probe, 0, sizeof(probe));
     atomic_store(&probe.alive, 1);
@@ -3972,6 +3975,36 @@ test_own_write_recalls_own_read_delegation(void)
     chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &d1);
     env_close(&env);
 } /* test_own_write_recalls_own_read_delegation */
+
+/* Elsewhere the delegation promises only that no other client writes. */
+static void
+test_own_write_leaves_own_read_delegation_without_records(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner c1, c2;
+    struct chimera_vfs_claim   d1;
+    struct deleg_probe         probe;
+
+    fprintf(stderr, "\ntest_own_write_leaves_own_read_delegation_without_records\n");
+    arb_reset();
+    env_open(&env, CAPS_TOKEN);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+    CHECK(chimera_vfs_claim_cache_mode(env.thread, env.file) == CHIMERA_VFS_CACHE_LOCAL,
+          "the backend confirms no records");
+    init_nfs_owner(&c1, 1, 11);
+    init_nfs_owner(&c2, 2, 22);
+    take_delegation_with_probe(&env, &d1, &c1, false, &probe);
+
+    write_as(&env, &c1);
+    CHECK(env.status == CHIMERA_VFS_OK, "the write completed");
+    CHECK(atomic_load(&probe.breaks) == 0, "the read delegation was not told to break");
+
+    write_as(&env, &c2);
+    WAIT_FOR(env.evpl, atomic_load(&probe.breaks) == 1, "another client's write to recall it");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &d1);
+    env_close(&env);
+} /* test_own_write_leaves_own_read_delegation_without_records */
 
 /* The same client's write delegation is left alone by its own write. */
 static void
@@ -3999,16 +4032,18 @@ test_own_write_leaves_own_write_delegation(void)
     env_close(&env);
 } /* test_own_write_leaves_own_write_delegation */
 
-/* The row itself, without a file: read delegation selected, write delegation not. */
+/* The row itself: an own read delegation is selected only on a file whose
+ * backend confirms records, an own write delegation never. */
 static void
-test_the_write_row_exempts_an_own_write_delegation_only(void)
+test_the_write_row_for_own_delegations(void)
 {
     struct chimera_vfs_claim         rdel, wdel;
     struct chimera_claim_owner       c1;
     struct chimera_claim_actor       actor;
     struct chimera_claim_trigger_row row;
+    struct chimera_vfs_file_state    file;
 
-    fprintf(stderr, "\ntest_the_write_row_exempts_an_own_write_delegation_only\n");
+    fprintf(stderr, "\ntest_the_write_row_for_own_delegations\n");
     init_nfs_owner(&c1, 1, 11);
     memset(&rdel, 0, sizeof(rdel));
     memset(&wdel, 0, sizeof(wdel));
@@ -4018,12 +4053,24 @@ test_the_write_row_exempts_an_own_write_delegation_only(void)
     wdel.break_cb = give_back_break_cb;
     memset(&actor, 0, sizeof(actor));
     actor.owner = c1;
+    memset(&file, 0, sizeof(file));
+    file.bl_cache_probed = 1;
+    file.bl_cache_mode   = CHIMERA_VFS_CACHE_RECORD;
+    rdel.file            = &file;
+    wdel.file            = &file;
 
     chimera_vfs_claim_trigger_row(CHIMERA_TRIGGER_WRITE, &rdel, &actor, 0, &row);
     CHECK(row.selects, "an own read delegation is broken by the client's own write");
     chimera_vfs_claim_trigger_row(CHIMERA_TRIGGER_WRITE, &wdel, &actor, 0, &row);
     CHECK(!row.selects, "an own write delegation is not");
-} /* test_the_write_row_exempts_an_own_write_delegation_only */
+
+    file.bl_cache_mode = CHIMERA_VFS_CACHE_LOCAL;
+    chimera_vfs_claim_trigger_row(CHIMERA_TRIGGER_WRITE, &rdel, &actor, 0, &row);
+    CHECK(!row.selects, "nor an own read delegation without a record");
+    actor.owner.client_key = 2;
+    chimera_vfs_claim_trigger_row(CHIMERA_TRIGGER_WRITE, &rdel, &actor, 0, &row);
+    CHECK(row.selects, "another client's write breaks it");
+} /* test_the_write_row_for_own_delegations */
 
 static void
 setattr_done_cb(
@@ -7915,8 +7962,9 @@ main(
     test_a_write_after_a_partial_release_escalates_the_kept_token();
     test_a_record_parked_across_a_partial_release_is_woken();
     test_teardown_frees_a_recall_still_queued();
-    test_the_write_row_exempts_an_own_write_delegation_only();
+    test_the_write_row_for_own_delegations();
     test_own_write_recalls_own_read_delegation();
+    test_own_write_leaves_own_read_delegation_without_records();
     test_own_write_leaves_own_write_delegation();
     test_a_truncate_takes_w_and_releases_at_once();
     test_a_mode_change_takes_w_and_releases_at_once();
