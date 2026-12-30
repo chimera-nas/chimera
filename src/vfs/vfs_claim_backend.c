@@ -854,6 +854,7 @@ struct chimera_vfs_bl_share {
     uint8_t                        test;       /* a share test: no claim */
     uint8_t                        update;     /* apply masks when granted */
     uint8_t                        shrink;     /* an update that only gives up */
+    uint8_t                        turnback;   /* a shrink undoing a refused widening */
     uint8_t                        release;    /* release the owner's record */
     uint8_t                        outcome;
     struct chimera_vfs_thread     *thread;     /* thread to deliver cb on */
@@ -1268,6 +1269,44 @@ chimera_vfs_claim_backend_free_share_retries(struct chimera_vfs_state *state)
     }
 } /* chimera_vfs_claim_backend_free_share_retries */
 
+/* Would a share claim asking for `access` and denying `deny` conflict with
+ * another open linked on the file?  `self` is left out.  A nonzero
+ * `session_id` limits the check to the opens of that claim session.  RFC 8881
+ * §9.7: (access & other.deny) || (other.access & deny), no owner exemption.
+ * NFSv4 and SMB opens are both local share holders.  Caller holds
+ * file->lock. */
+static bool
+chimera_vfs_bl_share_claims_conflict_locked(
+    struct chimera_vfs_file_state  *file,
+    const struct chimera_vfs_claim *self,
+    uint64_t                        session_id,
+    uint8_t                         access,
+    uint8_t                         deny)
+{
+    struct chimera_vfs_claim *cur;
+
+    for (cur = file->claims[CHIMERA_CLAIM_CLASS_ACCESS]; cur; cur = cur->next) {
+        if (cur == self ||
+            (cur->construct != CHIMERA_CONSTRUCT_NFS4_OPEN &&
+             cur->construct != CHIMERA_CONSTRUCT_SMB_OPEN) ||
+            cur->break_state == CHIMERA_CLAIM_BREAK_REVOKED ||
+            cur->break_state == CHIMERA_CLAIM_BREAK_ACKED) {
+            continue;
+        }
+        if (session_id &&
+            session_id != (cur->record_session_id ? cur->record_session_id
+                           : cur->owner.session_id)) {
+            continue;
+        }
+        if ((cur->denied & access) ||
+            (deny & cur->advertised &
+             (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W | CHIMERA_CLAIM_D))) {
+            return true;
+        }
+    }
+    return false;
+} /* chimera_vfs_bl_share_claims_conflict_locked */
+
 static void
 chimera_vfs_bl_share_acquire_complete(
     enum chimera_vfs_error                     error_code,
@@ -1282,14 +1321,18 @@ chimera_vfs_bl_share_acquire_complete(
     uint8_t                        outcome;
     bool                           late     = false;
     bool                           fallback = false;
-    bool                           lift     = false;
-    bool                           more     = false;
-    struct chimera_claim_owner     owner    = r->owner;
+    bool                           turnback = false;
+    bool                           stuck    = false;
+    uint8_t                        said;
+    bool                           lift  = false;
+    bool                           more  = false;
+    struct chimera_claim_owner     owner = r->owner;
     struct chimera_vfs_bl_share   *dead     = NULL, *next;
 
     (void) granted;
 
     outcome = chimera_vfs_bl_share_outcome(error_code, conflict);
+    said    = outcome;
 
     evpl_mutex_lock(&file->lock);
     if (outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED && !r->test && !r->update &&
@@ -1310,7 +1353,33 @@ chimera_vfs_bl_share_acquire_complete(
         r->claim = NULL;
         outcome  = CHIMERA_VFS_CLAIM_OUTCOME_REFUSED;
     }
-    if (r->claim) {
+    if (r->claim && r->turnback) {
+        /* The backend has, or has failed to take, the masks the claim kept
+         * all along.  Either way the widening was refused. */
+        if (outcome != CHIMERA_VFS_CLAIM_OUTCOME_GRANTED) {
+            stuck = true;
+        } else if (token) {
+            r->claim->backend_share_token = token;
+        }
+        outcome = CHIMERA_VFS_CLAIM_OUTCOME_REFUSED;
+    } else if (r->claim && outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED &&
+               r->update && r->cb &&
+               chimera_vfs_bl_share_claims_conflict_locked(file, r->claim,
+                                                           r->owner.session_id,
+                                                           r->access, r->deny)) {
+        /* Another owner of this claim session was admitted while the widening
+         * was with the backend, which keeps one holder per session and so need
+         * not have seen it.  Give the widening back before answering. */
+        if (token) {
+            r->claim->backend_share_token = token;
+        }
+        r->turnback   = 1;
+        r->shrink     = 1;
+        r->access     = r->claim->used;
+        r->deny       = r->claim->denied;
+        r->prev_token = r->claim->backend_share_token;
+        turnback      = true;
+    } else if (r->claim) {
         if (outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED) {
             if (r->update || r->reclaim) {
                 r->claim->used        = r->access;
@@ -1340,7 +1409,7 @@ chimera_vfs_bl_share_acquire_complete(
     }
     /* A request that is going to ask again stays active until it is back in
      * the queue, so nothing of its session slips past it. */
-    if (!fallback) {
+    if (!fallback && !turnback) {
         chimera_vfs_bl_share_unlink_active_locked(file, r);
     }
     if (late) {
@@ -1359,10 +1428,17 @@ chimera_vfs_bl_share_acquire_complete(
         chimera_vfs_bl_reclaim_lift(state, file, r->claim);
     }
 
-    if (fallback) {
-        /* The reclaim was refused; the reclaim_first lift above already made
-        * the claim an ordinary one.  Ask again without the reclaim flag, with
-        * the same request: its file reference and reserved release go on. */
+    if (stuck) {
+        chimera_vfs_error("share record update failed (outcome %u, fh_hash %llx): "
+                          "the backend record may be stale until the next change",
+                          said, (unsigned long long) file->fh_hash);
+    }
+
+    if (fallback || turnback) {
+        /* Ask again with the same request: its file reference, callback and
+         * reserved release go on.  For a refused reclaim, without the reclaim
+         * flag; the reclaim_first lift above already made the claim an
+         * ordinary one. */
         r->reclaim      = 0;
         r->flags        = 0;
         r->owner.flags &= (uint8_t) ~CHIMERA_CLAIM_OWNER_RECLAIM;
@@ -1730,24 +1806,10 @@ chimera_vfs_claim_share_update(
          * backend without CHIMERA_VFS_CAP_CLAIM_SHARE has only this check.
          * NFSv4 and SMB opens both take part in local share admission; SMB
          * opens are not yet projected to a backend share record. */
-        struct chimera_vfs_claim *cur;
-
-        access &= (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W | CHIMERA_CLAIM_D);
-        deny   &= (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W | CHIMERA_CLAIM_D);
-        for (cur = file->claims[CHIMERA_CLAIM_CLASS_ACCESS]; cur; cur = cur->next) {
-            if (cur == claim ||
-                (cur->construct != CHIMERA_CONSTRUCT_NFS4_OPEN &&
-                 cur->construct != CHIMERA_CONSTRUCT_SMB_OPEN) ||
-                cur->break_state == CHIMERA_CLAIM_BREAK_REVOKED ||
-                cur->break_state == CHIMERA_CLAIM_BREAK_ACKED) {
-                continue;
-            }
-            if ((cur->denied & access) ||
-                (deny & cur->advertised & (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W | CHIMERA_CLAIM_D))) {
-                conflict = true;
-                break;
-            }
-        }
+        access  &= (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W | CHIMERA_CLAIM_D);
+        deny    &= (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W | CHIMERA_CLAIM_D);
+        conflict = chimera_vfs_bl_share_claims_conflict_locked(file, claim, 0,
+                                                               access, deny);
         if (!conflict && !projected) {
             /* No share record to update: the admission/share_test masks change
             * inline, under the same lock that they read them.  The raw `used`
@@ -1788,35 +1850,18 @@ chimera_vfs_bl_share_local_conflict(
     uint8_t                        access,
     uint8_t                        deny)
 {
-    struct chimera_vfs_claim *cur;
-    bool                      conflict = false;
+    bool conflict;
 
     access &= (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W | CHIMERA_CLAIM_D);
     deny   &= (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W | CHIMERA_CLAIM_D);
 
     evpl_mutex_lock(&file->lock);
-    /* NFSv4 and SMB opens are both local share holders.  Counting SMB here
-     * also for a backend without CHIMERA_VFS_CAP_CLAIM_SHARE keeps a
-     * no-stateid NFS share test consistent with local NFSv4 OPEN admission;
-     * SMB share records are not projected to the backend yet. */
-    for (cur = file->claims[CHIMERA_CLAIM_CLASS_ACCESS]; cur; cur = cur->next) {
-        if (cur->construct != CHIMERA_CONSTRUCT_NFS4_OPEN &&
-            cur->construct != CHIMERA_CONSTRUCT_SMB_OPEN) {
-            continue;
-        }
-        if (cur->break_state == CHIMERA_CLAIM_BREAK_REVOKED ||
-            cur->break_state == CHIMERA_CLAIM_BREAK_ACKED) {
-            continue;
-        }
-        /* RFC 8881 §9.7: (access & other.deny) || (other.access & deny), no
-         * owner exemption. */
-        if ((cur->denied & access) ||
-            (deny & cur->advertised &
-             (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W | CHIMERA_CLAIM_D))) {
-            conflict = true;
-            break;
-        }
-    }
+    /* Counting SMB opens here also for a backend without
+     * CHIMERA_VFS_CAP_CLAIM_SHARE keeps a no-stateid NFS share test consistent
+     * with local NFSv4 OPEN admission; SMB share records are not projected to
+     * the backend yet. */
+    conflict = chimera_vfs_bl_share_claims_conflict_locked(file, NULL, 0,
+                                                           access, deny);
     evpl_mutex_unlock(&file->lock);
     return conflict;
 } /* chimera_vfs_bl_share_local_conflict */
