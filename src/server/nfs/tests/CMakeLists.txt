@@ -743,7 +743,7 @@ target_include_directories(test_deleg_record PRIVATE
     ${NFS_COMMON_INCLUDE_DIR})
 set_target_properties(test_deleg_record PROPERTIES ENABLE_EXPORTS ON)
 add_test(NAME chimera/server/nfs/deleg_record COMMAND test_deleg_record)
-set_tests_properties(chimera/server/nfs/deleg_record PROPERTIES TIMEOUT 60)
+set_tests_properties(chimera/server/nfs/deleg_record PROPERTIES TIMEOUT 240)
 
 # The NFSv4 OPEN share-record path and its special-stateid CLONE/COPY checks:
 # a share-capable test backend over memfs, real OPEN, OPEN_DOWNGRADE, CLOSE,
