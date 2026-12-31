@@ -241,6 +241,7 @@
 #define ST_NOTIFY_CLEANUP                       0x0000010Bu
 #define ST_NOTIFY_ENUM_DIR                      0x0000010Cu
 #define ST_DELETE_PENDING                       0xC0000056u
+#define ST_DIRECTORY_NOT_EMPTY                  0xC0000101u
 #define ST_INTERNAL_ERROR                       0xC00000E5u
 #define ST_FILE_LOCK_CONFLICT                   0xC0000054u
 

@@ -3538,6 +3538,229 @@ probe_stream_delete_names(
     }
 } /* probe_stream_delete_names */
 
+/* FileDispositionInformationEx flags (MS-FSCC 2.4.12). */
+#define OA_DISP_DELETE          0x00000001u
+#define OA_DISP_IGNORE_READONLY 0x00000010u
+
+static uint32_t
+oa_set_disposition_ex(
+    struct smb2_conn *c,
+    const uint8_t     fid[16],
+    uint32_t          flags)
+{
+    uint8_t buf[4];
+
+    p32(buf, 0, flags);
+    return smb2_set_info(c, SMB2_INFO_FILE_T, OA_FILE_DISPOSITION_EX_T, fid,
+                         buf, sizeof(buf));
+} /* oa_set_disposition_ex */
+
+/* Open the READONLY `name` with `access`, ask for its deletion (`ex_flags`
+ * through FileDispositionInformationEx, or 0 for FileDispositionInformation),
+ * and close it.  `want` is the status the SET_INFO is to have.  A refused one
+ * leaves nothing delete-pending: `name` opens while the handle is still open,
+ * and after it closes.  An accepted one deletes the object. */
+static void
+oa_check_ro_disposition(
+    struct smb2_conn *c,
+    const char       *name,
+    uint32_t          access,
+    uint32_t          ex_flags,
+    uint32_t          want,
+    const char       *what)
+{
+    struct smb2_create_out o, again;
+    uint32_t               st;
+
+    st = oa_open(c, name, MBT_FILE_OPEN, access, 0, 0, NULL, &o);
+    CHECK(st == ST_SUCCESS, "OPEN READONLY %s 0x%08x -> 0x%08x", name, access,
+          st);
+    if (st != ST_SUCCESS) {
+        return;
+    }
+    st = ex_flags ? oa_set_disposition_ex(c, o.file_id, ex_flags) :
+        smb2_set_disposition(c, o.file_id, 1);
+    CHECK(st == want, "  %s -> 0x%08x, want 0x%08x", what, st, want);
+
+    if (want != ST_SUCCESS) {
+        st = oa_open(c, name, MBT_FILE_OPEN, MBT_FILE_READ_ATTRIBUTES, 0, 0,
+                     NULL, &again);
+        CHECK(st == ST_SUCCESS, "  %s is not delete-pending -> 0x%08x", name,
+              st);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, again.file_id);
+        }
+    }
+    smb2_close(c, o.file_id);
+
+    st = oa_open(c, name, MBT_FILE_OPEN, MBT_FILE_READ_ATTRIBUTES, 0, 0, NULL,
+                 &again);
+    CHECK(st == (want == ST_SUCCESS ? ST_OBJECT_NAME_NOT_FOUND : ST_SUCCESS),
+          "  after CLOSE, OPEN %s -> 0x%08x", name, st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, again.file_id);
+    }
+} /* oa_check_ro_disposition */
+
+/* A READONLY file cannot be marked for deletion: MS-FSA 2.1.5.15.3
+ * FileDispositionInformation fails with STATUS_CANNOT_DELETE before it changes
+ * anything, whether the open is of the file, of a directory or of a named
+ * stream (the attribute is the file's).  FileDispositionInformationEx
+ * (2.1.5.15.4) lets FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE override it, on
+ * a handle that was granted FILE_WRITE_ATTRIBUTES.  Taking a mark off is never
+ * refused. */
+static void
+probe_ro_disposition(struct smb2_conn *c)
+{
+    const uint32_t         del    = MBT_DELETE | MBT_FILE_READ_ATTRIBUTES;
+    const uint32_t         del_wa = del | OA_FILE_WRITE_ATTRIBUTES;
+    struct smb2_create_out o;
+    uint32_t               st;
+
+    printf("# ro_disposition\n");
+    if (!keeps_dos_attrs) {
+        printf("# skip ro_disposition: backend keeps no DOS attributes\n");
+        return;
+    }
+
+    if (oa_make_readonly_file(c, "rx1")) {
+        oa_check_ro_disposition(c, "rx1", del, 0, OA_ST_CANNOT_DELETE,
+                                "SET Disposition");
+        oa_check_ro_disposition(c, "rx1", del_wa, OA_DISP_DELETE,
+                                OA_ST_CANNOT_DELETE,
+                                "SET DispositionEx DELETE");
+        oa_check_ro_disposition(c, "rx1", del,
+                                OA_DISP_DELETE | OA_DISP_IGNORE_READONLY,
+                                OA_ST_CANNOT_DELETE,
+                                "SET DispositionEx DELETE|IGNORE_READONLY "
+                                "without FILE_WRITE_ATTRIBUTES");
+        oa_check_ro_disposition(c, "rx1", del_wa,
+                                OA_DISP_DELETE | OA_DISP_IGNORE_READONLY,
+                                ST_SUCCESS,
+                                "SET DispositionEx DELETE|IGNORE_READONLY "
+                                "with FILE_WRITE_ATTRIBUTES");
+    }
+
+    /* A file marked for deletion, then READONLY: a refused second mark leaves
+     * the first one in place, and the mark can still be taken off. */
+    st = oa_open(c, "rx2", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                 MBT_FILE_NON_DIRECTORY_FILE, 0, NULL, &o);
+    CHECK(st == ST_SUCCESS, "setup: CREATE rx2 -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        st = smb2_set_disposition(c, o.file_id, 1);
+        CHECK(st == ST_SUCCESS, "  SET Disposition -> 0x%08x", st);
+        st = oa_set_attributes(c, o.file_id, MBT_FILE_ATTRIBUTE_READONLY);
+        CHECK(st == ST_SUCCESS, "  SET READONLY -> 0x%08x", st);
+        st = smb2_set_disposition(c, o.file_id, 1);
+        CHECK(st == OA_ST_CANNOT_DELETE, "  SET Disposition again -> "
+              "CANNOT_DELETE (0x%08x)", st);
+        st = oa_open_status(c, "rx2", MBT_FILE_OPEN, MBT_FILE_READ_ATTRIBUTES,
+                            0);
+        CHECK(st == ST_DELETE_PENDING, "  rx2 is still delete-pending -> "
+              "0x%08x", st);
+        st = smb2_set_disposition(c, o.file_id, 0);
+        CHECK(st == ST_SUCCESS, "  clear Disposition -> 0x%08x", st);
+        smb2_close(c, o.file_id);
+        st = oa_open_status(c, "rx2", MBT_FILE_OPEN, MBT_FILE_READ_ATTRIBUTES,
+                            0);
+        CHECK(st == ST_SUCCESS, "  rx2 is still there -> 0x%08x", st);
+    }
+
+    st = oa_open(c, "rxd", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                 MBT_FILE_DIRECTORY_FILE,
+                 MBT_FILE_ATTRIBUTE_READONLY | OA_FILE_ATTRIBUTE_DIR, NULL, &o);
+    CHECK(st == ST_SUCCESS, "setup: CREATE READONLY directory rxd -> 0x%08x",
+          st);
+    if (st == ST_SUCCESS) {
+        smb2_close(c, o.file_id);
+        oa_check_ro_disposition(c, "rxd", del, 0, OA_ST_CANNOT_DELETE,
+                                "SET Disposition on a directory");
+        oa_check_ro_disposition(c, "rxd", del_wa,
+                                OA_DISP_DELETE | OA_DISP_IGNORE_READONLY,
+                                ST_SUCCESS,
+                                "SET DispositionEx DELETE|IGNORE_READONLY on "
+                                "a directory");
+    }
+
+    if (oa_make_readonly_file(c, "rx3")) {
+        st = oa_open(c, "rx3:s", MBT_FILE_CREATE, MBT_FILE_READ_DATA, 0, 0,
+                     NULL, &o);
+        CHECK(st == ST_SUCCESS, "setup: CREATE stream rx3:s -> 0x%08x", st);
+        if (st == ST_SUCCESS) {
+            smb2_close(c, o.file_id);
+            oa_check_ro_disposition(c, "rx3:s", del, 0, OA_ST_CANNOT_DELETE,
+                                    "SET Disposition on a stream");
+            oa_check_ro_disposition(c, "rx3:s", del_wa,
+                                    OA_DISP_DELETE | OA_DISP_IGNORE_READONLY,
+                                    ST_SUCCESS,
+                                    "SET DispositionEx DELETE|IGNORE_READONLY "
+                                    "on a stream");
+            st = oa_open_status(c, "rx3", MBT_FILE_OPEN,
+                                MBT_FILE_READ_ATTRIBUTES, 0);
+            CHECK(st == ST_SUCCESS, "  the stream's file is still there -> "
+                  "0x%08x", st);
+        }
+    }
+} /* probe_ro_disposition */
+
+/* What the emptiness check of a directory marked for deletion (MS-FSA
+ * 2.1.5.15.3 FileDispositionInformation) does not touch: a READONLY directory
+ * is CANNOT_DELETE whether or not it is empty, and a named stream of a
+ * directory is deleted without regard to the directory's entries. */
+static void
+probe_nonempty_dir_disposition(struct smb2_conn *c)
+{
+    const uint32_t         del    = MBT_DELETE | MBT_FILE_READ_ATTRIBUTES;
+    const uint32_t         del_wa = del | OA_FILE_WRITE_ATTRIBUTES;
+    struct smb2_create_out o;
+    uint32_t               st;
+
+    printf("# nonempty_dir_disposition\n");
+    if (!keeps_dos_attrs) {
+        printf("# skip nonempty_dir_disposition: backend keeps no DOS "
+               "attributes\n");
+        return;
+    }
+    st = oa_open_status(c, "ne", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                        MBT_FILE_DIRECTORY_FILE);
+    CHECK(st == ST_SUCCESS, "setup: CREATE directory ne -> 0x%08x", st);
+    st = oa_open_status(c, "ne\\x", MBT_FILE_CREATE, MBT_FILE_ALL_ACCESS,
+                        MBT_FILE_NON_DIRECTORY_FILE);
+    CHECK(st == ST_SUCCESS, "setup: CREATE ne\\x -> 0x%08x", st);
+    st = oa_open_status(c, "ne:s", MBT_FILE_CREATE, MBT_FILE_READ_DATA, 0);
+    CHECK(st == ST_SUCCESS, "setup: CREATE stream ne:s -> 0x%08x", st);
+
+    st = oa_open(c, "ne:s", MBT_FILE_OPEN, del, 0, 0, NULL, &o);
+    CHECK(st == ST_SUCCESS, "OPEN stream ne:s -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        st = smb2_set_disposition(c, o.file_id, 1);
+        CHECK(st == ST_SUCCESS, "  SET Disposition on a stream of a non-empty "
+              "directory -> 0x%08x", st);
+        smb2_close(c, o.file_id);
+        CHECK(oa_stream_absent(c, "ne:s"), "  the stream is gone");
+    }
+
+    st = oa_open(c, "ne", MBT_FILE_OPEN, del_wa, MBT_FILE_DIRECTORY_FILE, 0,
+                 NULL, &o);
+    CHECK(st == ST_SUCCESS, "OPEN directory ne -> 0x%08x", st);
+    if (st == ST_SUCCESS) {
+        st = oa_set_attributes(c, o.file_id, MBT_FILE_ATTRIBUTE_READONLY |
+                               OA_FILE_ATTRIBUTE_DIR);
+        CHECK(st == ST_SUCCESS, "  SET READONLY -> 0x%08x", st);
+        st = smb2_set_disposition(c, o.file_id, 1);
+        CHECK(st == OA_ST_CANNOT_DELETE, "  SET Disposition, READONLY and not "
+              "empty -> CANNOT_DELETE (0x%08x)", st);
+        st = oa_set_disposition_ex(c, o.file_id,
+                                   OA_DISP_DELETE | OA_DISP_IGNORE_READONLY);
+        CHECK(st == ST_DIRECTORY_NOT_EMPTY, "  SET DispositionEx "
+              "DELETE|IGNORE_READONLY -> DIRECTORY_NOT_EMPTY (0x%08x)", st);
+        smb2_close(c, o.file_id);
+    }
+    st = oa_open_status(c, "ne", MBT_FILE_OPEN, MBT_FILE_READ_ATTRIBUTES,
+                        MBT_FILE_DIRECTORY_FILE);
+    CHECK(st == ST_SUCCESS, "  ne is still there -> 0x%08x", st);
+} /* probe_nonempty_dir_disposition */
+
 int
 main(
     int   argc,
@@ -3610,6 +3833,8 @@ main(
     probe_link_replace(&env, c, pt_dir);
     probe_link_access(&env, c, pt_dir);
     probe_stream_delete_names(&env, c, pt_dir);
+    probe_ro_disposition(c);
+    probe_nonempty_dir_disposition(c);
 
     smb2_env_stop(&env);
 

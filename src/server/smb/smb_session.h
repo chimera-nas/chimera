@@ -236,6 +236,9 @@ struct chimera_smb_open_file {
     uint32_t                         share_access;
     uint32_t                         name_len;
     uint32_t                         flags;
+    /* Counts the SET_INFOs that took a deletion mark off this open: one that
+     * sets a mark waits for its checks, and a later clear cancels it. */
+    uint32_t                         disposition_clears;
     uint64_t                         position;
     /* Open.NextEaEntry (MS-FSA 2.1.5.12.12 FileFullEaInformation): the user.*
      * EA index, 0-based, a FileFullEaInformation scan without SL_RESTART_SCAN
