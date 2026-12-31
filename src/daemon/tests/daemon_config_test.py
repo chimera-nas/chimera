@@ -69,7 +69,7 @@ def main():
         env.update(TEMP=scratch, TMP=scratch)
         config_path = root / "config.json"
 
-        def write_config(exports, extra=None, sections=None):
+        def write_config(exports, extra=None, sections=None, edit=None):
             config = {
                 "common": {"huge_pages": False, "sync_delegation_threads": 2},
                 "server": {
@@ -91,7 +91,14 @@ def main():
             deep_merge(config, extra or {})
             # Whole top-level sections (filesystems, mounts) replaced by a case.
             config.update(sections or {})
-            config_path.write_text(json.dumps(config), encoding="utf-8")
+            text = json.dumps(config)
+            # A case may edit the text, to write what json.dumps cannot (a
+            # key given twice).
+            if edit:
+                edited = edit(text)
+                assert edited != text, "the edit did not apply"
+                text = edited
+            config_path.write_text(text, encoding="utf-8")
 
         def remove_certificates(pid):
             # On Windows TEMP points inside the test's temporary directory.
@@ -357,8 +364,39 @@ def main():
                           protocol("smb", {"enabled": True}),
                           {"shares": {"guest": {"path": "/data", "anonymous_access": value}}},
                           "Share guest: \"anonymous_access\" must be a boolean"))
-        for name, exports, extra, sections, expect in cases:
-            write_config(exports, extra, sections)
+        # default_listeners is a security setting: anything but a boolean stops
+        # the daemon.  Off, external_portmap (on in this base config) has no
+        # ports to register, which is a configuration error.
+        cases.extend([
+            ("default_listeners string", {"/e": {"path": "/data"}},
+             protocol("nfs", {"default_listeners": "false"}), None,
+             "config: server.protocols.nfs.default_listeners: expected a boolean"),
+            ("external_portmap without the default listeners", {"/e": {"path": "/data"}},
+             protocol("nfs", {"default_listeners": False}), None,
+             "config: server.protocols.nfs.versions.3.external_portmap: needs the "
+             "default listeners"),
+            # principal_map_only is one too: a mistyped value would leave
+            # name lookup in place.
+            ("principal_map_only string", {"/e": {"path": "/data"}},
+             protocol("nfs", {"auth": {"principal_map_only": "true"}}), None,
+             "config: server.protocols.nfs.auth.principal_map_only: expected a boolean"),
+        ])
+        # A key given twice in one object is ambiguous: jansson would keep the
+        # last value silently.  Each case would start (or fail differently)
+        # if only that last value were read, so the error line shows the
+        # duplicate itself is refused.
+        duplicate = "a key is given twice in one object"
+        cases.extend([
+            ("duplicate top-level key", {"/e": {"path": "/data"}}, {}, None,
+             duplicate, lambda text: text[:-1] + ', "exports": {}}'),
+            ("duplicate default_listeners", {"/e": {"path": "/data"}},
+             protocol("nfs", {"default_listeners": True}), None, duplicate,
+             lambda text: text.replace('"default_listeners": true',
+                                       '"default_listeners": false, '
+                                       '"default_listeners": true')),
+        ])
+        for name, exports, extra, sections, expect, *edit in cases:
+            write_config(exports, extra, sections, edit[0] if edit else None)
             with subprocess.Popen(
                 [daemon, "-c", str(config_path)], stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, env=env, creationflags=flags,
@@ -381,8 +419,15 @@ def main():
                     # status alone does not show the config was rejected.
                     if "Sanitizer" in text:
                         raise AssertionError(f"{name}: sanitizer report\n{text}")
-                    for line in (expect,) if isinstance(expect, str) else expect or ():
-                        if line not in text:
+                    for line in (() if expect is None else
+                                 (expect,) if isinstance(expect, str) else expect):
+                        # "!line": the line must not be logged.
+                        if line.startswith("!"):
+                            if line[1:] in text:
+                                raise AssertionError(
+                                    f"{name}: logged {line[1:]!r}\n{text}"
+                                )
+                        elif line not in text:
                             raise AssertionError(
                                 f"{name}: rejected without logging {line!r}\n{text}"
                             )

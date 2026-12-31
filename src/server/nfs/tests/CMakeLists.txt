@@ -216,6 +216,20 @@ add_test(NAME chimera/server/nfs/external_portmap_unreachable
 set_tests_properties(chimera/server/nfs/external_portmap_unreachable PROPERTIES TIMEOUT 30)
 set(CHIMERA_TEST_TIER extended)
 
+# With nfs_default_listeners off the NFS server opens none of its default
+# listeners.  It probes the well-known ports, so it is registered only where it
+# can run in a network namespace of its own.
+if(CHIMERA_NETNS_TESTING)
+    add_executable(test_default_listeners test_default_listeners.c)
+    target_link_libraries(test_default_listeners chimera_server chimera_metrics)
+    target_include_directories(test_default_listeners PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    chimera_add_netns_test(chimera/server/nfs/default_listeners
+        $<TARGET_FILE:test_default_listeners>)
+    set_tests_properties(chimera/server/nfs/default_listeners PROPERTIES
+        TIMEOUT 180
+        ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_SOURCE_DIR}/src/server/smb/tests/suppressions.txt")
+endif()
+
 # Reachability probe used before connecting to client-supplied addresses.
 add_executable(test_peer_probe test_peer_probe.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../nfs_peer_probe.c)

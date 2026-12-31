@@ -247,6 +247,24 @@ parse_nfs_owner_major(
     return parse_nfs_identity(ctx, path, value, true);
 } /* parse_nfs_owner_major */
 
+/* A security setting: a mistyped value must not leave the default listeners
+* open on every host address, so anything but a boolean stops the daemon. */
+static enum chimera_cfg_result
+parse_nfs_default_listeners(
+    struct chimera_cfg_ctx *ctx,
+    const char             *path,
+    json_t                 *value)
+{
+    if (!json_is_boolean(value)) {
+        chimera_cfg_report(ctx, CHIMERA_CFG_FATAL, path,
+                           "expected a boolean, got %s", chimera_cfg_type_name(value));
+        return CHIMERA_CFG_FATAL;
+    }
+    chimera_server_config_set_nfs_default_listeners(ctx->server_config,
+                                                    json_is_true(value));
+    return CHIMERA_CFG_OK;
+} /* parse_nfs_default_listeners */
+
 /* NFSv4-only mode: with NFSv3 disabled there is no NFSv3 program, no
  * MOUNT/NLM/NSM listeners and no portmap/rpcbind registration. */
 static enum chimera_cfg_result
@@ -805,21 +823,22 @@ static const struct chimera_cfg_param nfs_versions_params[] = {
 };
 
 static const struct chimera_cfg_param nfs_params[] = {
-    CHIMERA_CFG_BOOL("enabled",         chimera_server_config_set_nfs_enabled),
-    CFG_INT("port",                     chimera_server_config_set_nfs_port),
-    CHIMERA_CFG_CUSTOM("server_scope",  parse_nfs_server_scope),
-    CHIMERA_CFG_CUSTOM("owner_major",   parse_nfs_owner_major),
-    CHIMERA_CFG_BOOL("fh_sign",         chimera_server_config_set_nfs_fh_sign),
-    CHIMERA_CFG_STRING("fh_key",        chimera_server_config_set_nfs_fh_key),
-    CHIMERA_CFG_INT("node_id",          chimera_server_config_set_nfs4_node_id,                 1,
+    CHIMERA_CFG_BOOL("enabled",             chimera_server_config_set_nfs_enabled),
+    CFG_INT("port",                         chimera_server_config_set_nfs_port),
+    CHIMERA_CFG_CUSTOM("default_listeners", parse_nfs_default_listeners),
+    CHIMERA_CFG_CUSTOM("server_scope",      parse_nfs_server_scope),
+    CHIMERA_CFG_CUSTOM("owner_major",       parse_nfs_owner_major),
+    CHIMERA_CFG_BOOL("fh_sign",             chimera_server_config_set_nfs_fh_sign),
+    CHIMERA_CFG_STRING("fh_key",            chimera_server_config_set_nfs_fh_key),
+    CHIMERA_CFG_INT("node_id",              chimera_server_config_set_nfs4_node_id,                     1,
                     65534),
-    CHIMERA_CFG_CUSTOM("max_exports",   parse_nfs_max_exports),
-    CHIMERA_CFG_BOOL("data_server",     chimera_server_config_set_nfs_data_server),
-    CHIMERA_CFG_BOOL("rdma",            chimera_server_config_set_nfs_rdma),
-    CHIMERA_CFG_STRING("rdma_hostname", chimera_server_config_set_nfs_rdma_hostname),
-    CFG_INT("rdma_port",                chimera_server_config_set_nfs_rdma_port),
-    CHIMERA_CFG_BLOCK("auth",           nfs_auth_params),
-    CHIMERA_CFG_BLOCK("versions",       nfs_versions_params),
+    CHIMERA_CFG_CUSTOM("max_exports",       parse_nfs_max_exports),
+    CHIMERA_CFG_BOOL("data_server",         chimera_server_config_set_nfs_data_server),
+    CHIMERA_CFG_BOOL("rdma",                chimera_server_config_set_nfs_rdma),
+    CHIMERA_CFG_STRING("rdma_hostname",     chimera_server_config_set_nfs_rdma_hostname),
+    CFG_INT("rdma_port",                    chimera_server_config_set_nfs_rdma_port),
+    CHIMERA_CFG_BLOCK("auth",               nfs_auth_params),
+    CHIMERA_CFG_BLOCK("versions",           nfs_versions_params),
     CHIMERA_CFG_END
 };
 
@@ -966,11 +985,33 @@ check_smb_encryption_ciphers(struct chimera_cfg_ctx *ctx)
     return CHIMERA_CFG_OK;
 } /* check_smb_encryption_ciphers */
 
+/* external_portmap registers the ports of the default listeners with the
+ * host's rpcbind, so it cannot be combined with turning them off.  Checked
+ * once the whole document is read: the two keys sit in different blocks. */
+static enum chimera_cfg_result
+check_nfs_default_listeners(struct chimera_cfg_ctx *ctx)
+{
+    if (chimera_server_config_get_external_portmap(ctx->server_config) &&
+        !chimera_server_config_get_nfs_default_listeners(ctx->server_config)) {
+        chimera_cfg_report(ctx, CHIMERA_CFG_FATAL,
+                           "server.protocols.nfs.versions.3.external_portmap",
+                           "needs the default listeners: it registers their "
+                           "ports with the host's rpcbind, and "
+                           "server.protocols.nfs.default_listeners is false");
+        return CHIMERA_CFG_FATAL;
+    }
+    return CHIMERA_CFG_OK;
+} /* check_nfs_default_listeners */
+
 enum chimera_cfg_result
 chimera_daemon_apply_config(struct chimera_cfg_ctx *ctx)
 {
     enum chimera_cfg_result result = chimera_cfg_walk(ctx, chimera_daemon_config_params, ctx->root, "");
     enum chimera_cfg_result check  = check_smb_encryption_ciphers(ctx);
+    enum chimera_cfg_result nfs    = check_nfs_default_listeners(ctx);
 
-    return check > result ? check : result;
+    if (check > result) {
+        result = check;
+    }
+    return nfs > result ? nfs : result;
 } /* chimera_daemon_apply_config */

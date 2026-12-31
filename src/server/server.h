@@ -453,6 +453,24 @@ chimera_server_config_set_external_portmap(
     struct chimera_server_config *config,
     int                           enable);
 
+/*
+ * The NFS server's default listeners: NFS on nfs_port, the RDMA or TCP-RDMA
+ * listener when configured, MOUNT, NLM, NSM and the built-in portmapper, each
+ * on every address of the server's own network namespace.  On (1) unless
+ * configured.  Off (0), the NFS server starts and opens none of them; it then
+ * serves only on listeners opened while it runs.  Off together with
+ * external_portmap is a configuration error, since there are no ports to
+ * register: the NFS server aborts at init.
+ */
+SYMBOL_EXPORT void
+chimera_server_config_set_nfs_default_listeners(
+    struct chimera_server_config *config,
+    int                           on);
+
+SYMBOL_EXPORT int
+chimera_server_config_get_nfs_default_listeners(
+    const struct chimera_server_config *config);
+
 SYMBOL_EXPORT void
 chimera_server_config_set_portmap_hostname(
     struct chimera_server_config *config,

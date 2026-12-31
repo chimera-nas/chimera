@@ -30,8 +30,10 @@ removed are listed under [Renamed and removed keys](#renamed-and-removed-keys).
 
 ## Top-level structure
 
-The config is a single JSON object. Which sections are consulted depends on who
-reads the file:
+The config is a single JSON object. The server refuses a file that gives a key
+twice in one object (it would otherwise keep the last value without a word):
+the daemon stops at startup with an error that says so and names the line and
+column. Which sections are consulted depends on who reads the file:
 
 | Section | Type | Read by | Purpose |
 |---|---|---|---|
@@ -240,6 +242,7 @@ the blocks `"3"` and `"4"`, with no per-minor-version blocks. The shape:
 |---|---|---|---|
 | `enabled` | bool | `false` | Serve NFS (NFSv3 and NFSv4, see `versions`) and the `exports` section. A config with `exports` and NFS off fails startup. |
 | `port` | int | `2049` | NFS (v3/v4) listen port, NFSv4 only with `versions.3.enabled` false. |
+| `default_listeners` | bool | `true` | Open the NFS server's default listeners at start: NFS on `port`, the RDMA or TCP-RDMA listener when configured, MOUNT, NLM, NSM and the built-in portmapper, each on every address of the server's own network namespace. `false` opens none of them, so the NFS server listens only where a [`listeners`](#listeners-nfs) entry says. Combined with `versions.3.external_portmap` it stops the daemon at startup, since there are no ports to register. Any value but a boolean stops the daemon at startup. The REST and metrics listeners are not NFS listeners and are not affected. |
 | `rdma` | bool | `false` | Enable NFS-over-RDMA. |
 | `rdma_hostname` | string | `"0.0.0.0"` | Address to bind the RDMA listener to. |
 | `rdma_port` | int | `20049` | NFS-over-RDMA listen port. |

@@ -295,11 +295,23 @@ load_config_file(const char *config_path)
     json_t      *config;
     json_error_t error;
 
-    /* Load config file early to get TLS settings before evpl_init */
-    config = json_load_file(config_path, 0, &error);
+    /* Load config file early to get TLS settings before evpl_init.  A key
+     * given twice in one object is refused: jansson would keep the last
+     * value without a word, so "nfs_default_listeners": false followed by
+     * true would open the default listeners, and a listener entry naming
+     * netns twice could land in the server's own namespace. */
+    config = json_load_file(config_path, JSON_REJECT_DUPLICATES, &error);
 
     if (!config) {
-        fprintf(stderr, "Failed to load configuration file: %s\n", error.text);
+        if (json_error_code(&error) == json_error_duplicate_key) {
+            fprintf(stderr, "Failed to load configuration file %s: a key is given "
+                    "twice in one object (%s, line %d, column %d)\n",
+                    config_path, error.text, error.line, error.column);
+        } else {
+            fprintf(stderr, "Failed to load configuration file %s: %s (line %d, "
+                    "column %d)\n", config_path, error.text, error.line,
+                    error.column);
+        }
     }
 
     return config;
