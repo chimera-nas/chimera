@@ -911,8 +911,9 @@ nfs_client_put(struct nfs_client *client)
     }
 } /* nfs_client_put */
 
-/* Destroy a single open_state (unhash + unlink locks + free slot + release
- * lifetime ref).  Caller holds owner->lock or is in single-threaded teardown.
+/* Take a single open_state out of service (unhash + unlink locks + free slot).
+ * True when this call did it: the lifetime ref is then the caller's to drop.
+ * Caller holds owner->lock or is in single-threaded teardown.
  *
  * Idempotent: gated by an atomic CAS on `destroyed`.  A losing CAS returns
  * without touching state, so concurrent destroyers (e.g. two CLOSEs on the
@@ -925,8 +926,8 @@ nfs_client_put(struct nfs_client *client)
  * which its cleanup puts after queuing its releases against the wait, whenever
  * the last reference goes.  The caller holds the wait and an acquire ref on
  * the open_state. */
-static void
-open_state_destroy_locked(
+static bool
+open_state_unlink_locked(
     struct nfs_open_owner           *owner,
     struct nfs_open_state           *state,
     struct nfs_state_table          *table,
@@ -940,7 +941,7 @@ open_state_destroy_locked(
     prev_destroyed = atomic_exchange_explicit(&state->destroyed, 1,
                                               memory_order_acq_rel);
     if (prev_destroyed != 0) {
-        return;
+        return false;
     }
 
     /* Unhash from the owner so no new acquire can find it through the
@@ -1013,14 +1014,22 @@ open_state_destroy_locked(
         state->close_wait = wait;
     }
 
-    uint32_t prev = atomic_fetch_sub_explicit(&state->refcount, 1,
-                                              memory_order_acq_rel);
-    if (prev == 1) {
-        /* A wait comes with an acquire ref, which keeps this from being the
-        * last one.  Saying so also lets the static analyzer see the ref. */
-        chimera_nfs_abort_if(wait != NULL,
-                             "open_state %p lost its last ref to destroy "
-                             "while the caller still held one", state);
+    return true;
+} /* open_state_unlink_locked */
+
+/* Unlink an open_state and drop its lifetime ref, for a caller that holds no
+* ref of its own.  Same locking and arguments as open_state_unlink_locked. */
+static void
+open_state_destroy_locked(
+    struct nfs_open_owner     *owner,
+    struct nfs_open_state     *state,
+    struct nfs_state_table    *table,
+    struct chimera_vfs_thread *vfs_thread,
+    bool                       expire,
+    bool                       keep)
+{
+    if (open_state_unlink_locked(owner, state, table, vfs_thread, expire, keep, NULL) &&
+        atomic_fetch_sub_explicit(&state->refcount, 1, memory_order_acq_rel) == 1) {
         open_state_cleanup(state, table, vfs_thread);
     }
 } /* open_state_destroy_locked */
@@ -1081,7 +1090,7 @@ nfs_client_destroy_impl(
         {
             /* The whole client is going away (lease expiry / reboot /
              * DESTROY_CLIENTID); mark its stateids EXPIRED, not free. */
-            open_state_destroy_locked(oo, os, table, vfs_thread, true, keep, NULL);
+            open_state_destroy_locked(oo, os, table, vfs_thread, true, keep);
         }
         evpl_mutex_unlock(&oo->lock);
 
@@ -1181,7 +1190,7 @@ nfs_client_expire_state(
         struct nfs_open_state *os, *os_tmp;
         HASH_ITER(hh, oo->states_by_fh, os, os_tmp)
         {
-            open_state_destroy_locked(oo, os, table, vfs_thread, true, false, NULL);
+            open_state_destroy_locked(oo, os, table, vfs_thread, true, false);
         }
         evpl_mutex_unlock(&oo->lock);
 
@@ -1800,7 +1809,7 @@ nfs_open_state_destroy(
     evpl_mutex_lock(&owner->lock);
     /* A single open being closed/rolled back -- its stateid becomes invalid
      * (free), not expired. */
-    open_state_destroy_locked(owner, state, table, vfs_thread, false, false, NULL);
+    open_state_destroy_locked(owner, state, table, vfs_thread, false, false);
     evpl_mutex_unlock(&owner->lock);
 } /* nfs_open_state_destroy */
 
@@ -1812,19 +1821,21 @@ nfs_open_state_close(
     struct chimera_vfs_release_wait *wait)
 {
     struct nfs_open_owner *owner = state->owner;
+    uint32_t               refs  = 1; /* the caller's */
     uint32_t               prev;
 
-    open_state_destroy_locked(owner, state, table, vfs_thread, false, false,
-                              wait);
+    if (open_state_unlink_locked(owner, state, table, vfs_thread, false, false,
+                                 wait)) {
+        refs++; /* the lifetime ref */
+    }
     evpl_mutex_unlock(&owner->lock);
 
-    /* The caller's ref.  When another request still holds one, cleanup runs
-     * on its release, and the hold taken above keeps the wait open until
-     * then. */
-    prev = atomic_fetch_sub_explicit(&state->refcount, 1, memory_order_acq_rel);
-    chimera_nfs_abort_if(prev == 0, "open_state refcount underflow on %p",
+    /* When another request still holds a ref, cleanup runs on its release, and
+     * the hold taken above keeps the wait open until then. */
+    prev = atomic_fetch_sub_explicit(&state->refcount, refs, memory_order_acq_rel);
+    chimera_nfs_abort_if(prev < refs, "open_state refcount underflow on %p",
                          state);
-    if (prev == 1) {
+    if (prev == refs) {
         if (wait && !state->close_wait) {
             /* Something else destroyed the open first, for instance the
              * expiry of the client's lease, but the releases are still made
