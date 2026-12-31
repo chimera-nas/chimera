@@ -1420,7 +1420,8 @@ nfs_open_owner_find_state(
  * Installation is serialized against client teardown under client->lock:
  * returns NULL (nothing installed; the caller still owns `handle_dup` and
  * typically fails the OPEN with NFS4ERR_EXPIRED) if the owner was already
- * unpublished by lease expiry.
+ * unpublished by lease expiry, or if the owner has an open_state for the file
+ * already.
  *
  * The returned state has refcount = 1 (its lifetime ref) and holds its own
  * pin on the owner. */
@@ -1441,7 +1442,9 @@ nfs_open_state_create(
 
 /* As nfs_open_state_create, with share_pending set before the state is
  * published: the OPEN that creates it has not yet confirmed its cross-node
- * share record, so a same-owner OPEN that finds it must not coalesce yet. */
+ * share record, so a same-owner OPEN that finds it must not coalesce yet.
+ * `exists` is set when NULL is returned because the owner has an open_state for
+ * the file already: the caller looks it up and joins it. */
 SYMBOL_EXPORT struct nfs_open_state *
 nfs_open_state_create_pending(
     struct nfs_open_owner          *owner,
@@ -1455,7 +1458,8 @@ nfs_open_state_create_pending(
     uint32_t                        share_deny,
     struct chimera_vfs_open_handle *handle_dup,
     struct nfs_state_table         *table,
-    struct stateid4                *out_stateid);
+    struct stateid4                *out_stateid,
+    bool                           *exists);
 
 /* Pin a live open_state across an async operation.  Release the reference with
  * nfs_state_table_release(..., NFS4_SLOT_TYPE_OPEN, ...). */

@@ -1359,11 +1359,12 @@ open_state_create_common(
     struct chimera_vfs_open_handle *handle_dup,
     struct nfs_state_table         *table,
     struct stateid4                *out_stateid,
-    bool                            share_pending)
+    bool                            share_pending,
+    bool                           *exists)
 {
     struct nfs_client     *client = owner->client;
     struct nfs_open_owner *published;
-    struct nfs_open_state *state;
+    struct nfs_open_state *state, *other = NULL;
     uint8_t                shard;
     uint32_t               slot_idx, gen;
     int                    rc;
@@ -1436,6 +1437,22 @@ open_state_create_common(
         return NULL;
     }
 
+    evpl_mutex_lock(&owner->lock);
+    HASH_FIND(hh, owner->states_by_fh, fh, fh_len, other);
+    if (other) {
+        /* Another OPEN of this owner got here since the caller looked.  One
+         * owner has one open of a file (RFC 8881 §9.1.1): a second state would
+         * hand the client two stateids for it. */
+        evpl_mutex_unlock(&owner->lock);
+        evpl_mutex_unlock(&client->lock);
+        nfs_state_table_free_slot(table, shard, slot_idx);
+        free(state);
+        if (exists) {
+            *exists = true;
+        }
+        return NULL;
+    }
+
     /* Pin the owner for the state's lifetime so an acquire-held open_state
      * always has a valid ->owner, even if the lease sweeper reaps the client
      * mid-flight.  Released in open_state_cleanup. */
@@ -1443,7 +1460,6 @@ open_state_create_common(
 
     nfs_state_table_install(table, shard, slot_idx, NFS4_SLOT_TYPE_OPEN, state);
 
-    evpl_mutex_lock(&owner->lock);
     HASH_ADD_KEYPTR(hh, owner->states_by_fh, state->fh, state->fh_len, state);
     evpl_mutex_unlock(&owner->lock);
 
@@ -1476,7 +1492,7 @@ nfs_open_state_create(
                                     principal_machinename,
                                     principal_machinename_len, acceptor,
                                     fh, fh_len, share_access, share_deny,
-                                    handle_dup, table, out_stateid, false);
+                                    handle_dup, table, out_stateid, false, NULL);
 } /* nfs_open_state_create */
 
 SYMBOL_EXPORT struct nfs_open_state *
@@ -1492,13 +1508,14 @@ nfs_open_state_create_pending(
     uint32_t                        share_deny,
     struct chimera_vfs_open_handle *handle_dup,
     struct nfs_state_table         *table,
-    struct stateid4                *out_stateid)
+    struct stateid4                *out_stateid,
+    bool                           *exists)
 {
     return open_state_create_common(owner, principal_flavor,
                                     principal_machinename,
                                     principal_machinename_len, acceptor,
                                     fh, fh_len, share_access, share_deny,
-                                    handle_dup, table, out_stateid, true);
+                                    handle_dup, table, out_stateid, true, exists);
 } /* nfs_open_state_create_pending */
 
 void
