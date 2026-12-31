@@ -12,6 +12,7 @@
 #include "nfs4_state.h"
 #include "nfs4_session.h"
 #include "nfs4_callback.h"
+#include "nfs4_cb.h"
 #include "nfs4_named_attr.h"
 #include "server/server.h"
 #include "vfs/vfs_procs.h"
@@ -106,15 +107,8 @@ chimera_nfs4_open_claim_deny(uint32_t share_deny)
 } /* chimera_nfs4_open_claim_deny */
 
 static void
-chimera_nfs4_open_clear_share_pending(struct nfs_open_state *state)
-{
-    if (!state) {
-        return;
-    }
-    evpl_mutex_lock(&state->owner->lock);
-    state->share_pending = 0;
-    evpl_mutex_unlock(&state->owner->lock);
-} /* chimera_nfs4_open_clear_share_pending */
+chimera_nfs4_open_share_retry(
+    void *private_data);
 
 /* Merge a coalesced OPEN into an existing state and return true when the
  * caller still owns `handle` (false when the state kept it as the primary or
@@ -1019,6 +1013,7 @@ chimera_nfs4_open_install_commit(
     struct chimera_vfs_thread      *vfs_thread = req->thread->vfs_thread;
     struct chimera_vfs_open_handle *handle     = req->open_install_handle;
     bool                            coalesce   = req->open_install_coalesce;
+    struct nfs_request             *waiters;
     bool                            destroyed;
 
     req->open_install_owner    = NULL;
@@ -1033,7 +1028,7 @@ chimera_nfs4_open_install_commit(
      * state that was torn down while the record was in flight. */
     if (state &&
         atomic_load_explicit(&state->destroyed, memory_order_acquire) != 0) {
-        chimera_nfs4_open_clear_share_pending(state);
+        nfs4_open_share_settled(state, outcome);
         if (coalesce && handle) {
             chimera_vfs_release(vfs_thread, handle);
         }
@@ -1047,7 +1042,9 @@ chimera_nfs4_open_install_commit(
     if (outcome != CHIMERA_VFS_CLAIM_OUTCOME_GRANTED) {
         nfsstat4 fail;
 
-        chimera_nfs4_open_clear_share_pending(state);
+        if (state) {
+            nfs4_open_share_settled(state, outcome);
+        }
         if (coalesce) {
             /* The existing open state and its claim masks are untouched;
              * release the incoming handle and the find_state reference. */
@@ -1114,8 +1111,9 @@ chimera_nfs4_open_install_commit(
             old_access = chimera_nfs4_open_claim_access(state->share_access);
             old_deny   = chimera_nfs4_open_claim_deny(state->share_deny);
         }
-        state->share_pending = 0;
+        waiters = nfs4_open_share_take_waiters(state);
         evpl_mutex_unlock(&state->owner->lock);
+        nfs4_open_share_wake(waiters, outcome);
         if (destroyed) {
             if (handle) {
                 chimera_vfs_release(vfs_thread, handle);
@@ -1157,8 +1155,9 @@ chimera_nfs4_open_install_commit(
         evpl_mutex_lock(&state->owner->lock);
         destroyed = atomic_load_explicit(&state->destroyed,
                                          memory_order_acquire) != 0;
-        state->share_pending = 0;
+        waiters = nfs4_open_share_take_waiters(state);
         evpl_mutex_unlock(&state->owner->lock);
+        nfs4_open_share_wake(waiters, outcome);
         if (destroyed) {
             nfs_state_table_release(table, state, NFS4_SLOT_TYPE_OPEN,
                                     vfs_thread);
@@ -1236,7 +1235,8 @@ chimera_nfs4_open_finish_installed(
  * the backend.  When the backend answers asynchronously the state and the
  * request are saved in `req` and NFS4_INSTALL_PENDING is returned: the caller
  * MUST return without touching the request, and chimera_nfs4_open_share_resume
- * ends the OPEN.
+ * ends the OPEN.  An OPEN that meets another one's share record in flight is
+ * PENDING too, and chimera_nfs4_open_share_retry installs it.
  */
 static enum nfs4_install_result
 chimera_nfs4_open_install_state(
@@ -1336,8 +1336,11 @@ chimera_nfs4_open_install_state(
          * deny access the existing open holds.  A share-record change in flight
          * (the first OPEN's acquire, another coalescing OPEN's update, or a
          * downgrade's shrink) serialises all of this under the owner lock: a
-         * concurrent OPEN answers NFS4ERR_DELAY instead of coalescing onto a
-         * state whose acquire may yet fail or whose masks are in motion. */
+         * concurrent OPEN waits for it instead of coalescing onto a state
+         * whose acquire may yet fail or whose masks are in motion.  A client
+         * sends every open of a file by one user under one owner, so answering
+         * NFS4ERR_DELAY here would make processes that open the same file
+         * back off for much longer than the record takes. */
         evpl_mutex_lock(&owner->lock);
         if (atomic_load_explicit(&existing->destroyed,
                                  memory_order_acquire) != 0) {
@@ -1348,7 +1351,22 @@ chimera_nfs4_open_install_state(
             status = NFS4ERR_EXPIRED;
             goto err_release_handle;
         }
+        if (existing->share_pending &&
+            req->open_install_tail != NFS4_OPEN_TAIL_STREAM) {
+            /* The references on the state and its owner, and the handle, go
+             * with the request.  It may run on from here at once. */
+            req->open_install_state  = existing;
+            req->open_install_owner  = owner;
+            req->open_install_handle = handle;
+            req->open_share_retry    = chimera_nfs4_open_share_retry;
+            req->open_share_next     = existing->share_waiters;
+            existing->share_waiters  = req;
+            evpl_mutex_unlock(&owner->lock);
+            return NFS4_INSTALL_PENDING;
+        }
         if (existing->share_pending) {
+            /* A retry would need the base file of the named attribute, which
+             * only the caller has. */
             evpl_mutex_unlock(&owner->lock);
             nfs_state_table_release(&req->thread->shared->nfs4_state_table,
                                     existing, NFS4_SLOT_TYPE_OPEN,
@@ -1558,6 +1576,54 @@ chimera_nfs4_open_install_state(
     *err = status;
     return NFS4_INSTALL_ERROR;
 } /* chimera_nfs4_open_install_state */
+
+/* The share record this OPEN waited for has settled; runs on the request's own
+ * thread.  A granted record is a state to join, so install again: the access
+ * check was made before the wait.  Otherwise the client retries, rather than
+ * each waiter in turn asking the backend for a file that is held elsewhere. */
+static void
+chimera_nfs4_open_share_retry(void *private_data)
+{
+    struct nfs_request             *req            = private_data;
+    struct OPEN4res                *res            = &req->res_compound.resarray[req->index].opopen;
+    struct nfs_open_state          *state          = req->open_install_state;
+    struct nfs_open_owner          *owner          = req->open_install_owner;
+    struct chimera_vfs_open_handle *handle         = req->open_install_handle;
+    uint32_t                        install_rflags = 0;
+    nfsstat4                        status         = NFS4ERR_DELAY;
+
+    req->open_install_state  = NULL;
+    req->open_install_owner  = NULL;
+    req->open_install_handle = NULL;
+
+    nfs_state_table_release(&req->thread->shared->nfs4_state_table, state,
+                            NFS4_SLOT_TYPE_OPEN, req->thread->vfs_thread);
+    nfs_open_owner_put(owner);
+
+    if (req->open_share_outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED) {
+        switch (chimera_nfs4_open_install_state(req, handle, NULL, false,
+                                                NULL, 0,
+                                                &res->resok4.stateid,
+                                                &install_rflags, &status)) {
+            case NFS4_INSTALL_PENDING:
+                return;
+            case NFS4_INSTALL_OK:
+                chimera_nfs4_open_finish_installed(req, install_rflags);
+                return;
+            case NFS4_INSTALL_ERROR:
+                break;
+        } /* switch */
+    } else {
+        chimera_vfs_release(req->thread->vfs_thread, handle);
+    }
+
+    res->status = status;
+    if (req->handle) {
+        chimera_vfs_release(req->thread->vfs_thread, req->handle);
+        req->handle = NULL;
+    }
+    chimera_nfs4_open_complete(req, status);
+} /* chimera_nfs4_open_share_retry */
 
 /*
  * RFC 7530 §9.1.7 OPEN completion: advance open_owner.seqid and cache the

@@ -569,10 +569,12 @@ struct nfs_open_state {
     bool                             share_claim_held;
     /* A share-record operation of this open is in flight (the first acquire,
      * a coalesced widening update, or a downgrade's shrink).  Protected by the
-     * owner lock; a concurrent coalescing OPEN or OPEN_DOWNGRADE answers
-     * NFS4ERR_DELAY rather than racing the open state's masks or installing
-     * onto a state the in-flight acquire may yet destroy. */
+     * owner lock.  A concurrent coalescing OPEN waits in share_waiters and an
+     * OPEN_DOWNGRADE answers NFS4ERR_DELAY, rather than racing the open
+     * state's masks or installing onto a state the in-flight acquire may yet
+     * destroy.  nfs4_open_share_settled ends both. */
     uint8_t                          share_pending;
+    struct nfs_request              *share_waiters;     /* via open_share_next */
     /* Set by the server-shutdown teardown (nfs_client_destroy_keep_claims)
      * before this state's lifetime reference is dropped; open_state_cleanup
      * then keeps its share record at the backend for reclaim, as lock states
