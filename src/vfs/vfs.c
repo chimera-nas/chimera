@@ -1151,6 +1151,8 @@ chimera_vfs_init(
             },
                                                                                    1);
         }
+
+        chimera_vfs_claim_metrics_requests_create(&vfs->metrics);
     }
 
     vfs->vfs_open_path_cache = chimera_vfs_open_cache_init(CHIMERA_VFS_OPEN_ID_PATH, 10, 128 * 1024, metrics,
@@ -1600,6 +1602,8 @@ chimera_vfs_destroy(struct chimera_vfs *vfs)
         prometheus_histogram_destroy(vfs->metrics.metrics, vfs->metrics.op_latency);
     }
 
+    chimera_vfs_claim_metrics_requests_destroy(&vfs->metrics);
+
     chimera_vfs_clock_shutdown();
 
     free(vfs);
@@ -1823,6 +1827,8 @@ chimera_vfs_thread_init(
                 thread->metrics.op_latency_series[i] = prometheus_histogram_series_create_instance(series);
             }
         }
+
+        chimera_vfs_claim_metrics_thread_create(&vfs->metrics, &thread->metrics);
     }
 
     if (chimera_vfs_rcu_refs++ == 0) {
@@ -1929,6 +1935,8 @@ chimera_vfs_thread_destroy(struct chimera_vfs_thread *thread)
         }
         free(thread->metrics.op_latency_series);
     }
+
+    chimera_vfs_claim_metrics_thread_destroy(&thread->vfs->metrics, &thread->metrics);
 
     /* Return this thread's recycled RCU cache entries to their pool depots so
      * they are reclaimed at cache destroy (the pools outlive the threads). */

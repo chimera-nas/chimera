@@ -5,6 +5,7 @@
 #include "vfs/vfs_procs.h"
 #include "vfs_internal.h"
 #include "vfs_claim.h"
+#include "vfs_claim_metrics.h"
 #include "common/macros.h"
 
 /* Backend claim acquire (the claim-core projection boundary).  The module is
@@ -19,6 +20,7 @@ chimera_vfs_claim_acquire_backend_complete(struct chimera_vfs_request *request)
     chimera_vfs_claim_acquire_backend_cb_t callback = request->proto_callback;
 
     chimera_vfs_complete(request);
+    chimera_vfs_claim_metrics_request_done(request);
 
     struct chimera_claim_range_conflict    conflict = {
         .type    = request->claim_acquire.r_conflict_type,
