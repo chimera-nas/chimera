@@ -304,6 +304,20 @@ nfs_lease_sweep_once(struct chimera_server_nfs_thread *thread)
         }
     }
 
+    /* Summed here from the sessions' own atomic counts.  A gauge that every
+     * thread adds to would drift: prometheus_gauge_add() is not atomic. */
+    if (shared->replay_metrics.bytes_in_use) {
+        struct nfs4_session *session, *session_tmp;
+        int64_t              replay_bytes = 0;
+
+        HASH_ITER(nfs4_session_hh, table->nfs4_ct_sessions, session, session_tmp)
+        {
+            replay_bytes += (int64_t) atomic_load_explicit(&session->replay_bytes_in_use,
+                                                           memory_order_relaxed);
+        }
+        prometheus_gauge_set(shared->replay_metrics.bytes_in_use, replay_bytes);
+    }
+
     evpl_mutex_unlock(&table->nfs4_ct_lock);
 
     /* Outside the table lock: the allocator takes its own. */

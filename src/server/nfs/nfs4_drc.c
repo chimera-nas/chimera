@@ -1232,7 +1232,6 @@ nfs4_drc_hydrate_reply_cb(
     uint32_t                          slotid, seqid, cached_len, okey_len;
     uint8_t                           okey[CHIMERA_KV_REPLY_KEY_LEN];
     int64_t                           superseded;
-    uint64_t                          bytes_before;
 
     if (key_len < CHIMERA_KV_REPLY_KEY_LEN ||
         memcmp(k + CHIMERA_KV_HDR_LEN, ctx->sessionid,
@@ -1254,9 +1253,6 @@ nfs4_drc_hydrate_reply_cb(
         return 0;
     }
 
-    /* Only the scan moves a restored slot (requests are held off), so the
-     * change in the session's byte count is this record's. */
-    bytes_before = atomic_load(&session->replay_bytes_in_use);
     switch (nfs4_drc_repopulate_slot(session, slotid, seqid, cached_data,
                                      cached_len, &superseded)) {
         case NFS4_DRC_REPOPULATE_INSTALLED:
@@ -1276,12 +1272,6 @@ nfs4_drc_hydrate_reply_cb(
         okey_len = nfs_kv_reply_key(okey, ctx->sessionid, slotid,
                                     (uint32_t) superseded);
         nfs4_drc_hydrate_drop(ctx, okey, okey_len);
-    }
-
-    if (thread->shared->replay_metrics.bytes_in_use) {
-        prometheus_gauge_add(thread->shared->replay_metrics.bytes_in_use,
-                             (int64_t) atomic_load(&session->replay_bytes_in_use) -
-                             (int64_t) bytes_before);
     }
 
     nfs4_session_put_for(session, NFS4_REF_CALLER);
