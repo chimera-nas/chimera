@@ -762,49 +762,298 @@ chimera_smb_reply_encrypt_session(struct chimera_smb_compound *compound)
                                       req0->tree) ? session : NULL;
 } /* chimera_smb_reply_encrypt_session */
 
-/* Build and send `compound`'s reply, then free the compound.  Returns 1 if
- * the reply was queued on the connection, 0 if it was dropped. */
+/* Does the reply to this request carry an ERROR Response (MS-SMB2 2.2.2) rather
+ * than its command's own body?
+ *
+ * An over-limit FSCTL_SRV_COPYCHUNK is rejected with
+ * STATUS_INVALID_PARAMETER, but the reply is still a full IOCTL Response
+ * whose 12-byte output buffer carries a SRV_COPYCHUNK_RESPONSE
+ * advertising the server limits, so the client resubmits within them
+ * (MS-SMB2 2.2.32.1 / 3.3.5.15.6).
+ *
+ * STATUS_BUFFER_OVERFLOW on an IOCTL is the same shape: it is a WARNING
+ * (0x8...), not an error, and MS-SMB2 3.3.4.4 has the server return the
+ * output that DID fit alongside it -- which is the whole point of the
+ * status, since the client uses the partial result and asks for the
+ * rest.  Without this exception the generic ERROR Response replaces the
+ * body, and a handler that carefully truncated its output to
+ * MaxOutputResponse (chimera_smb_qar_finalize does exactly that for
+ * FSCTL_QUERY_ALLOCATED_RANGES) has that work silently discarded.
+ *
+ * A QUERY_INFO whose reply does not fit OutputBufferLength is the same
+ * again (MS-SMB2 3.3.5.20.1/2): the part that fits is returned with
+ * BUFFER_OVERFLOW -- for FileFullEaInformation, the entries that fit,
+ * and the client resumes from the next one.
+ *
+ * All other errors get the generic SMB2 ERROR Response. */
 static inline int
-chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
+chimera_smb_reply_is_error_body(const struct chimera_smb_request *request)
+{
+    return chimera_smb_is_error_status(request->status) &&
+           !(request->smb2_hdr.command == SMB2_IOCTL &&
+             (request->ioctl.cc_limit_response ||
+              request->status == SMB2_STATUS_BUFFER_OVERFLOW)) &&
+           !chimera_smb_query_info_partial(request);
+} /* chimera_smb_reply_is_error_body */
+
+/* The size a reply iovec has unless one reply needs more. */
+#define CHIMERA_SMB_REPLY_IOV_SIZE  8192
+
+/* Room for a header, the largest fixed body or the NEGOTIATE contexts, and the
+ * padding before the next reply.  Less than CHIMERA_SMB_REPLY_IOV_SIZE, so that
+ * much can always be had. */
+#define CHIMERA_SMB_REPLY_BASE_ROOM 2048
+
+/* An upper bound on the bytes the reply to this request writes at the reply
+ * cursor: its header, its body and its padding, but not the data it brings in
+ * iovecs of its own (chimera_smb_reply_iov_count).  Only the fields of a body
+ * that is really emitted are looked at: the others may be left over from an
+ * earlier use of the request. */
+static uint32_t
+chimera_smb_reply_room(const struct chimera_smb_request *request)
+{
+    const struct chimera_server_smb_shared *shared = request->compound->thread->shared;
+    uint32_t                                room   = CHIMERA_SMB_REPLY_BASE_ROOM;
+
+    if (chimera_smb_reply_is_error_body(request)) {
+        if (request->status == SMB2_STATUS_STOPPED_ON_SYMLINK &&
+            request->smb2_hdr.command == SMB2_CREATE &&
+            request->create.r_symlink_error) {
+            /* The target twice, each byte of it at most one UTF-16 unit. */
+            room += 4 * request->create.r_symlink_target_len;
+        }
+        return room;
+    }
+
+    switch (request->smb2_hdr.command) {
+        case SMB2_SESSION_SETUP:
+            room += request->compound->conn->ntlm_output_len;
+            break;
+        case SMB2_QUERY_INFO:
+            if (request->query_info.info_type == SMB2_INFO_SECURITY) {
+                room += request->query_info.sec_buf_len;
+            } else if (request->query_info.info_type == SMB2_INFO_FILE) {
+                switch (request->query_info.info_class) {
+                    case SMB2_FILE_ALL_INFO:
+                    case SMB2_FILE_NORMALIZED_NAME_INFO:
+                        room += chimera_smb_utf16le_len(request->query_info.open_file->full_path,
+                                                        request->query_info.open_file->full_path_len);
+                        break;
+                    case SMB2_FILE_FULL_EA_INFO:
+                        room += request->query_info.ea_out_len;
+                        break;
+                    case SMB2_FILE_STREAM_INFO:
+                        room += chimera_smb_query_stream_info_size(request);
+                        break;
+                } /* switch */
+            }
+            break;
+        case SMB2_IOCTL:
+            switch (request->ioctl.ctl_code) {
+                case SMB2_FSCTL_GET_REPARSE_POINT:
+                    room += request->ioctl.rp_response_len;
+                    break;
+                case SMB2_FSCTL_QUERY_ALLOCATED_RANGES:
+                    room += 16 * request->ioctl.sp_qar_count;
+                    break;
+                case SMB2_FSCTL_QUERY_NETWORK_INTERFACE_INFO:
+                    room += 152 * shared->config.num_nic_info;
+                    break;
+            } /* switch */
+            break;
+        case SMB2_CHANGE_NOTIFY:
+            /* What chimera_smb_change_notify_reply returns at most. */
+            room += request->change_notify.output_buffer_length < 16384 ?
+                request->change_notify.output_buffer_length : 16384;
+            break;
+    } /* switch */
+
+    return room;
+} /* chimera_smb_reply_room */
+
+/* Make sure the cursor has more than room contiguous bytes ahead of it: more,
+ * because the append helpers step to the next iovec when they fill one to its
+ * last byte.  Where the current iovec is too short, a new one follows what has
+ * been written to it.  Returns -1, with the cursor as it was, if libevpl's
+ * buffers are too small for room. */
+static int
+chimera_smb_reply_reserve(
+    struct evpl              *evpl,
+    struct evpl_iovec_cursor *cursor,
+    uint32_t                  room)
+{
+    struct evpl_iovec iov;
+    uint32_t          size = room + 1 > CHIMERA_SMB_REPLY_IOV_SIZE ? room + 1 : CHIMERA_SMB_REPLY_IOV_SIZE;
+
+    if (cursor->iov->length - cursor->offset > room) {
+        return 0;
+    }
+
+    if (evpl_iovec_alloc(evpl, size, 8, 1, 0, &iov) < 0) {
+        return -1;
+    }
+
+    if (cursor->offset == 0) {
+        /* Nothing written yet: all it holds is the rest of the buffer that the
+         * iovecs of the reply before it split. */
+        evpl_iovec_release(evpl, cursor->iov);
+    } else {
+        evpl_iovec_set_length(cursor->iov, cursor->offset);
+        cursor->iov++;
+    }
+
+    evpl_iovec_move(cursor->iov, &iov);
+    cursor->offset = 0;
+    cursor->niov   = 1;
+
+    return 0;
+} /* chimera_smb_reply_reserve */
+
+/* An upper bound on the iovecs the reply to a compound takes: the first one,
+ * and for each reply one it may be given to be written in, those it brings,
+ * and the rest of the one that these split. */
+static int
+chimera_smb_reply_iov_count(const struct chimera_smb_compound *compound)
+{
+    const struct chimera_smb_request *request;
+    int                               i, count = 1;
+
+    for (i = 0; i < compound->num_requests; i++) {
+        request = compound->requests[i];
+
+        if (request->status == SMB2_STATUS_PENDING) {
+            continue;
+        }
+
+        count += 2;
+
+        if (chimera_smb_reply_is_error_body(request)) {
+            continue;
+        }
+
+        if (request->smb2_hdr.command == SMB2_READ) {
+            count += request->read.niov;
+        } else if (request->smb2_hdr.command == SMB2_QUERY_DIRECTORY ||
+                   (request->smb2_hdr.command == SMB2_IOCTL &&
+                    request->ioctl.ctl_code == SMB2_FSCTL_TRANSCEIVE_PIPE)) {
+            count++;
+        }
+    }
+
+    return count;
+} /* chimera_smb_reply_iov_count */
+
+/* Answer a request whose reply there is no room for with an error instead,
+ * which chimera_smb_reply_room then counts as CHIMERA_SMB_REPLY_BASE_ROOM. */
+static void
+chimera_smb_reply_refuse(struct chimera_smb_request *request)
+{
+    /* The EA list is freed by the body that will not be emitted now. */
+    if (request->smb2_hdr.command == SMB2_QUERY_INFO &&
+        request->query_info.info_type == SMB2_INFO_FILE &&
+        request->query_info.info_class == SMB2_FILE_FULL_EA_INFO) {
+        free(request->query_info.ea_out);
+        request->query_info.ea_out = NULL;
+    }
+
+    request->status = SMB2_STATUS_INSUFFICIENT_RESOURCES;
+} /* chimera_smb_reply_refuse */
+
+/* Fold the first len bytes of the SMB2 message in reply_iov, which starts after
+ * hdr_len bytes of transport header, into the preauth-integrity hash. */
+static void
+chimera_smb_preauth_fold_reply(
+    struct chimera_smb_conn *conn,
+    struct evpl_iovec       *reply_iov,
+    int                      reply_niov,
+    uint32_t                 hdr_len,
+    uint32_t                 len)
+{
+    struct evpl_iovec_cursor cursor;
+    uint8_t                 *msg;
+
+    if (hdr_len + len <= reply_iov[0].length) {
+        chimera_smb_preauth_extend(conn->preauth_hash,
+                                   (uint8_t *) evpl_iovec_data(&reply_iov[0]) + hdr_len,
+                                   len);
+        return;
+    }
+
+    /* Other replies follow in the same compound, and did not all fit. */
+    msg = malloc(len);
+    chimera_smb_abort_if(!msg, "Failed to allocate %u bytes for the preauth hash", len);
+
+    evpl_iovec_cursor_init(&cursor, reply_iov, reply_niov);
+    evpl_iovec_cursor_skip(&cursor, hdr_len);
+    evpl_iovec_cursor_copy(&cursor, msg, len);
+    chimera_smb_preauth_extend(conn->preauth_hash, msg, len);
+    free(msg);
+} /* chimera_smb_preauth_fold_reply */
+
+/* chimera_smb_compound_reply_send, once it has found the connection open and a
+ * place for chimera_smb_reply_iov_count iovecs, reply_iov. */
+static inline int
+chimera_smb_compound_reply_send_iov(
+    struct chimera_smb_compound *compound,
+    struct evpl_iovec           *reply_iov)
 {
     struct chimera_server_smb_thread *thread = compound->thread;
     struct evpl                      *evpl   = thread->evpl;
     struct chimera_smb_conn          *conn   = compound->conn;
     struct evpl_iovec_cursor          reply_cursor;
-    struct evpl_iovec                 reply_iov[260];
     struct netbios_header            *netbios_hdr = NULL;
     struct smb2_header               *reply_hdr;
     struct smb_direct_hdr            *direct_hdr = NULL;
     struct chimera_smb_request       *request;
     uint32_t                         *prev_command     = NULL;
-    uint16_t                          prev_hdr         = 0;
+    uint32_t                          prev_hdr         = 0;
     uint32_t                          preauth_fold_len = 0;
+    uint32_t                          first_len;
     int                               i, rc;
     int                               reply_hdr_len, reply_payload_length;
 
-    /* The connection may have been torn down (and its pooled conn/bind
-     * possibly recycled for a NEW connection) while this compound's VFS work
-     * was still in flight.  Sending now would write a stale reply into
-     * whatever connection currently owns the recycled bind, corrupting its
-     * stream from the first message (seen as a fresh smbtorture connection
-     * failing NEGOTIATE with NT_STATUS_INVALID_NETWORK_RESPONSE).  The client
-     * this reply was for is gone; drop it and just release the compound.
-     *
-     * evpl_bind_is_closing() reports our OWN half-close (EVPL_BIND_FINISH)
-     * alongside the peer-initiated EVPL_BIND_PENDING_CLOSED / _CLOSED.  The
-     * unparseable-request path deliberately queues an error reply and only then
-     * calls evpl_finish -- a flush-then-close -- so treating FINISH as "drop it"
-     * would silently free exactly the reply that close was meant to deliver,
-     * leaving the client a bare FIN.  conn->finishing marks that case; the
-     * peer-initiated flags still drop. */
-    if (unlikely(chimera_smb_compound_conn_gone(compound))) {
-        chimera_smb_compound_free(thread, compound);
-        return 0;
-    }
-
     smb_dump_compound_reply(compound);
 
-    evpl_iovec_alloc(evpl, 8192, 8, 1, 0, &reply_iov[0]);
+    /* Index of the last response that will actually be emitted: trailing
+     * alignment padding is only needed BETWEEN compounded responses (it aligns
+     * the next response's header); the final response goes out at its natural
+     * length.  A padded tail can confuse a client -- samba's client identifies a
+     * COPYCHUNK error-with-data reply by its exact 12-byte output size. */
+    int first_emitted = -1;
+    int last_emitted  = -1;
+
+    for (i = 0; i < compound->num_requests; i++) {
+        if (compound->requests[i]->status != SMB2_STATUS_PENDING) {
+            if (first_emitted < 0) {
+                first_emitted = i;
+            }
+            last_emitted = i;
+        }
+    }
+
+    /* The first iovec holds the transport header and the first response, except
+     * for data that comes in iovecs of its own, and is longer than they need,
+     * which is what chimera_smb_reply_reserve asks for. */
+    reply_hdr_len = chimera_smb_conn_is_direct(conn) ?
+        SMB_DIRECT_DATA_OFFSET : (int) sizeof(struct netbios_header);
+    first_len = CHIMERA_SMB_REPLY_IOV_SIZE;
+
+    if (first_emitted >= 0) {
+        uint32_t room = chimera_smb_reply_room(compound->requests[first_emitted]);
+
+        if (reply_hdr_len + room + 1 > first_len) {
+            first_len = reply_hdr_len + room + 1;
+        }
+    }
+
+    rc = evpl_iovec_alloc(evpl, first_len, 8, 1, 0, &reply_iov[0]);
+
+    if (rc < 0 && first_emitted >= 0) {
+        chimera_smb_reply_refuse(compound->requests[first_emitted]);
+        rc = evpl_iovec_alloc(evpl, CHIMERA_SMB_REPLY_IOV_SIZE, 8, 1, 0, &reply_iov[0]);
+    }
+
+    chimera_smb_abort_if(rc < 0, "No buffer for an SMB2 error response");
 
     evpl_iovec_cursor_init(&reply_cursor, reply_iov, 1);
 
@@ -812,27 +1061,12 @@ chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
         direct_hdr = evpl_iovec_cursor_data(&reply_cursor);
         evpl_iovec_cursor_skip(&reply_cursor, sizeof(struct smb_direct_hdr));
         evpl_iovec_cursor_zero(&reply_cursor, 4); /* pad to 24 bytes */
-        reply_hdr_len = SMB_DIRECT_DATA_OFFSET;
     } else {
         netbios_hdr = evpl_iovec_cursor_data(&reply_cursor);
         evpl_iovec_cursor_skip(&reply_cursor, sizeof(struct netbios_header));
-        reply_hdr_len = sizeof(struct netbios_header);
     }
 
     evpl_iovec_cursor_reset_consumed(&reply_cursor);
-
-    /* Index of the last response that will actually be emitted: trailing
-     * alignment padding is only needed BETWEEN compounded responses (it aligns
-     * the next response's header); the final response goes out at its natural
-     * length.  A padded tail can confuse a client -- samba's client identifies a
-     * COPYCHUNK error-with-data reply by its exact 12-byte output size. */
-    int last_emitted = -1;
-
-    for (i = 0; i < compound->num_requests; i++) {
-        if (compound->requests[i]->status != SMB2_STATUS_PENDING) {
-            last_emitted = i;
-        }
-    }
 
     for (i = 0; i < compound->num_requests; i++) {
         request = compound->requests[i];
@@ -885,6 +1119,12 @@ chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
             request->flags |= CHIMERA_SMB_REQUEST_FLAG_SIGN;
         }
 
+        if (chimera_smb_reply_reserve(evpl, &reply_cursor, chimera_smb_reply_room(request)) != 0) {
+            chimera_smb_reply_refuse(request);
+            rc = chimera_smb_reply_reserve(evpl, &reply_cursor, chimera_smb_reply_room(request));
+            chimera_smb_abort_if(rc != 0, "No buffer for an SMB2 error response");
+        }
+
         if (prev_command) {
             *prev_command = evpl_iovec_cursor_consumed(&reply_cursor) - prev_hdr;
         }
@@ -930,32 +1170,7 @@ chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
 
         memset(reply_hdr->signature, 0, sizeof(reply_hdr->signature));
 
-        /* An over-limit FSCTL_SRV_COPYCHUNK is rejected with
-         * STATUS_INVALID_PARAMETER, but the reply is still a full IOCTL Response
-         * whose 12-byte output buffer carries a SRV_COPYCHUNK_RESPONSE
-         * advertising the server limits, so the client resubmits within them
-         * (MS-SMB2 2.2.32.1 / 3.3.5.15.6).
-         *
-         * STATUS_BUFFER_OVERFLOW on an IOCTL is the same shape: it is a WARNING
-         * (0x8...), not an error, and MS-SMB2 3.3.4.4 has the server return the
-         * output that DID fit alongside it -- which is the whole point of the
-         * status, since the client uses the partial result and asks for the
-         * rest.  Without this exception the generic ERROR Response replaces the
-         * body, and a handler that carefully truncated its output to
-         * MaxOutputResponse (chimera_smb_qar_finalize does exactly that for
-         * FSCTL_QUERY_ALLOCATED_RANGES) has that work silently discarded.
-         *
-         * A QUERY_INFO whose reply does not fit OutputBufferLength is the same
-         * again (MS-SMB2 3.3.5.20.1/2): the part that fits is returned with
-         * BUFFER_OVERFLOW -- for FileFullEaInformation, the entries that fit,
-         * and the client resumes from the next one.
-         *
-         * All other errors get the generic SMB2 ERROR Response. */
-        if (chimera_smb_is_error_status(request->status) &&
-            !(request->smb2_hdr.command == SMB2_IOCTL &&
-              (request->ioctl.cc_limit_response ||
-               request->status == SMB2_STATUS_BUFFER_OVERFLOW)) &&
-            !chimera_smb_query_info_partial(request)) {
+        if (chimera_smb_reply_is_error_body(request)) {
             if (request->status == SMB2_STATUS_BUFFER_TOO_SMALL &&
                 request->smb2_hdr.command == SMB2_QUERY_INFO) {
                 /* MS-SMB2 2.2.2 / 3.3.4.4: a QUERY_INFO that fails
@@ -1049,22 +1264,15 @@ chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
 
         /* Pad each response to an 8-byte boundary so the next compounded
          * response's header is aligned -- but not the final emitted response,
-         * which ends at its natural length. NEGOTIATE and SESSION_SETUP are never
-         * compounded and feed the SMB 3.1.1 preauth-integrity hash, which the
-         * client computes over the message *as received* (no trailing pad):
-         * emit them in canonical form so our hash matches the client's.
+         * which ends at its natural length: a lone NEGOTIATE or SESSION_SETUP
+         * is hashed (SMB 3.1.1 preauth integrity) as the client receives it.
          *
-         * The over-limit FSCTL_SRV_COPYCHUNK error response is also emitted
-         * unpadded: smbtorture's smb2_ioctl_is_failure() only parses the
+         * A lone over-limit FSCTL_SRV_COPYCHUNK relies on that too:
+         * smbtorture's smb2_ioctl_is_failure() only parses the
          * SRV_COPYCHUNK_RESPONSE on a STATUS_INVALID_PARAMETER reply when the
          * dynamic data size is exactly sizeof(srv_copychunk_rsp) (12 bytes), so
-         * trailing alignment padding would hide the limit body.  Such a reply is
-         * never compounded after. */
-        if (i != last_emitted &&
-            request->smb2_hdr.command != SMB2_NEGOTIATE &&
-            request->smb2_hdr.command != SMB2_SESSION_SETUP &&
-            !(request->smb2_hdr.command == SMB2_IOCTL &&
-              request->ioctl.cc_limit_response)) {
+         * trailing alignment padding would hide the limit body. */
+        if (i != last_emitted) {
             evpl_iovec_cursor_zero(&reply_cursor, (8 - (evpl_iovec_cursor_consumed(&reply_cursor) & 7)) & 7);
         }
 
@@ -1082,6 +1290,7 @@ chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
 
     if (unlikely(rc != 0)) {
         chimera_smb_error("Failed to sign compound");
+        evpl_iovecs_release(evpl, reply_iov, reply_niov);
         chimera_smb_compound_free(thread, compound);
         evpl_close(evpl, conn->bind);
         return 0;
@@ -1097,11 +1306,11 @@ chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
     }
 
     /* SMB 3.1.1 preauth integrity: fold the NEGOTIATE / SESSION_SETUP response
-    * into the running hash. The hash covers the canonical (unpadded) message,
-    * so use preauth_fold_len rather than the padded payload length — Windows
-    * and WPTS hash the message without trailing alignment padding. These
-    * responses are not compounded and carry no injected payload, so the whole
-    * SMB2 message is contiguous in reply_iov[0] after the transport header. */
+     * into the running hash. The hash covers the canonical (unpadded) message,
+     * so use preauth_fold_len rather than the padded payload length -- Windows
+     * and WPTS hash the message without trailing alignment padding.  It covers
+     * the whole message, so also the responses to any requests that came in the
+     * same compound. */
     if (compound->num_requests > 0 &&
         (compound->requests[0]->smb2_hdr.command == SMB2_NEGOTIATE ||
          compound->requests[0]->smb2_hdr.command == SMB2_SESSION_SETUP) &&
@@ -1138,9 +1347,8 @@ chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
             memcpy(conn->preauth_hash, conn->preauth_hash_presession,
                    sizeof(conn->preauth_hash));
         } else {
-            chimera_smb_preauth_extend(conn->preauth_hash,
-                                       (uint8_t *) evpl_iovec_data(&reply_iov[0]) + reply_hdr_len,
-                                       preauth_fold_len);
+            chimera_smb_preauth_fold_reply(conn, reply_iov, reply_niov,
+                                           reply_hdr_len, preauth_fold_len);
 
             /* Once the NEGOTIATE response is folded in, conn->preauth_hash holds
              * the post-NEGOTIATE baseline (MS-SMB2 Connection.PreauthIntegrity
@@ -1312,6 +1520,9 @@ chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
         chimera_smb_direct_send_reply(evpl, conn, reply_iov, reply_niov, reply_payload_length);
 
     } else {
+        /* The same invariant for netbios_hdr. */
+        chimera_smb_abort_if(netbios_hdr == NULL, "Stream reply without NetBIOS header");
+
         netbios_hdr->word = chimera_bswap32(reply_payload_length);
 
         evpl_sendv(evpl, conn->bind, reply_iov, reply_niov, reply_payload_length + reply_hdr_len,
@@ -1338,6 +1549,52 @@ chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
 
     chimera_smb_compound_free(thread, compound);
     return 1;
+} /* chimera_smb_compound_reply_send_iov */
+
+/* Build and send `compound`'s reply, then free the compound.  Returns 1 if
+ * the reply was queued on the connection, 0 if it was dropped. */
+static inline int
+chimera_smb_compound_reply_send(struct chimera_smb_compound *compound)
+{
+    struct chimera_server_smb_thread *thread = compound->thread;
+    struct evpl_iovec                 few_iov[260];
+    struct evpl_iovec                *reply_iov = few_iov;
+    int                               max_niov, rc;
+
+    /* The connection may have been torn down (and its pooled conn/bind
+     * possibly recycled for a NEW connection) while this compound's VFS work
+     * was still in flight.  Sending now would write a stale reply into
+     * whatever connection currently owns the recycled bind, corrupting its
+     * stream from the first message (seen as a fresh smbtorture connection
+     * failing NEGOTIATE with NT_STATUS_INVALID_NETWORK_RESPONSE).  The client
+     * this reply was for is gone; drop it and just release the compound.
+     *
+     * evpl_bind_is_closing() reports our OWN half-close (EVPL_BIND_FINISH)
+     * alongside the peer-initiated EVPL_BIND_PENDING_CLOSED / _CLOSED.  The
+     * unparseable-request path deliberately queues an error reply and only then
+     * calls evpl_finish -- a flush-then-close -- so treating FINISH as "drop it"
+     * would silently free exactly the reply that close was meant to deliver,
+     * leaving the client a bare FIN.  conn->finishing marks that case; the
+     * peer-initiated flags still drop. */
+    if (unlikely(chimera_smb_compound_conn_gone(compound))) {
+        chimera_smb_compound_free(thread, compound);
+        return 0;
+    }
+
+    max_niov = chimera_smb_reply_iov_count(compound);
+
+    if (max_niov > (int) (sizeof(few_iov) / sizeof(few_iov[0]))) {
+        reply_iov = malloc(max_niov * sizeof(*reply_iov));
+        chimera_smb_abort_if(!reply_iov, "Failed to allocate %d reply iovecs", max_niov);
+    }
+
+    rc = chimera_smb_compound_reply_send_iov(compound, reply_iov);
+
+    if (reply_iov != few_iov) {
+        free(reply_iov);
+    }
+
+    return rc;
 } /* chimera_smb_compound_reply_send */
 
 static inline void
@@ -1416,11 +1673,12 @@ chimera_smb_complete_request(
     chimera_smb_compound_advance(compound);
 } /* chimera_smb_complete_request */
 
-/* Clear the fields that record a request's parse-time buffers, before
- * anything can mark the request failed: requests are pooled and the
- * per-command fields are a union, so until its parse sets them they hold
- * what an earlier request left there.  Called as soon as the header names
- * the command. */
+/* Clear the parse-time buffers of a request and the flags that choose the
+ * body of its reply: requests are pooled and the per-command fields are a
+ * union, so until its parse sets them they hold what an earlier request left
+ * there.  Called as soon as the header names the command, so a request that
+ * is refused, or that takes the status of the one before it, gets a plain
+ * error response. */
 static inline void
 chimera_smb_request_clear_input(struct chimera_smb_request *request)
 {
@@ -1429,7 +1687,11 @@ chimera_smb_request_clear_input(struct chimera_smb_request *request)
             request->write.niov = 0;
             break;
         case SMB2_IOCTL:
-            request->ioctl.input_niov = 0;
+            request->ioctl.input_niov        = 0;
+            request->ioctl.cc_limit_response = 0;
+            break;
+        case SMB2_CREATE:
+            request->create.r_symlink_error = 0;
             break;
         case SMB2_SESSION_SETUP:
             request->session_setup.input_niov = 0;

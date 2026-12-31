@@ -149,6 +149,9 @@ void chimera_smb_query_info_reply(
     struct evpl_iovec_cursor   *reply_cursor,
     struct chimera_smb_request *request);
 
+uint32_t chimera_smb_query_stream_info_size(
+    const struct chimera_smb_request *request);
+
 void chimera_smb_query_directory_reply(
     struct evpl_iovec_cursor   *reply_cursor,
     struct chimera_smb_request *request);

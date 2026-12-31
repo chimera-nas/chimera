@@ -363,6 +363,35 @@ set_tests_properties(chimera/server/smb/mbt/info_probe_memfs PROPERTIES
     LABELS "functional;probe;smb_mbt;memfs"
     TIMEOUT 120)
 
+# Reply size probe: every reply whose length depends on what is stored (names,
+# EA lists, link targets, streams, security descriptors), alone and in compounds
+# of up to 64 requests, checked by content.  The wire profiles matter here: a
+# long reply is signed or encrypted over every piece it was assembled from.
+add_executable(smb2_reply_size_probe smb2_reply_size_probe.c)
+target_include_directories(smb2_reply_size_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(smb2_reply_size_probe chimera_server chimera_metrics chimera_crypto)
+
+add_test(NAME chimera/server/smb/mbt/reply_size_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_reply_size_probe>)
+set_tests_properties(chimera/server/smb/mbt/reply_size_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_reply_size_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 120)
+
+add_test(NAME chimera/server/smb/mbt/reply_size_probe_memfs_signed311
+    COMMAND $<TARGET_FILE:smb2_reply_size_probe> signed311)
+set_tests_properties(chimera/server/smb/mbt/reply_size_probe_memfs_signed311 PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_reply_size_probe_memfs_signed311"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 120)
+
+add_test(NAME chimera/server/smb/mbt/reply_size_probe_memfs_encrypted311
+    COMMAND $<TARGET_FILE:smb2_reply_size_probe> encrypted311)
+set_tests_properties(chimera/server/smb/mbt/reply_size_probe_memfs_encrypted311 PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_reply_size_probe_memfs_encrypted311"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 120)
+
 # Open-access probe: the access mode CREATE hands the backend (read-write only
 # for an open that can write data) and the access the open is granted.  The
 # passthrough backends (linux, io_uring) are where a read-write open can be

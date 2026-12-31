@@ -32,7 +32,8 @@
  * signed reply's signature is checked, which is what shows the server signed
  * each reply from the right place behind the SMB Direct header.  Given
  * smallbuf instead, libevpl's buffers are 256 KiB, so the server reassembles a
- * large request into several of them.
+ * large request into several of them, and refuses a query whose reply does not
+ * fit one.
  */
 
 #include "smb2_mbt_common.h"
@@ -804,16 +805,21 @@ check_read(
           c->direct_frag_len[c->direct_nfrag - 1]);
 } /* check_read */
 
-/* COUNT unrelated READs of 16 bytes (the i-th at offset 16 * i) in ONE
- * compound.  The reply is 96 * COUNT bytes -- far below one fragment -- but
- * carries 2 * COUNT + 1 iovecs, more than one send may hold. */
+/* COUNT unrelated READs of LEN bytes (the i-th at offset BASE + STEP * i) in
+ * ONE compound.  The reply carries an iovec for each READ's header and body
+ * and one for each memfs block its data touches. */
 static void
 check_compound_read(
     struct smb2_conn *c,
     const uint8_t     fid[16],
-    int               count)
+    int               count,
+    uint32_t          base,
+    uint32_t          step,
+    uint32_t          len)
 {
     int      off, total, nrsp, i;
+    int      one  = SMB2_HDR_SIZE + 16 + (int) len; /* a READ response */
+    int      want = ((one + 7) & ~7) * (count - 1) + one;
     uint8_t *h, *body;
 
     /* Each request is a 64-byte header and a 49-byte body, padded to 120 so
@@ -840,8 +846,8 @@ check_compound_read(
 
         p16(body, 0, 49);                 /* StructureSize */
         body[2] = SMB2_HDR_SIZE + 16;     /* Padding: desired data offset */
-        p32(body, 4, 16);                 /* Length */
-        p64(body, 8, (uint64_t) (16 * i)); /* Offset */
+        p32(body, 4, len);                /* Length */
+        p64(body, 8, base + step * (uint32_t) i); /* Offset */
         memcpy(body + 16, fid, 16);       /* FileId */
     }
 
@@ -881,9 +887,9 @@ check_compound_read(
         doff = body[2];
         dlen = g32(body, 4);
 
-        CHECK(nrsp < count && st == ST_SUCCESS && dlen == 16 &&
-              off + doff + 16 <= c->rlen &&
-              memcmp(h + doff, pattern + 16 * nrsp, 16) == 0,
+        CHECK(nrsp < count && st == ST_SUCCESS && dlen == len &&
+              off + doff + (int) len <= c->rlen &&
+              memcmp(h + doff, pattern + base + step * (uint32_t) nrsp, len) == 0,
               "compound READ %d intact (0x%08x, %u bytes)", nrsp, st, dlen);
         if (c->signing_on) {
             CHECK(g32(h, 16) & SMB2_FLAGS_SIGNED, "compound READ %d reply is signed", nrsp);
@@ -896,16 +902,91 @@ check_compound_read(
     }
 
     CHECK(nrsp == count, "compound READ: %d responses (%d)", count, nrsp);
-    CHECK(c->rlen - 4 == count * 96, "compound reply is %d bytes (%d)", count * 96, c->rlen - 4);
-    /* The payload's bytes sit in 2 * COUNT of those iovecs (the one after the
-     * last READ's data is empty), and a fragment carries at most 7 of them,
-     * SMB_DIRECT_FRAGMENT_MAX_IOV less its header.  The fragment count pins
-     * that limit, which the in-process transport would otherwise never notice:
-     * unlike an RDMA device, it has no send-SGE budget to overrun. */
-    CHECK(c->direct_nfrag == (2 * count + 6) / 7,
-          "a reply with too many iovecs for one send is split %d ways (%d)",
-          (2 * count + 6) / 7, c->direct_nfrag);
+    CHECK(c->rlen - 4 == want, "compound reply is %d bytes (%d)", want, c->rlen - 4);
 } /* check_compound_read */
+
+/* QUERY_INFO(FileAllInformation) of a file whose path is the longest the server
+ * opens.  The reply is 8,362 bytes, most of them the name. */
+#define LONG_PATH 4095
+
+static void
+check_long_name(struct smb2_conn *c)
+{
+    static char            path[LONG_PATH + 1];
+    static uint8_t         info[100 + 2 * LONG_PATH];
+    struct smb2_create_out f;
+    uint32_t               st, len = 0, differ = 0;
+
+    /* Directories of 200 characters each, then the file. */
+    memset(path, 'n', LONG_PATH);
+    for (int i = 200; LONG_PATH - i > 1; i += 201) {
+        path[i] = 0;
+        st      = smb2_create_opts(c, path, MBT_FILE_OPEN_IF, MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD,
+                                   MBT_FILE_DIRECTORY_FILE, NULL, &f);
+        CHECK(st == ST_SUCCESS, "CREATE of a directory %d characters deep -> 0x%08x", i, st);
+        smb2_close(c, f.file_id);
+        path[i] = '\\';
+    }
+    st = smb2_create(c, path, MBT_FILE_OPEN_IF, MBT_FILE_ALL_ACCESS, MBT_FILE_SHARE_RWD, NULL, &f);
+    CHECK(st == ST_SUCCESS, "CREATE of a %d-character path -> 0x%08x", LONG_PATH, st);
+
+    st = smb2_query_info(c, SMB2_INFO_FILE_T, SMB2_FILE_ALL_INFO_T, f.file_id, 0, info, sizeof(info), &len);
+    CHECK(st == ST_SUCCESS && len == sizeof(info) && g32(info, 96) == 2 * LONG_PATH,
+          "QUERY_INFO of it -> 0x%08x, %u bytes, a name of %u", st, len, g32(info, 96));
+    while (differ < LONG_PATH && g16(info, 100 + 2 * (int) differ) == (uint8_t) path[differ]) {
+        differ++;
+    }
+    CHECK(differ == LONG_PATH, "the reply holds the whole name (%u characters of it)", differ);
+    smb2_close(c, f.file_id);
+} /* check_long_name */
+
+/* With libevpl buffers of 256 KiB, an EA list of 300 KB does not fit the one
+ * buffer a reply is written in.  The query is refused, on its own and behind
+ * another request in a compound, and the connection goes on. */
+static void
+check_large_ea(
+    struct smb2_conn *c,
+    const uint8_t     fid[16])
+{
+    static uint8_t ea[12 + 60000];
+    uint8_t        query[40] = { 0 };
+    const uint8_t *h;
+    uint32_t       st, next, len = 0, rlen = 0;
+
+    memset(ea, 'e', sizeof(ea));
+    p32(ea, 0, 0);                    /* NextEntryOffset */
+    ea[4] = 0;                        /* Flags */
+    ea[5] = 3;                        /* EaNameLength */
+    p16(ea, 6, 60000);                /* EaValueLength */
+    for (int i = 0; i < 5; i++) {
+        snprintf((char *) ea + 8, 4, "EA%d", i);
+        st = smb2_set_info(c, SMB2_INFO_FILE_T, SMB2_FILE_FULL_EA_INFO_T, fid, ea, sizeof(ea));
+        CHECK(st == ST_SUCCESS, "SET_INFO of EA %d, 60000 bytes -> 0x%08x", i, st);
+    }
+    st = smb2_query_info_len(c, SMB2_INFO_FILE_T, SMB2_FILE_FULL_EA_INFO_T, fid, 0, 1048576, NULL, 0, &len);
+    CHECK(st == 0xC000009Au, "QUERY_INFO of all five -> 0x%08x", st);
+    st = smb2_read(c, fid, 0, 16, rdbuf, &rlen);
+    CHECK(st == ST_SUCCESS && rlen == 16 && memcmp(rdbuf, pattern, 16) == 0,
+          "a READ after it -> 0x%08x, %u bytes", st, rlen);
+
+    p16(query, 0, 41);                /* StructureSize */
+    query[2] = SMB2_INFO_FILE_T;
+    query[3] = SMB2_FILE_FULL_EA_INFO_T;
+    p32(query, 4, 1048576);           /* OutputBufferLength */
+    p32(query, 20, 1);                /* Flags: SL_RESTART_SCAN */
+    memcpy(query + 24, fid, 16);
+    smb2c_set_next_behind(c, SMB2_QUERY_INFO, query, sizeof(query));
+    st   = smb2_read(c, fid, 0, 16, rdbuf, &rlen);
+    next = g32(c->rbuf + 4, 20);
+    CHECK(st == ST_SUCCESS && rlen == 16 && memcmp(rdbuf, pattern, 16) == 0 && next == 96,
+          "a READ ahead of the query -> 0x%08x, %u bytes", st, rlen);
+    if (next == 96) {
+        h = c->rbuf + 4 + next;
+        CHECK(c->rlen == 4 + 96 + SMB2_HDR_SIZE + 9 && g32(h, 8) == 0xC000009Au && g16(h, SMB2_HDR_SIZE) == 9,
+              "the query behind it -> 0x%08x", g32(h, 8));
+    }
+    smb2_echo_barrier(c);
+} /* check_large_ea */
 
 /* SMB2 READ and WRITE Channel values (MS-SMB2 2.2.19, 2.2.21).  Both mean
  * "the data moves by RDMA, through the buffer descriptors in the request";
@@ -1209,9 +1290,25 @@ main(
     check_read(c, co.file_id, 32768, DIRECT_MAX_SEND, 5, 176);    /* R5: fragments span 3 block iovecs */
     check_read(c, co.file_id, 65536, DIRECT_MAX_SEND, 9, 272);    /* R6 */
 
-    /* A reply short enough for one fragment but with too many iovecs for one
-     * send. */
-    check_compound_read(c, co.file_id, 12);
+    /* A reply short enough for one fragment, 12 * 96 bytes, but with too many
+     * iovecs for one send.  Its bytes sit in 2 * 12 iovecs (the one after the
+     * last READ's data is empty), and a fragment carries at most 7 of them,
+     * SMB_DIRECT_FRAGMENT_MAX_IOV less its header.  The fragment count pins
+     * that limit, which the in-process transport would otherwise never notice:
+     * unlike an RDMA device, it has no send-SGE budget to overrun. */
+    check_compound_read(c, co.file_id, 12, 0, 16, 16);
+    CHECK(c->direct_nfrag == 4, "a reply with too many iovecs for one send is split 4 ways (%d)", c->direct_nfrag);
+
+    /* From offset 4095, 12290 bytes touch 5 blocks: a byte, three whole
+     * blocks, a byte.  That is 6 iovecs a READ, and 64 READs are the most the
+     * server takes in a compound. */
+    check_compound_read(c, co.file_id, 43, 4095, 0, 12290);
+    check_compound_read(c, co.file_id, 64, 4095, 0, 12290);
+
+    check_long_name(c);
+    if (smallbuf) {
+        check_large_ea(c, co.file_id);
+    }
 
     /* Data moved by RDMA under each RDMA channel value; the writes land past
      * DIRECT_FILE_SIZE, so every READ below still sees the pattern. */

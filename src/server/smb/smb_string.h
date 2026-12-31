@@ -163,3 +163,26 @@ chimera_smb_utf8_to_utf16le(
     return dstlen;
 #endif // ifdef _WIN32
 } /* chimera_smb_utf8_to_utf16le */
+
+/* Length in bytes of the UTF-16LE form of a UTF-8 string: two bytes per
+ * code point, four for those outside the BMP (a surrogate pair). */
+static inline uint32_t
+chimera_smb_utf16le_len(
+    const char *utf8,
+    uint32_t    len)
+{
+    uint32_t i, bytes = 0;
+
+    for (i = 0; i < len; i++) {
+        uint8_t b = (uint8_t) utf8[i];
+
+        if ((b & 0xC0) != 0x80) {
+            bytes += 2;
+            if (b >= 0xF0) {
+                bytes += 2;
+            }
+        }
+    }
+
+    return bytes;
+} /* chimera_smb_utf16le_len */

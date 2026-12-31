@@ -888,9 +888,8 @@ chimera_smb_get_reparse_readlink_cb(
     uint16_t                          reparse_data_length;
     uint32_t                          flags;
 
-    chimera_smb_open_file_release(request, request->ioctl.rp_open_file);
-
     if (error_code != CHIMERA_VFS_OK) {
+        chimera_smb_open_file_release(request, request->ioctl.rp_open_file);
         chimera_smb_complete_request(request, SMB2_STATUS_INTERNAL_ERROR);
         return;
     }
@@ -920,6 +919,7 @@ chimera_smb_get_reparse_readlink_cb(
         (CHIMERA_VFS_PATH_MAX - 1) * 2);
 
     if (utf16_len < 0) {
+        chimera_smb_open_file_release(request, request->ioctl.rp_open_file);
         chimera_smb_complete_request(request, SMB2_STATUS_INTERNAL_ERROR);
         return;
     }
@@ -960,7 +960,7 @@ chimera_smb_get_reparse_readlink_cb(
 
     request->ioctl.rp_response_len = 20 + 2 * utf16_len;
 
-    chimera_smb_complete_request(request, SMB2_STATUS_SUCCESS);
+    chimera_smb_get_reparse_finish(request);
 } /* chimera_smb_get_reparse_readlink_cb */
 
 static inline void
