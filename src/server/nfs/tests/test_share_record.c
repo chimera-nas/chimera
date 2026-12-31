@@ -717,6 +717,62 @@ test_open_share_reclaim_does_not_wait_for_the_token(void)
     finish_rig(&rig, &env);
 } /* test_open_share_reclaim_does_not_wait_for_the_token */
 
+/* The token is asked for only once a reclaimed share record is settled: the
+ * backend may give a kept write delegation back for a token request that comes
+ * while it takes the record back. */
+static void
+test_open_share_reclaim_settles_before_the_token(void)
+{
+    struct env             env;
+    struct share_rig       rig;
+    struct orex            ex;
+    struct nfs_open_state *st;
+    const uint32_t         B = OPEN4_SHARE_ACCESS_BOTH;
+    int                    i;
+
+    fprintf(stderr, "\ntest_open_share_reclaim_settles_before_the_token\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD | CHIMERA_VFS_CAP_CLAIM_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    arb_defer_share_next();
+    orex_open(&ex, &rig, "p", B, 0, CLAIM_PREVIOUS);
+    chimera_nfs4_open_cover_start(&ex.req, ex.req.open_cover_handle, NULL, false);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the share reclaim to be held back");
+    st = find_state(&rig, "p");
+    for (i = 0; i < 50; i++) {
+        chimera_vfs_claim_backend_reeval(env.vfs->vfs_state, st->share_file_state);
+        evpl_continue(env.evpl);
+        usleep(1000);
+    }
+    CHECK(arb.node[0].acquires[CHIMERA_VFS_CLAIM_KLASS_AGGREGATE] == 0,
+          "no token is asked for while the share reclaim is unanswered");
+
+    arb_complete_deferred();
+    wait_reply(&rig);
+    CHECK(ex.resop.opopen.status == NFS4_OK, "the reclaim succeeds");
+    WAIT_FOR(env.evpl,
+             arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) ==
+             (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W),
+             "the token to cover the reclaimed open");
+    release_state(&rig, st);
+    orex_free(&ex);
+
+    /* A refused reclaim is asked for again as an ordinary record, and the
+     * token follows it too. */
+    arb_refuse_share_once();
+    orex_open(&ex, &rig, "q", OPEN4_SHARE_ACCESS_READ, 0, CLAIM_PREVIOUS);
+    chimera_nfs4_open_cover_start(&ex.req, ex.req.open_cover_handle, NULL, false);
+    wait_reply(&rig);
+    CHECK(ex.resop.opopen.status == NFS4_OK, "the fallback succeeds");
+    st = find_state(&rig, "q");
+    CHECK(st->share_claim.reclaim_first == 0, "and its bits go into the token");
+    release_state(&rig, st);
+    orex_free(&ex);
+
+    finish_rig(&rig, &env);
+} /* test_open_share_reclaim_settles_before_the_token */
+
 /* ---- late release, shutdown keep and teardown -------------------------- */
 
 static void
@@ -2872,6 +2928,7 @@ main(
     RUN(test_open_downgrade_updates_record_and_waits_for_pending);
     RUN(test_open_share_reclaim_refused_and_fallback);
     RUN(test_open_share_reclaim_does_not_wait_for_the_token);
+    RUN(test_open_share_reclaim_settles_before_the_token);
     RUN(test_close_reopen_same_owner_keeps_new_record);
     RUN(test_shutdown_keep_preserves_share_record);
     RUN(test_teardown_with_share_acquire_in_flight);

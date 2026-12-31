@@ -255,7 +255,8 @@ struct chimera_vfs_claim {
 
     /* Set by the caller before the claim is linked: the claim's data bits are
      * not asked for in the file's token until the record has been answered by
-     * chimera_vfs_claim_record_reclaim.  Cleared there on a grant or a refusal. */
+     * chimera_vfs_claim_record_reclaim or chimera_vfs_claim_share_reclaim.
+     * Cleared there on a grant or a refusal. */
     uint8_t                         reclaim_first;
 
     struct chimera_vfs_file_state  *file;
