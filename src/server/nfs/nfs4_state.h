@@ -1571,6 +1571,8 @@ nfs_open_state_destroy(
     struct chimera_vfs_thread *vfs_thread);
 
 /* CLOSE: destroy the open state, then drop the acquire ref the caller holds.
+ * The caller also holds the owner's lock, which this releases: no OPEN may join
+ * the state between the check of the stateid and its end.
  * The backend releases of the open and of its lock states are counted against
  * `wait`, including those made later, when another request drops the last
  * reference to one of the states. */

@@ -98,9 +98,11 @@ chimera_nfs4_close(
     struct nfs_open_state *open_state = state_void;
     struct nfs_open_owner *owner      = open_state->owner;
 
-    if (is_v40 && owner) {
-        evpl_mutex_lock(&owner->lock);
+    /* Held until the state is gone.  An OPEN that joined the state after the
+     * seqid check would be answered with a stateid that this CLOSE ends. */
+    evpl_mutex_lock(&owner->lock);
 
+    if (is_v40) {
         int seqid_class = nfs4_owner_seqid_classify(owner->seqid,
                                                     &owner->replay,
                                                     args->seqid);
@@ -127,45 +129,32 @@ chimera_nfs4_close(
             chimera_nfs4_compound_complete(req, res->status);
             return;
         }
-
-        /* RFC 7530 9.1.4.2: reject a superseded (old) or never-issued
-         * stateid seqid.  Per 9.1.7 the owner seqid still advances for a
-         * consuming error (OLD_STATEID) but not for BAD_STATEID, so the
-         * owner's next request carries seqid+1 as the client expects. */
-        status = nfs4_stateid_check_seqid(open_state->seqid,
-                                          args->open_stateid.seqid);
-        if (status != NFS4_OK) {
-            if (nfs4_seqid_should_advance(status)) {
-                owner->seqid = args->seqid;
-                nfs4_replay_record(&owner->replay, args->seqid, OP_CLOSE,
-                                   status, NULL);
-            }
-            evpl_mutex_unlock(&owner->lock);
-            nfs_state_table_release(table, open_state, NFS4_SLOT_TYPE_OPEN,
-                                    thread->vfs_thread);
-            res->status = status;
-            chimera_nfs4_compound_complete(req, res->status);
-            return;
-        }
-
-        evpl_mutex_unlock(&owner->lock);
     }
 
-    if (!is_v40) {
-        /* RFC 8881 8.2.2: a 4.1+ CLOSE presenting a seqid a concurrent OPEN
-         * has since superseded is refused, not honored -- honoring it
-         * destroys an open the client is still using and strands its locks.
-         * The 4.0 owner-seqid machinery above is not engaged here, so there
-         * is no owner lock to drop (unlike OPEN_DOWNGRADE). */
+    /* RFC 7530 §9.1.4.2, RFC 8881 §8.2.2: refuse a superseded (old) or
+     * never-issued stateid seqid.  Honoring one that a concurrent OPEN has
+     * since superseded would destroy an open the client is still using and
+     * strand its locks.  An open that ended since the acquire has no seqid left
+     * to compare. */
+    if (atomic_load_explicit(&open_state->destroyed, memory_order_acquire) == 0) {
         status = nfs4_stateid_check_seqid(open_state->seqid,
                                           args->open_stateid.seqid);
-        if (status != NFS4_OK) {
-            nfs_state_table_release(table, open_state, NFS4_SLOT_TYPE_OPEN,
-                                    thread->vfs_thread);
-            res->status = status;
-            chimera_nfs4_compound_complete(req, res->status);
-            return;
+    }
+    if (status != NFS4_OK) {
+        /* Per §9.1.7 the 4.0 owner seqid still advances for a consuming error
+         * (OLD_STATEID) but not for BAD_STATEID, so the owner's next request
+         * carries seqid+1 as the client expects. */
+        if (is_v40 && nfs4_seqid_should_advance(status)) {
+            owner->seqid = args->seqid;
+            nfs4_replay_record(&owner->replay, args->seqid, OP_CLOSE,
+                               status, NULL);
         }
+        evpl_mutex_unlock(&owner->lock);
+        nfs_state_table_release(table, open_state, NFS4_SLOT_TYPE_OPEN,
+                                thread->vfs_thread);
+        res->status = status;
+        chimera_nfs4_compound_complete(req, res->status);
+        return;
     }
 
     /* Bump stateid.seqid per RFC 7530 §16.2.4, then encode the returned
@@ -182,12 +171,10 @@ chimera_nfs4_close(
      * may also be torn down by client teardown.  In practice the owner
      * persists until DESTROY_CLIENTID / expiry, so recording here keeps
      * the cached stateid available for any retransmit. */
-    if (is_v40 && owner) {
-        evpl_mutex_lock(&owner->lock);
+    if (is_v40) {
         owner->seqid = args->seqid;
         nfs4_replay_record(&owner->replay, args->seqid, OP_CLOSE,
                            NFS4_OK, &res->open_stateid);
-        evpl_mutex_unlock(&owner->lock);
     }
 
     fin = calloc(1, sizeof(*fin));
@@ -205,7 +192,7 @@ chimera_nfs4_close(
      * before destroy would leave the state findable with destroyed=0, letting
      * a racing destroyer (e.g. a retransmitted CLOSE on another nconnect
      * connection, or lease teardown) free it before we dereference open_state
-     * below. */
+     * below.  The owner's lock is released in there. */
     nfs_open_state_close(open_state, table, thread->vfs_thread, &fin->wait);
 
     /* RFC 8881 §16.2.3.1.2: CLOSE destroys the open state, so the COMPOUND's

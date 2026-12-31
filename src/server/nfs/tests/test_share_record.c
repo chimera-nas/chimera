@@ -2911,6 +2911,7 @@ test_close_of_an_open_destroyed_elsewhere_waits(void)
 
     arb_hold_share_next = 2;
     chimera_vfs_release_wait_arm(&wait, count_wait_done, (void *) &done);
+    evpl_mutex_lock(&st->owner->lock);
     nfs_open_state_close(st, &test_shared.nfs4_state_table, env.thread, &wait);
     chimera_vfs_release_wait_disarm(&wait);
     WAIT_FOR(env.evpl, arb_held_share != NULL, "the release to be held back");

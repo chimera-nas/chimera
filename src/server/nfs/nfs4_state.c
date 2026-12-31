@@ -1797,7 +1797,6 @@ nfs_open_state_close(
     struct nfs_open_owner *owner = state->owner;
     uint32_t               prev;
 
-    evpl_mutex_lock(&owner->lock);
     open_state_destroy_locked(owner, state, table, vfs_thread, false, false,
                               wait);
     evpl_mutex_unlock(&owner->lock);
