@@ -94,6 +94,56 @@ test_lookup_lifetime(bool expire)
     nfs_state_table_free(&table, NULL);
 } /* test_lookup_lifetime */
 
+/* Two OPENs of one owner that both found no state for the file: the second to
+ * create one is told of the first, and leaves nothing behind.  With two states
+ * the client would be given two stateids for one open. */
+static void
+test_one_state_per_owner_and_file(void)
+{
+    struct nfs_state_table table;
+    struct nfs_client     *client;
+    struct nfs_open_owner *owner;
+    struct nfs_open_state *state, *found;
+    struct stateid4        sid, sid2;
+    bool                   created, exists = false;
+    const uint8_t          fh[] = { 1, 2, 3, 4 };
+
+    nfs_state_table_init(&table, 1);
+    client = nfs_client_alloc(1, "client", 6, 0x1234, 1);
+    owner  = nfs_open_owner_find_or_create(client, "owner", 5, &created);
+    CHECK(created);
+    CHECK(nfs_open_owner_find_state(owner, fh, sizeof(fh)) == NULL);
+
+    state = nfs_open_state_create_pending(owner, 0, NULL, 0, NULL, fh, sizeof(fh),
+                                          OPEN4_SHARE_ACCESS_READ,
+                                          OPEN4_SHARE_DENY_NONE, NULL, &table,
+                                          &sid, &exists);
+    CHECK(state != NULL && !exists);
+    CHECK(nfs_open_state_create_pending(owner, 0, NULL, 0, NULL, fh, sizeof(fh),
+                                        OPEN4_SHARE_ACCESS_READ,
+                                        OPEN4_SHARE_DENY_NONE, NULL, &table,
+                                        &sid2, &exists) == NULL);
+    CHECK(exists);
+    CHECK(HASH_COUNT(owner->states_by_fh) == 1);
+    found = nfs_open_owner_find_state(owner, fh, sizeof(fh));
+    CHECK(found == state);
+    nfs_state_table_release(&table, found, NFS4_SLOT_TYPE_OPEN, NULL);
+    CHECK(nfs_state_table_validate(&table, &sid) == NFS4_OK);
+
+    /* Once the open has ended, the owner can open the file again. */
+    nfs_open_state_destroy(state, &table, NULL);
+    exists = false;
+    state  = nfs_open_state_create_pending(owner, 0, NULL, 0, NULL, fh, sizeof(fh),
+                                           OPEN4_SHARE_ACCESS_READ,
+                                           OPEN4_SHARE_DENY_NONE, NULL, &table,
+                                           &sid, &exists);
+    CHECK(state != NULL && !exists);
+    nfs_open_state_destroy(state, &table, NULL);
+    nfs_open_owner_put(owner);
+    nfs_client_destroy(client, &table, NULL, true);
+    nfs_state_table_free(&table, NULL);
+} /* test_one_state_per_owner_and_file */
+
 /* TEST_STATEID's verdict (RFC 8881 §18.48.3): the stateid is judged for the
  * asking client and at the seqid presented, and judging it takes no
  * reference. */
@@ -156,6 +206,7 @@ main(void)
 {
     test_lookup_lifetime(false);
     test_lookup_lifetime(true);
+    test_one_state_per_owner_and_file();
     test_test_stateid();
     puts("PASS: open state lookup survives CLOSE and lease expiry");
     return 0;

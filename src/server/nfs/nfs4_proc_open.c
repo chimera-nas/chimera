@@ -1255,6 +1255,7 @@ chimera_nfs4_open_install_state(
     struct nfs_open_owner *owner;
     struct nfs_open_state *existing;
     bool created = false;
+    bool exists;
     nfsstat4 status;
 
     *out_rflags              = 0;
@@ -1321,6 +1322,9 @@ chimera_nfs4_open_install_state(
         goto err_release_handle;
     }
 
+    /* Other OPENs and CLOSEs of this owner run on other threads.  When one of
+     * them adds or removes the state after this lookup, look again. */
+ find_state:
     existing = nfs_open_owner_find_state(owner, handle->fh, handle->fh_len);
 
     if (existing) {
@@ -1348,8 +1352,7 @@ chimera_nfs4_open_install_state(
             nfs_state_table_release(&req->thread->shared->nfs4_state_table,
                                     existing, NFS4_SLOT_TYPE_OPEN,
                                     req->thread->vfs_thread);
-            status = NFS4ERR_EXPIRED;
-            goto err_release_handle;
+            goto find_state;
         }
         if (existing->share_pending &&
             req->open_install_tail != NFS4_OPEN_TAIL_STREAM) {
@@ -1469,6 +1472,7 @@ chimera_nfs4_open_install_state(
     } else {
         struct nfs_open_state *new_state;
 
+        exists    = false;
         new_state = nfs_open_state_create_pending(owner,
                                                   req->principal_flavor,
                                                   req->principal_machinename,
@@ -1478,7 +1482,11 @@ chimera_nfs4_open_install_state(
                                                   args->share_access, args->share_deny,
                                                   handle,
                                                   &req->thread->shared->nfs4_state_table,
-                                                  out_stateid);
+                                                  out_stateid,
+                                                  &exists);
+        if (!new_state && exists) {
+            goto find_state;
+        }
         if (!new_state) {
             /* The lease sweeper unpublished the owner between find_or_adopt
              * and here; installing would orphan the state. */
