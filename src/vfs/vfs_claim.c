@@ -2079,22 +2079,7 @@ chimera_vfs_claim_release_common(
         queued = chimera_vfs_claim_backend_release_claim_wait(state, file, claim,
                                                               token, wait);
     }
-    if (claim->backend_share) {
-        struct chimera_claim_owner share_owner = claim->owner;
-        uint64_t                   share_token = claim->backend_share_token;
-
-        if (claim->record_session_id) {
-            share_owner.session_id = claim->record_session_id;
-        }
-        claim->backend_share       = 0;
-        claim->backend_share_token = 0;
-        chimera_vfs_claim_backend_share_release_locked(state, file,
-                                                       claim->backend_share_rel,
-                                                       &share_owner, share_token,
-                                                       wait);
-        claim->backend_share_rel = NULL;
-        share_queued             = true;
-    }
+    share_queued = chimera_vfs_claim_backend_share_drop_locked(state, file, claim, wait);
     evpl_mutex_unlock(&file->lock);
 
     if (share_queued && state) {

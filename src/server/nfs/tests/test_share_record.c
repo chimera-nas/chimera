@@ -1986,6 +1986,138 @@ test_share_test_ordering(void)
     finish_rig(&rig, &env);
 } /* test_share_test_ordering */
 
+/* A client whose lease lapsed keeps its opens until someone needs the file. */
+static void
+expire_client(struct share_rig *rig)
+{
+    atomic_store_explicit(&rig->client->courtesy, 1, memory_order_relaxed);
+} /* expire_client */
+
+/* An open that is widened takes the place of an expired client's opens, as a
+ * first open does, and is refused by a live one. */
+static void
+widen_over_an_expired_client(uint64_t caps)
+{
+    struct env             env;
+    struct share_rig       rig, peer;
+    struct nfs_open_state *st;
+    const uint32_t         R  = OPEN4_SHARE_ACCESS_READ;
+    const uint32_t         RW = OPEN4_SHARE_ACCESS_BOTH;
+    const uint32_t         DW = OPEN4_SHARE_DENY_WRITE;
+
+    arb_reset();
+    env_open(&env, caps);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, true);
+
+    CHECK(try_open(&rig, "a", R, 0) == NFS4_OK, "A opens for read");
+    CHECK(try_open(&peer, "b", R, DW) == NFS4_OK, "B opens and denies write");
+    CHECK(try_open(&peer, "c", R, DW) == NFS4_OK, "B opens once more");
+    CHECK(try_open(&rig, "a", RW, 0) == NFS4ERR_SHARE_DENIED,
+          "A cannot add write while B is alive");
+
+    expire_client(&peer);
+    CHECK(try_open(&rig, "a", RW, 0) == NFS4_OK, "A adds write once B expired");
+    CHECK(atomic_load_explicit(&peer.client->reclaim_pending, memory_order_acquire) != 0,
+          "B is marked for teardown");
+    st = find_state(&rig, "a");
+    CHECK(st->share_access == RW, "A's open carries the write access");
+    release_state(&rig, st);
+    if (caps & CHIMERA_VFS_CAP_CLAIM_SHARE) {
+        CHECK(share_records() == 1, "only A's record is left at the backend");
+    }
+
+    share_rig_leave(&peer);
+    finish_rig(&rig, &env);
+} /* widen_over_an_expired_client */
+
+static void
+test_widening_replaces_an_expired_client(void)
+{
+    fprintf(stderr, "\ntest_widening_replaces_an_expired_client\n");
+    widen_over_an_expired_client(CAPS_SHARE);
+    widen_over_an_expired_client(CAPS_SESSION_ONLY);
+} /* test_widening_replaces_an_expired_client */
+
+/* The same for I/O without an open: the deny of an expired client is gone. */
+static void
+test_share_test_replaces_an_expired_client(void)
+{
+    struct env       env;
+    struct share_rig rig, peer;
+    int              outcome = -1;
+
+    fprintf(stderr, "\ntest_share_test_replaces_an_expired_client\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, true);
+
+    CHECK(try_open(&peer, "b", OPEN4_SHARE_ACCESS_READ, OPEN4_SHARE_DENY_WRITE) == NFS4_OK,
+          "B opens and denies write");
+    chimera_vfs_claim_share_test(env.thread, env.vfs->vfs_state, env.file,
+                                 CHIMERA_CLAIM_W, 0, share_outcome_cb, &outcome);
+    WAIT_FOR(env.evpl, outcome != -1, "the test beside a live client");
+    CHECK(outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED, "a live deny refuses it");
+
+    expire_client(&peer);
+    outcome = -1;
+    chimera_vfs_claim_share_test(env.thread, env.vfs->vfs_state, env.file,
+                                 CHIMERA_CLAIM_W, 0, share_outcome_cb, &outcome);
+    WAIT_FOR(env.evpl, outcome != -1, "the test beside an expired client");
+    CHECK(outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "an expired deny does not");
+    CHECK(share_records() == 0, "and its record is gone");
+
+    share_rig_leave(&peer);
+    finish_rig(&rig, &env);
+} /* test_share_test_replaces_an_expired_client */
+
+/* A client's open is revoked while a change of its record is with the backend.
+ * The late answer must not bring the record or the access back. */
+static void
+test_revoke_while_a_change_is_in_flight(void)
+{
+    struct env             env;
+    struct share_rig       rig, peer;
+    struct orex            ex, ex2;
+    struct nfs_open_state *st;
+    const uint32_t         R = OPEN4_SHARE_ACCESS_READ;
+    const uint32_t         W = OPEN4_SHARE_ACCESS_WRITE;
+
+    fprintf(stderr, "\ntest_revoke_while_a_change_is_in_flight\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+    share_rig_join(&peer, &rig, true);
+
+    CHECK(try_open(&peer, "b", R, 0) == NFS4_OK, "B opens for read");
+    arb_defer_share_next();
+    orex_open(&ex, &peer, "b", OPEN4_SHARE_ACCESS_BOTH, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "B's widening to be held back");
+
+    expire_client(&peer);
+    orex_open(&ex2, &rig, "a", W, OPEN4_SHARE_DENY_READ, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex2.req);
+    st = find_state(&peer, "b");
+    CHECK(st->share_claim.break_state == CHIMERA_CLAIM_BREAK_REVOKED, "B's open is revoked");
+
+    arb_complete_deferred();
+    wait_reply(&peer);
+    CHECK(ex.resop.opopen.status != NFS4_OK, "B's widening fails");
+    CHECK(st->share_claim.used == 0 && st->share_claim.backend_share == 0,
+          "and gives B nothing back");
+    release_state(&peer, st);
+    orex_free(&ex);
+    wait_reply(&rig);
+    CHECK(ex2.resop.opopen.status == NFS4_OK, "A's open is granted");
+    CHECK(share_records() == 1, "only A's record is left at the backend");
+    orex_free(&ex2);
+
+    share_rig_leave(&peer);
+    finish_rig(&rig, &env);
+} /* test_revoke_while_a_change_is_in_flight */
+
 /* B's acquire also waits for a release that is itself still queued, here behind
  * an acquire of its own session. */
 static void
@@ -2954,6 +3086,9 @@ main(
     RUN(test_held_acquire_does_not_hold_a_release);
     RUN(test_acquire_waits_behind_a_queued_release);
     RUN(test_share_test_ordering);
+    RUN(test_widening_replaces_an_expired_client);
+    RUN(test_share_test_replaces_an_expired_client);
+    RUN(test_revoke_while_a_change_is_in_flight);
     RUN(test_widening_rechecks_its_own_client);
     RUN(test_concurrent_widenings_of_one_client);
     RUN(test_widening_leaves_other_clients_to_the_backend);
