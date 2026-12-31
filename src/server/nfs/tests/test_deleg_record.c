@@ -2496,6 +2496,47 @@ test_reclaim_open_cover_does_not_delay_within_the_bound(void)
     env_close(&env);
 } /* test_reclaim_open_cover_does_not_delay_within_the_bound */
 
+/* Reclaiming a delegation sets the client's callback path up.  A 4.0 client has
+ * no channel after a restart until an OPEN asks for a delegation, and a recall
+ * that finds no channel revokes the delegation instead of asking for it.  The
+ * address here is the one a client without a callback service gives, so the
+ * path ends DOWN: what matters is that it was looked at. */
+static void
+test_reclaiming_a_delegation_sets_up_the_callback_path(void)
+{
+    struct env          env;
+    struct open_rig     rig;
+    struct nfs_request *req;
+
+    fprintf(stderr, "\ntest_reclaiming_a_delegation_sets_up_the_callback_path\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    rig_open(&rig, &env, true);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+    rig.client->cb_path.cb_program       = 0x40000000;
+    rig.client->cb_path.cb_minorversion  = 0;
+    strcpy(rig.client->cb_path.cb_addr, "0.0.0.0.0.0");
+    CHECK(atomic_load(&rig.client->cb_path.cb_state) == NFS4_CB_UNINIT,
+          "the path has not been set up");
+
+    req        = rig_request(&rig, "o", OPEN4_SHARE_ACCESS_BOTH, open_ref(&env));
+    req->fhlen = env.fh_len;
+    memcpy(req->fh, env.fh, env.fh_len);
+    rig.argop.opopen.claim.claim         = CLAIM_PREVIOUS;
+    rig.argop.opopen.claim.delegate_type = OPEN_DELEGATE_WRITE;
+
+    CHECK(chimera_nfs4_open_reclaim_begin(req, 0), "the reclaim starts");
+    CHECK(atomic_load(&rig.client->cb_path.cb_state) == NFS4_CB_DOWN,
+          "and the callback path was tried");
+    WAIT_FOR(env.evpl, rig_replied(&rig), "the reclaiming OPEN to answer");
+    CHECK(rig_res(&rig)->status == NFS4_OK, "a path that is down does not fail the reclaim");
+    CHECK(rig_res(&rig)->resok4.delegation.delegation_type == OPEN_DELEGATE_WRITE,
+          "the client has its delegation back");
+
+    rig_close(&rig);
+    env_close(&env);
+} /* test_reclaiming_a_delegation_sets_up_the_callback_path */
+
 /* argv[1], when given, runs only the tests whose name contains it. */
 static const char *run_filter;
 
@@ -3037,6 +3078,7 @@ main(
     RUN(test_open_upgrade_widens_the_share_claim_only_with_a_token);
     RUN(test_truncating_open_does_not_recall_its_own_delegation);
     RUN(test_reclaim_open_cover_does_not_delay_within_the_bound);
+    RUN(test_reclaiming_a_delegation_sets_up_the_callback_path);
     RUN(test_getattr_answers_access_when_the_backend_refuses_read_cover);
     RUN(test_getattr_answers_delay_when_the_cover_wait_runs_out);
     RUN(test_getattr_goes_on_to_the_open_when_the_cover_is_granted);

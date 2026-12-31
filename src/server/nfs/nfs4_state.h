@@ -1751,6 +1751,14 @@ SYMBOL_EXPORT void
 chimera_nfs4_open_install_and_finish(
     struct nfs_request *req);
 
+/* Start reclaiming the delegation a CLAIM_PREVIOUS names.  `flags` are the VFS
+ * open flags the OPEN goes on with.  Returns true when the OPEN is parked or
+ * ended, false when there is no delegation to reclaim. */
+SYMBOL_EXPORT bool
+chimera_nfs4_open_reclaim_begin(
+    struct nfs_request *req,
+    unsigned int        flags);
+
 /* True when an OPEN adds write access to an open state that held `held`. */
 SYMBOL_EXPORT bool
 chimera_nfs4_open_adds_write(
