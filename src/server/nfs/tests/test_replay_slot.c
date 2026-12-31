@@ -18,6 +18,7 @@
 #include "nfs4_session.h"
 #include "nfs4_session_internal.h"
 #include "nfs4_callback.h"
+#include "nfs4_lease.h"
 #include <errno.h>
 #include "clientid_format.h"
 
@@ -1208,6 +1209,40 @@ test_claim_session_live_guard(void)
     printf("ok: claim_session_live_guard\n");
 } /* test_claim_session_live_guard */
 
+/* The lease sweep sets the replay-cache gauge to what the live sessions hold,
+* whatever the gauge said before, and a destroyed session's bytes leave it. */
+static void
+test_sweep_sets_bytes_gauge(void)
+{
+    struct chimera_server_nfs_shared *shared = calloc(1, sizeof(*shared));
+    struct chimera_server_nfs_thread  thread = { 0 };
+    struct prometheus_gauge_instance  gauge  = { 0 };
+    struct nfs4_session              *session;
+    uint8_t                           id[NFS4_SESSIONID_SIZE];
+
+    CHECK(shared != NULL);
+    session = make_session(&shared->nfs4_shared_clients, TEST_SLOTS, TEST_MAXRESP);
+    memcpy(id, session->nfs4_session_id, sizeof(id));
+    shared->nfs_lease_time_s                   = 3600;
+    shared->nfs4_recovery.persistence_disabled = true;
+    shared->replay_metrics.bytes_in_use        = &gauge;
+    thread.shared                              = shared;
+
+    session->replay_bytes_in_use += 192;
+    prometheus_gauge_set(&gauge, -7648);
+    nfs_lease_sweep_once(&thread);
+    CHECK(gauge.value == 192);
+
+    /* The buffers are still held here, but nothing can replay from them. */
+    nfs4_destroy_session(&shared->nfs4_shared_clients, id);
+    nfs_lease_sweep_once(&thread);
+    CHECK(gauge.value == 0);
+
+    destroy_session_table(&shared->nfs4_shared_clients, session);
+    free(shared);
+    printf("ok: sweep_sets_bytes_gauge\n");
+} /* test_sweep_sets_bytes_gauge */
+
 int
 main(
     int   argc,
@@ -1245,6 +1280,7 @@ main(
     test_resyncing_slot_is_in_progress();
     test_resync_slot_cachethis_not_captured();
     test_claim_session_live_guard();
+    test_sweep_sets_bytes_gauge();
 
     printf("nfs4_replay_slot: all tests passed\n");
     return 0;

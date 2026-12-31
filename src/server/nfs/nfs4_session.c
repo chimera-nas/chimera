@@ -91,23 +91,6 @@ nfs4_replay_metric_inc(
     }
 } /* nfs4_replay_metric_inc */
 
-/* Adjust the replay-cache bytes gauge.  Safe when not set up. */
-static inline void
-nfs4_replay_bytes_delta(
-    struct nfs_request *req,
-    int64_t             delta)
-{
-    struct prometheus_gauge_instance *g;
-
-    if (!req || !req->thread || !req->thread->shared) {
-        return;
-    }
-    g = req->thread->shared->replay_metrics.bytes_in_use;
-    if (g) {
-        prometheus_gauge_add(g, delta);
-    }
-} /* nfs4_replay_bytes_delta */
-
 static struct prometheus_counter_instance *
 replay_field_hit(struct nfs4_replay_metrics *rm)
 {
@@ -4215,7 +4198,6 @@ nfs4_replay_store_reply(
     slot->cached_buf = buf;
     slot->cached_len = rpc_len;
 
-    nfs4_replay_bytes_delta(req, rpc_len);
     return true;
 } /* nfs4_replay_store_reply */
 
@@ -4619,11 +4601,8 @@ nfs4_replay_slot_acquire(
     } /* for */
 
     /* Update metrics outside the hot path to avoid serializing the
-     * shared prometheus counters on per-session traffic. */
-    if (freed_bytes) {
-        nfs4_replay_bytes_delta(req, -(int64_t) freed_bytes);
-    }
-    /* A replay is counted once its cached reply has been sent or has failed
+     * shared prometheus counters on per-session traffic.
+     * A replay is counted once its cached reply has been sent or has failed
      * to be (nfs4_replay_slot_replay_done / _replay_failed). */
     if (status == NFS4ERR_SEQ_MISORDERED) {
         nfs4_replay_metric_inc(req, replay_field_seq_misordered);
@@ -5020,7 +4999,6 @@ nfs4_replay_hold_reply(
      * stays balanced, and leave the slot IN_PROGRESS for finalize to skip, as
      * it does today. */
     if (decline == 1 || !nfs4_session_may_cache(session)) {
-        nfs4_replay_bytes_delta(req, -(int64_t) slot->cached_len);
         atomic_fetch_sub_explicit(&session->replay_bytes_in_use,
                                   slot->cached_len, memory_order_relaxed);
         free(slot->cached_buf);
@@ -5177,7 +5155,6 @@ nfs4_replay_slot_replay_failed(struct nfs_request *req)
         if (freed && req->replay_session) {
             atomic_fetch_sub_explicit(&req->replay_session->replay_bytes_in_use,
                                       freed, memory_order_relaxed);
-            nfs4_replay_bytes_delta(req, -(int64_t) freed);
         }
 
         cur = atomic_load_explicit(&slot->state_word, memory_order_relaxed);
