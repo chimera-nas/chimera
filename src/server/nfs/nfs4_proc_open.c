@@ -229,8 +229,11 @@ chimera_nfs4_open_acquire_share(
     /* The share record is owned by the client's claim session; a claim
      * without a session is not projected.  A CLAIM_PREVIOUS reclaim asks the
      * backend to take back the kept share record through the share reclaim
-     * call; reclaim_first is a cache-record field and does not apply here. */
+     * call, and the token is asked for only once that is answered: the backend
+     * may give a kept write delegation of this client back for a token request
+     * that comes in between. */
     state->share_claim.record_session_id = state->owner->client->claim_session_id;
+    state->share_claim.reclaim_first     = args->claim.claim == CLAIM_PREVIOUS;
     /* Courteous server: report this share reservation dead once the owning
      * client's lease lapses, so a conflicting open reclaims it; reclaim flags
      * the client for sweep teardown. */

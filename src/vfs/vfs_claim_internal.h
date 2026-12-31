@@ -141,6 +141,10 @@ chimera_vfs_claim_token_bits(const struct chimera_vfs_claim *claim)
     if (claim->break_state == CHIMERA_CLAIM_BREAK_REVOKED) {
         return 0;
     }
+    if (claim->reclaim_first) {
+        /* A reclaimed open: its share record is settled before the token. */
+        return 0;
+    }
     if (claim->klass == CHIMERA_CLAIM_CLASS_ACCESS) {
         if (claim->construct == CHIMERA_CONSTRUCT_IMPLICIT ||
             claim->construct == CHIMERA_CONSTRUCT_SHARE_PROBE) {
