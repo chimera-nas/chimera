@@ -14,7 +14,9 @@
  *      group list, the longest name.
  *   5. Every malformed body is refused with 400 and changes nothing.
  *   6. Methods the routes do not implement are 405.
- *   7. principal_map_only without Kerberos is ignored: the mode stays off.
+ *   7. POST /api/v1/gss/revoke answers with the number of contexts ended, and
+ *      refuses a missing or empty acceptor.
+ *   8. principal_map_only without Kerberos is ignored: the mode stays off.
  */
 
 #include "ctl_mbt_common.h"
@@ -26,6 +28,7 @@
 
 #define MAP   "/api/v1/principal_map"
 #define DEL   "/api/v1/principal_map/delete"
+#define GSS   "/api/v1/gss/revoke"
 #define ACC_A "nfs/a.example@CORP.LOCAL"
 #define ACC_B "nfs/b.example@CORP.LOCAL"
 #define ALICE "alice@CORP.LOCAL"
@@ -308,6 +311,21 @@ check_refusals(struct ctl_conn *api)
 } /* check_refusals */
 
 static void
+check_gss_revoke(struct ctl_conn *api)
+{
+    struct ctl_res res;
+
+    /* No client holds a context here, so the count is 0. */
+    ctl_post(api, GSS, "{\"acceptor\":\"" ACC_A "\"}", &res);
+    ck(res.status == 200 && strstr(res.body, "\"revoked\":0"),
+       "gss-revoke/answers-the-count");
+    post(api, GSS, "{not json", 400, "gss-revoke/malformed-json");
+    post(api, GSS, "{}", 400, "gss-revoke/no-acceptor");
+    post(api, GSS, "{\"acceptor\":\"\"}", 400, "gss-revoke/empty-acceptor");
+    post(api, GSS, "{\"acceptor\":7}", 400, "gss-revoke/acceptor-not-string");
+} /* check_gss_revoke */
+
+static void
 check_methods(struct ctl_conn *api)
 {
     struct ctl_res res;
@@ -323,6 +341,10 @@ check_methods(struct ctl_conn *api)
     ck(res.status == 405, "method/delete-map-is-405");
     ctl_get(api, DEL, &res);
     ck(res.status == 405, "method/get-delete-is-405");
+    ctl_http(api, EVPL_HTTP_REQUEST_TYPE_PUT, GSS, "{}", &res);
+    ck(res.status == 405, "method/put-gss-revoke-is-405");
+    ctl_get(api, GSS, &res);
+    ck(res.status == 405, "method/get-gss-revoke-is-405");
     ctl_get(api, MAP "/nonesuch", &res);
     ck(res.status == 404, "method/unknown-subpath-is-404");
 } /* check_methods */
@@ -345,6 +367,7 @@ main(void)
     check_lifecycle(api);
     check_limits(api);
     check_refusals(api);
+    check_gss_revoke(api);
     check_methods(api);
 
     ctl_conn_close(api);

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Chimera-NAS Project Contributors
 // SPDX-License-Identifier: LGPL-2.1-only
 #include "nfs_gss.h"
+#include "nfs.h"
 #include "vfs/sdk/vfs_cred.h"
 #include <errno.h>
 
@@ -29,3 +30,9 @@ chimera_nfs_gss_map_principal(
     (void) acceptor;
     chimera_vfs_cred_init_anonymous(cred, CHIMERA_VFS_ANON_UID, CHIMERA_VFS_ANON_GID);
 } /* chimera_nfs_gss_map_principal */
+int
+chimera_nfs_gss_revoke(const char *acceptor)
+{
+    /* Without Kerberos there is never a context to end. */
+    return acceptor && acceptor[0] ? 0 : -EINVAL;
+} /* chimera_nfs_gss_revoke */

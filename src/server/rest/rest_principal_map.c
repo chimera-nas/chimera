@@ -233,3 +233,42 @@ chimera_rest_handle_principal_map_list(
     chimera_nfs_principal_map_iterate(pmap_list_cb, array);
     chimera_rest_send_json(evpl, request, 200, array);
 } /* chimera_rest_handle_principal_map_list */
+
+/* POST /api/v1/gss/revoke {"acceptor": "..."}: end every security context
+ * accepted under that principal.  200 {"revoked": n}. */
+void
+chimera_rest_handle_gss_revoke(
+    struct evpl                *evpl,
+    struct evpl_http_request   *request,
+    struct chimera_rest_thread *thread,
+    const char                 *body,
+    int                         body_len)
+{
+    json_t      *root, *obj;
+    json_error_t error;
+    const char  *acceptor;
+    int          revoked;
+
+    (void) thread;
+
+    root = json_loadb(body, body_len, 0, &error);
+    if (!root) {
+        chimera_rest_send_error(evpl, request, 400, "Bad Request", error.text);
+        return;
+    }
+
+    if (pmap_opt_string(root, "acceptor", &acceptor) || !acceptor ||
+        !acceptor[0]) {
+        json_decref(root);
+        chimera_rest_send_error(evpl, request, 400, "Bad Request",
+                                "acceptor (non-empty string) is required");
+        return;
+    }
+
+    revoked = chimera_nfs_gss_revoke(acceptor);
+    json_decref(root);
+
+    obj = json_object();
+    json_object_set_new(obj, "revoked", json_integer(revoked));
+    chimera_rest_send_json(evpl, request, 200, obj);
+} /* chimera_rest_handle_gss_revoke */
