@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2025-2026 Chimera-NAS Project Contributors
+// SPDX-FileCopyrightText: 2025-2027 Chimera-NAS Project Contributors
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
@@ -1415,6 +1415,14 @@ s3_server_init(
                                                           shared->config->port);
 
     shared->listener = evpl_listener_create_named("chm_s3_listen");
+
+    /* Before any worker attaches.  The config setters admit only names libevpl
+     * knows, so a failure is a bug. */
+    const char *placement = chimera_server_config_get_s3_connection_placement(config);
+    int         rc        = evpl_listener_set_placement(shared->listener, placement);
+
+    chimera_s3_abort_if(rc, "failed to set connection placement '%s': %d", placement, rc);
+    chimera_s3_info("S3 connection placement: %s", placement);
 
     shared->bucket_map = s3_bucket_map_create();
 

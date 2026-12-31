@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 Chimera-NAS Project Contributors
+// SPDX-FileCopyrightText: 2026-2027 Chimera-NAS Project Contributors
 // SPDX-License-Identifier: LGPL-2.1-only
 
 #include <stdio.h>
@@ -752,6 +752,83 @@ parse_s3_anon(
     return result;
 } /* parse_s3_anon */
 
+typedef void (*connection_placement_setter)(
+    struct chimera_server_config *config,
+    const char                   *name);
+
+/* A connection placement policy, by libevpl name.  Anything but a known name
+ * refuses to start.  The valid names come from libevpl, so a new policy there
+ * needs no change here.  Precedence between the server and protocol values is
+ * resolved by the config getters, so key order does not matter. */
+static enum chimera_cfg_result
+apply_connection_placement(
+    struct chimera_cfg_ctx     *ctx,
+    const char                 *path,
+    json_t                     *value,
+    connection_placement_setter setter)
+{
+    const char *name = json_string_value(value);
+    const char *valid;
+    char list[256] = "";
+    size_t len     = 0;
+
+    if (name && evpl_listener_placement_is_valid(name)) {
+        setter(ctx->server_config, name);
+        return CHIMERA_CFG_OK;
+    }
+
+    for (unsigned int i = 0; (valid = evpl_listener_placement_name(i)) && len < sizeof(list); i++) {
+        len += snprintf(list + len, sizeof(list) - len, "%s\"%s\"", i ? ", " : "", valid);
+    }
+
+    char *text = json_dumps(value, JSON_ENCODE_ANY);
+
+    chimera_cfg_report(ctx, CHIMERA_CFG_FATAL, path,
+                       "invalid value %s (expected one of %s)", text ? text : "?", list);
+    free(text);
+    return CHIMERA_CFG_FATAL;
+} /* apply_connection_placement */
+
+static enum chimera_cfg_result
+parse_server_connection_placement(
+    struct chimera_cfg_ctx *ctx,
+    const char             *path,
+    json_t                 *value)
+{
+    return apply_connection_placement(ctx, path, value,
+                                      chimera_server_config_set_connection_placement);
+} /* parse_server_connection_placement */
+
+static enum chimera_cfg_result
+parse_nfs_connection_placement(
+    struct chimera_cfg_ctx *ctx,
+    const char             *path,
+    json_t                 *value)
+{
+    return apply_connection_placement(ctx, path, value,
+                                      chimera_server_config_set_nfs_connection_placement);
+} /* parse_nfs_connection_placement */
+
+static enum chimera_cfg_result
+parse_smb_connection_placement(
+    struct chimera_cfg_ctx *ctx,
+    const char             *path,
+    json_t                 *value)
+{
+    return apply_connection_placement(ctx, path, value,
+                                      chimera_server_config_set_smb_connection_placement);
+} /* parse_smb_connection_placement */
+
+static enum chimera_cfg_result
+parse_s3_connection_placement(
+    struct chimera_cfg_ctx *ctx,
+    const char             *path,
+    json_t                 *value)
+{
+    return apply_connection_placement(ctx, path, value,
+                                      chimera_server_config_set_s3_connection_placement);
+} /* parse_s3_connection_placement */
+
 static const struct chimera_cfg_param nfs_auth_params[] = {
     CHIMERA_CFG_BOOL("kerberos_enabled",       chimera_server_config_set_nfs_kerberos_enabled),
     CHIMERA_CFG_STRING("kerberos_keytab",      chimera_server_config_set_nfs_kerberos_keytab),
@@ -805,21 +882,22 @@ static const struct chimera_cfg_param nfs_versions_params[] = {
 };
 
 static const struct chimera_cfg_param nfs_params[] = {
-    CHIMERA_CFG_BOOL("enabled",         chimera_server_config_set_nfs_enabled),
-    CFG_INT("port",                     chimera_server_config_set_nfs_port),
-    CHIMERA_CFG_CUSTOM("server_scope",  parse_nfs_server_scope),
-    CHIMERA_CFG_CUSTOM("owner_major",   parse_nfs_owner_major),
-    CHIMERA_CFG_BOOL("fh_sign",         chimera_server_config_set_nfs_fh_sign),
-    CHIMERA_CFG_STRING("fh_key",        chimera_server_config_set_nfs_fh_key),
-    CHIMERA_CFG_INT("node_id",          chimera_server_config_set_nfs4_node_id,                 1,
+    CHIMERA_CFG_BOOL("enabled",                chimera_server_config_set_nfs_enabled),
+    CFG_INT("port",                            chimera_server_config_set_nfs_port),
+    CHIMERA_CFG_CUSTOM("server_scope",         parse_nfs_server_scope),
+    CHIMERA_CFG_CUSTOM("owner_major",          parse_nfs_owner_major),
+    CHIMERA_CFG_BOOL("fh_sign",                chimera_server_config_set_nfs_fh_sign),
+    CHIMERA_CFG_STRING("fh_key",               chimera_server_config_set_nfs_fh_key),
+    CHIMERA_CFG_INT("node_id",                 chimera_server_config_set_nfs4_node_id,                        1,
                     65534),
-    CHIMERA_CFG_CUSTOM("max_exports",   parse_nfs_max_exports),
-    CHIMERA_CFG_BOOL("data_server",     chimera_server_config_set_nfs_data_server),
-    CHIMERA_CFG_BOOL("rdma",            chimera_server_config_set_nfs_rdma),
-    CHIMERA_CFG_STRING("rdma_hostname", chimera_server_config_set_nfs_rdma_hostname),
-    CFG_INT("rdma_port",                chimera_server_config_set_nfs_rdma_port),
-    CHIMERA_CFG_BLOCK("auth",           nfs_auth_params),
-    CHIMERA_CFG_BLOCK("versions",       nfs_versions_params),
+    CHIMERA_CFG_CUSTOM("max_exports",          parse_nfs_max_exports),
+    CHIMERA_CFG_BOOL("data_server",            chimera_server_config_set_nfs_data_server),
+    CHIMERA_CFG_BOOL("rdma",                   chimera_server_config_set_nfs_rdma),
+    CHIMERA_CFG_STRING("rdma_hostname",        chimera_server_config_set_nfs_rdma_hostname),
+    CFG_INT("rdma_port",                       chimera_server_config_set_nfs_rdma_port),
+    CHIMERA_CFG_BLOCK("auth",                  nfs_auth_params),
+    CHIMERA_CFG_BLOCK("versions",              nfs_versions_params),
+    CHIMERA_CFG_CUSTOM("connection_placement", parse_nfs_connection_placement),
     CHIMERA_CFG_END
 };
 
@@ -854,14 +932,16 @@ static const struct chimera_cfg_param smb_params[] = {
     CHIMERA_CFG_CUSTOM("encryption_ciphers",        parse_smb_encryption_ciphers),
     CHIMERA_CFG_CUSTOM("multichannel",              parse_smb_multichannel),
     CHIMERA_CFG_BLOCK("auth",                       smb_auth_params),
+    CHIMERA_CFG_CUSTOM("connection_placement",      parse_smb_connection_placement),
     CHIMERA_CFG_END
 };
 
 static const struct chimera_cfg_param s3_params[] = {
-    CHIMERA_CFG_BOOL("enabled",       chimera_server_config_set_s3_enabled),
-    CFG_INT("port",                   chimera_server_config_set_s3_port),
-    CHIMERA_CFG_STRING("bucket_root", NULL),
-    CHIMERA_CFG_CUSTOM("anon",        parse_s3_anon),
+    CHIMERA_CFG_BOOL("enabled",                chimera_server_config_set_s3_enabled),
+    CFG_INT("port",                            chimera_server_config_set_s3_port),
+    CHIMERA_CFG_STRING("bucket_root",          NULL),
+    CHIMERA_CFG_CUSTOM("anon",                 parse_s3_anon),
+    CHIMERA_CFG_CUSTOM("connection_placement", parse_s3_connection_placement),
     CHIMERA_CFG_END
 };
 
@@ -890,24 +970,25 @@ static const struct chimera_cfg_param server_smb_auth_params[] = {
  * leave that setting at a default weaker than the one written.  Elsewhere in
  * the server section an unknown key is only logged. */
 static const struct chimera_cfg_param server_params[] = {
-    CFG_INT("threads",                     chimera_server_config_set_core_threads),
-    CFG_INT("max_open_files",              chimera_server_config_set_max_open_files),
-    CHIMERA_CFG_STRING("kv_module",        chimera_server_config_set_kv_module),
-    CHIMERA_CFG_STRING("state_dir",        chimera_server_config_set_state_dir),
-    CFG_INT("metrics_port",                NULL),
-    CHIMERA_CFG_STRING("metrics_hostname", NULL),
-    CFG_INT("rest_http_port",              chimera_server_config_set_rest_http_port),
-    CFG_INT("rest_https_port",             NULL),
-    CHIMERA_CFG_STRING("rest_hostname",    chimera_server_config_set_rest_hostname),
-    CHIMERA_CFG_STRING("rest_ssl_cert",    NULL),
-    CHIMERA_CFG_STRING("rest_ssl_key",     NULL),
-    CHIMERA_CFG_BOOL("rest_auth_enabled",  chimera_server_config_set_rest_auth_enabled),
-    CHIMERA_CFG_BOOL("rest_debug_fsops",   chimera_server_config_set_rest_debug_fsops),
-    CHIMERA_CFG_BOOL("soft_fail_bad_req",  chimera_server_config_set_soft_fail_bad_req),
-    CHIMERA_CFG_BOOL("named_streams",      chimera_server_config_set_smb_named_streams),
-    CHIMERA_CFG_CUSTOM("vfs",              parse_vfs_modules),
-    CHIMERA_CFG_BLOCK("smb_auth",          server_smb_auth_params),
-    CHIMERA_CFG_STRICT_BLOCK("protocols",  protocols_params),
+    CFG_INT("threads",                         chimera_server_config_set_core_threads),
+    CFG_INT("max_open_files",                  chimera_server_config_set_max_open_files),
+    CHIMERA_CFG_STRING("kv_module",            chimera_server_config_set_kv_module),
+    CHIMERA_CFG_STRING("state_dir",            chimera_server_config_set_state_dir),
+    CFG_INT("metrics_port",                    NULL),
+    CHIMERA_CFG_STRING("metrics_hostname",     NULL),
+    CFG_INT("rest_http_port",                  chimera_server_config_set_rest_http_port),
+    CFG_INT("rest_https_port",                 NULL),
+    CHIMERA_CFG_STRING("rest_hostname",        chimera_server_config_set_rest_hostname),
+    CHIMERA_CFG_STRING("rest_ssl_cert",        NULL),
+    CHIMERA_CFG_STRING("rest_ssl_key",         NULL),
+    CHIMERA_CFG_BOOL("rest_auth_enabled",      chimera_server_config_set_rest_auth_enabled),
+    CHIMERA_CFG_BOOL("rest_debug_fsops",       chimera_server_config_set_rest_debug_fsops),
+    CHIMERA_CFG_BOOL("soft_fail_bad_req",      chimera_server_config_set_soft_fail_bad_req),
+    CHIMERA_CFG_BOOL("named_streams",          chimera_server_config_set_smb_named_streams),
+    CHIMERA_CFG_CUSTOM("vfs",                  parse_vfs_modules),
+    CHIMERA_CFG_CUSTOM("connection_placement", parse_server_connection_placement),
+    CHIMERA_CFG_BLOCK("smb_auth",              server_smb_auth_params),
+    CHIMERA_CFG_STRICT_BLOCK("protocols",      protocols_params),
     CHIMERA_CFG_END
 };
 

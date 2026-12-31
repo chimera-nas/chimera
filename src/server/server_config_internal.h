@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2025-2026 Chimera-NAS Project Contributors
+// SPDX-FileCopyrightText: 2025-2027 Chimera-NAS Project Contributors
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
@@ -16,6 +16,9 @@
 #define CHIMERA_SERVER_MAX_MODULES   64
 
 #define CHIMERA_SERVER_MAX_PROTOCOLS 4
+
+/* Room for a libevpl placement policy name; the setters refuse a longer one. */
+#define CHIMERA_PLACEMENT_NAME_MAX   64
 
 struct chimera_server_config_smb_auth {
     int  winbind_enabled;
@@ -157,6 +160,12 @@ struct chimera_server_config {
      * validates the length and reports the mistake. */
     char                                  nfs_fh_key[65];
     enum chimera_tcp_flavor               tcp_flavor;
+    /* Connection placement policy names; "" = not set.  The getters resolve a
+     * protocol's value, then the server's, then the built-in default. */
+    char                                  connection_placement[CHIMERA_PLACEMENT_NAME_MAX];
+    char                                  nfs_connection_placement[CHIMERA_PLACEMENT_NAME_MAX];
+    char                                  smb_connection_placement[CHIMERA_PLACEMENT_NAME_MAX];
+    char                                  s3_connection_placement[CHIMERA_PLACEMENT_NAME_MAX];
     char                                  nfs_rdma_hostname[256];
     char                                  kv_module[64];
     char                                  state_dir[256];

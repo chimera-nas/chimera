@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2025-2026 Chimera-NAS Project Contributors
+// SPDX-FileCopyrightText: 2025-2027 Chimera-NAS Project Contributors
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
@@ -55,6 +55,50 @@ chimera_server_config_get_tcp_flavor(
 
 SYMBOL_EXPORT enum evpl_protocol_id
 chimera_server_config_get_tcp_stream_protocol(
+    const struct chimera_server_config *config);
+
+/* How a listener picks the worker thread for each connection it accepts, by
+ * libevpl policy name (evpl_listener_placement_name() lists them).  A protocol
+ * value overrides the server-wide one; with neither set the policy is
+ * CHIMERA_CONNECTION_PLACEMENT_DEFAULT.  The setters copy the name.  NULL or
+ * "" unsets; an unknown name is logged and unsets.  The getters return the
+ * policy in effect, never NULL. */
+#define CHIMERA_CONNECTION_PLACEMENT_DEFAULT "client_balanced"
+
+SYMBOL_EXPORT void
+chimera_server_config_set_connection_placement(
+    struct chimera_server_config *config,
+    const char                   *name);
+
+SYMBOL_EXPORT const char *
+chimera_server_config_get_connection_placement(
+    const struct chimera_server_config *config);
+
+SYMBOL_EXPORT void
+chimera_server_config_set_nfs_connection_placement(
+    struct chimera_server_config *config,
+    const char                   *name);
+
+SYMBOL_EXPORT const char *
+chimera_server_config_get_nfs_connection_placement(
+    const struct chimera_server_config *config);
+
+SYMBOL_EXPORT void
+chimera_server_config_set_smb_connection_placement(
+    struct chimera_server_config *config,
+    const char                   *name);
+
+SYMBOL_EXPORT const char *
+chimera_server_config_get_smb_connection_placement(
+    const struct chimera_server_config *config);
+
+SYMBOL_EXPORT void
+chimera_server_config_set_s3_connection_placement(
+    struct chimera_server_config *config,
+    const char                   *name);
+
+SYMBOL_EXPORT const char *
+chimera_server_config_get_s3_connection_placement(
     const struct chimera_server_config *config);
 
 SYMBOL_EXPORT void
