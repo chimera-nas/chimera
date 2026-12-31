@@ -233,6 +233,9 @@ orex_free(struct orex *ex)
     }
 } /* orex_free */
 
+/* Not an NFS status: the request has not answered yet. */
+#define NO_REPLY 0x7fffffff
+
 static void
 orex_open(
     struct orex      *ex,
@@ -386,7 +389,7 @@ test_open_share_refused_and_waiting_leave_nothing(void)
 } /* test_open_share_refused_and_waiting_leave_nothing */
 
 static void
-test_open_share_pending_resumes_and_blocks_coalesce(void)
+test_open_share_pending_resumes_with_its_waiters(void)
 {
     struct env             env;
     struct share_rig       rig;
@@ -396,7 +399,7 @@ test_open_share_pending_resumes_and_blocks_coalesce(void)
     const uint32_t         RW = OPEN4_SHARE_ACCESS_BOTH;
     uint64_t               t1;
 
-    fprintf(stderr, "\ntest_open_share_pending_resumes_and_blocks_coalesce\n");
+    fprintf(stderr, "\ntest_open_share_pending_resumes_with_its_waiters\n");
     arb_reset();
     env_open(&env, CAPS_SHARE);
     share_rig_open(&rig, &env, false);
@@ -411,17 +414,28 @@ test_open_share_pending_resumes_and_blocks_coalesce(void)
     CHECK(st != NULL && st->share_pending, "the published state is share-pending");
     CHECK(claims_held_on(&env) == 1, "the local share claim is linked");
 
-    /* A second same-owner OPEN must not coalesce onto the unconfirmed state. */
+    /* A second same-owner OPEN must not coalesce onto the unconfirmed state:
+     * it waits for the record, and then joins without one of its own. */
     orex_open(&ex2, &rig, "o", R, 0, CLAIM_NULL);
+    ex.resop.opopen.status  = NO_REPLY;
+    ex2.resop.opopen.status = NO_REPLY;
     chimera_nfs4_open_install_and_finish(&ex2.req);
-    CHECK(ex2.resop.opopen.status == NFS4ERR_DELAY,
-          "a coalescing OPEN answers DELAY while the acquire is pending");
-    orex_free(&ex2);
-    rig.thread.again = 0;
+    evpl_continue(env.evpl);
+    CHECK(ex2.resop.opopen.status == NO_REPLY && !rig.thread.again,
+          "a coalescing OPEN waits while the acquire is pending");
 
     arb_complete_deferred();
-    wait_reply(&rig);
+    WAIT_FOR(env.evpl, ex2.resop.opopen.status != NO_REPLY, "the waiting OPEN to answer");
     CHECK(ex.resop.opopen.status == NFS4_OK, "the parked OPEN resumes with OK");
+    CHECK(ex2.resop.opopen.status == NFS4_OK, "the waiting OPEN answers OK");
+    CHECK(ex2.resop.opopen.resok4.stateid.seqid == ex.resop.opopen.resok4.stateid.seqid + 1 &&
+          memcmp(ex2.resop.opopen.resok4.stateid.other,
+                 ex.resop.opopen.resok4.stateid.other,
+                 sizeof(ex.resop.opopen.resok4.stateid.other)) == 0,
+          "with the next seqid of the same open state");
+    CHECK(arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 1,
+          "and asked the backend for nothing");
+    orex_free(&ex2);
     CHECK(!st->share_pending, "the pending flag is cleared on commit");
     CHECK(st->share_claim_held && st->share_claim.backend_share == 1,
           "the share claim is projected");
@@ -441,14 +455,16 @@ test_open_share_pending_resumes_and_blocks_coalesce(void)
     CHECK(st->share_pending, "the state is share-pending during the update");
 
     orex_open(&ex2, &rig, "o", RW, 0, CLAIM_NULL);
+    ex.resop.opopen.status  = NO_REPLY;
+    ex2.resop.opopen.status = NO_REPLY;
     chimera_nfs4_open_install_and_finish(&ex2.req);
-    CHECK(ex2.resop.opopen.status == NFS4ERR_DELAY,
-          "a second OPEN answers DELAY while the update is pending");
-    orex_free(&ex2);
-    rig.thread.again = 0;
+    CHECK(ex2.resop.opopen.status == NO_REPLY && !rig.thread.again,
+          "a second OPEN waits while the update is pending");
 
     arb_complete_deferred();
-    wait_reply(&rig);
+    WAIT_FOR(env.evpl, ex2.resop.opopen.status != NO_REPLY, "the waiting OPEN to answer");
+    CHECK(ex2.resop.opopen.status == NFS4_OK, "and joins the widened state");
+    orex_free(&ex2);
     CHECK(ex.resop.opopen.status == NFS4_OK, "the widening OPEN answers OK");
     CHECK(st->share_access == RW && st->share_claim.used == (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W),
           "the open state and claim carry the widened access");
@@ -461,7 +477,98 @@ test_open_share_pending_resumes_and_blocks_coalesce(void)
 
     release_state(&rig, st);
     finish_rig(&rig, &env);
-} /* test_open_share_pending_resumes_and_blocks_coalesce */
+} /* test_open_share_pending_resumes_with_its_waiters */
+
+static void
+test_open_share_waiters_follow_the_outcome(void)
+{
+    struct env             env;
+    struct share_rig       rig;
+    struct orex            ex, ex2, ex3;
+    struct nfs_open_state *st;
+    int                    n;
+    const uint32_t         R  = OPEN4_SHARE_ACCESS_READ;
+    const uint32_t         RW = OPEN4_SHARE_ACCESS_BOTH;
+
+    fprintf(stderr, "\ntest_open_share_waiters_follow_the_outcome\n");
+    arb_reset();
+    env_open(&env, CAPS_SHARE);
+    share_rig_open(&rig, &env, false);
+
+    /* Two waiters that ask for more: the first widens the granted record, and
+     * the second waits again and joins. */
+    arb_defer_share_next();
+    orex_open(&ex, &rig, "w", R, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the share acquire to be held back");
+    orex_open(&ex2, &rig, "w", RW, 0, CLAIM_NULL);
+    orex_open(&ex3, &rig, "w", RW, 0, CLAIM_NULL);
+    ex2.resop.opopen.status = NO_REPLY;
+    ex3.resop.opopen.status = NO_REPLY;
+    chimera_nfs4_open_install_and_finish(&ex2.req);
+    chimera_nfs4_open_install_and_finish(&ex3.req);
+    arb_complete_deferred();
+    WAIT_FOR(env.evpl, ex2.resop.opopen.status != NO_REPLY &&
+             ex3.resop.opopen.status != NO_REPLY, "both waiting OPENs to answer");
+    CHECK(ex2.resop.opopen.status == NFS4_OK && ex3.resop.opopen.status == NFS4_OK,
+          "both widening OPENs answer OK");
+    st = find_state(&rig, "w");
+    CHECK(st != NULL && st->share_access == RW && !st->share_pending &&
+          st->share_waiters == NULL, "the state is widened and nobody waits");
+    CHECK(arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == 1 &&
+          arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) ==
+          (CHIMERA_CLAIM_R | CHIMERA_CLAIM_W),
+          "one backend record holds read and write");
+    release_state(&rig, st);
+    orex_free(&ex);
+    orex_free(&ex2);
+    orex_free(&ex3);
+
+    /* A state torn down while its record was in flight: the first OPEN ends,
+     * and the waiting one makes a state of its own. */
+    arb_defer_share_next();
+    orex_open(&ex, &rig, "t", R, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the share acquire to be held back");
+    orex_open(&ex2, &rig, "t", R, 0, CLAIM_NULL);
+    ex2.resop.opopen.status = NO_REPLY;
+    chimera_nfs4_open_install_and_finish(&ex2.req);
+    st = find_state(&rig, "t");
+    nfs_open_state_destroy(st, &test_shared.nfs4_state_table, env.thread);
+    release_state(&rig, st);
+    arb_complete_deferred();
+    WAIT_FOR(env.evpl, ex2.resop.opopen.status != NO_REPLY, "the waiting OPEN to answer");
+    CHECK(ex.resop.opopen.status == NFS4ERR_EXPIRED, "the torn-down OPEN answers EXPIRED");
+    CHECK(ex2.resop.opopen.status == NFS4_OK, "the waiting OPEN answers OK");
+    st = find_state(&rig, "t");
+    CHECK(st != NULL && !st->share_pending, "with a state of its own");
+    release_state(&rig, st);
+    orex_free(&ex);
+    orex_free(&ex2);
+
+    /* A record that is not granted ends the waiting OPEN too, so that the
+     * waiters do not each ask the backend in turn. */
+    n = arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE);
+    arb_defer_share_next();
+    orex_open(&ex, &rig, "o", R, 0, CLAIM_NULL);
+    chimera_nfs4_open_install_and_finish(&ex.req);
+    WAIT_FOR(env.evpl, arb_deferred != NULL, "the share acquire to be held back");
+    orex_open(&ex2, &rig, "o", R, 0, CLAIM_NULL);
+    ex2.resop.opopen.status = NO_REPLY;
+    chimera_nfs4_open_install_and_finish(&ex2.req);
+    CHECK(ex2.resop.opopen.status == NO_REPLY, "the second OPEN waits");
+    arb_refuse_deferred();
+    WAIT_FOR(env.evpl, ex2.resop.opopen.status != NO_REPLY, "the waiting OPEN to answer");
+    CHECK(ex.resop.opopen.status == NFS4ERR_SHARE_DENIED, "the refused OPEN answers SHARE_DENIED");
+    CHECK(ex2.resop.opopen.status == NFS4ERR_DELAY, "and the waiting one DELAY");
+    CHECK(find_state(&rig, "o") == NULL, "neither leaves a state");
+    CHECK(arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == n + 1,
+          "and the waiting one asked the backend for nothing");
+    orex_free(&ex);
+    orex_free(&ex2);
+
+    finish_rig(&rig, &env);
+} /* test_open_share_waiters_follow_the_outcome */
 
 static void
 test_open_share_coalesce_widening_refused_keeps_state(void)
@@ -3055,7 +3162,8 @@ main(
     }
 
     RUN(test_open_share_refused_and_waiting_leave_nothing);
-    RUN(test_open_share_pending_resumes_and_blocks_coalesce);
+    RUN(test_open_share_pending_resumes_with_its_waiters);
+    RUN(test_open_share_waiters_follow_the_outcome);
     RUN(test_open_share_coalesce_widening_refused_keeps_state);
     RUN(test_open_downgrade_updates_record_and_waits_for_pending);
     RUN(test_open_share_reclaim_refused_and_fallback);

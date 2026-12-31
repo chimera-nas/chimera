@@ -138,3 +138,25 @@ nfs4_thread_run(
     struct chimera_server_nfs_thread *target,
     void (                           *fn )(void *arg),
     void                             *arg);
+
+struct nfs_open_state;
+struct nfs_request;
+
+/* OPENs that wait for the share-record operation behind an open state's
+ * share_pending.  take_waiters clears the flag and empties the list, under the
+ * owner lock; wake runs each of them again on its own thread, without the
+ * lock, once the operation has ended with `outcome`.  settled does both, and
+ * takes the lock. */
+SYMBOL_EXPORT struct nfs_request *
+nfs4_open_share_take_waiters(
+    struct nfs_open_state *state);
+
+SYMBOL_EXPORT void
+nfs4_open_share_wake(
+    struct nfs_request *waiters,
+    uint8_t             outcome);
+
+SYMBOL_EXPORT void
+nfs4_open_share_settled(
+    struct nfs_open_state *state,
+    uint8_t                outcome);

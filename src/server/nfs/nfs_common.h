@@ -271,6 +271,11 @@ struct nfs_request {
     struct nfs_open_state            *open_install_state;
     struct nfs_open_owner            *open_install_owner;
     struct chimera_vfs_open_handle   *open_install_handle;
+    /* Next OPEN waiting for the same open state's share record
+     * (nfs_open_state.share_waiters), and what installs it afterwards. */
+    struct nfs_request               *open_share_next;
+    void                              (*open_share_retry)(
+        void *req);
     /* A special-stateid I/O op parked while the share test answers. */
     nfs4_share_test_resume_t          share_test_resume;
     struct chimera_vfs_file_state    *share_test_file;

@@ -255,9 +255,8 @@ chimera_nfs4_open_downgrade(
                                       &fin->wait);
         /* The shrunk masks are now queued on the ordered share FIFO; let a
          * coalescing OPEN run behind them. */
-        evpl_mutex_lock(&owner->lock);
-        open_state->share_pending = 0;
-        evpl_mutex_unlock(&owner->lock);
+        nfs4_open_share_settled(open_state,
+                                CHIMERA_VFS_CLAIM_OUTCOME_GRANTED);
     }
 
     /* Released before the wait: the queued shrink names neither the state nor

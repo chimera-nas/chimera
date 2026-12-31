@@ -312,6 +312,44 @@ nfs4_thread_run(
     nfs4_cb_resume_bounce(ctx);
 } /* nfs4_thread_run */
 
+struct nfs_request *
+nfs4_open_share_take_waiters(struct nfs_open_state *state)
+{
+    struct nfs_request *waiters = state->share_waiters;
+
+    state->share_waiters = NULL;
+    state->share_pending = 0;
+    return waiters;
+} /* nfs4_open_share_take_waiters */
+
+void
+nfs4_open_share_wake(
+    struct nfs_request *waiters,
+    uint8_t             outcome)
+{
+    while (waiters) {
+        struct nfs_request *req = waiters;
+
+        waiters                 = req->open_share_next;
+        req->open_share_next    = NULL;
+        req->open_share_outcome = outcome;
+        nfs4_thread_run(req->thread, req->open_share_retry, req);
+    }
+} /* nfs4_open_share_wake */
+
+void
+nfs4_open_share_settled(
+    struct nfs_open_state *state,
+    uint8_t                outcome)
+{
+    struct nfs_request *waiters;
+
+    evpl_mutex_lock(&state->owner->lock);
+    waiters = nfs4_open_share_take_waiters(state);
+    evpl_mutex_unlock(&state->owner->lock);
+    nfs4_open_share_wake(waiters, outcome);
+} /* nfs4_open_share_settled */
+
 /* Hand the recall of `holder` to `owner`, the thread that owns the connection
  * it must ride: pin the layout with a ref, queue it, ring the owner's
  * cb_doorbell.  The drain re-enters nfs4_cb_recall_holder there. */
