@@ -544,7 +544,7 @@ chimera_nfs4_open_reclaim_done(
  * so a delay leaves no open state behind.  Returns true when the OPEN is
  * parked or ended; false when there is nothing to reclaim and the caller opens
  * the file as before. */
-static bool
+SYMBOL_EXPORT bool
 chimera_nfs4_open_reclaim_begin(
     struct nfs_request *req,
     unsigned int        flags)
@@ -590,6 +590,13 @@ chimera_nfs4_open_reclaim_begin(
         chimera_vfs_state_put(vstate, file_state);
         return false;
     }
+
+    /* The reclaimed delegation can be recalled as soon as the reply is out, so
+     * the callback path is set up now.  A 4.0 client's path is otherwise
+     * opened by the first OPEN that wants a delegation; a recall that finds no
+     * path revokes the delegation, and the client is never asked to return
+     * it.  The reclaim does not wait for the path. */
+    (void) nfs4_cb_ensure_probe(thread, client, req);
 
     deleg = nfs_delegation_create(client, req->acceptor_principal, type, req->fh, req->fhlen, fh_hash,
                                   req->export_id,
