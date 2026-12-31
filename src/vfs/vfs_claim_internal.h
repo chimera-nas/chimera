@@ -469,17 +469,15 @@ chimera_vfs_bl_refused_locked(struct chimera_vfs_file_state *file)
     return file->bl_refused;
 } /* chimera_vfs_bl_refused_locked */
 
-/* Share-record release queued from the release path under file->lock (the
- * claim's backend_share is cleared by the caller), in the request `r` the
- * claim reserved (backend_share_rel); it allocates nothing.  Post the file
- * after unlocking to let the service thread run the FIFO. */
-void chimera_vfs_claim_backend_share_release_locked(
-    struct chimera_vfs_state         *state,
-    struct chimera_vfs_file_state    *file,
-    struct chimera_vfs_bl_share      *r,
-    const struct chimera_claim_owner *owner,
-    uint64_t                          token,
-    struct chimera_vfs_release_wait  *wait);
+/* Take the share record off a claim that is released or revoked and queue its
+ * release under file->lock, in the request the claim reserved
+ * (backend_share_rel); it allocates nothing.  Returns true when a release was
+ * queued: post the file to let the service thread run the FIFO. */
+bool chimera_vfs_claim_backend_share_drop_locked(
+    struct chimera_vfs_state        *state,
+    struct chimera_vfs_file_state   *file,
+    struct chimera_vfs_claim        *claim,
+    struct chimera_vfs_release_wait *wait);
 
 /* Queue the change of a share record to narrower masks, counted against
  * `wait` when it is queued. */

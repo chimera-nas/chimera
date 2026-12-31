@@ -243,6 +243,14 @@ chimera_vfs_claim_revoke_locked(
             (void) chimera_vfs_claim_backend_release_claim_wait(file->state, file,
                                                                 claim, token, NULL);
         }
+        /* The same for the share record of an open.  A request that is asked
+         * for after this waits for the release (see
+         * chimera_vfs_bl_share_waits_for), so whoever takes this holder's
+         * place is not refused by what it left at the backend. */
+        if (file->state &&
+            chimera_vfs_claim_backend_share_drop_locked(file->state, file, claim, NULL)) {
+            chimera_vfs_claim_backend_share_post(file->state, file);
+        }
     }
 
     newly_revoked      = (claim->break_state != CHIMERA_CLAIM_BREAK_REVOKED);
