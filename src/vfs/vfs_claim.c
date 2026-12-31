@@ -1488,6 +1488,10 @@ chimera_vfs_claim_link_locked(
         (*head)->prev = claim;
     }
     *head = claim;
+
+    if (claim->klass == CHIMERA_CLAIM_CLASS_RANGE && file->state) {
+        chimera_vfs_claim_metrics_ranges_add(file->state, 1);
+    }
 } /* chimera_vfs_claim_link_locked */
 
 void
@@ -1496,6 +1500,11 @@ chimera_vfs_claim_unlink_locked(
     struct chimera_vfs_claim      *claim)
 {
     struct chimera_vfs_claim **head = &file->claims[claim->klass];
+
+    /* Unlinking a claim that is not linked does nothing, and counts nothing. */
+    if (claim->klass == CHIMERA_CLAIM_CLASS_RANGE && claim->file == file && file->state) {
+        chimera_vfs_claim_metrics_ranges_add(file->state, -1);
+    }
 
     if (claim->prev) {
         claim->prev->next = claim->next;

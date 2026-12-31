@@ -787,14 +787,21 @@ recordmod_dispatch(
     if (request->opcode == CHIMERA_VFS_OP_CLAIM_ACQUIRE) {
         int self;
 
-        /* A range probe: counted and granted, so the drain that runs in
-         * front of it is the only thing the test looks at. */
+        /* A range probe: counted, and granted unless a test says otherwise,
+         * so the drain that runs in front of it is the only thing most tests
+         * look at. */
         evpl_mutex_lock(&arb.lock);
         self = arb_node_locked(request->thread->vfs);
         arb.node[self].acquires[CHIMERA_VFS_CLAIM_KLASS_RANGE]++;
         evpl_mutex_unlock(&arb.lock);
+        if ((arb.fail | arb.wait_on) & (1 << CHIMERA_VFS_CLAIM_KLASS_RANGE)) {
+            request->status = (arb.fail & (1 << CHIMERA_VFS_CLAIM_KLASS_RANGE)) ?
+                arb.fail_status : CHIMERA_VFS_ERETRY;
+            request->complete(request);
+            return;
+        }
         request->status                        = CHIMERA_VFS_OK;
-        request->claim_acquire.r_granted       = 1;
+        request->claim_acquire.r_granted       = !(arb.refuse & (1 << CHIMERA_VFS_CLAIM_KLASS_RANGE));
         request->claim_acquire.r_token         = 0;
         request->claim_acquire.r_conflict_type = CHIMERA_VFS_LOCK_UNLOCK;
         request->claim_acquire.r_outcome       = CHIMERA_VFS_CLAIM_OUTCOME_GRANTED;
@@ -7881,6 +7888,281 @@ test_waited_change_without_a_record_fires_at_disarm(void)
     env_close(&env);
 } /* test_waited_change_without_a_record_fires_at_disarm */
 
+/* ---- claim request and range metrics ------------------------------------ */
+
+static bool
+has_label(
+    const char *line,
+    const char *value)
+{
+    char quoted[64];
+
+    snprintf(quoted, sizeof(quoted), "=\"%s\"", value);
+    return strstr(line, quoted) != NULL;
+} /* has_label */
+
+/* The value of a scraped series: the sum of the lines of metric `name` that
+ * carry both label values (NULL: any). */
+static uint64_t
+scraped(
+    struct env *env,
+    const char *name,
+    const char *label1,
+    const char *label2)
+{
+    static char buf[4 * 1024 * 1024];
+    char       *line, *end;
+    size_t      namelen = strlen(name);
+    uint64_t    sum     = 0;
+    int         len;
+
+    len = prometheus_metrics_scrape(env->metrics, buf, sizeof(buf) - 1);
+    assert(len > 0 && len < (int) sizeof(buf));
+    buf[len] = '\0';
+
+    for (line = buf; line && *line; line = end ? end + 1 : NULL) {
+        end = strchr(line, '\n');
+        if (end) {
+            *end = '\0';
+        }
+        if (strncmp(line, name, namelen) != 0 ||
+            (line[namelen] != '{' && line[namelen] != ' ') ||
+            (label1 && !has_label(line, label1)) ||
+            (label2 && !has_label(line, label2))) {
+            continue;
+        }
+        sum += strtoull(strrchr(line, ' ') + 1, NULL, 10);
+    }
+    return sum;
+} /* scraped */
+
+static void
+claim_ask(
+    struct env *env,
+    uint8_t     klass,
+    uint8_t     flags,
+    uint64_t    client)
+{
+    struct chimera_claim_owner owner;
+    struct bk                  b;
+    uint8_t                    used = CHIMERA_CLAIM_R;
+
+    if (klass == CHIMERA_VFS_CLAIM_KLASS_RECORD) {
+        used |= CHIMERA_CLAIM_CR;
+    }
+    init_nfs_owner(&owner, client, 100 + client);
+    memset(&b, 0, sizeof(b));
+    chimera_vfs_claim_acquire_backend(env->thread, env->fh, env->fh_len,
+                                      chimera_vfs_hash(env->fh, env->fh_len),
+                                      klass, used, 0, 0, flags, SEEK_SET, 0, 100,
+                                      &owner, 0, NULL, NULL, NULL, bk_acquire_cb, &b);
+    assert(b.fired);
+} /* claim_ask */
+
+static const uint8_t     metric_klass[] = {
+    CHIMERA_VFS_CLAIM_KLASS_SHARE,
+    CHIMERA_VFS_CLAIM_KLASS_RANGE,
+    CHIMERA_VFS_CLAIM_KLASS_RECORD,
+};
+
+/* The kind label each of those is counted under. */
+static const char *const metric_label[] = {
+    "share",
+    "range",
+    "delegation",
+};
+
+static uint64_t
+requests(
+    struct env *env,
+    const char *kind,
+    const char *result)
+{
+    return scraped(env, "chimera_vfs_claim_requests_total", kind, result);
+} /* requests */
+
+static uint64_t
+request_samples(
+    struct env *env,
+    const char *kind)
+{
+    return scraped(env, "chimera_vfs_claim_duration_nanoseconds_count", kind, NULL);
+} /* request_samples */
+
+static void
+test_claim_requests_are_counted_and_timed(void)
+{
+    struct env env;
+    uint64_t   client = 1;
+    int        k, i;
+
+    fprintf(stderr, "\ntest_claim_requests_are_counted_and_timed\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD | CHIMERA_VFS_CAP_CLAIM_SHARE);
+
+    for (k = 0; k < 3; k++) {
+        uint8_t     klass = metric_klass[k];
+        const char *kind  = metric_label[k];
+        int         asked = arb_acquires(0, klass);
+
+        CHECK(requests(&env, kind, NULL) == 0 && request_samples(&env, kind) == 0,
+              "nothing is counted before a request");
+
+        for (i = 0; i < 3; i++) {
+            claim_ask(&env, klass, 0, client++);
+        }
+        arb.refuse = 1 << klass;
+        for (i = 0; i < 2; i++) {
+            claim_ask(&env, klass, 0, client++);
+        }
+        arb.refuse  = 0;
+        arb.wait_on = 1 << klass;
+        claim_ask(&env, klass, 0, client++);
+        arb.wait_on     = 0;
+        arb.fail        = 1 << klass;
+        arb.fail_status = CHIMERA_VFS_EIO;
+        claim_ask(&env, klass, 0, client++);
+        arb.fail_status = CHIMERA_VFS_EACCES;
+        claim_ask(&env, klass, 0, client++);
+        arb.fail_status = CHIMERA_VFS_ERETRY;
+        claim_ask(&env, klass, 0, client++);
+        arb.fail = 0;
+
+        CHECK(requests(&env, kind, "granted") == 3, "three grants");
+        /* Access denied is a refusal, except for a range, where the backend
+         * refuses with a successful answer. */
+        int denied = klass != CHIMERA_VFS_CLAIM_KLASS_RANGE;
+
+        CHECK(requests(&env, kind, "refused") == 2 + denied,
+              "conflicts, and access denied, are refusals");
+        CHECK(requests(&env, kind, "waiting") == 2,
+              "a wait and a retry are waits");
+        CHECK(requests(&env, kind, "failed") == 2 - denied, "the rest are failures");
+        CHECK(request_samples(&env, kind) == 9, "every one is timed");
+        CHECK(arb_acquires(0, klass) - asked == 9, "as many as the backend saw");
+    }
+
+    /* A test takes nothing and the token is not a claim request. */
+    {
+        uint64_t total   = requests(&env, NULL, NULL);
+        uint64_t samples = request_samples(&env, NULL);
+        int      shares  = arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE);
+        int      ranges  = arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_RANGE);
+        int      tokens  = arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE);
+
+        claim_ask(&env, CHIMERA_VFS_CLAIM_KLASS_SHARE, CHIMERA_VFS_CLAIM_TEST, client++);
+        claim_ask(&env, CHIMERA_VFS_CLAIM_KLASS_RANGE, CHIMERA_VFS_CLAIM_TEST, client++);
+        claim_ask(&env, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE, 0, client++);
+        CHECK(arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_SHARE) == shares + 1 &&
+              arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_RANGE) == ranges + 1 &&
+              arb_acquires(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) == tokens + 1,
+              "the backend saw the tests and the token request");
+        CHECK(requests(&env, NULL, NULL) == total && request_samples(&env, NULL) == samples,
+              "none of them is counted or timed");
+    }
+    env_close(&env);
+} /* test_claim_requests_are_counted_and_timed */
+
+static uint64_t
+ranges_held(struct env *env)
+{
+    int64_t n = chimera_vfs_claim_metrics_ranges_held(env->vfs->vfs_state);
+
+    assert(n >= 0);
+    if (env->vfs->vfs_state->claim_metrics) {
+        assert(scraped(env, "chimera_vfs_claim_ranges_held", NULL, NULL) == (uint64_t) n);
+    }
+    return n;
+} /* ranges_held */
+
+static void
+test_held_ranges_are_counted(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner owner;
+    struct lock_try            l;
+    struct chimera_vfs_claim   spare[2];
+    struct chimera_vfs_claim  *spares[2] = { &spare[0], &spare[1] };
+    int                        used      = 0;
+
+    fprintf(stderr, "\ntest_held_ranges_are_counted\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    init_nfs_owner(&owner, 1, 101);
+    CHECK(ranges_held(&env) == 0, "no range is held at the start");
+
+    lock_try_start(&env, &l, &owner, true, false);
+    WAIT_FOR(env.evpl, atomic_load(&l.fired), "the lock to be answered");
+    CHECK(l.result == CHIMERA_CLAIM_GRANTED && ranges_held(&env) == 1,
+          "a granted lock is held");
+    CHECK(requests(&env, "range", "granted") == 1,
+          "and its request is counted as granted");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &l.claim);
+    CHECK(ranges_held(&env) == 0, "and not after the unlock");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &l.claim);
+    CHECK(ranges_held(&env) == 0, "releasing it again counts nothing");
+
+    arb.refuse = 1 << CHIMERA_VFS_CLAIM_KLASS_RANGE;
+    lock_try_start(&env, &l, &owner, true, false);
+    WAIT_FOR(env.evpl, atomic_load(&l.fired), "the lock to be answered");
+    CHECK(l.result == CHIMERA_CLAIM_DENIED && ranges_held(&env) == 0,
+          "a lock the backend refuses is rolled back");
+    CHECK(requests(&env, "range", "refused") == 1,
+          "and its request is counted as refused");
+    arb.refuse = 0;
+
+    lock_try_start(&env, &l, &owner, true, false);
+    WAIT_FOR(env.evpl, atomic_load(&l.fired), "the lock to be answered");
+    CHECK(l.result == CHIMERA_CLAIM_GRANTED, "the lock is granted again");
+    chimera_vfs_claim_range_replace(env.vfs->vfs_state, env.file, &owner, NULL,
+                                    40, 20, 0, spares, 2, &used, NULL, NULL);
+    CHECK(used == 2 && file_ranges(&env) == 2 && ranges_held(&env) == 2,
+          "an unlock in the middle leaves two ranges held");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &spare[0]);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &spare[1]);
+    CHECK(file_ranges(&env) == 0 && ranges_held(&env) == 0, "and then none");
+    env_close(&env);
+} /* test_held_ranges_are_counted */
+
+/* With metrics off the claim core and the thread hold no instances.  A whole
+ * VFS cannot be brought up without metrics here, so take the claim ones away. */
+static void
+test_claim_metrics_off(void)
+{
+    struct env                        env;
+    struct chimera_claim_owner        owner;
+    struct lock_try                   l;
+    struct chimera_vfs_thread_metrics saved;
+    struct chimera_vfs_claim_metrics *cm;
+    int                               k;
+
+    fprintf(stderr, "\ntest_claim_metrics_off\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD | CHIMERA_VFS_CAP_CLAIM_SHARE);
+    init_nfs_owner(&owner, 1, 101);
+
+    cm                                = env.vfs->vfs_state->claim_metrics;
+    env.vfs->vfs_state->claim_metrics = NULL;
+    saved                             = env.thread->metrics;
+    memset(env.thread->metrics.claim_requests, 0, sizeof(saved.claim_requests));
+    memset(env.thread->metrics.claim_duration, 0, sizeof(saved.claim_duration));
+
+    for (k = 0; k < 3; k++) {
+        claim_ask(&env, metric_klass[k], 0, 10 + k);
+    }
+    lock_try_start(&env, &l, &owner, true, false);
+    WAIT_FOR(env.evpl, atomic_load(&l.fired), "the lock to be answered");
+    CHECK(l.result == CHIMERA_CLAIM_GRANTED && ranges_held(&env) == 0,
+          "claims work with metrics off");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &l.claim);
+
+    env.thread->metrics               = saved;
+    env.vfs->vfs_state->claim_metrics = cm;
+    CHECK(requests(&env, NULL, NULL) == 0 && request_samples(&env, NULL) == 0 &&
+          ranges_held(&env) == 0, "and nothing was counted");
+    env_close(&env);
+} /* test_claim_metrics_off */
+
 int
 main(
     int    argc,
@@ -7889,6 +8171,9 @@ main(
     chimera_log_init();
 
     test_record_request_reaches_the_module();
+    test_claim_requests_are_counted_and_timed();
+    test_held_ranges_are_counted();
+    test_claim_metrics_off();
     test_reclaim_done_reaches_the_module();
     test_cache_mode();
     test_token_asked_only_when_more_bits_are_needed();

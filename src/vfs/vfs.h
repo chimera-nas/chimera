@@ -19,6 +19,7 @@
 #include "evpl/evpl.h"
 #include "prometheus-c.h"
 #include "vfs_clock.h"
+#include "vfs_claim_metrics.h"
 #include "common/tcp_flavor.h"
 #include "oteltracing.h"
 
@@ -59,10 +60,18 @@ struct chimera_vfs_metrics {
     struct prometheus_metrics           *metrics;
     struct prometheus_histogram         *op_latency;
     struct prometheus_histogram_series **op_latency_series;
+    /* Claim requests to the backend; see vfs_claim_metrics.h. */
+    struct prometheus_counter           *claim_requests;
+    struct prometheus_counter_series *claim_requests_series[CHIMERA_VFS_CLAIM_KINDS][
+        CHIMERA_VFS_CLAIM_REQUEST_RESULTS];
+    struct prometheus_histogram         *claim_duration;
+    struct prometheus_histogram_series  *claim_duration_series[CHIMERA_VFS_CLAIM_KINDS];
 };
 
 struct chimera_vfs_thread_metrics {
     struct prometheus_histogram_instance **op_latency_series;
+    struct prometheus_counter_instance *claim_requests[CHIMERA_VFS_CLAIM_KINDS][CHIMERA_VFS_CLAIM_REQUEST_RESULTS];
+    struct prometheus_histogram_instance  *claim_duration[CHIMERA_VFS_CLAIM_KINDS];
 };
 
 /* Drop the per-file lease-state reference an open handle holds in
