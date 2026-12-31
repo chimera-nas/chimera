@@ -76,6 +76,46 @@ chimera_vfs_search_keys(
 static uint32_t epoch_gets[COUNTED_NODES]; /* GETs of each node's 0x02 epoch */
 static uint32_t owner_searches;            /* SEARCHes of one owner's 0x0B records */
 
+/* While armed, the next SEARCH of the whole 0x0A band is held back instead of
+ * issued.  It is the last KV request of an import, so the import stays in
+ * flight until the test releases it.  The search's keys belong to the import's
+ * context, which outlives it. */
+static struct {
+    bool                               armed;
+    bool                               held;
+    struct chimera_vfs_thread         *thread;
+    const void                        *start_key;
+    uint32_t                           start_key_len;
+    const void                        *end_key;
+    uint32_t                           end_key_len;
+    uint32_t                           flags;
+    chimera_vfs_search_keys_callback_t callback;
+    chimera_vfs_search_keys_complete_t complete;
+    void                              *private_data;
+} import_hold;
+
+static void
+import_hold_arm(void)
+{
+    memset(&import_hold, 0, sizeof(import_hold));
+    import_hold.armed = true;
+} /* import_hold_arm */
+
+/* Issues the held search; one not made yet will go straight through. */
+static void
+import_hold_release(void)
+{
+    import_hold.armed = false;
+    if (import_hold.held) {
+        import_hold.held = false;
+        chimera_vfs_search_keys(import_hold.thread, import_hold.start_key,
+                                import_hold.start_key_len, import_hold.end_key,
+                                import_hold.end_key_len, import_hold.flags,
+                                import_hold.callback, import_hold.complete,
+                                import_hold.private_data);
+    }
+} /* import_hold_release */
+
 void
 test_counted_get_key(
     struct chimera_vfs_thread     *thread,
@@ -115,6 +155,23 @@ test_counted_search_keys(
     if (start_key_len > CHIMERA_KV_HDR_LEN &&
         memcmp(start_key, prefix, CHIMERA_KV_HDR_LEN) == 0) {
         owner_searches++;
+    }
+
+    nfs_kv_type_prefix(prefix, CHIMERA_KV_TYPE_NFS4_CLIENT);
+    if (import_hold.armed && start_key_len == CHIMERA_KV_HDR_LEN &&
+        memcmp(start_key, prefix, CHIMERA_KV_HDR_LEN) == 0) {
+        import_hold.armed         = false;
+        import_hold.held          = true;
+        import_hold.thread        = thread;
+        import_hold.start_key     = start_key;
+        import_hold.start_key_len = start_key_len;
+        import_hold.end_key       = end_key;
+        import_hold.end_key_len   = end_key_len;
+        import_hold.flags         = flags;
+        import_hold.callback      = callback;
+        import_hold.complete      = complete;
+        import_hold.private_data  = private_data;
+        return;
     }
     chimera_vfs_search_keys(thread, start_key, start_key_len, end_key,
                             end_key_len, flags, callback, complete,
@@ -1908,8 +1965,10 @@ test_poll_two_peers(void)
 
 /* While a poll's import of a dead peer is in flight, a poll does not read the
  * peer again, and the import's completion also settles a client that began
- * waiting on the peer meanwhile.  KV requests complete only when the loop
- * runs (one delegation thread, in order), so the steps can be interleaved. */
+ * waiting on the peer meanwhile.  KV requests complete in order (one
+ * delegation thread) and only when the loop runs, but one pass of the loop may
+ * complete several: the import's last search is held back until joins_late
+ * waits, or both could happen in one pass and the wait below never end. */
 static void
 test_poll_during_import(void)
 {
@@ -1929,8 +1988,8 @@ test_poll_during_import(void)
     age_watch(&rec, 2);
 
     /* The poll's read is queued, then joins_late's owner scan behind it: the
-     * read decides the import before joins_late waits on the peer, and
-     * joins_late's scan finishes before the import's. */
+     * read decides the import before joins_late waits on the peer. */
+    import_hold_arm();
     atomic_store(&rec.next_peer_poll_ns, 0);
     nfs_recovery_sweep_once(&rec, env.vfs_thread);
     nfs_recovery_check_owner(env.vfs_thread, &rec, "joins_late", 10);
@@ -1951,6 +2010,7 @@ test_poll_during_import(void)
     CHECK(peer_waiters(&rec, 2) == 2);
     CHECK(peer_importing(&rec, 2));
 
+    import_hold_release();
     settle(&env);
     CHECK(!peer_importing(&rec, 2));
     CHECK(!nfs_recovery_owner_pending(&rec, "first_in", 8));
