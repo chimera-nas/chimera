@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 Chimera-NAS Project Contributors
+// SPDX-FileCopyrightText: 2026-2027 Chimera-NAS Project Contributors
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
@@ -3025,6 +3025,8 @@ main(
     chimera_log_init();
     run_filter                   = argc > 1 ? argv[1] : NULL;
     test_shared.nfs_lease_time_s = 90;
+    /* No recovery records to load, so no grace window withholds delegations. */
+    test_shared.nfs4_recovery.persistence_disabled = true;
 
     RUN(test_confirm_by_cache_mode);
     RUN(test_second_node_is_told_to_wait);
