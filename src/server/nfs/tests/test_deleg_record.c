@@ -1806,11 +1806,21 @@ test_the_grant_wires_every_claim_field(void)
     chimera_nfs4_deleg_claim_wire(&d, &shared, &client);
 
     CHECK(d.claim.recall_deadline_ms == 45000, "wire: recall_deadline_ms is one lease period");
+#ifdef _WIN32
+    /* The program and the DLL see different addresses for an exported
+     * function, so only check that each callback is wired. */
+    CHECK(d.claim.break_cb != NULL, "wire: break_cb");
+    CHECK(d.claim.is_alive_cb != NULL, "wire: is_alive_cb");
+    CHECK(d.claim.revoked_cb != NULL, "wire: revoked_cb");
+    CHECK(d.claim.hold_cb != NULL, "wire: hold_cb");
+    CHECK(d.claim.unhold_cb != NULL, "wire: unhold_cb");
+#else  /* ifdef _WIN32 */
     CHECK(d.claim.break_cb == nfs4_delegation_break_cb, "wire: break_cb");
     CHECK(d.claim.is_alive_cb == nfs_delegation_lease_alive, "wire: is_alive_cb");
     CHECK(d.claim.revoked_cb == nfs_delegation_revoked_cb, "wire: revoked_cb");
     CHECK(d.claim.hold_cb == nfs_delegation_hold, "wire: hold_cb");
     CHECK(d.claim.unhold_cb == nfs_delegation_unhold, "wire: unhold_cb");
+#endif /* ifdef _WIN32 */
     CHECK(d.claim.cb_private == &d, "wire: cb_private is the delegation");
     CHECK(d.claim.record_session_id == client.claim_session_id,
           "wire: record_session_id is the client's claim session");
