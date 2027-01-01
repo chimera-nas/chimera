@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 Chimera-NAS Project Contributors
+// SPDX-FileCopyrightText: 2026-2027 Chimera-NAS Project Contributors
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
@@ -592,6 +592,7 @@ chimera_vfs_claim_backend_reeval(
                 ((rev & ~chimera_vfs_token_effective(file->bl_held_used)) & ~refused & ~gated) !=
                 0 ||
                 (deny & ~file->bl_held_deny) != 0 ||
+                /* the step gives the write bit back for it */
                 ((file->bl_held_used & CHIMERA_CLAIM_W) != 0 && (rev & CHIMERA_CLAIM_W) == 0 &&
                  chimera_vfs_bl_read_record_waiting_locked(file)) ||
                 ((rev | deny) == 0 && chimera_vfs_bl_idle_locked(state, file));
@@ -607,6 +608,12 @@ chimera_vfs_claim_backend_reeval(
         default:
             break;
     } /* switch */
+
+    /* A read record cannot be had while something needs the write bit,
+     * whatever the token is doing: have the step refuse it. */
+    if ((rev & CHIMERA_CLAIM_W) && chimera_vfs_bl_read_record_waiting_locked(file)) {
+        post = true;
+    }
     evpl_mutex_unlock(&file->lock);
 
     if (post) {
@@ -787,13 +794,14 @@ chimera_vfs_bl_pump_records(
     for (;;) {
         struct chimera_vfs_bl_record *r, **pp;
         uint8_t                       action = 0; /* 1 dispatch, 2 refuse, 3 wait */
-        uint8_t                       gated, refused;
+        uint8_t                       gated, refused, wanted, deny;
         bool                          room = chimera_vfs_bl_room(slot, CHIMERA_VFS_WINDOW_ACQUIRE);
         bool                          held = false;
 
         evpl_mutex_lock(&file->lock);
         gated   = chimera_vfs_bl_gated_locked(file);
         refused = chimera_vfs_bl_refused_locked(file);
+        chimera_vfs_bl_target_locked(file, &wanted, &deny, NULL, NULL);
         for (pp = &file->bl_record_head; (r = *pp) != NULL; pp = &r->next) {
             if (r->claim->file != file ||
                 r->claim->break_state != CHIMERA_CLAIM_BREAK_IDLE) {
@@ -804,6 +812,15 @@ chimera_vfs_bl_pump_records(
                  * gate on the token's bits does not apply to it. */
                 action = 1;
             } else if (file->bl_disabled || (r->need & refused)) {
+                action = 2;
+            } else if (!(r->need & CHIMERA_CLAIM_W) &&
+                       (wanted & CHIMERA_CLAIM_W)) {
+                /* A read record cannot be had while the token holds the write
+                 * bit, and something here still needs it, such as a write open
+                 * that stays until its client closes it.  That client may be
+                 * waiting for this very answer, so refuse now.  The token gives
+                 * the bit back (chimera_vfs_claim_backend_reeval) only for the
+                 * records this leaves parked. */
                 action = 2;
             } else if (file->bl_state == CHIMERA_VFS_BL_HELD &&
                        chimera_vfs_token_covers(file->bl_held_used, r->need) &&
@@ -2490,6 +2507,7 @@ chimera_vfs_bl_step(
     uint64_t                       prev_token = 0;
     bool                           room_acquire, room_release;
     int                            was;
+    bool                           again;
 
     (void) chimera_vfs_claim_cache_mode(state->service_thread, file);
 
@@ -2592,9 +2610,19 @@ chimera_vfs_bl_step(
         chimera_vfs_bl_defer(state, slot, file, klass);
         return;
     }
+    /* A read record still parked here while something needs the write bit:
+     * the bit was asked for after the records were pumped, and not every
+     * such change posts the file.  Another step refuses the record. */
+    again = !action && file->bl_state == CHIMERA_VFS_BL_HELD &&
+        (file->bl_held_used & CHIMERA_CLAIM_W) != 0 &&
+        (rev & CHIMERA_CLAIM_W) != 0 &&
+        chimera_vfs_bl_read_record_waiting_locked(file);
     evpl_mutex_unlock(&file->lock);
 
     if (!action) {
+        if (again) {
+            chimera_vfs_bl_post(state, file);
+        }
         return;
     }
 

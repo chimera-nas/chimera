@@ -1533,6 +1533,7 @@ test_token_asked_only_when_more_bits_are_needed(void)
 struct rec {
     struct evpl     *evpl; /* the loop of the thread that asked */
     _Atomic int      fired;
+    _Atomic int      answers; /* how often the callback ran */
     uint8_t          outcome;
     evpl_thread_id_t ran_on;
 };
@@ -1546,6 +1547,7 @@ rec_cb(
 
     r->outcome = outcome;
     r->ran_on  = evpl_current_thread();
+    atomic_fetch_add(&r->answers, 1);
     atomic_store(&r->fired, 1);
 } /* rec_cb */
 
@@ -3219,6 +3221,158 @@ test_a_read_delegation_downgrades_a_write_token(void)
     chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &dr);
     env_close(&env);
 } /* test_a_read_delegation_downgrades_a_write_token */
+
+static void
+link_open(
+    struct env                 *env,
+    struct chimera_vfs_claim   *claim,
+    struct chimera_claim_owner *owner,
+    uint8_t                     access);
+
+/* A read record waits for the token to give the write bit back.  While an
+ * open holds that bit the record is refused at once: the open that asks for a
+ * delegation is not held up by it. */
+static void
+test_a_read_delegation_is_refused_while_an_open_writes(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner c1;
+    struct chimera_vfs_claim   op, dr;
+    struct rec                 r;
+
+    fprintf(stderr, "\ntest_a_read_delegation_is_refused_while_an_open_writes\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+    init_nfs_owner(&c1, 1, 11);
+
+    link_open(&env, &op, &c1, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W);
+    settle_acquires(&env, 0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE, 1,
+                    "the write open asks for the write token");
+
+    take_delegation(&env, &dr, &c1, false);
+    rec_ask(&env, &dr, &r);
+    wait_rec(&r);
+
+    CHECK(r.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED, "the read record is refused");
+    CHECK((arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) & CHIMERA_CLAIM_W) != 0,
+          "the token keeps the write bit");
+    CHECK(arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_RECORD) == 0, "no record was made");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &dr);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &op);
+    env_close(&env);
+} /* test_a_read_delegation_is_refused_while_an_open_writes */
+
+/* The same when the open links while the record waits for the token. */
+static void
+test_a_parked_read_record_is_refused_when_an_open_takes_write(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner c1;
+    struct chimera_vfs_claim   op, dr;
+    struct rec                 r;
+
+    fprintf(stderr, "\ntest_a_parked_read_record_is_refused_when_an_open_takes_write\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+    init_nfs_owner(&c1, 1, 11);
+
+    arb_defer_token_next();
+    take_delegation(&env, &dr, &c1, false);
+    rec_ask(&env, &dr, &r);
+    WAIT_FOR(NULL, arb_deferred != NULL, "the read token is asked for");
+    CHECK(!atomic_load(&r.fired), "the record waits for the token");
+
+    link_open(&env, &op, &c1, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W);
+    arb_complete_deferred();
+    wait_rec(&r);
+
+    CHECK(r.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED, "the read record is refused");
+    CHECK(arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_RECORD) == 0, "no record was made");
+    WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
+    CHECK((arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) & CHIMERA_CLAIM_W) != 0,
+          "the token ends with the write bit");
+    CHECK(atomic_load(&r.answers) == 1, "the record was answered once");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &dr);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &op);
+    env_close(&env);
+} /* test_a_parked_read_record_is_refused_when_an_open_takes_write */
+
+/* What a write OPEN does before it is answered: wait until the token covers
+ * the write bit. */
+struct cover_answer {
+    _Atomic int done;
+    enum chimera_vfs_error result;
+};
+
+static void
+cover_answer_cb(
+    enum chimera_vfs_error result,
+    void                  *private_data)
+{
+    struct cover_answer *c = private_data;
+
+    c->result = result;
+    atomic_store(&c->done, 1);
+} /* cover_answer_cb */
+
+/* The same when the open links while the token is giving the write bit back
+ * for the record. */
+static void
+test_a_read_record_is_refused_when_write_returns_during_a_downgrade(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner c1;
+    struct chimera_vfs_claim   dw, dr, op;
+    struct rec                 r;
+    struct cover_answer        cover;
+
+    fprintf(stderr, "\ntest_a_read_record_is_refused_when_write_returns_during_a_downgrade\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+    init_nfs_owner(&c1, 1, 11);
+
+    take_delegation(&env, &dw, &c1, true);
+    settle_acquires(&env, 0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE, 1,
+                    "the write delegation asks for the write token");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &dw);
+    WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
+
+    arb_defer_release();
+    take_delegation(&env, &dr, &c1, false);
+    rec_ask(&env, &dr, &r);
+    WAIT_FOR(NULL, arb_deferred_release != NULL, "the write bit is being given back");
+    CHECK(!atomic_load(&r.fired), "the record waits for the downgrade");
+
+    link_open(&env, &op, &c1, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W);
+    atomic_store(&cover.done, 0);
+    chimera_vfs_cover_wait(env.thread, &env.cred, env.fh, env.fh_len,
+                           chimera_vfs_hash(env.fh, env.fh_len), CHIMERA_CLAIM_W,
+                           CHIMERA_VFS_COVER_UNBOUNDED, cover_answer_cb, &cover);
+    CHECK(!atomic_load(&cover.done),
+          "the write open is not answered while the write bit is on its way back");
+    arb_complete_deferred_release();
+    wait_rec(&r);
+    WAIT_FOR(env.evpl, atomic_load(&cover.done), "the write open to be answered");
+    CHECK(cover.result == CHIMERA_VFS_OK, "the write open gets its token");
+    CHECK((arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) & CHIMERA_CLAIM_W) != 0,
+          "the write bit is held when the write open is answered");
+
+    CHECK(r.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED, "the read record is refused");
+    CHECK(arb_tokens_held(0, CHIMERA_VFS_CLAIM_KLASS_RECORD) == 0, "no record was made");
+    WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
+    CHECK((arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) & CHIMERA_CLAIM_W) != 0,
+          "the token ends with the write bit");
+    CHECK(atomic_load(&r.answers) == 1, "the record was answered once");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &dr);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &op);
+    env_close(&env);
+} /* test_a_read_record_is_refused_when_write_returns_during_a_downgrade */
 
 /* After a partial release a write needs the write bit again: one escalation
  * that replaces the kept token, not a second token. */
@@ -8096,6 +8250,212 @@ test_claim_metrics_off(void)
     env_close(&env);
 } /* test_claim_metrics_off */
 
+/* A refused read record does not stick: once the writer is gone the next ask
+ * is granted and the token gives the write bit back. */
+static void
+test_a_read_delegation_is_granted_once_the_writer_is_gone(void)
+{
+    struct env                 env;
+    struct chimera_claim_owner c1;
+    struct chimera_vfs_claim   op, d1, d2;
+    struct rec                 r1, r2;
+
+    fprintf(stderr, "\ntest_a_read_delegation_is_granted_once_the_writer_is_gone\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+    init_nfs_owner(&c1, 1, 11);
+
+    link_open(&env, &op, &c1, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W);
+    settle_acquires(&env, 0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE, 1,
+                    "the write open asks for the write token");
+
+    take_delegation(&env, &d1, &c1, false);
+    rec_ask(&env, &d1, &r1);
+    wait_rec(&r1);
+    CHECK(r1.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED, "the first read record is refused");
+    CHECK((arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) & CHIMERA_CLAIM_W) != 0,
+          "the token keeps the write bit");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &d1);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &op);
+    WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
+
+    take_delegation(&env, &d2, &c1, false);
+    rec_ask(&env, &d2, &r2);
+    wait_rec(&r2);
+    WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
+    CHECK(r2.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "the next read record is granted");
+    CHECK(arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) == CHIMERA_CLAIM_R,
+          "the token gave the write bit back");
+    CHECK(atomic_load(&r1.answers) == 1 && atomic_load(&r2.answers) == 1,
+          "each record was answered once");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &d2);
+    wait_no_records(0);
+    env_close(&env);
+} /* test_a_read_delegation_is_granted_once_the_writer_is_gone */
+
+/* A change made inside one service step, after the step has looked at the
+ * parked records and before it decides about the token.  The step runs the
+ * break callback of a recalled record there. */
+struct step_hook {
+    struct deleg_probe          probe; /* first: the claim's cb_private */
+    struct env                 *env;
+    struct chimera_claim_owner *owner;
+    struct chimera_vfs_claim    open;
+    bool                        cover; /* a metadata cover, not an open */
+    _Atomic int                 ran;
+};
+
+static void
+step_hook_break_cb(
+    struct chimera_vfs_claim *claim,
+    uint8_t                   step,
+    void                     *private_data)
+{
+    struct step_hook *h = private_data;
+
+    (void) claim;
+    (void) step;
+
+    if (h->cover) {
+        /* What a covered metadata operation does: it counts itself in and
+         * does not re-evaluate the file. */
+        evpl_mutex_lock(&h->env->file->lock);
+        h->env->file->meta_w_inflight++;
+        evpl_mutex_unlock(&h->env->file->lock);
+    } else {
+        link_open(h->env, &h->open, h->owner, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W);
+    }
+    atomic_fetch_add(&h->ran, 1);
+} /* step_hook_break_cb */
+
+static void
+run_write_wanted_inside_the_step(bool cover)
+{
+    struct env                 env;
+    struct blocker             blk;
+    struct chimera_claim_owner c1;
+    struct chimera_vfs_claim   bystander, writer, dr;
+    struct step_hook           hook;
+    struct rec                 rb, r;
+
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+    init_nfs_owner(&c1, 1, 11);
+    memset(&hook, 0, sizeof(hook));
+
+    /* A read delegation that holds a record: recalling it gets code of this
+     * test run inside the step. */
+    take_delegation_with_probe(&env, &bystander, &c1, false, &hook.probe);
+    hook.env           = &env;
+    hook.owner         = &c1;
+    hook.cover         = cover;
+    bystander.break_cb = step_hook_break_cb;
+    rec_ask(&env, &bystander, &rb);
+    wait_rec(&rb);
+    CHECK(rb.outcome == CHIMERA_VFS_CLAIM_OUTCOME_GRANTED, "the bystander has its record");
+
+    /* Leave the token holding the write bit with nothing that needs it. */
+    link_open(&env, &writer, &c1, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W);
+    settle_acquires(&env, 0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE, 2,
+                    "the token takes the write bit");
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &writer);
+    WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
+
+    /* Queue the record recall and the read record for the same step. */
+    block_service_thread(&env, &blk);
+    arb_recall(0, CHIMERA_VFS_CLAIM_KLASS_RECORD, 0);
+    take_delegation(&env, &dr, &c1, false);
+    rec_ask(&env, &dr, &r);
+    CHECK(!atomic_load(&r.fired), "the record waits: nothing needs the write bit yet");
+    unblock_service_thread(&blk);
+
+    wait_rec(&r);
+    CHECK(atomic_load(&hook.ran) == 1, "the change landed inside the step");
+    CHECK(r.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED, "the read record is refused");
+    WAIT_FOR(NULL, file_settled(&env), "the service queue to drain");
+    CHECK(atomic_load(&r.answers) == 1, "the record was answered once");
+    CHECK(dr.backend_token == 0, "no record token was attached");
+    CHECK((arb_used_held(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE) & CHIMERA_CLAIM_W) != 0,
+          "the token keeps the write bit");
+    CHECK(env.file->bl_record_head == NULL, "nothing is left parked");
+    CHECK(!step_queued(&env), "no step is left queued");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &dr);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &bystander);
+    if (cover) {
+        evpl_mutex_lock(&env.file->lock);
+        env.file->meta_w_inflight--;
+        evpl_mutex_unlock(&env.file->lock);
+        chimera_vfs_claim_backend_reeval(env.vfs->vfs_state, env.file);
+    } else {
+        chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &hook.open);
+    }
+    wait_no_records(0);
+    env_close(&env);
+} /* run_write_wanted_inside_the_step */
+
+static void
+test_a_record_is_refused_when_an_open_takes_write_inside_the_step(void)
+{
+    fprintf(stderr, "\ntest_a_record_is_refused_when_an_open_takes_write_inside_the_step\n");
+    run_write_wanted_inside_the_step(false);
+} /* test_a_record_is_refused_when_an_open_takes_write_inside_the_step */
+
+static void
+test_a_record_is_refused_when_a_cover_takes_write_inside_the_step(void)
+{
+    fprintf(stderr, "\ntest_a_record_is_refused_when_a_cover_takes_write_inside_the_step\n");
+    run_write_wanted_inside_the_step(true);
+} /* test_a_record_is_refused_when_a_cover_takes_write_inside_the_step */
+
+/* A recall that cannot drain, because an open denies something, must not keep
+ * a read record parked once something needs the write bit. */
+static void
+test_a_parked_read_record_is_refused_while_a_recall_cannot_drain(void)
+{
+    struct env                        env;
+    struct chimera_claim_owner        c1;
+    struct chimera_vfs_claim          reader, writer, dr;
+    struct chimera_vfs_claim_conflict conflict;
+    struct rec                        r;
+
+    fprintf(stderr, "\ntest_a_parked_read_record_is_refused_while_a_recall_cannot_drain\n");
+    arb_reset();
+    env_open(&env, CAPS_RECORD);
+    env.vfs->vfs_state->implicit_idle_ms = 3600 * 1000;
+    init_nfs_owner(&c1, 1, 11);
+
+    chimera_vfs_claim_init_nfs4_open(&reader, CHIMERA_CLAIM_R, CHIMERA_CLAIM_D, &c1);
+    CHECK(chimera_vfs_claim_try_acquire(env.vfs->vfs_state, env.file, &reader,
+                                        &conflict) == CHIMERA_CLAIM_GRANTED,
+          "the read open that denies delete is granted locally");
+    settle_acquires(&env, 0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE, 1,
+                    "the read open asks for the read token");
+
+    arb_recall(0, CHIMERA_VFS_CLAIM_KLASS_AGGREGATE, CHIMERA_CLAIM_R);
+    WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
+    CHECK(env.file->bl_state == CHIMERA_VFS_BL_RECALLING, "the recall does not drain");
+
+    take_delegation(&env, &dr, &c1, false);
+    rec_ask(&env, &dr, &r);
+    WAIT_FOR(NULL, file_settled(&env), "the service step to go idle");
+    CHECK(!atomic_load(&r.fired), "the record waits for the recall");
+
+    link_open(&env, &writer, &c1, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W);
+    wait_rec(&r);
+    CHECK(r.outcome == CHIMERA_VFS_CLAIM_OUTCOME_REFUSED, "the read record is refused");
+    CHECK(atomic_load(&r.answers) == 1, "the record was answered once");
+
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &dr);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &writer);
+    chimera_vfs_claim_release(env.vfs->vfs_state, env.file, &reader);
+    env_close(&env);
+} /* test_a_parked_read_record_is_refused_while_a_recall_cannot_drain */
+
 int
 main(
     int    argc,
@@ -8200,6 +8560,13 @@ main(
     test_the_record_acquire_carries_the_client_session();
     test_a_partial_release_keeps_the_retained_token();
     test_a_read_delegation_downgrades_a_write_token();
+    test_a_read_delegation_is_refused_while_an_open_writes();
+    test_a_parked_read_record_is_refused_when_an_open_takes_write();
+    test_a_read_record_is_refused_when_write_returns_during_a_downgrade();
+    test_a_read_delegation_is_granted_once_the_writer_is_gone();
+    test_a_record_is_refused_when_an_open_takes_write_inside_the_step();
+    test_a_record_is_refused_when_a_cover_takes_write_inside_the_step();
+    test_a_parked_read_record_is_refused_while_a_recall_cannot_drain();
     test_a_write_after_a_partial_release_escalates_the_kept_token();
     test_a_record_parked_across_a_partial_release_is_woken();
     test_teardown_frees_a_recall_still_queued();
