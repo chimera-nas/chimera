@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 Chimera-NAS Project Contributors
+// SPDX-FileCopyrightText: 2026-2027 Chimera-NAS Project Contributors
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
@@ -6507,6 +6507,9 @@ test_close_drops_the_open_bits(void)
     fprintf(stderr, "\ntest_close_drops_the_open_bits\n");
     arb_reset();
     env_open(&env, CAPS_RECORD);
+    /* The sweep below posts the file; the token goes once it has been idle
+     * this long.  The default is as long as WAIT_FOR waits. */
+    env.vfs->vfs_state->implicit_idle_ms = 30;
     init_nfs_owner(&owner, 1, 101);
 
     link_open(&env, &c, &owner, CHIMERA_CLAIM_R | CHIMERA_CLAIM_W);
