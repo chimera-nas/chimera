@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 Chimera-NAS Project Contributors
+// SPDX-FileCopyrightText: 2026-2027 Chimera-NAS Project Contributors
 // SPDX-License-Identifier: LGPL-2.1-only
 
 #include <stdio.h>
@@ -879,6 +879,99 @@ test_nfs_identity(void)
     return 0;
 } /* test_nfs_identity */
 
+/* The server-wide connection_placement and each protocol's override of it,
+* whatever order the keys come in; a bad value in either place is fatal. */
+static int
+check_placement(
+    const char *text,
+    const char *server,
+    const char *nfs,
+    const char *smb,
+    const char *s3)
+{
+    struct chimera_server_config *config = chimera_server_config_init();
+    json_t                       *doc;
+
+    apply(text, config, &doc);
+    EXPECT_OK();
+    CHECK(strcmp(chimera_server_config_get_connection_placement(config), server) == 0);
+    CHECK(strcmp(chimera_server_config_get_nfs_connection_placement(config), nfs) == 0);
+    CHECK(strcmp(chimera_server_config_get_smb_connection_placement(config), smb) == 0);
+    CHECK(strcmp(chimera_server_config_get_s3_connection_placement(config), s3) == 0);
+    json_decref(doc);
+    free(config);
+    return 0;
+} /* check_placement */
+
+static int
+test_connection_placement(void)
+{
+    static const char *const      cb = "client_balanced", *const rr = "round_robin";
+    static const char *const      paths[] = {
+        "server.connection_placement",
+        "server.protocols.nfs.connection_placement",
+        "server.protocols.smb.connection_placement",
+        "server.protocols.s3.connection_placement",
+    };
+    static const char *const      values[] = { "\"bogus\"", "\"\"", "1", "true", "null", "[\"round_robin\"]" };
+    struct chimera_server_config *config;
+    json_t                       *doc;
+
+    CHECK(check_placement("{}", cb, cb, cb, cb) == 0);
+    CHECK(check_placement("{\"server\":{\"connection_placement\":\"round_robin\"}}",
+                          rr, rr, rr, rr) == 0);
+    CHECK(check_placement("{\"server\":{\"protocols\":{"
+                          "\"smb\":{\"connection_placement\":\"round_robin\"}}}}",
+                          cb, cb, rr, cb) == 0);
+    CHECK(check_placement("{\"server\":{\"connection_placement\":\"round_robin\",\"protocols\":{"
+                          "\"nfs\":{\"connection_placement\":\"client_balanced\"}}}}",
+                          rr, cb, rr, rr) == 0);
+    CHECK(check_placement("{\"server\":{\"protocols\":{"
+                          "\"nfs\":{\"connection_placement\":\"client_balanced\"}},"
+                          "\"connection_placement\":\"round_robin\"}}",
+                          rr, cb, rr, rr) == 0);
+    CHECK(check_placement("{\"server\":{\"protocols\":{"
+                          "\"s3\":{\"connection_placement\":\"round_robin\"}},"
+                          "\"connection_placement\":\"client_balanced\"}}",
+                          cb, cb, cb, rr) == 0);
+
+    for (size_t p = 0; p < sizeof(paths) / sizeof(paths[0]); p++) {
+        for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); v++) {
+            char text[256], expected[256];
+
+            if (p == 0) {
+                snprintf(text, sizeof(text), "{\"server\":{\"connection_placement\":%s}}", values[v]);
+            } else {
+                snprintf(text, sizeof(text),
+                         "{\"server\":{\"protocols\":{\"%s\":{\"connection_placement\":%s}}}}",
+                         p == 1 ? "nfs" : p == 2 ? "smb" : "s3", values[v]);
+            }
+            snprintf(expected, sizeof(expected),
+                     "config: %s: invalid value %s (expected one of \"round_robin\", \"client_balanced\")",
+                     paths[p], values[v]);
+
+            config = chimera_server_config_init();
+            apply(text, config, &doc);
+            EXPECT_FATAL();
+            CHECK(has_message(expected));
+            json_decref(doc);
+            free(config);
+        }
+    }
+
+    /* An embedding caller: an unknown name or NULL unsets. */
+    config = chimera_server_config_init();
+    chimera_server_config_set_connection_placement(config, rr);
+    chimera_server_config_set_nfs_connection_placement(config, cb);
+    chimera_server_config_set_nfs_connection_placement(config, "bogus");
+    CHECK(strcmp(chimera_server_config_get_nfs_connection_placement(config), rr) == 0);
+    chimera_server_config_set_connection_placement(config, NULL);
+    CHECK(strcmp(chimera_server_config_get_nfs_connection_placement(config), cb) == 0);
+    free(config);
+
+    return 0;
+} /* test_connection_placement */
+
 int
 main(void)
 {
@@ -907,6 +1000,7 @@ main(void)
     failed |= test_pnfs_data_servers();
     failed |= test_vfs_not_object();
     failed |= test_unknown_key_in_entries();
+    failed |= test_connection_placement();
     failed |= test_table_invariants();
 
     return failed ? 1 : 0;

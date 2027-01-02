@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2025-2026 Chimera-NAS Project Contributors
+// SPDX-FileCopyrightText: 2025-2027 Chimera-NAS Project Contributors
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
@@ -494,6 +494,18 @@ nfs_identity_hex(
     }
 } /* nfs_identity_hex */
 
+/* Set a just-created server's placement policy, before any worker attaches.
+ * The config setters admit only names libevpl knows, so a failure is a bug. */
+static void
+nfs_server_set_placement(
+    struct evpl_rpc2_server *server,
+    const char              *name)
+{
+    int rc = evpl_rpc2_server_set_placement(server, name);
+
+    chimera_nfs_abort_if(rc, "failed to set connection placement '%s': %d", name, rc);
+} /* nfs_server_set_placement */
+
 /* A backend's "kept claims may be lost" report (chimera_vfs_claims_maybe_lost),
  * on whatever thread made it. */
 static void
@@ -527,12 +539,16 @@ nfs_server_init(
     int                               nprogs;
     int                               external_portmap;
     const char                       *portmap_hostname;
+    const char                       *placement;
     enum chimera_tcp_flavor           tcp_flavor;
 
     if (!chimera_server_config_get_nfs_enabled(config)) {
         chimera_nfs_info("NFS server disabled (not enabled in config)");
         return NULL;
     }
+
+    placement = chimera_server_config_get_nfs_connection_placement(config);
+    chimera_nfs_info("NFS connection placement: %s", placement);
 
     nfs_port          = chimera_server_config_get_nfs_port(config);
     data_server       = chimera_server_config_get_nfs_data_server(config);
@@ -1071,6 +1087,7 @@ nfs_server_init(
             programs[1]              = &shared->portmap_v3.rpc2;
             programs[2]              = &shared->portmap_v4.rpc2;
             shared->portmap_server   = evpl_rpc2_server_init(programs, 3);
+            nfs_server_set_placement(shared->portmap_server, placement);
             portmap_set_nfs4_offered(shared->nfs4_offered);
             portmap_set_nlm_port(nfs_lockmgr_port);
             portmap_set_nsm_port(nfs_nsm_port);
@@ -1079,6 +1096,7 @@ nfs_server_init(
         chimera_nfs_debug("Initializing NFS mountd server");
         programs[0]          = &shared->mount_v3.rpc2;
         shared->mount_server = evpl_rpc2_server_init(programs, 1);
+        nfs_server_set_placement(shared->mount_server, placement);
     }
 
     chimera_nfs_debug("Initializing NFS server");
@@ -1102,17 +1120,20 @@ nfs_server_init(
                          "(no client ID namespace was granted): nothing to serve");
 
     shared->nfs_server = evpl_rpc2_server_init(programs, nprogs);
+    nfs_server_set_placement(shared->nfs_server, placement);
 
     if (!data_server && !nfs3_disabled) {
         chimera_nfs_debug("Initializing NFS lock manager server on port %d", nfs_lockmgr_port);
         shared->nlm_endpoint = chimera_tcp_flavor_endpoint_create(tcp_flavor, "0.0.0.0", nfs_lockmgr_port);
         programs[0]          = &shared->nlm_v4.rpc2;
         shared->nlm_server   = evpl_rpc2_server_init(programs, 1);
+        nfs_server_set_placement(shared->nlm_server, placement);
 
         chimera_nfs_debug("Initializing NSM/statd server on port %d", nfs_nsm_port);
         shared->nsm_endpoint = chimera_tcp_flavor_endpoint_create(tcp_flavor, "0.0.0.0", nfs_nsm_port);
         programs[0]          = &shared->nsm_v1.rpc2;
         shared->nsm_server   = evpl_rpc2_server_init(programs, 1);
+        nfs_server_set_placement(shared->nsm_server, placement);
     }
 
     nlm_state_load(&shared->nlm_state);

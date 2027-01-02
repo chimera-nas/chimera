@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2025-2026 Chimera-NAS Project Contributors
+// SPDX-FileCopyrightText: 2025-2027 Chimera-NAS Project Contributors
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
@@ -393,6 +393,90 @@ chimera_server_config_init(void)
 
     return config;
 } /* chimera_server_config_init */
+
+/* Copy a placement policy name into dst, "" meaning unset.  A name libevpl
+ * does not know is logged and leaves dst unset, so the inherited policy
+ * applies rather than a listener aborting on it later. */
+static void
+set_placement_name(
+    char       *dst,
+    const char *key,
+    const char *name)
+{
+    if (name && name[0] &&
+        (!evpl_listener_placement_is_valid(name) || strlen(name) >= CHIMERA_PLACEMENT_NAME_MAX)) {
+        chimera_server_error("%s '%s' is not a connection placement policy; ignoring it",
+                             key, name);
+        name = NULL;
+    }
+    snprintf(dst, CHIMERA_PLACEMENT_NAME_MAX, "%s", name ? name : "");
+} /* set_placement_name */
+
+SYMBOL_EXPORT void
+chimera_server_config_set_connection_placement(
+    struct chimera_server_config *config,
+    const char                   *name)
+{
+    set_placement_name(config->connection_placement, "server.connection_placement", name);
+} /* chimera_server_config_set_connection_placement */
+
+SYMBOL_EXPORT const char *
+chimera_server_config_get_connection_placement(const struct chimera_server_config *config)
+{
+    return config->connection_placement[0] ?
+           config->connection_placement : CHIMERA_CONNECTION_PLACEMENT_DEFAULT;
+} /* chimera_server_config_get_connection_placement */
+
+SYMBOL_EXPORT void
+chimera_server_config_set_nfs_connection_placement(
+    struct chimera_server_config *config,
+    const char                   *name)
+{
+    set_placement_name(config->nfs_connection_placement,
+                       "server.protocols.nfs.connection_placement", name);
+} /* chimera_server_config_set_nfs_connection_placement */
+
+SYMBOL_EXPORT const char *
+chimera_server_config_get_nfs_connection_placement(const struct chimera_server_config *config)
+{
+    return config->nfs_connection_placement[0] ?
+           config->nfs_connection_placement :
+           chimera_server_config_get_connection_placement(config);
+} /* chimera_server_config_get_nfs_connection_placement */
+
+SYMBOL_EXPORT void
+chimera_server_config_set_smb_connection_placement(
+    struct chimera_server_config *config,
+    const char                   *name)
+{
+    set_placement_name(config->smb_connection_placement,
+                       "server.protocols.smb.connection_placement", name);
+} /* chimera_server_config_set_smb_connection_placement */
+
+SYMBOL_EXPORT const char *
+chimera_server_config_get_smb_connection_placement(const struct chimera_server_config *config)
+{
+    return config->smb_connection_placement[0] ?
+           config->smb_connection_placement :
+           chimera_server_config_get_connection_placement(config);
+} /* chimera_server_config_get_smb_connection_placement */
+
+SYMBOL_EXPORT void
+chimera_server_config_set_s3_connection_placement(
+    struct chimera_server_config *config,
+    const char                   *name)
+{
+    set_placement_name(config->s3_connection_placement,
+                       "server.protocols.s3.connection_placement", name);
+} /* chimera_server_config_set_s3_connection_placement */
+
+SYMBOL_EXPORT const char *
+chimera_server_config_get_s3_connection_placement(const struct chimera_server_config *config)
+{
+    return config->s3_connection_placement[0] ?
+           config->s3_connection_placement :
+           chimera_server_config_get_connection_placement(config);
+} /* chimera_server_config_get_s3_connection_placement */
 
 SYMBOL_EXPORT void
 chimera_server_config_set_core_threads(

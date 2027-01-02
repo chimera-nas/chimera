@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2025-2026 Chimera-NAS Project Contributors
+// SPDX-FileCopyrightText: 2025-2027 Chimera-NAS Project Contributors
 //
 // SPDX-License-Identifier: LGPL-2.1-only
 
@@ -393,6 +393,14 @@ chimera_smb_server_init(
     }
 
     shared->listener = evpl_listener_create_named("chm_smb_listen");
+
+    /* Before any worker attaches.  The config setters admit only names libevpl
+     * knows, so a failure is a bug. */
+    const char *placement = chimera_server_config_get_smb_connection_placement(config);
+    int         rc        = evpl_listener_set_placement(shared->listener, placement);
+
+    chimera_smb_abort_if(rc, "failed to set connection placement '%s': %d", placement, rc);
+    chimera_smb_info("SMB connection placement: %s", placement);
 
     evpl_mutex_init(&shared->sessions_lock, NULL);
     evpl_mutex_init(&shared->shares_lock, NULL);

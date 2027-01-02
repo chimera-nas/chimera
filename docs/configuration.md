@@ -123,6 +123,7 @@ blocks, under [`server.protocols`](#serverprotocols).
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `threads` | int | `8` | Core event-loop worker threads. |
+| `connection_placement` | string | `"client_balanced"` | Worker thread that takes each new connection, for all protocols: `"client_balanced"` or `"round_robin"`. Overridden per protocol. See [Connection placement](#connection-placement). |
 | `max_open_files` | int | `65535` | `RLIMIT_NOFILE` the daemon raises itself to. |
 | `kv_module` | string | - | Key-value module used to persist server state. |
 | `state_dir` | string | `<prefix>/share/state` | Directory for persisted NFS/SMB state. |
@@ -234,12 +235,64 @@ the blocks `"3"` and `"4"`, with no per-minor-version blocks. The shape:
 }
 ```
 
+#### Connection placement
+
+`connection_placement` decides which worker thread takes each new connection.
+It is a string, and it is set at `server.connection_placement` for all
+protocols. A protocol's own `connection_placement` overrides it for that
+protocol only. The value is taken in this order: the protocol value, then the
+server value, then the default `"client_balanced"`. It is not available for
+`fuse`. It is read at startup only; changing it needs a restart.
+
+- `"client_balanced"` (default): a new connection goes to the worker thread
+  with the fewest live connections from that client. Ties go to the worker with
+  the fewest live connections on that listener, then to the next in rotation.
+  A closed connection frees its place once the server has processed the close,
+  so a client that reconnects fills the gap it left. If it reconnects before
+  that, the new connection may go to another worker. A client is its source IP
+  address; the port is ignored.
+  Clients behind one NAT address count as one client, and a client using
+  several source addresses counts as several.
+- `"round_robin"`: workers in turn, ignoring clients and closed connections.
+  This was the only behaviour before this key existed.
+
+An unknown name, or a value that is not a string, stops the daemon at startup
+with an error that lists the valid names.
+
+The key affects only where new connections go. A connection stays on its
+worker for its whole life, existing connections are not moved, and one
+connection never uses more than one worker.
+
+Counts are kept per listener, so NFS, SMB and S3 connections do not count
+against each other. NFS over TCP and over RDMA share a listener. MOUNT, NLM,
+NSM and the built-in portmapper follow the NFS setting. The REST and metrics
+listeners are not affected. The key has no effect on io_uring TCP with
+zero-copy receive, where each worker accepts its own connections.
+
+`GET /api/v1/connections` shows each NFS connection's `worker_id`. Example:
+
+```json
+{
+    "server": {
+        "connection_placement": "round_robin",
+        "protocols": {
+            "nfs": { "enabled": true, "connection_placement": "client_balanced" },
+            "smb": { "enabled": true }
+        }
+    }
+}
+```
+
+In this example NFS uses `client_balanced`, and SMB inherits `round_robin`
+from the server value.
+
 #### `server.protocols.nfs`
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | bool | `false` | Serve NFS (NFSv3 and NFSv4, see `versions`) and the `exports` section. A config with `exports` and NFS off fails startup. |
 | `port` | int | `2049` | NFS (v3/v4) listen port, NFSv4 only with `versions.3.enabled` false. |
+| `connection_placement` | string | `server` value | Worker placement for NFS connections. See [Connection placement](#connection-placement). |
 | `rdma` | bool | `false` | Enable NFS-over-RDMA. |
 | `rdma_hostname` | string | `"0.0.0.0"` | Address to bind the RDMA listener to. |
 | `rdma_port` | int | `20049` | NFS-over-RDMA listen port. |
@@ -362,6 +415,7 @@ supervisor's job. See `docs/design/nfs4_clientid_allocator.md`.
 |---|---|---|---|
 | `enabled` | bool | `false` | Serve SMB and the `shares` section. A config with `shares` and SMB off fails startup. |
 | `port` | int | `445` | SMB listen port. |
+| `connection_placement` | string | `server` value | Worker placement for SMB connections. See [Connection placement](#connection-placement). |
 | `min_dialect` | string | `"2.0.2"` | Lowest SMB dialect offered: `"2.0.2"`, `"2.1"`, `"3.0"`, `"3.0.2"` or `"3.1.1"`. Every dialect from it up to 3.1.1 is offered. Any other value stops the daemon at startup. |
 | `encryption` | string | `"off"` | SMB3 transport encryption: `"off"` does not offer it; `"available"` offers it, and each client decides whether to encrypt (Chimera's own SMB client, with `seal=yes`, encrypts only against `"enabled"` or `"required"`); `"enabled"` encrypts every authenticated session that can encrypt; `"required"` also refuses authenticated sessions that cannot. Anonymous sessions are never forced to encrypt. A share's `encrypt_data` requires transport encryption for that share under any mode, so with this off the server still offers encryption when a share sets it. Any other value stops the daemon at startup. |
 | `encryption_ciphers` | array | all four | The ciphers the server may select, by name in either case: `"AES-128-CCM"`, `"AES-128-GCM"`, `"AES-256-CCM"`, `"AES-256-GCM"`. A cipher left out is never selected. Order does not matter: an SMB 3.1.1 client gets the first cipher in its own list that this list allows, and a client with none of them gets no cipher (the negotiate response says so with cipher 0). SMB 3.0 and 3.0.2 have one cipher, AES-128-CCM: without it those clients still connect but cannot encrypt, and `"required"` refuses their sessions; the daemon logs this at startup. An unknown name, a value that is not an array, or a list that allows no cipher while the server supports encryption (`encryption` not off, or a share with `encrypt_data`), stops the daemon at startup. |
@@ -429,6 +483,7 @@ and stops the daemon, like any unknown key under `server.protocols`. Example:
 |---|---|---|---|
 | `enabled` | bool | `false` | Serve S3 and the `buckets` section. A config with `buckets` and S3 off fails startup. |
 | `port` | int | `5000` | S3 listen port. |
+| `connection_placement` | string | `server` value | Worker placement for S3 connections. See [Connection placement](#connection-placement). |
 | `bucket_root` | string | first mount | VFS path under which a runtime `CreateBucket` creates the new bucket's directory. Unset, the first entry of `mounts` (`/<mount-name>`); with neither, runtime bucket creation is disabled. |
 | `anon` | object | nobody/nogroup | Identity an unbound S3 access key acts as (below). |
 

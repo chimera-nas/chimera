@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2025-2026 Chimera-NAS Project Contributors
+# SPDX-FileCopyrightText: 2025-2027 Chimera-NAS Project Contributors
 #
 # SPDX-License-Identifier: LGPL-2.1-only
 
@@ -93,6 +93,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/daemon_connections_test.py
                 $<TARGET_FILE:chimera>)
     set_tests_properties(chimera/daemon/connections PROPERTIES TIMEOUT 180)
+
+    # connection_placement decides which worker each accepted connection gets.
+    add_test(NAME chimera/daemon/connection_placement
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/daemon_connection_placement_test.py
+                $<TARGET_FILE:chimera>)
+    set_tests_properties(chimera/daemon/connection_placement PROPERTIES TIMEOUT 180)
 endif()
 
 # The generic configuration parameter walker: type, range and unknown-key
